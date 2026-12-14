@@ -51,7 +51,7 @@ impl SandboxedReadHandle {
         Ok(conn)
     }
 
-    /// Steps 4–6 of `SBX-01`: nonce, `_ctx_scopes`, double-layer TEMP VIEWs, vocab tables, `query_only = ON`.
+    /// Steps 4–6 of `SBX-01`: nonce, `_ctx_scopes`, double-layer TEMP VIEWs, `query_only = ON`.
     fn finalize_with_scopes(
         conn: Connection,
         resolved_scopes: &[(ScopeId, usize)],
@@ -62,7 +62,7 @@ impl SandboxedReadHandle {
         entropy.fill(&mut nonce_bytes);
         let nonce = hex_lower(&nonce_bytes);
 
-        // 5. Materialize _ctx_scopes, double-layer nonce TEMP VIEWs (CON-03), and temp fts5vocab tables (SRC-01).
+        // 5. Materialize _ctx_scopes and double-layer nonce TEMP VIEWs (CON-03).
         conn.execute_batch(
             "CREATE TEMP TABLE _ctx_scopes (\n\
                scope_id TEXT PRIMARY KEY,\n\
@@ -112,10 +112,7 @@ impl SandboxedReadHandle {
                );\n\
              \n\
              CREATE TEMP VIEW scoped_items AS\n\
-             SELECT * FROM _dk_it_{nonce};\n\
-             \n\
-             CREATE VIRTUAL TABLE temp.ev_vocab USING fts5vocab(main, events_fts, 'row');\n\
-             CREATE VIRTUAL TABLE temp.it_vocab USING fts5vocab(main, items_fts, 'row');"
+             SELECT * FROM _dk_it_{nonce};"
         );
         conn.execute_batch(&views_sql)?;
 

@@ -46,8 +46,8 @@ pub struct FileMeta {
     pub exists: bool,
     /// Size in bytes (`0` if missing).
     pub size_bytes: u64,
-    /// Modification time in Unix epoch milliseconds (`0` if missing).
-    pub mtime_ms: i64,
+    /// Modification time in Unix epoch milliseconds (`EpochMs(0)` if missing).
+    pub mtime_ms: EpochMs,
     /// Whether the path matches a secret exclusion rule (`ANC-02`).
     pub is_secret_path: bool,
 }

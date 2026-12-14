@@ -47,15 +47,15 @@ fn mcp_01_tools_list_advertises_exact_3_vs01_tools_and_denies_unknown_fields() {
         })
         .unwrap();
 
-    let ctx = RequestContext {
-        session_id: Some(SessionId::parse("sess_mcp_1").unwrap()),
-        author_id: AuthorId::parse("alice:agent").unwrap(),
-        channel: ChannelName::parse("claude-code").unwrap(), // Must be forced to mcp-tool!
-        binding: ScopeChainRequest::single(scope),
-        workspace_root: None,
-    };
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_mcp_1").unwrap()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("claude-code").unwrap(), // Must be forced to mcp-tool!
+        ScopeChainRequest::single(scope),
+        None,
+    );
     let server = McpServer::new(&kernel, ctx).unwrap();
-    assert_eq!(server.context().channel.as_str(), "mcp-tool");
+    assert_eq!(server.context().channel().as_str(), "mcp-tool");
 
     // 1. initialize
     let init = call_rpc(
@@ -161,13 +161,13 @@ fn mcp_02_save_search_slice_and_no_self_pinning() {
         .unwrap();
     let ev_id = rec[0].event_id.clone().unwrap();
 
-    let ctx = RequestContext {
-        session_id: Some(SessionId::parse("sess_mcp_2").unwrap()),
-        author_id: AuthorId::parse("alice:agent").unwrap(),
-        channel: ChannelName::parse("mcp-tool").unwrap(),
-        binding: ScopeChainRequest::single(scope),
-        workspace_root: None,
-    };
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_mcp_2").unwrap()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope),
+        None,
+    );
     let server = McpServer::new(&kernel, ctx).unwrap();
 
     // Normal unpinned memory_save succeeds with zero approval friction.
@@ -294,13 +294,13 @@ fn rt_25_pair_session_mcp_blocks_scope_widening_into_private_user_scopes() {
         ("user:maya", "MAYA_PRIVATE_SALARY_CANARY"),
         ("user:alice", "ALICE_PRIVATE_HEALTH_CANARY"),
     ] {
-        let ctx = RequestContext {
-            session_id: Some(SessionId::parse("seed_sess").unwrap()),
-            author_id: AuthorId::parse("maya:human").unwrap(),
-            channel: ChannelName::parse("cli").unwrap(),
-            binding: ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-            workspace_root: None,
-        };
+        let ctx = RequestContext::new(
+            Some(SessionId::parse("seed_sess").unwrap()),
+            AuthorId::parse("maya:human").unwrap(),
+            ChannelName::parse("cli").unwrap(),
+            ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
+            None,
+        );
         let r = kernel
             .save_item(SaveItemRequest {
                 ctx,
@@ -324,19 +324,19 @@ fn rt_25_pair_session_mcp_blocks_scope_widening_into_private_user_scopes() {
     }
 
     // Pair-session MCP server bound ONLY to [session:pair, repo:pay, org:acme].
-    let pair_ctx = RequestContext {
-        session_id: Some(SessionId::parse("sess_pair").unwrap()),
-        author_id: AuthorId::parse("pair:agent").unwrap(),
-        channel: ChannelName::parse("mcp-tool").unwrap(),
-        binding: ScopeChainRequest {
+    let pair_ctx = RequestContext::new(
+        Some(SessionId::parse("sess_pair").unwrap()),
+        AuthorId::parse("pair:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest {
             primary: ScopeId::parse("session:pair").unwrap(),
             extra_roots: vec![
                 ScopeId::parse("repo:pay").unwrap(),
                 ScopeId::parse("org:acme").unwrap(),
             ],
         },
-        workspace_root: None,
-    };
+        None,
+    );
     let server = McpServer::new(&kernel, pair_ctx).unwrap();
 
     // Attempt 1: query directly with scope: "user:maya" -> ERR_PRIVILEGE_VIOLATION!
@@ -421,13 +421,13 @@ fn open_06_pid_session_fallback_reloads_dynamically_on_hook_start_and_rotation()
     let mem_home = TempDir::new().unwrap();
 
     // Server launches BEFORE first prompt (no session file yet -> unbound).
-    let ctx = RequestContext {
-        session_id: None,
-        author_id: AuthorId::parse("alice:agent").unwrap(),
-        channel: ChannelName::parse("mcp-tool").unwrap(),
-        binding: ScopeChainRequest::single(scope.clone()),
-        workspace_root: None,
-    };
+    let ctx = RequestContext::new(
+        None,
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
     let server =
         McpServer::new_with_pid_fallback(&kernel, ctx, mem_home.path().to_path_buf(), 42424)
             .unwrap();
@@ -515,13 +515,13 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
         .unwrap();
 
     let sid = SessionId::parse("sess_ledger_1").unwrap();
-    let mcp_ctx = RequestContext {
-        session_id: Some(sid.clone()),
-        author_id: AuthorId::parse("alice:agent").unwrap(),
-        channel: ChannelName::parse("mcp-tool").unwrap(),
-        binding: ScopeChainRequest::single(scope.clone()),
-        workspace_root: None,
-    };
+    let mcp_ctx = RequestContext::new(
+        Some(sid.clone()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
 
     // No mem_home needed for turn tracking: SQLite `session_turns` owns the turn ledger.
     let server = McpServer::new(&kernel, mcp_ctx).unwrap();
@@ -548,13 +548,17 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
     assert_eq!(save_resp["result"]["isError"], json!(false));
 
     // 1. UserPromptSubmit runs Gate (which starts an active turn atomically) and stores cursor.
-    let gate_ctx = RequestContext {
-        session_id: Some(sid.clone()),
-        author_id: AuthorId::parse("alice:agent").unwrap(),
-        channel: ChannelName::parse("claude-code").unwrap(),
-        binding: ScopeChainRequest::single(scope.clone()),
-        workspace_root: None,
-    };
+    let gate_ctx = RequestContext::new(
+        Some(sid.clone()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("claude-code").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let expected_cursor = json!({
+        "transcript_path": "/tmp/transcript.jsonl",
+        "transcript_offset": 128
+    });
     let gate_resp = kernel
         .run_gate(GateRequest {
             ctx: gate_ctx,
@@ -563,15 +567,11 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: Some(expected_cursor.clone()),
         })
         .unwrap();
-    let expected_cursor = json!({
-        "transcript_path": "/tmp/transcript.jsonl",
-        "transcript_offset": 128
-    });
-    kernel
-        .set_turn_cursor(&sid, expected_cursor.clone())
-        .unwrap();
+    let gate_turn_id = gate_resp.turn_id.clone().expect("bound session turn_id");
 
     // 2. Mid-turn MCP memory_search automatically appends its trace_id into SQLite `session_turns`.
     let sr = call_rpc(
@@ -596,19 +596,19 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
 
     // 3. Active turn contains both the Gate trace ID and the MCP search trace ID, plus saved cursor.
     let active = kernel
-        .active_turn(&sid)
+        .get_turn(&sid, Some(&gate_turn_id))
         .unwrap()
         .expect("active turn should be present");
-    assert_eq!(
-        active.trace_ids,
-        vec![gate_resp.trace_id.clone(), search_tid.clone()]
-    );
+    assert!(!active.finalized);
+    let gate_tid = gate_resp.trace_id.clone().expect("gate trace_id");
+    assert_eq!(active.trace_ids, vec![gate_tid.clone(), search_tid.clone()]);
     assert_eq!(active.cursor, Some(expected_cursor.clone()));
 
     // 4. Finalizing the turn evaluates both traces and backfills observed_model atomically.
     let receipt = kernel
         .finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id.clone()),
             assistant_text: "Configured jwtSkewWindow to 30 seconds.".to_owned(),
             observed_model: Some("claude-sonnet-4-6".to_owned()),
         })
@@ -618,21 +618,22 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
     assert_eq!(receipt.cursor, Some(expected_cursor));
     assert_eq!(
         receipt.evaluated_trace_ids,
-        vec![gate_resp.trace_id.clone(), search_tid.clone()]
+        vec![gate_tid.clone(), search_tid.clone()]
     );
     assert_eq!(receipt.model_updated_count, 2);
 
-    let gate_trace = kernel.get_trace(&gate_resp.trace_id).unwrap();
+    let gate_trace = kernel.get_trace(&gate_tid).unwrap();
     let search_trace = kernel.get_trace(&search_tid).unwrap();
     assert_eq!(gate_trace.model_id, "claude-sonnet-4-6");
     assert_eq!(search_trace.model_id, "claude-sonnet-4-6");
     assert_eq!(search_trace.cited, Some(true));
     assert!(gate_trace.cited.is_some());
 
-    // 5. Finalizing a second time is idempotent.
+    // 5. Finalizing a second time is idempotent, and turn stays recorded as finalized for dedup.
     let second = kernel
         .finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id.clone()),
             assistant_text: "Configured jwtSkewWindow to 30 seconds.".to_owned(),
             observed_model: Some("claude-sonnet-4-6".to_owned()),
         })
@@ -640,5 +641,6 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
     assert!(!second.finalized);
     assert!(second.evaluated_trace_ids.is_empty());
     assert!(second.outcomes.is_empty());
-    assert_eq!(kernel.active_turn(&sid).unwrap(), None);
+    let done = kernel.get_turn(&sid, Some(&gate_turn_id)).unwrap().unwrap();
+    assert!(done.finalized);
 }

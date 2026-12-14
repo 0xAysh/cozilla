@@ -223,13 +223,13 @@ impl LaunchConfig {
         session_override: Option<SessionId>,
         workspace_override: Option<WorkspaceRoot>,
     ) -> Result<RequestContext, KernelError> {
-        Ok(RequestContext {
-            session_id: session_override.or_else(|| self.session_id.clone()),
-            author_id: self.author_or_default()?,
+        Ok(RequestContext::new(
+            session_override.or_else(|| self.session_id.clone()),
+            self.author_or_default()?,
             channel,
-            binding: scope_chain,
-            workspace_root: workspace_override.or_else(|| self.workspace_root.clone()),
-        })
+            scope_chain,
+            workspace_override.or_else(|| self.workspace_root.clone()),
+        ))
     }
 
     /// Build the transport-bound `RequestContext` for `mem mcp` (`MCP-05`, `OPEN-06`).
@@ -247,16 +247,16 @@ impl LaunchConfig {
                 "MEM_SCOPE environment variable is required to launch mem mcp (MCP-05)".to_owned(),
             )
         })?;
-        Ok(RequestContext {
-            session_id: self.session_id.clone(),
+        Ok(RequestContext::new(
+            self.session_id.clone(),
             author_id,
-            channel: ChannelName::parse("mcp-tool")?,
-            binding: ScopeChainRequest {
+            ChannelName::parse("mcp-tool")?,
+            ScopeChainRequest {
                 primary,
                 extra_roots: self.env_extra_roots.clone(),
             },
-            workspace_root: self.workspace_root.clone(),
-        })
+            self.workspace_root.clone(),
+        ))
     }
 
     /// Resolve the `ScopeChainRequest` for `mem hook` from CLI flags, `MEM_SCOPE`/`MEM_EXTRA_ROOTS`, or `"repo:default"`.

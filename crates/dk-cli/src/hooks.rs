@@ -125,6 +125,20 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 })
                 .unwrap_or_default();
 
+            let payload_turn_id = payload
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            let turn_cursor = transcript_path.as_deref().map(|tp| {
+                json!({
+                    "transcript_path": tp,
+                    "transcript_offset": transcript_offset,
+                })
+            });
+
             let ctx = launch.build_request_context(
                 scope_chain.clone(),
                 ChannelName::parse("claude-code")?,
@@ -132,7 +146,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 payload_root,
             )?;
 
-            // `run_gate` atomically starts `session_turns` when `ctx.session_id` is bound.
+            // `run_gate` atomically starts `session_turns` AND persists `turn_cursor` in one tx.
             let resp = kernel.run_gate(GateRequest {
                 ctx,
                 scope_chain,
@@ -140,22 +154,9 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 open_files,
                 active_resources: Vec::new(),
                 force_cold_refresh: false,
+                turn_id: payload_turn_id,
+                turn_cursor,
             })?;
-
-            if let (Some(sid), Some(tp)) = (session_id.as_ref(), transcript_path.as_deref())
-                && let Err(e) = kernel.set_turn_cursor(
-                    sid,
-                    json!({
-                        "transcript_path": tp,
-                        "transcript_offset": transcript_offset,
-                    }),
-                )
-            {
-                let _ = writeln!(
-                    io.stderr,
-                    "mem hook warning: failed storing turn cursor: {e}"
-                );
-            }
 
             if as_json {
                 write_stdout(io.stdout, &serde_json::to_string(&resp)?)?;
@@ -219,33 +220,38 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(())
         }
         HookEvent::Stop => {
-            // Inspect active turn cursor (transcript_path / transcript_offset) before consuming.
-            let active_turn = match session_id.as_ref() {
-                Some(sid) => match kernel.active_turn(sid) {
-                    Ok(turn) => turn,
+            let payload_turn_id = payload
+                .get("turn_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned);
+
+            // Inspect target turn (or newest active/finalized turn) keyed by `(session_id, turn_id)`.
+            let turn = match session_id.as_ref() {
+                Some(sid) => match kernel.get_turn(sid, payload_turn_id.as_deref()) {
+                    Ok(t) => t,
                     Err(e) => {
                         let _ = writeln!(
                             io.stderr,
-                            "mem hook warning: failed reading active turn: {e}"
+                            "mem hook warning: failed reading session turn: {e}"
                         );
                         None
                     }
                 },
                 None => None,
             };
+            let active_turn = turn.as_ref().filter(|t| !t.finalized);
             let cursor_path = active_turn
-                .as_ref()
                 .and_then(|t| t.cursor.as_ref())
                 .and_then(|c| c.get("transcript_path"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned);
             let cursor_offset = active_turn
-                .as_ref()
                 .and_then(|t| t.cursor.as_ref())
                 .and_then(|c| c.get("transcript_offset"))
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
+                .and_then(Value::as_u64);
 
             let inline_assistant = payload
                 .get("assistant_message")
@@ -257,23 +263,24 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
 
             let mut observed_model = extract_model_from_payload(payload);
 
-            // Only read transcript entries appended AFTER UserPromptSubmit's byte offset so prior turns
-            // cannot be misattributed or re-ingested on a duplicate Stop hook (`TRC-02`).
-            let allow_transcript_read = session_id.is_none() || active_turn.is_some();
-            let transcript_path = if allow_transcript_read {
-                payload
-                    .get("transcript_path")
-                    .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .map(str::to_owned)
-                    .or_else(|| cursor_path.clone())
-            } else {
-                None
-            };
+            // Only read transcript entries appended AFTER UserPromptSubmit's atomically persisted
+            // byte offset so prior turns can never be misattributed or re-ingested on retry (`TRC-02`).
+            let payload_transcript_path = payload
+                .get("transcript_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .map(str::to_owned);
 
-            let transcript_offset = match (&cursor_path, &transcript_path) {
-                (Some(cp), Some(tp)) if cp == tp => cursor_offset,
-                _ => 0,
+            let (transcript_path, transcript_offset) = if session_id.is_none() {
+                (payload_transcript_path, 0)
+            } else if let (Some(cp), Some(off)) = (&cursor_path, cursor_offset) {
+                match &payload_transcript_path {
+                    Some(tp) if tp == cp => (Some(tp.clone()), off),
+                    None => (Some(cp.clone()), off),
+                    Some(_) => (None, 0),
+                }
+            } else {
+                (None, 0)
             };
 
             let (transcript_text, transcript_model) = transcript_path
@@ -294,15 +301,20 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 user_prompt.to_owned()
             };
 
+            // Preserve the deterministic dedup key across finalized-turn retries so an inline Stop
+            // replay never inserts a duplicate Event (`ING-05`).
+            let resolved_turn_id = payload_turn_id
+                .clone()
+                .or_else(|| turn.as_ref().map(|t| t.turn_id.clone()));
             let external_ref = payload
                 .get("external_ref")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
                 .map(str::to_owned)
                 .or_else(|| {
-                    active_turn
+                    resolved_turn_id
                         .as_ref()
-                        .map(|t| format!("hook:stop:{}", t.turn_id))
+                        .map(|tid| format!("hook:stop:{tid}"))
                 });
 
             let mut ingested_id: Option<String> = None;
@@ -343,14 +355,17 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
 
             let mut outcome_cited: Option<bool> = None;
             let mut updated_trace_ids: Vec<String> = Vec::new();
+            let mut finalized_turn_id: Option<String> = None;
             if let Some(ref sid) = session_id {
                 match kernel.finalize_turn(FinalizeTurnRequest {
                     session_id: sid.clone(),
+                    turn_id: resolved_turn_id,
                     assistant_text,
                     observed_model: observed_model.clone(),
                 }) {
                     Ok(receipt) => {
                         outcome_cited = receipt.cited;
+                        finalized_turn_id = receipt.turn_id;
                         updated_trace_ids = receipt
                             .evaluated_trace_ids
                             .into_iter()
@@ -369,6 +384,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                     io.stdout,
                     &serde_json::to_string(&json!({
                         "event_id": ingested_id,
+                        "turn_id": finalized_turn_id,
                         "cited": outcome_cited,
                         "updated_traces": updated_trace_ids,
                         "observed_model": observed_model,

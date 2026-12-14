@@ -102,7 +102,7 @@ pub(crate) fn retrieve_scored_candidates(
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
 
     // 1. Items retrieval (3 slots: tags=4.0, title=3.0, body=2.0).
-    // Apply Pin exclusion in SQL BEFORE LIMIT so pinned items never crowd out eligible recall (`GAT-02`).
+    // Apply Pin exclusion in SQL BEFORE LIMIT (`GAT-02`).
     if opts.include_items {
         let excl_pins_i = i64::from(opts.exclude_pinned_items);
         let item_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, true)?;
@@ -376,13 +376,15 @@ fn build_fts5_match_expr(
     code_tokens: &[String],
     is_items: bool,
 ) -> Result<Option<String>, KernelError> {
+    // Strictly scope-local corpus size via `scoped_items` / `scoped_events` so sibling scopes
+    // never leak document-frequency statistics across isolation boundaries (`SRC-01`).
     let total_rows: i64 = if is_items {
         handle
-            .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM items"))?
+            .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM scoped_items"))?
             .query_row([], |r| r.get(0))?
     } else {
         handle
-            .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM events"))?
+            .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM scoped_events"))?
             .query_row([], |r| r.get(0))?
     };
 
@@ -402,11 +404,35 @@ fn build_fts5_match_expr(
         }
     }
 
-    // Filter high-DF terms (>50% of table rows) using temp fts5vocab tables (SRC-01),
-    // deduplicating by FTS5 normalized meaning so a compound path is never added twice.
+    // Filter high-DF terms (>50% of visible scoped rows) via SQLite's own Porter-stemmed FTS5
+    // joined against `scoped_items` / `scoped_events` (`LIMIT 1 OFFSET total_rows / 2`).
+    let mut high_df_stmt = if total_rows >= MIN_ROWS_FOR_DF_DROP {
+        Some(handle.prepare_trusted(TrustedSql(if is_items {
+            "SELECT 1
+             FROM items_fts f
+             JOIN scoped_items i ON i.id = f.id
+             WHERE items_fts MATCH ?1
+             LIMIT 1 OFFSET ?2"
+        } else {
+            "SELECT 1
+             FROM events_fts f
+             JOIN scoped_events e ON e.id = f.id
+             WHERE events_fts MATCH ?1
+             LIMIT 1 OFFSET ?2"
+        }))?)
+    } else {
+        None
+    };
+    let df_offset = total_rows / 2;
+
     let mut kept_terms: Vec<String> = Vec::new();
     let mut fallback_terms: Vec<String> = Vec::new();
+    let mut df_checks = 0usize;
+    let max_df_checks = MAX_FTS_QUERY_TERMS * 2;
     for term in raw_terms {
+        if exprs.len() + kept_terms.len() >= MAX_FTS_QUERY_TERMS {
+            break;
+        }
         let Some(escaped) = fts5_escape_term(term) else {
             continue;
         };
@@ -416,8 +442,13 @@ fn build_fts5_match_expr(
         }
         fallback_terms.push(escaped.clone());
 
-        let too_common = if total_rows >= MIN_ROWS_FOR_DF_DROP {
-            is_high_df_term(handle, term, total_rows, is_items)?
+        let too_common = if let Some(ref mut stmt) = high_df_stmt
+            && df_checks < max_df_checks
+        {
+            df_checks += 1;
+            stmt.query_row(params![&escaped, df_offset], |_| Ok(()))
+                .optional()?
+                .is_some()
         } else {
             false
         };
@@ -725,51 +756,6 @@ fn canonical_fts_meaning(tok: &str) -> String {
 }
 
 /// Check whether `term` (or its FTS5 porter stem) appears in >50% of table rows (`SRC-01`).
-fn is_high_df_term(
-    handle: &SandboxedReadHandle,
-    term: &str,
-    total_rows: i64,
-    is_items: bool,
-) -> Result<bool, KernelError> {
-    let mut stmt = handle.prepare_trusted(TrustedSql(if is_items {
-        "SELECT doc FROM temp.it_vocab WHERE term = ?1"
-    } else {
-        "SELECT doc FROM temp.ev_vocab WHERE term = ?1"
-    }))?;
-    let mut check_exact = |candidate: &str| -> Result<bool, KernelError> {
-        let doc_freq: Option<i64> = stmt
-            .query_row(params![candidate], |r| r.get(0))
-            .optional()?;
-        Ok(doc_freq.is_some_and(|df| df.saturating_mul(2) > total_rows))
-    };
-
-    if check_exact(term)? {
-        return Ok(true);
-    }
-
-    // Check common English Porter-stem prefixes (e.g. running -> run, sessions -> session)
-    // against fts5vocab without mutating the read-only DB.
-    for suffix in ["ing", "ed", "es", "s", "ly"] {
-        if let Some(stem) = term.strip_suffix(suffix)
-            && stem.len() >= 3
-        {
-            if check_exact(stem)? {
-                return Ok(true);
-            }
-            // Doubled consonant stem (e.g. running -> runn -> run).
-            let bytes = stem.as_bytes();
-            if bytes.len() >= 4 && bytes[bytes.len() - 1] == bytes[bytes.len() - 2] {
-                let single = &stem[..stem.len() - 1];
-                if check_exact(single)? {
-                    return Ok(true);
-                }
-            }
-        }
-    }
-
-    Ok(false)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

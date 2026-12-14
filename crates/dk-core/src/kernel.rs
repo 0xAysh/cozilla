@@ -3,7 +3,6 @@
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags};
-use serde_json::Value;
 
 use crate::diff;
 use crate::doctor;
@@ -24,31 +23,59 @@ use crate::tombstones;
 use crate::traces::{self, CommitReadTraceParams, ReadTracePayload};
 use crate::types::{
     AuthorId, DiffReport, DoctorReport, EnsureScopeRequest, EpochMs, FeedbackReceipt,
-    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, GateRequest, GateResponse, GcReport,
-    HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId, ItemRecord, KernelConfig,
-    PruneReport, QuarantineReport, ReplayReport, ReplayRequest, RequestContext, ResourceKey,
-    SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest,
-    SearchResponse, SearchTraceCandidate, SessionId, SessionState, SessionTurn, SliceRequest,
-    SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId,
-    TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt, Zone1Packet, Zone1Request,
+    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview, GateRequest,
+    GateResponse, GcReport, HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId,
+    ItemRecord, KernelConfig, PruneReport, QuarantineReport, ReplayReport, ReplayRequest,
+    RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId,
+    ScopeRecord, SearchRequest, SearchResponse, SearchTraceCandidate, SessionId, SessionState,
+    SessionTurn, SliceRequest, SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry,
+    TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt, Zone1Packet,
+    Zone1Request,
 };
 use crate::verify_invariant;
 use crate::zones;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
 
-const MIGRATION_V1_TO_V2_SQL: &str = "
-CREATE TABLE IF NOT EXISTS session_turns (
-  session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
-  turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
-  trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
-  cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
-  finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
-  updated_at      INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
-";
+/// Ordered forward-only schema migrations applied sequentially from `user_version` (`STO-01`).
+const MIGRATIONS: &[(i64, &str)] = &[
+    (
+        2,
+        "CREATE TABLE IF NOT EXISTS session_turns (
+           session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
+           turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
+           trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
+           cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
+           finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
+           updated_at      INTEGER NOT NULL
+         );
+         CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);",
+    ),
+    (
+        3,
+        "CREATE TABLE session_turns_v3 (
+           session_id      TEXT NOT NULL CHECK (length(session_id) BETWEEN 1 AND 128),
+           turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
+           trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
+           cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
+           finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
+           created_at      INTEGER NOT NULL,
+           updated_at      INTEGER NOT NULL,
+           PRIMARY KEY (session_id, turn_id)
+         );
+         INSERT INTO session_turns_v3(
+           session_id, turn_id, trace_ids_json, cursor_json, finalized, created_at, updated_at
+         )
+         SELECT session_id, turn_id, trace_ids_json, cursor_json, finalized, updated_at, updated_at
+         FROM session_turns;
+         DROP TABLE session_turns;
+         ALTER TABLE session_turns_v3 RENAME TO session_turns;
+         CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
+         CREATE INDEX IF NOT EXISTS idx_session_turns_session_active
+           ON session_turns(session_id, finalized, created_at DESC);",
+    ),
+];
 
 /// Deep embedded memory kernel (`CON-06`, ADR-0002).
 pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> {
@@ -62,6 +89,7 @@ pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> {
 impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// Open or initialize the SQLite WAL database with verified PRAGMAs (`STO-01`).
     pub fn open(config: KernelConfig, clock: C, fs: F, entropy: E) -> Result<Self, KernelError> {
+        config.gate_policy.validate()?;
         ensure_db_parent_dir(&config.db_path)?;
 
         let mut conn = Connection::open_with_flags(
@@ -101,21 +129,22 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         }
         if user_version < CURRENT_SCHEMA_VERSION {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let locked_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            match locked_ver {
-                0 => {
-                    tx.execute_batch(SCHEMA_SQL)?;
-                    tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
-                }
-                1 => {
-                    tx.execute_batch(MIGRATION_V1_TO_V2_SQL)?;
-                    tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
-                }
-                v if v == CURRENT_SCHEMA_VERSION => {}
-                other => {
-                    return Err(KernelError::Storage(format!(
-                        "unsupported database schema version {other} (supported: 0..={CURRENT_SCHEMA_VERSION})"
-                    )));
+            let mut locked_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if !(0..=CURRENT_SCHEMA_VERSION).contains(&locked_ver) {
+                return Err(KernelError::Storage(format!(
+                    "unsupported database schema version {locked_ver} (supported: 0..={CURRENT_SCHEMA_VERSION})"
+                )));
+            }
+            if locked_ver == 0 {
+                tx.execute_batch(SCHEMA_SQL)?;
+                tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
+            } else {
+                for &(target_ver, sql) in MIGRATIONS {
+                    if locked_ver < target_ver {
+                        tx.execute_batch(sql)?;
+                        tx.execute_batch(&format!("PRAGMA user_version = {target_ver};"))?;
+                        locked_ver = target_ver;
+                    }
                 }
             }
             tx.commit()?;
@@ -206,7 +235,13 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             validated.push(IngestPipeline::validate(req, &self.config)?);
         }
         let mut conn = self.lock_writer()?;
-        persist_envelopes(&mut conn, validated, &self.clock, &self.entropy)
+        let receipts = persist_envelopes(&mut conn, validated, &self.clock, &self.entropy)?;
+        traces::purge_expired_traces(
+            &mut conn,
+            self.config.trace_retention_days,
+            self.clock.now_ms(),
+        )?;
+        Ok(receipts)
     }
 
     /// Monotonically mark a session as tainted (`TNT-02`).
@@ -279,27 +314,18 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         Ok(report)
     }
 
-    /// Inspect the active unfinalized turn trace ledger for `session_id` (`CON-02`, Sidecar 5).
-    pub fn active_turn(&self, session_id: &SessionId) -> Result<Option<SessionTurn>, KernelError> {
-        let conn = self.lock_writer()?;
-        sessions::read_active_turn(&conn, session_id)
-    }
-
-    /// Store an opaque JSON object cursor (`<= 4096` bytes) on the session's active unfinalized turn (`CON-02`).
-    pub fn set_turn_cursor(
+    /// Inspect a turn trace ledger row by `(session_id, turn_id)`, or the session's newest unfinalized
+    /// (falling back to newest finalized) turn when `turn_id` is `None` (`CON-02`, Sidecar 5).
+    pub fn get_turn(
         &self,
         session_id: &SessionId,
-        cursor: Value,
-    ) -> Result<(), KernelError> {
-        let mut conn = self.lock_writer()?;
-        let now_ms = self.clock.now_ms();
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        sessions::set_turn_cursor_in_tx(&tx, session_id, &cursor, now_ms)?;
-        tx.commit()?;
-        Ok(())
+        turn_id: Option<&str>,
+    ) -> Result<Option<SessionTurn>, KernelError> {
+        let conn = self.lock_writer()?;
+        sessions::read_turn(&conn, session_id, turn_id)
     }
 
-    /// Atomically consume a session's active turn, backfill `model_id`, and run citation checks (`CON-02`, `TRC-02`).
+    /// Atomically consume a session's target turn, backfill `model_id`, and run citation checks (`CON-02`, `TRC-02`).
     pub fn finalize_turn(
         &self,
         req: FinalizeTurnRequest,
@@ -322,12 +348,14 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         let mut conn = self.lock_writer()?;
         items::save_item(
             &mut conn,
-            &self.config.db_path,
-            &self.config,
-            &self.clock,
-            &self.entropy,
+            items::SaveItemContext {
+                db_path: &self.config.db_path,
+                config: &self.config,
+                clock: &self.clock,
+                entropy: &self.entropy,
+                start_us,
+            },
             &req,
-            start_us,
         )
     }
 
@@ -365,6 +393,15 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         items::quarantine_item(&mut conn, item_id, reason, &self.clock)
     }
 
+    /// Read-only inspection of an `Event` or `Item` target for `mem forget` dry-run previews (`CLI-02`).
+    pub fn inspect_forget_target(
+        &self,
+        target: &TombstoneTarget,
+    ) -> Result<ForgetTargetPreview, KernelError> {
+        let conn = self.lock_writer()?;
+        tombstones::inspect_forget_target(&conn, target)
+    }
+
     /// Hide (`Tombstone`) or physically scrub (`Purge`) an Event or Item (`STO-09`, ADR-0007).
     pub fn forget(
         &self,
@@ -393,7 +430,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError> {
         let start_us = self.clock.monotonic_us();
         let limit = req.limit.clamp(1, 25);
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, &req.ctx.binding)?;
+        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
 
         let deduped = search::retrieve_scored_candidates(
             &handle,
@@ -426,7 +463,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 citation_tokens: c.citation_tokens.clone(),
             })
             .collect();
-        let hits: Vec<_> = selected.into_iter().map(|c| c.hit).collect();
+        let mut hits: Vec<_> = selected.into_iter().map(|c| c.hit).collect();
         let emitted_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
         drop(handle);
 
@@ -435,28 +472,33 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .map(|(s, _)| s)
             .unwrap_or(&req.scope_chain.primary);
         let mut conn = self.lock_writer()?;
-        let trace_id = traces::commit_read_trace(
+        let (trace_id, tombstoned) = traces::commit_read_trace(
             &mut conn,
             CommitReadTraceParams {
                 scope_id: primary_scope,
-                channel: &req.ctx.channel,
+                channel: req.ctx.channel(),
                 model_id: &self.config.default_model_id,
-                session_id: req.ctx.session_id.as_ref(),
+                session_id: req.ctx.session_id(),
                 emitted_ids,
                 payload: ReadTracePayload::Search {
                     total_candidates,
                     candidates: trace_candidates,
                 },
                 start_us,
-                retention_days: self.config.trace_retention_days,
             },
             &self.clock,
             &self.entropy,
         )?;
+        let adjusted_total = if !tombstoned.is_empty() {
+            hits.retain(|h| !tombstoned.contains(&h.id));
+            total_candidates.saturating_sub(tombstoned.len())
+        } else {
+            total_candidates
+        };
 
         Ok(SearchResponse {
             hits,
-            total_candidates,
+            total_candidates: adjusted_total,
             trace_id,
         })
     }
@@ -464,8 +506,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// Execute scoped causal L2 Event slice (`CON-08`).
     pub fn slice_events(&self, req: SliceRequest) -> Result<SliceResponse, KernelError> {
         let start_us = self.clock.monotonic_us();
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, &req.ctx.binding)?;
-        let events = slice::execute_slice(&handle, &req.event_id, req.window)?;
+        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        let mut events = slice::execute_slice(&handle, &req.event_id, req.window)?;
         let emitted_ids: Vec<String> = events.iter().map(|e| e.id.as_str().to_owned()).collect();
         let trace_candidates: Vec<TraceCitationEntry> = events
             .iter()
@@ -482,23 +524,28 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .map(|(s, _)| s)
             .unwrap_or(&req.scope_chain.primary);
         let mut conn = self.lock_writer()?;
-        let trace_id = traces::commit_read_trace(
+        let (trace_id, tombstoned) = traces::commit_read_trace(
             &mut conn,
             CommitReadTraceParams {
                 scope_id: primary_scope,
-                channel: &req.ctx.channel,
+                channel: req.ctx.channel(),
                 model_id: &self.config.default_model_id,
-                session_id: req.ctx.session_id.as_ref(),
+                session_id: req.ctx.session_id(),
                 emitted_ids,
                 payload: ReadTracePayload::Slice {
                     candidates: trace_candidates,
                 },
                 start_us,
-                retention_days: self.config.trace_retention_days,
             },
             &self.clock,
             &self.entropy,
         )?;
+        if tombstoned.contains(req.event_id.as_str()) {
+            return Err(KernelError::EventNotFound(req.event_id.to_string()));
+        }
+        if !tombstoned.is_empty() {
+            events.retain(|e| !tombstoned.contains(e.id.as_str()));
+        }
 
         Ok(SliceResponse {
             center_event_id: req.event_id,
@@ -508,19 +555,20 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     }
 
     /// Compile or warm-verify Zone 1 `L0 TOC` (`ZON-01`, `ZON-02`).
+    /// Runs all reads strictly on the read-only WAL handle; locks the writer only if a state update is needed.
     pub fn compile_zone1(&self, req: Zone1Request) -> Result<Zone1Packet, KernelError> {
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, &req.ctx.binding)?;
-        let mut conn = self.lock_writer()?;
+        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
         let (pkt, staged_update) = zones::prepare_zone1(
             &handle,
-            &conn,
             &req.ctx,
             &resolved,
             req.force_cold_refresh,
             &self.config.gate_policy,
             &self.clock,
         )?;
+        drop(handle);
         if let Some(ref update) = staged_update {
+            let mut conn = self.lock_writer()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             sessions::apply_zone1_update_in_tx(&tx, update)?;
             tx.commit()?;
@@ -529,14 +577,16 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     }
 
     /// Execute the calibrated `<50 ms` pre-turn Gate (`GAT-01`..`GAT-03`, `ZON-02`, `TRC-01`).
+    /// Holds the writer mutex ONLY for the final short commit transaction, never across retrieval.
     pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError> {
         let start_us = self.clock.monotonic_us();
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, &req.ctx.binding)?;
+        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        let prepared = gate::prepare_gate(&handle, &resolved, &req, &self.config, &self.clock)?;
+        drop(handle);
         let mut conn = self.lock_writer()?;
-        gate::run_gate(
-            &handle,
+        gate::commit_gate(
             &mut conn,
-            &resolved,
+            prepared,
             &req,
             &self.config,
             &self.clock,
@@ -631,7 +681,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         scope_chain: &ScopeChainRequest,
         since_ms: EpochMs,
     ) -> Result<DiffReport, KernelError> {
-        let (handle, _resolved) = self.open_read_handle(scope_chain, &ctx.binding)?;
+        let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
         diff::compute_diff(&handle, since_ms)
     }
 

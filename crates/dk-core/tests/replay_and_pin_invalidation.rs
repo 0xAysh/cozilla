@@ -24,13 +24,13 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
 }
 
 fn ctx_for(scope: &str, sid: &str) -> RequestContext {
-    RequestContext {
-        session_id: Some(SessionId::parse(sid).unwrap()),
-        author_id: AuthorId::parse("alice:human").unwrap(),
-        channel: ChannelName::parse("cli").unwrap(),
-        binding: ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        workspace_root: None,
-    }
+    RequestContext::new(
+        Some(SessionId::parse(sid).unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
+        None,
+    )
 }
 
 fn approval() -> HumanApproval {
@@ -100,6 +100,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     let z1 = g1.zone1.expect("first turn must compile Zone 1");
@@ -115,6 +117,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(g2.zone1.is_none());
@@ -138,6 +142,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     let z1_recompiled = g3
@@ -228,6 +234,8 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(gate.gate_fired);
@@ -241,9 +249,10 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
     assert_eq!(gate.emitted_ids[1], item2.item.id.as_str());
 
     // Assistant cites ONLY the second item (item2) in its response!
+    let gate_tid = gate.trace_id.as_ref().expect("gate trace_id");
     let outcome = kernel
         .record_turn_outcome(
-            &gate.trace_id,
+            gate_tid,
             &format!(
                 "I updated the Prometheus counter documented in {} (src/telemetry/metrics.ts).",
                 item2.item.id
@@ -274,11 +283,7 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
         tight_replay.helped_lost >= 1,
         "RT-30: dropping cited item2 must count as helped_lost"
     );
-    assert!(
-        tight_replay
-            .dropped_cited_trace_ids
-            .contains(&gate.trace_id)
-    );
+    assert!(tight_replay.dropped_cited_trace_ids.contains(gate_tid));
     assert!(
         !tight_replay.passed_non_regression,
         "RT-30: replay MUST fail non-regression when cited ID is dropped"
@@ -286,9 +291,9 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
 
     // Verify feedback recording works too.
     kernel
-        .record_feedback(&gate.trace_id, TraceFeedback::Helped)
+        .record_feedback(gate_tid, TraceFeedback::Helped)
         .unwrap();
-    let traced = kernel.get_trace(&gate.trace_id).unwrap();
+    let traced = kernel.get_trace(gate_tid).unwrap();
     assert_eq!(traced.feedback, Some(TraceFeedback::Helped));
     assert_eq!(traced.cited, Some(true));
 }
@@ -398,6 +403,8 @@ fn gate_replay_parity_pin_exclusion_and_scoped_source_ids() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(
@@ -491,12 +498,16 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(!g_margin.gate_fired);
     assert_eq!(g_margin.injected_tokens.0, 0);
 
-    let tr_margin = kernel_margin.get_trace(&g_margin.trace_id).unwrap();
+    let tr_margin = kernel_margin
+        .get_trace(g_margin.trace_id.as_ref().unwrap())
+        .unwrap();
     let payload_margin: GateCandidatesPayload =
         serde_json::from_value(tr_margin.candidates_json.unwrap()).unwrap();
     assert!(matches!(
@@ -568,12 +579,16 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(!g_budget.gate_fired);
     assert_eq!(g_budget.injected_tokens.0, 0);
 
-    let tr_budget = kernel_budget.get_trace(&g_budget.trace_id).unwrap();
+    let tr_budget = kernel_budget
+        .get_trace(g_budget.trace_id.as_ref().unwrap())
+        .unwrap();
     let payload_budget: GateCandidatesPayload =
         serde_json::from_value(tr_budget.candidates_json.unwrap()).unwrap();
     assert_eq!(
@@ -647,16 +662,19 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(gate.gate_fired);
 
     // Strip `card_overhead_bytes` and per-candidate `byte_cost` directly in SQLite to simulate a legacy trace.
+    let gate_tid = gate.trace_id.as_ref().expect("gate trace_id");
     let conn = rusqlite::Connection::open(&db_path).unwrap();
     let raw_json: String = conn
         .query_row(
             "SELECT candidates_json FROM traces WHERE trace_id = ?1",
-            rusqlite::params![gate.trace_id.as_str()],
+            rusqlite::params![gate_tid.as_str()],
             |r| r.get(0),
         )
         .unwrap();
@@ -669,7 +687,7 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
     let legacy_json = serde_json::to_string(&val).unwrap();
     conn.execute(
         "UPDATE traces SET candidates_json = ?1 WHERE trace_id = ?2",
-        rusqlite::params![legacy_json, gate.trace_id.as_str()],
+        rusqlite::params![legacy_json, gate_tid.as_str()],
     )
     .unwrap();
     drop(conn);
@@ -683,4 +701,203 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
     assert_eq!(replay.candidate_fired, 1);
     assert!(replay.newly_fired_ids.is_empty());
     assert!(replay.newly_silenced_ids.is_empty());
+}
+
+#[test]
+fn replay_rejects_nan_infinite_and_out_of_range_policy_knobs() {
+    let (_dir, kernel) = open_test_kernel();
+
+    // NaN threshold must be rejected (never pass everything!).
+    for bad_policy in [
+        GatePolicy {
+            score_threshold: f64::NAN,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            score_threshold: f64::INFINITY,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            score_threshold: -0.1,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            margin_threshold: f64::NAN,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            margin_threshold: -0.05,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            mmr_lambda: f64::NAN,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            mmr_lambda: 1.5,
+            ..GatePolicy::default()
+        },
+        GatePolicy {
+            mmr_lambda: -0.2,
+            ..GatePolicy::default()
+        },
+    ] {
+        let err = kernel
+            .replay_traces(ReplayRequest::new(50, bad_policy.clone()))
+            .unwrap_err();
+        assert!(
+            matches!(err, dk_core::KernelError::InvalidInput(_)),
+            "expected InvalidInput for policy {bad_policy:?}, got {err:?}"
+        );
+    }
+
+    // Kernel::open must also reject invalid GatePolicy in config.
+    let dir2 = TempDir::new().unwrap();
+    let mut bad_cfg = KernelConfig::for_db(dir2.path().join("bad.db"));
+    bad_cfg.gate_policy.score_threshold = f64::NAN;
+    let open_err = Kernel::open(
+        bad_cfg,
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::default(),
+    )
+    .err()
+    .expect("Kernel::open must reject NaN gate threshold");
+    assert!(matches!(open_err, dk_core::KernelError::InvalidInput(_)));
+}
+
+#[test]
+fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility() {
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:origin-hide").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let ctx = ctx_for("repo:origin-hide", "sess_origin_hide");
+
+    // 1. Ingest origin Event A.
+    let ev = kernel
+        .ingest(vec![dk_core::IngestRequest {
+            scope: scope.clone(),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("cli").unwrap(),
+            event_time: dk_core::EpochMs(1_765_000_000_000),
+            author: AuthorId::parse("alice:human").unwrap(),
+            session_id: None,
+            bound_session_id: None,
+            external_ref: None,
+            entities: String::new(),
+            title: "Origin event".to_owned(),
+            body: "Initial observation".to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        }])
+        .unwrap();
+    let origin_ev_id = ev[0].event_id.clone().unwrap();
+
+    // 2. Save descendant Item B whose `root_id` points to origin Event A.
+    let item_b = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: scope.clone(),
+            kind: "decision".to_owned(),
+            title: "Use descendantCitationToken in src/descendant.rs".to_owned(),
+            body: "Always call descendantCitationToken when syncing state.".to_owned(),
+            tags: "descendantCitationToken src/descendant.rs".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: Some(origin_ev_id.as_str().to_owned()),
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+
+    // 3. Hide origin Event A (Item B remains active and visible!).
+    kernel
+        .forget(
+            TombstoneTarget::Event(origin_ev_id),
+            ForgetMode::Hide,
+            "hide raw origin",
+            approval(),
+        )
+        .unwrap();
+
+    // 4. Search & Gate emit Item B, keep its citation_tokens intact, cite on symbol mention,
+    //    and do NOT mark the Gate trace `erasure_affected = true`.
+    let search = kernel
+        .search(dk_core::SearchRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            query: "descendantCitationToken".to_owned(),
+            kind: None,
+            limit: 5,
+            include_events: true,
+            include_items: true,
+            verify_anchors: false,
+            compact: true,
+        })
+        .unwrap();
+    assert_eq!(search.hits.len(), 1);
+    assert_eq!(search.hits[0].id, item_b.item.id.as_str());
+    let search_outcome = kernel
+        .record_turn_outcome(
+            &search.trace_id,
+            "Called descendantCitationToken in src/descendant.rs.",
+        )
+        .unwrap();
+    assert!(
+        search_outcome.cited,
+        "hiding origin must not drop citation tokens for visible descendant in search trace"
+    );
+    assert_eq!(
+        search_outcome.cited_ids,
+        vec![item_b.item.id.as_str().to_owned()]
+    );
+
+    let gate = kernel
+        .run_gate(GateRequest {
+            ctx,
+            scope_chain: ScopeChainRequest::single(scope),
+            prompt: "How should we invoke descendantCitationToken?".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
+        })
+        .unwrap();
+    assert!(gate.gate_fired);
+    let gate_tid = gate.trace_id.as_ref().expect("gate trace_id");
+    let gate_trace = kernel.get_trace(gate_tid).unwrap();
+    let payload = gate_trace.gate_payload().expect("gate payload");
+    assert!(
+        !payload.erasure_affected,
+        "hiding an origin must not mark a new Gate trace containing a visible descendant as erasure_affected"
+    );
+    let gate_outcome = kernel
+        .record_turn_outcome(gate_tid, "Updated descendantCitationToken handler.")
+        .unwrap();
+    assert!(gate_outcome.cited);
+    assert_eq!(
+        gate_outcome.cited_ids,
+        vec![item_b.item.id.as_str().to_owned()]
+    );
+
+    let rep = kernel
+        .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
+        .unwrap();
+    assert_eq!(rep.erasure_excluded_traces, 0);
+    assert!(rep.passed_non_regression);
 }

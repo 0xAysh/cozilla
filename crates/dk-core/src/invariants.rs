@@ -20,7 +20,7 @@ macro_rules! verify_invariant {
             }
             #[cfg(not(test))]
             {
-                return Err($crate::error::KernelError::InvariantViolation(detail));
+                return Err($crate::KernelError::InvariantViolation(detail));
             }
         }
     }};
@@ -36,7 +36,7 @@ macro_rules! verify_invariant {
             }
             #[cfg(not(test))]
             {
-                return Err($crate::error::KernelError::InvariantViolation(detail));
+                return Err($crate::KernelError::InvariantViolation(detail));
             }
         }
     }};

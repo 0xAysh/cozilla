@@ -185,13 +185,17 @@ CREATE TABLE IF NOT EXISTS event_resources (
   PRIMARY KEY (resource, event_id)
 ) WITHOUT ROWID;
 
--- Sidecar 5: Active Per-Session Turn Trace Ledger (coordinates Gate + mid-turn read traces -> atomic finalize_turn)
+-- Sidecar 5: Per-Session Turn Trace Ledger (keyed by (session_id, turn_id) -> atomic finalize_turn)
 CREATE TABLE IF NOT EXISTS session_turns (
-  session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
+  session_id      TEXT NOT NULL CHECK (length(session_id) BETWEEN 1 AND 128),
   turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
   trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
   cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
   finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
-  updated_at      INTEGER NOT NULL
+  created_at      INTEGER NOT NULL,
+  updated_at      INTEGER NOT NULL,
+  PRIMARY KEY (session_id, turn_id)
 );
 CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
+CREATE INDEX IF NOT EXISTS idx_session_turns_session_active
+  ON session_turns(session_id, finalized, created_at DESC);

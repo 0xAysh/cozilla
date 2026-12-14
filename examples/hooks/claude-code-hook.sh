@@ -7,14 +7,33 @@
 # Usage in .claude/settings.local.json (untracked):
 #   {
 #     "hooks": {
-#       "UserPromptSubmit": [{ "type": "command", "command": "/path/to/claude-code-hook.sh user-prompt-submit" }],
-#       "PostToolUse":      [{ "type": "command", "command": "/path/to/claude-code-hook.sh post-tool-use" }],
-#       "Stop":             [{ "type": "command", "command": "/path/to/claude-code-hook.sh stop" }]
+#       "UserPromptSubmit": [
+#         {
+#           "hooks": [
+#             { "type": "command", "command": "/path/to/claude-code-hook.sh user-prompt-submit" }
+#           ]
+#         }
+#       ],
+#       "PostToolUse": [
+#         {
+#           "hooks": [
+#             { "type": "command", "command": "/path/to/claude-code-hook.sh post-tool-use" }
+#           ]
+#         }
+#       ],
+#       "Stop": [
+#         {
+#           "hooks": [
+#             { "type": "command", "command": "/path/to/claude-code-hook.sh stop" }
+#           ]
+#         }
+#       ]
 #     },
 #     "permissions": {
 #       "deny": [
 #         "Bash(mem approve*)",
 #         "Bash(mem forget*)",
+#         "Bash(mem inbox*--include-tainted*)",
 #         "Bash(mem session prune*)",
 #         "Bash(mem save*--pin*)",
 #         "Bash(mem save*--approve*)"
@@ -38,7 +57,8 @@ set -euo pipefail
 EVENT="${1:-}"
 if [ -z "$EVENT" ]; then
   echo "usage: claude-code-hook.sh <user-prompt-submit|post-tool-use|stop>" >&2
-  exit 2
+  # Never exit 2 in a Claude Code hook (exit 2 blocks prompts; CLI-05).
+  exit 1
 fi
 
 MEM_BIN="${MEM_BIN:-mem}"

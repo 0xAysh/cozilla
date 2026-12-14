@@ -1,8 +1,8 @@
 //! Production OS adapters for `Clock`, `WorkspaceFs`, and `Entropy` (`CON-05`).
 //!
-//! This is the ONLY module in `dk-core` permitted to invoke OS clock, filesystem,
-//! or CSPRNG primitives (`ENG-02`).
-#![allow(clippy::disallowed_methods)]
+//! Only explicitly annotated adapter methods in this module may invoke OS clock,
+//! filesystem, or CSPRNG primitives (`ENG-02`). Environment variables (`std::env::var`)
+//! are strictly forbidden inside `dk-core`.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -26,6 +26,7 @@ pub struct OsClock {
 
 impl OsClock {
     /// Create a new `OsClock`.
+    #[allow(clippy::disallowed_methods)]
     pub fn new() -> Self {
         Self {
             origin: Instant::now(),
@@ -40,6 +41,7 @@ impl Default for OsClock {
 }
 
 impl Clock for OsClock {
+    #[allow(clippy::disallowed_methods)]
     fn now_ms(&self) -> EpochMs {
         let dur = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -68,6 +70,7 @@ impl OsEntropy {
 }
 
 impl Entropy for OsEntropy {
+    #[allow(clippy::disallowed_methods)]
     fn fill(&self, buf: &mut [u8]) {
         if getrandom::fill(buf).is_err() {
             // Extremely rare OS CSPRNG error fallback: mix monotonic/stack entropy rather than panicking.
@@ -96,12 +99,13 @@ impl OsWorkspaceFs {
 }
 
 impl WorkspaceFs for OsWorkspaceFs {
+    #[allow(clippy::disallowed_methods)]
     fn stat(&self, root: &WorkspaceRoot, rel_path: &str) -> Result<FileMeta, KernelError> {
         if !is_safe_relative_path(rel_path) {
             return Ok(FileMeta {
                 exists: false,
                 size_bytes: 0,
-                mtime_ms: 0,
+                mtime_ms: EpochMs(0),
                 is_secret_path: false,
             });
         }
@@ -109,7 +113,7 @@ impl WorkspaceFs for OsWorkspaceFs {
             return Ok(FileMeta {
                 exists: false,
                 size_bytes: 0,
-                mtime_ms: 0,
+                mtime_ms: EpochMs(0),
                 is_secret_path: true,
             });
         }
@@ -126,14 +130,14 @@ impl WorkspaceFs for OsWorkspaceFs {
                 Ok(FileMeta {
                     exists: meta.is_file(),
                     size_bytes: meta.len(),
-                    mtime_ms,
+                    mtime_ms: EpochMs(mtime_ms),
                     is_secret_path: false,
                 })
             }
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FileMeta {
                 exists: false,
                 size_bytes: 0,
-                mtime_ms: 0,
+                mtime_ms: EpochMs(0),
                 is_secret_path: false,
             }),
             Err(err) => Err(KernelError::Storage(format!(
@@ -143,6 +147,7 @@ impl WorkspaceFs for OsWorkspaceFs {
         }
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn read_capped(
         &self,
         root: &WorkspaceRoot,
@@ -195,6 +200,7 @@ impl WorkspaceFs for OsWorkspaceFs {
         Ok(ReadOutcome::Bytes(buf))
     }
 
+    #[allow(clippy::disallowed_methods)]
     fn workspace_snapshot(
         &self,
         root: &WorkspaceRoot,
@@ -285,13 +291,6 @@ pub fn resolve_mem_home_from(mem_home_env: Option<&str>, user_home_env: Option<&
     PathBuf::from(BrandConfig::DEFAULT_DATA_DIR_NAME)
 }
 
-/// Resolve `MEM_HOME` directory path from the process environment (`CON-01`).
-pub fn resolve_mem_home() -> PathBuf {
-    let mem_home = std::env::var("MEM_HOME").ok();
-    let user_home = std::env::var("HOME").ok();
-    resolve_mem_home_from(mem_home.as_deref(), user_home.as_deref())
-}
-
 /// Return the OS parent process ID on Unix (`OPEN-06`).
 pub fn current_parent_pid() -> Option<u32> {
     #[cfg(unix)]
@@ -315,6 +314,7 @@ pub fn resolve_harness_pid_from(env_pid: Option<&str>) -> Option<u32> {
 }
 
 /// Read `$MEM_HOME/sessions/<pid>.session` fallback file (`OPEN-06`, ADR-0008).
+#[allow(clippy::disallowed_methods)]
 pub fn read_pid_session_file(mem_home: &Path, pid: u32) -> Option<SessionId> {
     let path = mem_home.join("sessions").join(format!("{pid}.session"));
     let content = fs::read_to_string(path).ok()?;
@@ -326,6 +326,7 @@ pub fn read_pid_session_file(mem_home: &Path, pid: u32) -> Option<SessionId> {
 }
 
 /// Atomically write `$MEM_HOME/sessions/<pid>.session` with mode `0600` inside a `0700` directory (`OPEN-06`).
+#[allow(clippy::disallowed_methods)]
 pub fn write_pid_session_file(
     mem_home: &Path,
     pid: u32,

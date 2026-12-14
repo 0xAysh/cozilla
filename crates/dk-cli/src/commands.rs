@@ -7,17 +7,141 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use dk_core::{
-    ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode, GatePolicy, GateRequest,
-    IngestEnvelopeDefaults, ItemId, Kernel, KernelError, ReplayRequest, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SearchRequest, SliceRequest, TombstoneTarget, TraceFeedback,
-    TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier, WorkspaceFs,
-    parse_ingest_envelope_json,
+    AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode, GatePolicy, GateRequest,
+    InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, ReplayRequest,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
+    TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier,
+    WorkspaceFs, parse_ingest_envelope_json,
 };
 
 use crate::config::LaunchConfig;
 use crate::io::{CliIo, TtyApproval};
 
 const INGEST_BATCH_SIZE: usize = 64;
+
+/// Shared execution environment passed to CLI subcommand handlers.
+pub(crate) struct CommandEnv<'a, 'b, C: Clock, F: WorkspaceFs, E: Entropy> {
+    pub kernel: &'a Kernel<C, F, E>,
+    pub launch: &'a LaunchConfig,
+    pub as_json: bool,
+    pub io: &'a mut CliIo<'b>,
+    pub tty: &'a mut dyn TtyApproval,
+}
+
+/// Parsed arguments for `mem ingest`.
+pub(crate) struct IngestArgs {
+    pub scope: ScopeId,
+    pub channel: Option<String>,
+    pub parent: Option<ScopeId>,
+    pub file: Option<PathBuf>,
+    pub strict: bool,
+}
+
+/// Parsed arguments for `mem gate`.
+pub(crate) struct GateArgs {
+    pub scope: ScopeId,
+    pub extra_roots: Vec<ScopeId>,
+    pub files_csv: Option<String>,
+    pub force_cold: bool,
+}
+
+/// Parsed arguments for `mem search`.
+pub(crate) struct SearchArgs {
+    pub query: String,
+    pub scope: ScopeId,
+    pub extra_roots: Vec<ScopeId>,
+    pub kind: Option<String>,
+    pub limit: usize,
+    pub include_events: bool,
+    pub include_items: bool,
+    pub compact: bool,
+}
+
+/// Parsed arguments for `mem slice`.
+pub(crate) struct SliceArgs {
+    pub event_id: EventId,
+    pub scope: ScopeId,
+    pub extra_roots: Vec<ScopeId>,
+    pub window: usize,
+}
+
+/// Parsed arguments for `mem save`.
+pub(crate) struct SaveArgs {
+    pub scope: ScopeId,
+    pub kind: String,
+    pub title: String,
+    pub body: String,
+    pub tags: String,
+    pub pinned: bool,
+    pub supersedes: Option<ItemId>,
+    pub corrects: Option<ItemId>,
+    pub source_ids: Vec<String>,
+    pub approve: bool,
+    pub reason: Option<String>,
+}
+
+/// Parsed arguments for `mem forget`.
+pub(crate) struct ForgetArgs {
+    pub target: TombstoneTarget,
+    pub reason: String,
+    pub yes: bool,
+    pub purge: bool,
+}
+
+/// Parsed arguments for `mem inbox`.
+pub(crate) struct InboxArgs {
+    pub scope: Option<ScopeId>,
+    pub limit: usize,
+    pub include_tainted: bool,
+}
+
+/// Parsed arguments for `mem approve`.
+pub(crate) struct ApproveArgs {
+    pub item_ids: Vec<ItemId>,
+    pub pin: bool,
+    pub session_id: Option<SessionId>,
+    pub reason: Option<String>,
+}
+
+/// Parsed arguments for `mem trace`.
+pub(crate) struct TraceArgs {
+    pub last: Option<usize>,
+    pub scope: Option<ScopeId>,
+    pub op_kind: Option<TraceOpKind>,
+    pub explain: Option<TraceId>,
+    pub stats: bool,
+}
+
+/// Parsed arguments for `mem diff`.
+pub(crate) struct DiffArgs {
+    pub scope: ScopeId,
+    pub extra_roots: Vec<ScopeId>,
+    pub since: String,
+}
+
+/// Parsed arguments for `mem replay`.
+pub(crate) struct ReplayArgs {
+    pub last: usize,
+    pub threshold: Option<f64>,
+    pub margin: Option<f64>,
+    pub mmr_lambda: Option<f64>,
+    pub max_card_tokens: Option<u32>,
+}
+
+/// Enforce `ADR-0008`: without a controlling TTY, downgrade ANY `Trusted` channel to `cli-unattended`.
+fn effective_cli_channel<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    has_tty: bool,
+    requested: ChannelName,
+    author: &AuthorId,
+) -> Result<ChannelName, KernelError> {
+    if !has_tty && kernel.config().channel_trust.classify(&requested, author) == TrustTier::Trusted
+    {
+        ChannelName::parse("cli-unattended")
+    } else {
+        Ok(requested)
+    }
+}
 
 #[allow(clippy::disallowed_methods)]
 fn open_ingest_file(path: &Path) -> Result<File, KernelError> {
@@ -30,52 +154,42 @@ fn write_line(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
 }
 
 /// Run `mem ingest` streaming JSONL in batches of 64 (`CLI-04`, `ADR-0008`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_ingest<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    scope: ScopeId,
-    channel_opt: Option<String>,
-    parent: Option<ScopeId>,
-    file_path: Option<PathBuf>,
-    strict: bool,
-    as_json: bool,
-    io: &mut CliIo<'_>,
-    tty: &mut dyn TtyApproval,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: IngestArgs,
 ) -> Result<i32, KernelError> {
-    let author = launch.author_or_default()?;
-    // ADR-0008: Without a controlling TTY, downgrade ANY trusted channel to `cli-unattended`.
-    let has_tty = tty.has_controlling_tty();
-    let raw_channel = channel_opt.unwrap_or_else(|| "cli".to_owned());
-    let parsed_default_channel = ChannelName::parse(raw_channel)?;
-    let effective_channel = if !has_tty
-        && kernel
-            .config()
-            .channel_trust
-            .classify(&parsed_default_channel, &author)
-            == TrustTier::Trusted
-    {
-        ChannelName::parse("cli-unattended")?
-    } else {
-        parsed_default_channel
-    };
+    let author = env.launch.author_or_default()?;
+    let has_tty = env.tty.has_controlling_tty();
+    let raw_channel = args.channel.unwrap_or_else(|| "cli".to_owned());
+    let effective_channel = effective_cli_channel(
+        env.kernel,
+        has_tty,
+        ChannelName::parse(raw_channel)?,
+        &author,
+    )?;
 
     let defaults = IngestEnvelopeDefaults {
-        scope: Some(scope),
-        parent_scope: parent,
+        scope: Some(args.scope),
+        parent_scope: args.parent,
         channel: Some(effective_channel),
         author: Some(author),
-        event_time: Some(kernel.clock().now_ms()),
-        bound_session_id: launch.session_id.clone(),
+        event_time: Some(env.kernel.clock().now_ms()),
+        bound_session_id: env.launch.session_id.clone(),
         auto_create_scope: true,
     };
 
-    let stats = match file_path {
+    let stats = match args.file {
         Some(ref path) => {
             let mut reader = BufReader::new(open_ingest_file(path)?);
-            ingest_stream(kernel, &mut reader, &defaults, has_tty, strict)?
+            ingest_stream(env.kernel, &mut reader, &defaults, has_tty, args.strict)?
         }
-        None => ingest_stream(kernel, &mut io.stdin, &defaults, has_tty, strict)?,
+        None => ingest_stream(
+            env.kernel,
+            &mut env.io.stdin,
+            &defaults,
+            has_tty,
+            args.strict,
+        )?,
     };
 
     let summary = json!({
@@ -86,11 +200,11 @@ pub(crate) fn cmd_ingest<C: Clock, F: WorkspaceFs, E: Entropy>(
         "redactions": stats.redactions,
         "errors": stats.errors,
     });
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&summary)?)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&summary)?)?;
     } else {
         write_line(
-            io.stdout,
+            env.io.stdout,
             &format!(
                 "ingested={} deduplicated={} content_mismatch={} skipped_echo_only={} redactions={} errors={}",
                 stats.ingested,
@@ -210,15 +324,7 @@ fn ingest_stream<C: Clock, F: WorkspaceFs, E: Entropy, R: BufRead>(
         match parse_ingest_envelope_json(trimmed, defaults) {
             Ok(mut req) => {
                 // Enforce TTY-gated trusted channels even if JSONL line explicitly wrote a trusted channel (ADR-0008).
-                if !has_tty
-                    && kernel
-                        .config()
-                        .channel_trust
-                        .classify(&req.channel, &req.author)
-                        == TrustTier::Trusted
-                {
-                    req.channel = ChannelName::parse("cli-unattended")?;
-                }
+                req.channel = effective_cli_channel(kernel, has_tty, req.channel, &req.author)?;
                 batch.push((line_no, req));
                 if batch.len() >= INGEST_BATCH_SIZE {
                     flush_batch(&mut batch, &mut stats)?;
@@ -242,23 +348,18 @@ fn ingest_stream<C: Clock, F: WorkspaceFs, E: Entropy, R: BufRead>(
 }
 
 /// Run `mem gate` reading prompt strictly from stdin (`CON-11`, `CLI-05`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    scope: ScopeId,
-    extra_roots: Vec<ScopeId>,
-    files_csv: Option<String>,
-    force_cold: bool,
-    as_json: bool,
-    io: &mut CliIo<'_>,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: GateArgs,
 ) -> Result<i32, KernelError> {
     let mut prompt = String::new();
-    io.stdin
+    env.io
+        .stdin
         .read_to_string(&mut prompt)
         .map_err(|e| KernelError::Storage(format!("failed reading prompt from stdin: {e}")))?;
 
-    let open_files: Vec<String> = files_csv
+    let open_files: Vec<String> = args
+        .files_csv
         .map(|csv| {
             csv.split(',')
                 .map(str::trim)
@@ -269,90 +370,81 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         .unwrap_or_default();
 
     let scope_chain = ScopeChainRequest {
-        primary: scope,
-        extra_roots,
+        primary: args.scope,
+        extra_roots: args.extra_roots,
     };
-    let ctx = launch.build_request_context(
+    let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
         None,
         None,
     )?;
-    let resp = kernel.run_gate(GateRequest {
+    let resp = env.kernel.run_gate(GateRequest {
         ctx,
         scope_chain,
         prompt,
         open_files,
         active_resources: Vec::new(),
-        force_cold_refresh: force_cold,
+        force_cold_refresh: args.force_cold,
+        turn_id: None,
+        turn_cursor: None,
     })?;
 
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&resp)?)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
     } else {
         if let Some(ref z1) = resp.zone1 {
-            write_line(io.stdout, &z1.toc_markdown)?;
+            write_line(env.io.stdout, &z1.toc_markdown)?;
         }
         if let Some(ref z2) = resp.zone2_xml {
-            write_line(io.stdout, z2)?;
+            write_line(env.io.stdout, z2)?;
         }
     }
     Ok(0)
 }
 
 /// Run `mem search` (`CON-11`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    query: String,
-    scope: ScopeId,
-    extra_roots: Vec<ScopeId>,
-    kind: Option<String>,
-    limit: usize,
-    include_events: bool,
-    include_items: bool,
-    compact: bool,
-    as_json: bool,
-    io: &mut CliIo<'_>,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: SearchArgs,
 ) -> Result<i32, KernelError> {
     let scope_chain = ScopeChainRequest {
-        primary: scope,
-        extra_roots,
+        primary: args.scope,
+        extra_roots: args.extra_roots,
     };
-    let ctx = launch.build_request_context(
+    let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
         None,
         None,
     )?;
-    let resp = kernel.search(SearchRequest {
+    let resp = env.kernel.search(SearchRequest {
         ctx,
         scope_chain,
-        query,
-        kind,
-        limit,
-        include_events,
-        include_items,
+        query: args.query,
+        kind: args.kind,
+        limit: args.limit,
+        include_events: args.include_events,
+        include_items: args.include_items,
         verify_anchors: false,
-        compact,
+        compact: args.compact,
     })?;
 
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&resp)?)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
     } else if resp.hits.is_empty() {
-        write_line(io.stdout, "(no hits)")?;
+        write_line(env.io.stdout, "(no hits)")?;
     } else {
         for h in &resp.hits {
             write_line(
-                io.stdout,
+                env.io.stdout,
                 &format!(
                     "[{:.3}] {} ({:?} · {} · {}) {}",
                     h.score, h.id, h.source, h.kind, h.scope_id, h.title
                 ),
             )?;
             if !h.body.is_empty() {
-                write_line(io.stdout, &format!("  {}", h.body))?;
+                write_line(env.io.stdout, &format!("  {}", h.body))?;
             }
         }
     }
@@ -360,36 +452,29 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
 }
 
 /// Run `mem slice` (`CON-11`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    event_id: EventId,
-    scope: ScopeId,
-    extra_roots: Vec<ScopeId>,
-    window: usize,
-    as_json: bool,
-    io: &mut CliIo<'_>,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: SliceArgs,
 ) -> Result<i32, KernelError> {
     let scope_chain = ScopeChainRequest {
-        primary: scope,
-        extra_roots,
+        primary: args.scope,
+        extra_roots: args.extra_roots,
     };
-    let ctx = launch.build_request_context(
+    let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
         None,
         None,
     )?;
-    let resp = kernel.slice_events(SliceRequest {
+    let resp = env.kernel.slice_events(SliceRequest {
         ctx,
         scope_chain,
-        event_id,
-        window,
+        event_id: args.event_id,
+        window: args.window,
     })?;
 
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&resp)?)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
     } else {
         for ev in &resp.events {
             let marker = if ev.id == resp.center_event_id {
@@ -398,14 +483,14 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                 " "
             };
             write_line(
-                io.stdout,
+                env.io.stdout,
                 &format!(
                     "{marker} [ts={}] {} ({} · {}) {}",
                     ev.lamport_ts.0, ev.id, ev.kind, ev.author_id, ev.title
                 ),
             )?;
             if !ev.body.is_empty() {
-                write_line(io.stdout, &format!("    {}", ev.body))?;
+                write_line(env.io.stdout, &format!("    {}", ev.body))?;
             }
         }
     }
@@ -413,60 +498,57 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
 }
 
 /// Run `mem save` (`CON-11`, `CLI-02`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    scope: ScopeId,
-    kind: String,
-    title: String,
-    body: String,
-    tags: String,
-    pinned: bool,
-    supersedes: Option<ItemId>,
-    corrects: Option<ItemId>,
-    source_ids: Vec<String>,
-    approve: bool,
-    reason: Option<String>,
-    as_json: bool,
-    io: &mut CliIo<'_>,
-    tty: &mut dyn TtyApproval,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: SaveArgs,
 ) -> Result<i32, KernelError> {
-    let author = launch.author_or_default()?;
-    let approval = if pinned || approve {
-        let approval_reason = reason.as_deref().unwrap_or("explicit CLI save approval");
+    let author = env.launch.author_or_default()?;
+    let approval = if args.pinned || args.approve {
+        let approval_reason = args
+            .reason
+            .as_deref()
+            .unwrap_or("explicit CLI save approval");
         let summary = format!(
-            "Approve save_item: scope={scope}, kind={kind}, pinned={pinned}, title=\"{title}\""
+            "Approve save_item: scope={}, kind={}, pinned={}, title=\"{}\"",
+            args.scope, args.kind, args.pinned, args.title
         );
-        Some(tty.require_human_approval(kernel.entropy(), author, approval_reason, &summary)?)
+        Some(env.tty.require_human_approval(
+            env.kernel.entropy(),
+            author.clone(),
+            approval_reason,
+            &summary,
+        )?)
     } else {
         None
     };
 
-    let scope_chain = ScopeChainRequest::single(scope.clone());
-    launch.ensure_launch_scopes(kernel, &scope_chain)?;
+    let scope_chain = ScopeChainRequest::single(args.scope.clone());
+    env.launch.ensure_launch_scopes(env.kernel, &scope_chain)?;
 
-    let channel = if tty.has_controlling_tty() {
-        ChannelName::parse("cli")?
-    } else {
-        ChannelName::parse("cli-unattended")?
-    };
+    let channel = effective_cli_channel(
+        env.kernel,
+        env.tty.has_controlling_tty(),
+        ChannelName::parse("cli")?,
+        &author,
+    )?;
 
     // Resolve session_id from CLI flag / MEM_SESSION_ID / OPEN-06 PID-map fallback; NEVER invent a shared `cli_local`.
-    let resolved_session = launch.resolve_session_with_pid_fallback();
-    let ctx = launch.build_request_context(scope_chain, channel, resolved_session, None)?;
+    let resolved_session = env.launch.resolve_session_with_pid_fallback();
+    let ctx = env
+        .launch
+        .build_request_context(scope_chain, channel, resolved_session, None)?;
 
-    let receipt = kernel.save_item(SaveItemRequest {
+    let receipt = env.kernel.save_item(SaveItemRequest {
         ctx,
-        scope,
-        kind,
-        title,
-        body,
-        tags,
-        pinned,
-        supersedes_id: supersedes,
-        corrects_id: corrects,
-        source_ids,
+        scope: args.scope,
+        kind: args.kind,
+        title: args.title,
+        body: args.body,
+        tags: args.tags,
+        pinned: args.pinned,
+        supersedes_id: args.supersedes,
+        corrects_id: args.corrects,
+        source_ids: args.source_ids,
         relies_on: Vec::new(),
         root_id: None,
         anchors: Vec::new(),
@@ -474,11 +556,11 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
         approval,
     })?;
 
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&receipt)?)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&receipt)?)?;
     } else {
         write_line(
-            io.stdout,
+            env.io.stdout,
             &format!(
                 "saved {} (status={:?}, trust={:?}, pinned={}, requires_approval={})",
                 receipt.item.id,
@@ -493,63 +575,88 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
 }
 
 /// Run `mem forget` (`CON-11`, `CLI-02`, `ADR-0007`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_forget<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    target: TombstoneTarget,
-    reason: String,
-    yes: bool,
-    purge: bool,
-    as_json: bool,
-    io: &mut CliIo<'_>,
-    tty: &mut dyn TtyApproval,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: ForgetArgs,
 ) -> Result<i32, KernelError> {
-    let mode = if purge {
+    let mode = if args.purge {
         ForgetMode::Purge
     } else {
         ForgetMode::Hide
     };
+    let target_preview = env.kernel.inspect_forget_target(&args.target)?;
 
-    if !yes {
+    if !args.yes {
         let preview = json!({
             "dry_run": true,
-            "target_id": target.as_str(),
+            "target_id": target_preview.target_id,
+            "scope_id": target_preview.scope_id,
+            "kind": target_preview.kind,
+            "title": target_preview.title,
+            "status": target_preview.status,
+            "pinned": target_preview.pinned,
+            "trust_tier": target_preview.trust_tier,
+            "already_tombstoned": target_preview.already_tombstoned,
             "mode": mode,
-            "reason": reason,
+            "reason": args.reason,
             "message": "Pass --yes to execute forget (requires interactive /dev/tty confirmation)."
         });
-        if as_json {
-            write_line(io.stdout, &serde_json::to_string(&preview)?)?;
+        if env.as_json {
+            write_line(env.io.stdout, &serde_json::to_string(&preview)?)?;
         } else {
+            let status_note = target_preview
+                .status
+                .map(|s| format!(" status={s:?}"))
+                .unwrap_or_default();
+            let pin_note = if target_preview.pinned == Some(true) {
+                " pinned=true"
+            } else {
+                ""
+            };
+            let tomb_note = if target_preview.already_tombstoned {
+                " [already tombstoned]"
+            } else {
+                ""
+            };
             write_line(
-                io.stdout,
+                env.io.stdout,
                 &format!(
-                    "DRY RUN: would forget {} (mode={:?}, reason=\"{}\"). Re-run with --yes to confirm.",
-                    target.as_str(),
+                    "DRY RUN: would forget {} [scope={} kind={} trust={:?}{status_note}{pin_note}]{tomb_note} \"{}\" (mode={:?}, reason=\"{}\"). Re-run with --yes to confirm.",
+                    target_preview.target_id,
+                    target_preview.scope_id,
+                    target_preview.kind,
+                    target_preview.trust_tier,
+                    target_preview.title,
                     mode,
-                    reason
+                    args.reason
                 ),
             )?;
         }
         return Ok(2);
     }
 
-    let author = launch.author_or_default()?;
+    let author = env.launch.author_or_default()?;
     let summary = format!(
-        "Forget {} (mode={:?}, reason=\"{}\")",
-        target.as_str(),
+        "Forget {} [scope={} kind={}] \"{}\" (mode={:?}, reason=\"{}\")",
+        target_preview.target_id,
+        target_preview.scope_id,
+        target_preview.kind,
+        target_preview.title,
         mode,
-        reason
+        args.reason
     );
-    let approval = tty.require_human_approval(kernel.entropy(), author, &reason, &summary)?;
-    let rec = kernel.forget(target, mode, &reason, approval)?;
+    let approval =
+        env.tty
+            .require_human_approval(env.kernel.entropy(), author, &args.reason, &summary)?;
+    let rec = env
+        .kernel
+        .forget(args.target, mode, &args.reason, approval)?;
 
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&rec)?)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&rec)?)?;
     } else {
         write_line(
-            io.stdout,
+            env.io.stdout,
             &format!(
                 "forgotten {} (mode={:?}, deleted_at={})",
                 rec.target_id, rec.mode, rec.deleted_at.0
@@ -559,50 +666,184 @@ pub(crate) fn cmd_forget<C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(0)
 }
 
-/// Run `mem trace` (`CON-11`, `US-24`): list traces, `--explain <trace_id>`, or `--stats` summary.
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn cmd_trace<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    last: Option<usize>,
-    scope: Option<ScopeId>,
-    op_kind: Option<TraceOpKind>,
-    explain: Option<TraceId>,
-    stats: bool,
-    as_json: bool,
-    io: &mut CliIo<'_>,
+/// Run `mem inbox` (`CON-11`, `TNT-07`, `CLI-02`): list quarantined items pending review.
+pub(crate) fn cmd_inbox<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: InboxArgs,
 ) -> Result<i32, KernelError> {
-    if let Some(tid) = explain {
-        if stats || op_kind.is_some() || scope.is_some() || last.is_some() {
+    let approval = if args.include_tainted {
+        let author = env.launch.author_or_default()?;
+        let scope_label = args.scope.as_ref().map_or("all scopes", ScopeId::as_str);
+        let summary = format!("Inspect tainted quarantined items in inbox (scope={scope_label})");
+        Some(env.tty.require_human_approval(
+            env.kernel.entropy(),
+            author,
+            "inspect tainted inbox items",
+            &summary,
+        )?)
+    } else {
+        None
+    };
+
+    let items = env.kernel.list_quarantined(InboxRequest {
+        scope_id: args.scope,
+        limit: args.limit,
+        include_tainted: args.include_tainted,
+        approval,
+    })?;
+
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&items)?)?;
+    } else if items.is_empty() {
+        write_line(env.io.stdout, "(inbox empty)")?;
+    } else {
+        for item in &items {
+            let req_pin = item
+                .meta
+                .get("requested_pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let pin_tag = if req_pin { " [requested_pin]" } else { "" };
+            let reason_tag = item
+                .meta
+                .get("quarantine_reason")
+                .and_then(Value::as_str)
+                .map(|r| format!(" reason={r}"))
+                .unwrap_or_default();
+            write_line(
+                env.io.stdout,
+                &format!(
+                    "{} [{} · {} · trust={:?}]{pin_tag}{reason_tag} {}",
+                    item.id, item.scope_id, item.kind, item.trust_tier, item.title
+                ),
+            )?;
+        }
+    }
+    Ok(0)
+}
+
+/// Run `mem approve` (`CON-11`, `TNT-07`, `CLI-02`): promote quarantined items or clear Session Taint.
+pub(crate) fn cmd_approve<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: ApproveArgs,
+) -> Result<i32, KernelError> {
+    let author = env.launch.author_or_default()?;
+    if let Some(sid) = args.session_id {
+        if !args.item_ids.is_empty() || args.pin {
+            return Err(KernelError::InvalidInput(
+                "--session-id cannot be combined with item IDs or --pin".to_owned(),
+            ));
+        }
+        let reason = args
+            .reason
+            .as_deref()
+            .unwrap_or("explicit CLI clear session taint");
+        let summary = format!("Clear Session Taint for session={sid} (reason=\"{reason}\")");
+        let approval =
+            env.tty
+                .require_human_approval(env.kernel.entropy(), author, reason, &summary)?;
+        let updated = env.kernel.clear_session_taint(&sid, approval)?;
+        if env.as_json {
+            write_line(env.io.stdout, &serde_json::to_string(&updated)?)?;
+        } else {
+            write_line(
+                env.io.stdout,
+                &format!(
+                    "cleared taint for session {} (tainted={})",
+                    updated.session_id, updated.tainted
+                ),
+            )?;
+        }
+        return Ok(0);
+    }
+
+    if args.item_ids.is_empty() {
+        return Err(KernelError::InvalidInput(
+            "provide one or more item IDs (`it_...`) or `--session-id <id>`".to_owned(),
+        ));
+    }
+
+    let reason = args
+        .reason
+        .as_deref()
+        .unwrap_or("explicit CLI item approval");
+    let id_list: Vec<&str> = args.item_ids.iter().map(ItemId::as_str).collect();
+    let summary = format!(
+        "Approve {} quarantined item(s): [{}] (pin={}, reason=\"{reason}\")",
+        id_list.len(),
+        id_list.join(", "),
+        args.pin
+    );
+    // Single `/dev/tty` 4-word challenge for the entire batch (`CLI-02`).
+    let approval =
+        env.tty
+            .require_human_approval(env.kernel.entropy(), author, reason, &summary)?;
+
+    let mut approved = Vec::with_capacity(args.item_ids.len());
+    for item_id in &args.item_ids {
+        approved.push(
+            env.kernel
+                .approve_item(item_id, args.pin, approval.clone())?,
+        );
+    }
+
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&approved)?)?;
+    } else {
+        for item in &approved {
+            write_line(
+                env.io.stdout,
+                &format!(
+                    "approved {} (status={:?}, trust={:?}, pinned={})",
+                    item.id, item.status, item.trust_tier, item.pinned
+                ),
+            )?;
+        }
+    }
+    Ok(0)
+}
+
+/// Run `mem trace` (`CON-11`, `US-24`): list traces, `--explain <trace_id>`, or `--stats` summary.
+pub(crate) fn cmd_trace<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: TraceArgs,
+) -> Result<i32, KernelError> {
+    if let Some(tid) = args.explain {
+        if args.stats || args.op_kind.is_some() || args.scope.is_some() || args.last.is_some() {
             return Err(KernelError::InvalidInput(
                 "--explain cannot be combined with --stats, --op, --scope, or --last".to_owned(),
             ));
         }
-        let trace = kernel.get_trace(&tid)?;
-        if as_json {
-            write_line(io.stdout, &serde_json::to_string(&trace)?)?;
+        let trace = env.kernel.get_trace(&tid)?;
+        if env.as_json {
+            write_line(env.io.stdout, &serde_json::to_string(&trace)?)?;
         } else {
-            write_trace_explanation(io.stdout, &trace)?;
+            write_trace_explanation(env.io.stdout, &trace)?;
         }
         return Ok(0);
     }
 
-    if stats {
-        let effective_last = last.unwrap_or(200);
-        let summary = kernel.trace_stats(effective_last, scope.as_ref(), op_kind)?;
-        if as_json {
-            write_line(io.stdout, &serde_json::to_string(&summary)?)?;
+    if args.stats {
+        let effective_last = args.last.unwrap_or(200);
+        let summary = env
+            .kernel
+            .trace_stats(effective_last, args.scope.as_ref(), args.op_kind)?;
+        if env.as_json {
+            write_line(env.io.stdout, &serde_json::to_string(&summary)?)?;
         } else {
-            write_trace_stats(io.stdout, &summary)?;
+            write_trace_stats(env.io.stdout, &summary)?;
         }
         return Ok(0);
     }
 
-    let effective_last = last.unwrap_or(20);
-    let traces = kernel.list_traces_filtered(effective_last, scope.as_ref(), op_kind)?;
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&traces)?)?;
+    let effective_last = args.last.unwrap_or(20);
+    let traces =
+        env.kernel
+            .list_traces_filtered(effective_last, args.scope.as_ref(), args.op_kind)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&traces)?)?;
     } else if traces.is_empty() {
-        write_line(io.stdout, "(no traces)")?;
+        write_line(env.io.stdout, "(no traces)")?;
     } else {
         for t in &traces {
             let reason_tag = t
@@ -611,7 +852,7 @@ pub(crate) fn cmd_trace<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .map(|r| format!(" reason={}", r.short_summary()))
                 .unwrap_or_default();
             write_line(
-                io.stdout,
+                env.io.stdout,
                 &format!(
                     "{} [{}] scope={} ch={} model={} fired={} tok={} cited={:?} fb={:?}{} ({:.2}ms)",
                     t.trace_id,
@@ -843,33 +1084,27 @@ fn write_trace_stats(out: &mut dyn Write, s: &TraceStats) -> Result<(), KernelEr
 }
 
 /// Run `mem diff` (`CON-11`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_diff<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-    scope: ScopeId,
-    extra_roots: Vec<ScopeId>,
-    since_raw: String,
-    as_json: bool,
-    io: &mut CliIo<'_>,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: DiffArgs,
 ) -> Result<i32, KernelError> {
-    let since_ms = parse_since_arg(&since_raw, kernel.clock().now_ms())?;
+    let since_ms = parse_since_arg(&args.since, env.kernel.clock().now_ms())?;
     let scope_chain = ScopeChainRequest {
-        primary: scope,
-        extra_roots,
+        primary: args.scope,
+        extra_roots: args.extra_roots,
     };
-    let ctx = launch.build_request_context(
+    let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
         None,
         None,
     )?;
-    let report = kernel.diff(&ctx, &scope_chain, since_ms)?;
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&report)?)?;
+    let report = env.kernel.diff(&ctx, &scope_chain, since_ms)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&report)?)?;
     } else {
         write_line(
-            io.stdout,
+            env.io.stdout,
             &format!(
                 "diff since {}: {} items, {} events, {} tombstones",
                 report.since_ms.0,
@@ -883,37 +1118,32 @@ pub(crate) fn cmd_diff<C: Clock, F: WorkspaceFs, E: Entropy>(
 }
 
 /// Run `mem replay` (`CON-11`, `TRC-03`).
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn cmd_replay<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    last: usize,
-    threshold: Option<f64>,
-    margin: Option<f64>,
-    mmr_lambda: Option<f64>,
-    max_card_tokens: Option<u32>,
-    as_json: bool,
-    io: &mut CliIo<'_>,
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: ReplayArgs,
 ) -> Result<i32, KernelError> {
     let mut policy = GatePolicy::default();
-    if let Some(v) = threshold {
+    if let Some(v) = args.threshold {
         policy.score_threshold = v;
     }
-    if let Some(v) = margin {
+    if let Some(v) = args.margin {
         policy.margin_threshold = v;
     }
-    if let Some(v) = mmr_lambda {
+    if let Some(v) = args.mmr_lambda {
         policy.mmr_lambda = v;
     }
-    if let Some(v) = max_card_tokens {
+    if let Some(v) = args.max_card_tokens {
         policy.max_card_tokens = v;
     }
 
-    let report = kernel.replay_traces(ReplayRequest::new(last, policy))?;
-    if as_json {
-        write_line(io.stdout, &serde_json::to_string(&report)?)?;
+    let report = env
+        .kernel
+        .replay_traces(ReplayRequest::new(args.last, policy))?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&report)?)?;
     } else {
         write_line(
-            io.stdout,
+            env.io.stdout,
             &format!(
                 "replay total={} erasure_excluded={} unevaluable={} baseline_fired={} candidate_fired={} helped_retained={} helped_lost={} hurt_eliminated={} token_delta={} passed={}",
                 report.total_traces,

@@ -40,26 +40,30 @@ const RESERVED_ITEM_META_KEYS: &[&str] = &[
     "derived_from",
 ];
 
+/// Internal runtime context for `save_item` (eliminates parameter clumps).
+pub(crate) struct SaveItemContext<'a> {
+    pub db_path: &'a Path,
+    pub config: &'a KernelConfig,
+    pub clock: &'a dyn Clock,
+    pub entropy: &'a dyn Entropy,
+    pub start_us: u64,
+}
+
 /// Execute `Kernel::save_item` (`TNT-03`..`TNT-06`) and commit its `op_kind = "save"` trace atomically.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn save_item(
     writer: &mut Connection,
-    db_path: &Path,
-    config: &KernelConfig,
-    clock: &dyn Clock,
-    entropy: &dyn Entropy,
+    env: SaveItemContext<'_>,
     req: &SaveItemRequest,
-    start_us: u64,
 ) -> Result<SaveItemReceipt, KernelError> {
+    let SaveItemContext {
+        db_path,
+        config,
+        clock,
+        entropy,
+        start_us,
+    } = env;
     // 1. Validate kind, size caps (M2 / P7), & binding.
-    if req.kind.trim().is_empty()
-        || req.kind.len() > 64
-        || req.kind.chars().any(|c| c == '\0' || c.is_control())
-    {
-        return Err(KernelError::InvalidInput(
-            "item kind must be 1..=64 non-control characters".to_owned(),
-        ));
-    }
+    crate::types::validate_kind(&req.kind)?;
     if req.title.len() > ITEM_TITLE_MAX_BYTES {
         return Err(KernelError::PayloadTooLarge(format!(
             "item title exceeds {ITEM_TITLE_MAX_BYTES} bytes"
@@ -104,7 +108,7 @@ pub(crate) fn save_item(
     }
 
     // Validate target scope is inside caller's Scope Binding (CON-08 / RT-25).
-    let bound_chain = validate_scope_in_binding(writer, &req.scope, &req.ctx.binding)?;
+    let bound_chain = validate_scope_in_binding(writer, &req.scope, req.ctx.binding())?;
     let new_scope_depth = bound_chain
         .iter()
         .find(|(id, _)| id == &req.scope)
@@ -112,10 +116,10 @@ pub(crate) fn save_item(
         .unwrap_or(usize::MAX);
 
     // 2. Sanitize title, body, tags, meta (ING-02 + ING-03) and strip kernel-reserved meta keys (TNT-05).
-    let (clean_title, _) = redact_secrets_str(&strip_echo_str(&req.title));
-    let (clean_body, _) = redact_secrets_str(&strip_echo_str(&req.body));
-    let (clean_tags, _) = redact_secrets_str(&strip_echo_str(&req.tags));
-    let (mut clean_meta, _) = redact_secrets_json(&strip_echo_json(&req.meta));
+    let (clean_title, _) = redact_secrets_str(&strip_echo_str(&req.title)?)?;
+    let (clean_body, _) = redact_secrets_str(&strip_echo_str(&req.body)?)?;
+    let (clean_tags, _) = redact_secrets_str(&strip_echo_str(&req.tags)?)?;
+    let (mut clean_meta, _) = redact_secrets_json(&strip_echo_json(&req.meta)?)?;
     if let Some(map) = clean_meta.as_object_mut() {
         for key in RESERVED_ITEM_META_KEYS {
             map.remove(*key);
@@ -138,14 +142,7 @@ pub(crate) fn save_item(
     let target_visible_info: Option<(TrustTier, usize)> = if let Some(target_id) = lineage_target {
         let row: Option<(String, i64)> = read_handle
             .prepare_trusted(TrustedSql(
-                "SELECT i.trust_tier, s.depth
-                 FROM items i
-                 JOIN _ctx_scopes s ON s.scope_id = i.scope_id
-                 LEFT JOIN tombstones t ON t.target_id = i.id
-                 WHERE i.id = ?1
-                   AND t.target_id IS NULL
-                   AND i.trust_tier != 'tainted'
-                   AND i.status = 'active'",
+                "SELECT trust_tier, scope_depth FROM scoped_items WHERE id = ?1",
             ))?
             .query_row(params![target_id.as_str()], |r| {
                 Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
@@ -166,7 +163,7 @@ pub(crate) fn save_item(
     let similar_active = find_similar_active(&read_handle, &clean_title, &clean_tags, exclude_id)?;
 
     let dependent_item_ids = if let Some(ref bad_id) = req.corrects_id {
-        find_visible_dependents(&read_handle, writer, bad_id)?
+        find_visible_dependents(&read_handle, bad_id)?
     } else {
         Vec::new()
     };
@@ -192,7 +189,7 @@ pub(crate) fn save_item(
     }
 
     // Determine session taint status.
-    let session_tainted: bool = if let Some(ref sid) = req.ctx.session_id {
+    let session_tainted: bool = if let Some(sid) = req.ctx.session_id() {
         is_session_tainted_in_tx(&tx, sid)?
     } else {
         false
@@ -200,7 +197,7 @@ pub(crate) fn save_item(
 
     let channel_tier = config
         .channel_trust
-        .classify(&req.ctx.channel, &req.ctx.author_id);
+        .classify(req.ctx.channel(), req.ctx.author_id());
 
     // Governance decision (TNT-05).
     let mut quarantined_by_taint = false;
@@ -220,7 +217,7 @@ pub(crate) fn save_item(
             map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
         }
         (TrustTier::Tainted, ItemStatus::Quarantined, false)
-    } else if req.ctx.session_id.is_none()
+    } else if req.ctx.session_id().is_none()
         && config.unbound_session_policy == UnboundSessionPolicy::Quarantine
     {
         // Unbound session fails closed into Case B Quarantine inbox (TNT-05).
@@ -365,7 +362,7 @@ pub(crate) fn save_item(
         &tx,
         NewTrace {
             scope_id: &req.scope,
-            channel: &req.ctx.channel,
+            channel: req.ctx.channel(),
             model_id: &config.default_model_id,
             op_kind: TraceOpKind::Save,
             latency_ms: elapsed_ms,
@@ -487,15 +484,13 @@ fn find_similar_active(
 /// Visibility-filtered dependent discovery on `corrects_id` (`TNT-06`, `RT-28`).
 fn find_visible_dependents(
     handle: &SandboxedReadHandle,
-    writer: &Connection,
     bad_id: &ItemId,
 ) -> Result<Vec<ItemId>, KernelError> {
-    let bad_meta: Option<(String, String)> = writer
-        .query_row(
-            "SELECT root_id, source_ids FROM items WHERE id = ?1",
-            params![bad_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
+    let bad_meta: Option<(String, String)> = handle
+        .prepare_trusted(TrustedSql(
+            "SELECT root_id, source_ids FROM scoped_items WHERE id = ?1",
+        ))?
+        .query_row(params![bad_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?)))
         .optional()?;
     let Some((bad_root, bad_sources_raw)) = bad_meta else {
         return Ok(Vec::new());
@@ -553,41 +548,36 @@ pub(crate) fn list_quarantined(
     conn: &Connection,
     req: &InboxRequest,
 ) -> Result<Vec<ItemRecord>, KernelError> {
-    let limit = i64::try_from(if req.limit == 0 { 50 } else { req.limit }).unwrap_or(50);
-    let mut out = Vec::new();
-
-    if let Some(ref scope_id) = req.scope_id {
-        let mut stmt = conn.prepare(
-            "SELECT i.id, i.scope_id, i.kind, i.pinned, i.status, i.trust_tier, i.root_id,
-                    i.title, i.body, i.tags, i.supersedes_id, i.corrects_id, i.source_ids,
-                    i.meta_json, i.updated_at
-             FROM items i
-             LEFT JOIN tombstones t ON t.target_id = i.id
-             WHERE i.status = 'quarantined' AND t.target_id IS NULL AND i.scope_id = ?1
-             ORDER BY i.updated_at DESC, i.id ASC
-             LIMIT ?2",
-        )?;
-        let rows = stmt.query_map(params![scope_id.as_str(), limit], row_to_item_record)?;
-        for r in rows {
-            out.push(r??);
-        }
-    } else {
-        let mut stmt = conn.prepare(
-            "SELECT i.id, i.scope_id, i.kind, i.pinned, i.status, i.trust_tier, i.root_id,
-                    i.title, i.body, i.tags, i.supersedes_id, i.corrects_id, i.source_ids,
-                    i.meta_json, i.updated_at
-             FROM items i
-             LEFT JOIN tombstones t ON t.target_id = i.id
-             WHERE i.status = 'quarantined' AND t.target_id IS NULL
-             ORDER BY i.updated_at DESC, i.id ASC
-             LIMIT ?1",
-        )?;
-        let rows = stmt.query_map(params![limit], row_to_item_record)?;
-        for r in rows {
-            out.push(r??);
-        }
+    if req.include_tainted && req.approval.is_none() {
+        return Err(KernelError::PrivilegeViolation(
+            "listing tainted quarantined items requires explicit HumanApproval".to_owned(),
+        ));
     }
+    let limit = i64::try_from(if req.limit == 0 { 50 } else { req.limit }).unwrap_or(50);
+    let include_tainted_i = i64::from(req.include_tainted);
+    let scope_opt = req.scope_id.as_ref().map(ScopeId::as_str);
 
+    let mut stmt = conn.prepare(
+        "SELECT i.id, i.scope_id, i.kind, i.pinned, i.status, i.trust_tier, i.root_id,
+                i.title, i.body, i.tags, i.supersedes_id, i.corrects_id, i.source_ids,
+                i.meta_json, i.updated_at
+         FROM items i
+         LEFT JOIN tombstones t ON t.target_id = i.id
+         WHERE i.status = 'quarantined'
+           AND t.target_id IS NULL
+           AND (?1 IS NULL OR i.scope_id = ?1)
+           AND (?2 = 1 OR i.trust_tier != 'tainted')
+         ORDER BY i.updated_at DESC, i.id ASC
+         LIMIT ?3",
+    )?;
+    let rows = stmt.query_map(
+        params![scope_opt, include_tainted_i, limit],
+        row_to_item_record,
+    )?;
+    let mut out = Vec::new();
+    for r in rows {
+        out.push(r??);
+    }
     Ok(out)
 }
 
@@ -681,6 +671,7 @@ pub(crate) fn approve_item(
             scope_id: item.scope_id.as_str(),
             author_id: approval.approver(),
             session_id: None,
+            external_ref: None,
             kind: "item_approved",
             entities: item.id.as_str(),
             title: "item_approved",

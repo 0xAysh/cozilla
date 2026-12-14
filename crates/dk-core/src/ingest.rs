@@ -69,11 +69,7 @@ impl IngestPipeline {
         } else {
             req.kind.clone()
         };
-        if kind.len() > 64 || kind.chars().any(|c| c == '\0' || c.is_control()) {
-            return Err(KernelError::InvalidInput(
-                "kind must be 1..=64 non-control characters".to_owned(),
-            ));
-        }
+        crate::types::validate_kind(&kind)?;
         if req.title.len() > TITLE_MAX_BYTES {
             return Err(KernelError::PayloadTooLarge(format!(
                 "title exceeds {TITLE_MAX_BYTES} bytes"
@@ -146,11 +142,11 @@ impl IngestPipeline {
         let derived_trust_tier = config.channel_trust.classify(&req.channel, &req.author);
 
         // ING-02: Echo-loop stripping BEFORE indexing and redaction.
-        let stripped_title = strip_echo_str(&req.title);
-        let stripped_body = strip_echo_str(&req.body);
-        let stripped_raw = strip_echo_str(&req.raw);
-        let stripped_entities = strip_echo_str(&req.entities);
-        let stripped_meta = strip_echo_json(&req.meta);
+        let stripped_title = strip_echo_str(&req.title)?;
+        let stripped_body = strip_echo_str(&req.body)?;
+        let stripped_raw = strip_echo_str(&req.raw)?;
+        let stripped_entities = strip_echo_str(&req.entities)?;
+        let stripped_meta = strip_echo_json(&req.meta)?;
 
         if stripped_title.trim().is_empty()
             && stripped_body.trim().is_empty()
@@ -181,11 +177,11 @@ impl IngestPipeline {
         }
 
         // ING-03: Deterministic narrow secret redaction + raw truncation.
-        let (redacted_entities, c_ent) = redact_secrets_str(&stripped_entities);
-        let (redacted_title, c_tit) = redact_secrets_str(&stripped_title);
-        let (redacted_body, c_bod) = redact_secrets_str(&stripped_body);
-        let (redacted_raw, c_raw) = redact_secrets_str(&stripped_raw);
-        let (redacted_meta, c_met) = redact_secrets_json(&stripped_meta);
+        let (redacted_entities, c_ent) = redact_secrets_str(&stripped_entities)?;
+        let (redacted_title, c_tit) = redact_secrets_str(&stripped_title)?;
+        let (redacted_body, c_bod) = redact_secrets_str(&stripped_body)?;
+        let (redacted_raw, c_raw) = redact_secrets_str(&stripped_raw)?;
+        let (redacted_meta, c_met) = redact_secrets_json(&stripped_meta)?;
         let redaction_count = c_ent + c_tit + c_bod + c_raw + c_met;
 
         let final_raw = truncate_raw(&redacted_raw);
@@ -463,6 +459,7 @@ pub(crate) struct AuditEvent<'a> {
     pub scope_id: &'a str,
     pub author_id: &'a AuthorId,
     pub session_id: Option<&'a SessionId>,
+    pub external_ref: Option<&'a str>,
     pub kind: &'a str,
     pub entities: &'a str,
     pub title: &'a str,
@@ -471,6 +468,8 @@ pub(crate) struct AuditEvent<'a> {
 }
 
 /// Append a trusted audit `Event` with monotonic `lamport_ts = max(lamport_ts) + 1` inside an active write tx (`STO-03`).
+/// When `event.external_ref` is `Some(ext)` and `(scope_id, ext)` already exists, returns the existing `EventId`
+/// without inserting a duplicate audit row (making busy-checkpoint purge retries idempotent).
 pub(crate) fn append_audit_event_in_tx(
     tx: &rusqlite::Transaction<'_>,
     event: AuditEvent<'_>,
@@ -478,6 +477,18 @@ pub(crate) fn append_audit_event_in_tx(
     clock: &dyn Clock,
     entropy: &dyn Entropy,
 ) -> Result<EventId, KernelError> {
+    if let Some(ext_ref) = event.external_ref
+        && let Some(existing_id) = tx
+            .query_row(
+                "SELECT id FROM events WHERE scope_id = ?1 AND external_ref = ?2",
+                params![event.scope_id, ext_ref],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+    {
+        return EventId::parse(existing_id);
+    }
+
     let prev_lamport: i64 =
         tx.query_row("SELECT COALESCE(MAX(lamport_ts), 0) FROM events", [], |r| {
             r.get(0)
@@ -494,7 +505,7 @@ pub(crate) fn append_audit_event_in_tx(
            external_ref, trust_tier, kind, entities, title, body, raw, meta_json,
            event_time, ingested_at
          ) VALUES (
-           ?1, ?2, ?3, ?4, ?5, ?6, 'cli', NULL, 'trusted', ?7, ?8, ?9, ?10, '', ?11, ?12, ?12
+           ?1, ?2, ?3, ?4, ?5, ?6, 'cli', ?7, 'trusted', ?8, ?9, ?10, ?11, '', ?12, ?13, ?13
          )",
         params![
             ev_id.as_str(),
@@ -503,6 +514,7 @@ pub(crate) fn append_audit_event_in_tx(
             ev_id.as_str(),
             event.author_id.as_str(),
             event.session_id.map(SessionId::as_str),
+            event.external_ref,
             event.kind,
             event.entities,
             event.title,

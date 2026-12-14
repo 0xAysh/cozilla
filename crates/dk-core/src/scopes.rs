@@ -6,7 +6,6 @@ use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::error::KernelError;
-use crate::sandbox::hex_lower;
 use crate::types::{
     EnsureScopeRequest, EpochMs, GcReport, ScopeChainRequest, ScopeId, ScopeRecord, Sha256Hex,
 };
@@ -228,11 +227,7 @@ pub(crate) fn scope_chain_hash(resolved: &[(ScopeId, usize)]) -> Sha256Hex {
         hasher.update(depth.to_string().as_bytes());
         hasher.update(b"\n");
     }
-    let hex = hex_lower(&hasher.finalize());
-    Sha256Hex::parse(hex).unwrap_or_else(|_| {
-        #[allow(clippy::expect_used)]
-        Sha256Hex::parse("0".repeat(64)).expect("valid zero sha256")
-    })
+    Sha256Hex::from_digest(hasher.finalize().into())
 }
 
 /// Garbage-collect eligible ephemeral scopes without EVER deleting `session_state` (`STO-07`, `RT-27`).
@@ -288,7 +283,7 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
             params![scope_id.as_str(), now_ms.0],
         )?;
 
-        // 3. Delete claims bound to this scope and anchors (cascades to anchor_cache) of its items.
+        // 3. Delete claims and anchors (cascades to anchor_cache) bound to this scope.
         conn.execute(
             "DELETE FROM claims WHERE scope_id = ?1",
             params![scope_id.as_str()],

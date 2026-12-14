@@ -24,13 +24,13 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
 }
 
 fn ctx_for(scope: &str) -> RequestContext {
-    RequestContext {
-        session_id: Some(SessionId::parse("sess_ing").unwrap()),
-        author_id: AuthorId::parse("alice:human").unwrap(),
-        channel: ChannelName::parse("cli").unwrap(),
-        binding: ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        workspace_root: None,
-    }
+    RequestContext::new(
+        Some(SessionId::parse("sess_ing").unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
+        None,
+    )
 }
 
 #[test]

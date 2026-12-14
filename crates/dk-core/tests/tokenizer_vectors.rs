@@ -1,6 +1,6 @@
 //! Golden identifier tokenization vector table (`ING-04`: >= 30 pinned vectors).
 
-use dk_core::tokenizer::tokenize_identifiers;
+use dk_core::tokenize_identifiers;
 
 #[test]
 fn ing_04_golden_tokenizer_vectors() {

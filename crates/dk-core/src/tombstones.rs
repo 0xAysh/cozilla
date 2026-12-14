@@ -8,9 +8,82 @@ use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::seams::{Clock, Entropy};
 use crate::types::{
-    ForgetMode, GateCandidatesPayload, HumanApproval, SearchTracePayload, SliceTracePayload,
-    TombstoneRecord, TombstoneTarget, TraceOpKind,
+    ForgetMode, ForgetTargetPreview, GateCandidatesPayload, HumanApproval, ItemStatus, ScopeId,
+    SearchTracePayload, SliceTracePayload, TombstoneRecord, TombstoneTarget, TraceOpKind,
+    TrustTier,
 };
+
+/// Inspect an `Event` or `Item` before forgetting so CLI dry-run previews display the actual record (`CLI-02`).
+pub(crate) fn inspect_forget_target(
+    conn: &Connection,
+    target: &TombstoneTarget,
+) -> Result<ForgetTargetPreview, KernelError> {
+    match target {
+        TombstoneTarget::Event(event_id) => {
+            let row: Option<(String, String, String, String, bool)> = conn
+                .query_row(
+                    "SELECT e.scope_id, e.kind, e.title, e.trust_tier, (t.target_id IS NOT NULL)
+                     FROM events e
+                     LEFT JOIN tombstones t ON t.target_id = e.id
+                     WHERE e.id = ?1",
+                    params![event_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((scope_raw, kind, title, trust_raw, already_tombstoned)) = row else {
+                return Err(KernelError::EventNotFound(event_id.to_string()));
+            };
+            Ok(ForgetTargetPreview {
+                target_id: target.clone(),
+                scope_id: ScopeId::parse(scope_raw)?,
+                kind,
+                title,
+                status: None,
+                pinned: None,
+                trust_tier: TrustTier::parse_db(&trust_raw)?,
+                already_tombstoned,
+            })
+        }
+        TombstoneTarget::Item(item_id) => {
+            let row: Option<(String, String, String, String, i64, String, bool)> = conn
+                .query_row(
+                    "SELECT i.scope_id, i.kind, i.title, i.status, i.pinned, i.trust_tier,
+                            (t.target_id IS NOT NULL)
+                     FROM items i
+                     LEFT JOIN tombstones t ON t.target_id = i.id
+                     WHERE i.id = ?1",
+                    params![item_id.as_str()],
+                    |r| {
+                        Ok((
+                            r.get(0)?,
+                            r.get(1)?,
+                            r.get(2)?,
+                            r.get(3)?,
+                            r.get(4)?,
+                            r.get(5)?,
+                            r.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((scope_raw, kind, title, status_raw, pinned_i, trust_raw, already_tombstoned)) =
+                row
+            else {
+                return Err(KernelError::ItemNotFound(item_id.to_string()));
+            };
+            Ok(ForgetTargetPreview {
+                target_id: target.clone(),
+                scope_id: ScopeId::parse(scope_raw)?,
+                kind,
+                title,
+                status: Some(ItemStatus::parse_db(&status_raw)?),
+                pinned: Some(pinned_i != 0),
+                trust_tier: TrustTier::parse_db(&trust_raw)?,
+                already_tombstoned,
+            })
+        }
+    }
+}
 
 /// Execute `Kernel::forget` for `Hide` or `Purge` (`STO-09`, ADR-0007).
 pub(crate) fn forget_target(
@@ -29,10 +102,26 @@ pub(crate) fn forget_target(
     }
 
     // Must be applied outside any transaction so freed SQLite pages are zeroed on purge.
+    // Always restore `secure_delete = OFF` on EVERY exit path (including EventNotFound/ItemNotFound/Busy).
     if mode == ForgetMode::Purge {
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
     }
+    let result = forget_target_inner(conn, target, mode, reason, approval, clock, entropy);
+    if mode == ForgetMode::Purge {
+        let _ = conn.execute_batch("PRAGMA secure_delete = OFF;");
+    }
+    result
+}
 
+fn forget_target_inner(
+    conn: &mut Connection,
+    target: &TombstoneTarget,
+    mode: ForgetMode,
+    reason: &str,
+    approval: &HumanApproval,
+    clock: &dyn Clock,
+    entropy: &dyn Entropy,
+) -> Result<TombstoneRecord, KernelError> {
     let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
@@ -158,12 +247,16 @@ pub(crate) fn forget_target(
         // Scrub any trace rows referencing the purged target_id so leaked citation_tokens do not linger (ADR-0007).
         scrub_purged_target_from_traces(&tx, target.as_str())?;
 
+        // Idempotent external_ref prevents duplicating the `purged` audit Event if a busy WAL
+        // checkpoint forces the operator to retry Purge.
+        let purge_ext_ref = format!("audit:purge:{}", target.as_str());
         let ev_id = append_audit_event_in_tx(
             &tx,
             AuditEvent {
                 scope_id: &target_scope_id,
                 author_id: approval.approver(),
                 session_id: None,
+                external_ref: Some(&purge_ext_ref),
                 kind: "purged",
                 entities: "",
                 title: "purged",
@@ -194,15 +287,14 @@ pub(crate) fn forget_target(
 
     if mode == ForgetMode::Purge {
         // Verify WAL TRUNCATE checkpoint succeeded (busy == 0) so prior payload bytes are removed from WAL (ADR-0007).
-        let checkpoint_res = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
-            Ok((
-                r.get::<_, i64>(0)?,
-                r.get::<_, i64>(1)?,
-                r.get::<_, i64>(2)?,
-            ))
-        });
-        let _ = conn.execute_batch("PRAGMA secure_delete = OFF;");
-        let (busy, _log, _checkpointed) = checkpoint_res?;
+        let (busy, _log, _checkpointed) =
+            conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i64>(2)?,
+                ))
+            })?;
         if busy != 0 {
             return Err(KernelError::Busy(
                 "wal_checkpoint(TRUNCATE) blocked by an active reader during purge; retry once readers close"
@@ -212,7 +304,7 @@ pub(crate) fn forget_target(
     }
 
     Ok(TombstoneRecord {
-        target_id: target.as_str().to_owned(),
+        target_id: target.clone(),
         mode,
         deleted_at: crate::types::EpochMs(deleted_at),
         reason: stored_reason,
@@ -363,7 +455,7 @@ fn scrub_candidates_json(
     match TraceOpKind::parse(op_kind).ok() {
         Some(TraceOpKind::Gate) => {
             if let Ok(mut payload) = serde_json::from_str::<GateCandidatesPayload>(raw) {
-                payload.compact_removing_ids(removed_set);
+                payload.compact_removing_ids(removed_set, true);
                 let out = serde_json::to_string(&payload)?;
                 if out.contains(target_id) {
                     Ok(None)

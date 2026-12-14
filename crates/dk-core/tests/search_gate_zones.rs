@@ -3,7 +3,7 @@
 use dk_core::{
     AuthorId, ChannelName, EnsureScopeRequest, EpochMs, GateRequest, HumanApproval, IngestRequest,
     Kernel, KernelConfig, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SearchRequest, SessionId, SliceRequest, Zone1Request,
+    SearchRequest, SessionId, SliceRequest, TokenCount, Zone1Request,
 };
 use dk_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use proptest::prelude::*;
@@ -24,16 +24,16 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
 }
 
 fn ctx_for(scope: &str, extra: &[&str], sid: Option<&str>) -> RequestContext {
-    RequestContext {
-        session_id: sid.map(|s| SessionId::parse(s).unwrap()),
-        author_id: AuthorId::parse("alice:human").unwrap(),
-        channel: ChannelName::parse("cli").unwrap(),
-        binding: ScopeChainRequest {
+    RequestContext::new(
+        sid.map(|s| SessionId::parse(s).unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest {
             primary: ScopeId::parse(scope).unwrap(),
             extra_roots: extra.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
         },
-        workspace_root: None,
-    }
+        None,
+    )
 }
 
 fn approval() -> HumanApproval {
@@ -133,6 +133,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             open_files: vec!["src/auth/session.ts".to_owned()],
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(gate_hit.gate_fired);
@@ -159,6 +161,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(!gate_silent.gate_fired);
@@ -197,6 +201,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(
@@ -214,6 +220,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(other_gate.gate_fired);
@@ -435,7 +443,7 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
     let z1_alice = kernel
         .compile_zone1(Zone1Request {
             ctx: alice_ctx.clone(),
-            scope_chain: alice_ctx.binding.clone(),
+            scope_chain: alice_ctx.binding().clone(),
             force_cold_refresh: false,
         })
         .unwrap();
@@ -447,7 +455,7 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
     let z1_pair = kernel
         .compile_zone1(Zone1Request {
             ctx: pair_ctx.clone(),
-            scope_chain: pair_ctx.binding.clone(),
+            scope_chain: pair_ctx.binding().clone(),
             force_cold_refresh: false,
         })
         .unwrap();
@@ -463,7 +471,7 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
     let z1_narrow = kernel
         .compile_zone1(Zone1Request {
             ctx: pair_ctx_narrower.clone(),
-            scope_chain: pair_ctx_narrower.binding.clone(),
+            scope_chain: pair_ctx_narrower.binding().clone(),
             force_cold_refresh: false,
         })
         .unwrap();
@@ -502,13 +510,13 @@ fn p5_long_32_scope_chain_still_respects_800_token_zone1_cap() {
         primary,
         extra_roots: extras,
     };
-    let ctx = RequestContext {
-        session_id: Some(SessionId::parse("sess_long32").unwrap()),
-        author_id: AuthorId::parse("alice:human").unwrap(),
-        channel: ChannelName::parse("cli").unwrap(),
-        binding: chain.clone(),
-        workspace_root: None,
-    };
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_long32").unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        chain.clone(),
+        None,
+    );
     let z1 = kernel
         .compile_zone1(Zone1Request {
             ctx,
@@ -593,6 +601,8 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(gate.gate_fired);
@@ -902,4 +912,445 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
         .unwrap();
     assert_eq!(ev_resp.hits.len(), 1);
     assert_eq!(ev_resp.hits[0].id, needle_ev_id.as_str());
+}
+
+#[test]
+fn src_01_df_drop_is_strictly_scope_local() {
+    let (_dir, kernel) = open_test_kernel();
+    let other = ScopeId::parse("repo:other-corpus").unwrap();
+    let mine = ScopeId::parse("repo:mine-corpus").unwrap();
+    for s in [&other, &mine] {
+        kernel
+            .ensure_scope(EnsureScopeRequest {
+                id: s.clone(),
+                parent_id: None,
+                ephemeral: false,
+                protected: false,
+            })
+            .unwrap();
+    }
+
+    let ctx_other = ctx_for("repo:other-corpus", &[], Some("sess_other_df"));
+    let ctx_mine = ctx_for("repo:mine-corpus", &[], Some("sess_mine_df"));
+
+    // Seed 12 items in `repo:other-corpus`, ALL containing `crossScopeToken` (100% DF there).
+    for i in 0..12 {
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: ctx_other.clone(),
+                scope: other.clone(),
+                kind: "fact".to_owned(),
+                title: format!("crossScopeToken noisy item {i}"),
+                body: format!("crossScopeToken corpus filler {i}"),
+                tags: "crossScopeToken".to_owned(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({}),
+                approval: Some(approval()),
+            })
+            .unwrap();
+    }
+
+    // Seed 10 items in `repo:mine-corpus`: only 1 has `crossScopeToken` (10% DF locally),
+    // 1 has `otherRareTerm`, and 8 are neutral fillers.
+    let target = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx_mine.clone(),
+            scope: mine.clone(),
+            kind: "fact".to_owned(),
+            title: "crossScopeToken precious note".to_owned(),
+            body: "Local rare signal for crossScopeToken".to_owned(),
+            tags: "crossScopeToken".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+    let second = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx_mine.clone(),
+            scope: mine.clone(),
+            kind: "fact".to_owned(),
+            title: "otherRareTerm note".to_owned(),
+            body: "Local signal for otherRareTerm".to_owned(),
+            tags: "otherRareTerm".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+    for i in 0..8 {
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: ctx_mine.clone(),
+                scope: mine.clone(),
+                kind: "fact".to_owned(),
+                title: format!("neutral local note {i}"),
+                body: format!("ordinary neutral body {i}"),
+                tags: "neutral".to_owned(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({}),
+                approval: Some(approval()),
+            })
+            .unwrap();
+    }
+
+    // Searching `repo:mine-corpus` for `"crossScopeToken otherRareTerm"` MUST keep `crossScopeToken`
+    // (returning both local targets), proving `repo:other-corpus` never leaks DF statistics!
+    let resp = kernel
+        .search(SearchRequest {
+            ctx: ctx_mine,
+            scope_chain: ScopeChainRequest::single(mine),
+            query: "crossScopeToken otherRareTerm".to_owned(),
+            kind: None,
+            limit: 10,
+            include_events: false,
+            include_items: true,
+            verify_anchors: false,
+            compact: true,
+        })
+        .unwrap();
+    let hit_ids: Vec<&str> = resp.hits.iter().map(|h| h.id.as_str()).collect();
+    assert!(
+        hit_ids.contains(&target.item.id.as_str()),
+        "sibling scope DF must not drop locally rare term; got {hit_ids:?}"
+    );
+    assert!(hit_ids.contains(&second.item.id.as_str()));
+}
+
+#[test]
+fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("store.db");
+    // Deliberately long default busy_timeout (5000 ms) to prove Gate uses its bounded <=25 ms commit cap.
+    let cfg = KernelConfig::for_db(db_path.clone());
+    assert_eq!(cfg.busy_timeout_ms, 5000);
+    let kernel = Kernel::open(
+        cfg,
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::default(),
+    )
+    .unwrap();
+
+    let scope = ScopeId::parse("repo:busy-gate").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let ctx = ctx_for("repo:busy-gate", &[], Some("sess_busy_gate"));
+    kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: scope.clone(),
+            kind: "anti_pattern".to_owned(),
+            title: "Never ignore contentionGuardToken during WAL writes".to_owned(),
+            body: "Holding write locks blocks concurrent callers unless contentionGuardToken is bounded."
+                .to_owned(),
+            tags: "contentionGuardToken".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+
+    // Hold a competing SQLite write lock from another connection.
+    let competing = rusqlite::Connection::open(&db_path).unwrap();
+    competing.execute_batch("BEGIN IMMEDIATE;").unwrap();
+
+    let started = std::time::Instant::now();
+    let resp = kernel
+        .run_gate(GateRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            prompt: "How should we handle contentionGuardToken?".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: Some("turn_busy_1".to_owned()),
+            turn_cursor: Some(json!({"offset": 12})),
+        })
+        .unwrap();
+    let elapsed = started.elapsed();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(1000),
+        "Gate waited too long under writer contention ({elapsed:?}); expected <=25 ms commit timeout"
+    );
+    assert!(
+        resp.gate_fired,
+        "Gate must still deliver recall even when trace commit is skipped"
+    );
+    assert!(resp.zone2_xml.is_some());
+    assert!(
+        resp.trace_id.is_none(),
+        "skipped trace commit must return trace_id=None"
+    );
+    assert!(
+        resp.turn_id.is_none(),
+        "skipped trace commit must return turn_id=None"
+    );
+
+    // Release external write lock and verify normal Gate commits succeed again.
+    competing.execute_batch("ROLLBACK;").unwrap();
+    drop(competing);
+
+    let after = kernel
+        .run_gate(GateRequest {
+            ctx,
+            scope_chain: ScopeChainRequest::single(scope),
+            prompt: "How should we handle contentionGuardToken?".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: Some("turn_busy_2".to_owned()),
+            turn_cursor: None,
+        })
+        .unwrap();
+    assert!(after.gate_fired);
+    assert!(after.trace_id.is_some());
+    assert_eq!(after.turn_id.as_deref(), Some("turn_busy_2"));
+}
+
+#[test]
+fn gate_completes_under_50ms_on_seeded_store() {
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:perf-gate").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let ctx = ctx_for("repo:perf-gate", &[], Some("sess_perf"));
+
+    // Seed 60 curated items (8 pinned, 52 unpinned) + 120 events across realistic code tokens.
+    for i in 0..60 {
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: ctx.clone(),
+                scope: scope.clone(),
+                kind: if i < 8 { "rule" } else { "fact" }.to_owned(),
+                title: format!("Module policy {i:02} for authHandler_{i:02} and cacheLayer"),
+                body: format!(
+                    "Detailed engineering guidance #{i:02}: keep authHandler_{i:02} idempotent and verify token bounds."
+                ),
+                tags: format!("authHandler_{i:02} policy"),
+                pinned: i < 8,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({}),
+                approval: Some(approval()),
+            })
+            .unwrap();
+    }
+    let mut batch = Vec::with_capacity(120);
+    for i in 0..120 {
+        batch.push(IngestRequest {
+            scope: scope.clone(),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("cli").unwrap(),
+            event_time: EpochMs(1_765_000_000_000 + i),
+            author: AuthorId::parse("alice:human").unwrap(),
+            session_id: Some(SessionId::parse("sess_prior").unwrap()),
+            bound_session_id: Some(SessionId::parse("sess_prior").unwrap()),
+            external_ref: Some(format!("perf:ev:{i}")),
+            entities: format!("src/module_{i:03}.rs workerStep_{i:03}"),
+            title: format!("Historical turn {i:03} touching src/module_{i:03}.rs"),
+            body: format!("Investigated workerStep_{i:03} latency and verified rollback safety."),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        });
+    }
+    kernel.ingest(batch).unwrap();
+
+    // Warm Zone 1 once, then measure 10 realistic warm turns (mix of firing and silent prompts).
+    kernel
+        .run_gate(GateRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            prompt: "warmup authHandler_25".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
+        })
+        .unwrap();
+
+    let prompts = [
+        "Fix bug in authHandler_12 during retry",
+        "What is the weather like today?",
+        "Inspect src/module_042.rs and workerStep_042",
+        "Explain Rust lifetime elision",
+        "Check authHandler_37 token bounds",
+        "Rename temporary loop variable",
+        "Debug workerStep_099 rollback path",
+        "List open TODOs",
+        "Review authHandler_55 idempotency",
+        "Summarize git diff",
+    ];
+    let mut durations_ms = Vec::with_capacity(prompts.len());
+    for (idx, prompt) in prompts.iter().enumerate() {
+        let start = std::time::Instant::now();
+        let resp = kernel
+            .run_gate(GateRequest {
+                ctx: ctx.clone(),
+                scope_chain: ScopeChainRequest::single(scope.clone()),
+                prompt: (*prompt).to_owned(),
+                open_files: vec!["src/module_042.rs".to_owned()],
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some(format!("perf_turn_{idx}")),
+                turn_cursor: None,
+            })
+            .unwrap();
+        durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+        assert!(resp.trace_id.is_some());
+    }
+    durations_ms.sort_by(f64::total_cmp);
+    let median_ms = durations_ms[durations_ms.len() / 2];
+    assert!(
+        median_ms < 50.0,
+        "Gate median latency must be <50 ms on seeded store; got median={median_ms:.2}ms all={durations_ms:?}"
+    );
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn p5_proptest_zone1_never_exceeds_800_tokens_and_is_deterministic(
+        pin_specs in prop::collection::vec((1usize..=160, 0usize..=260), 0..=40),
+        extra_scope_count in 0usize..=6,
+    ) {
+        let (_dir, kernel) = open_test_kernel();
+        let primary = ScopeId::parse("repo:p5prop").unwrap();
+        kernel
+            .ensure_scope(EnsureScopeRequest {
+                id: primary.clone(),
+                parent_id: None,
+                ephemeral: false,
+                protected: false,
+            })
+            .unwrap();
+
+        let mut extra_roots = Vec::with_capacity(extra_scope_count);
+        for s_idx in 0..extra_scope_count {
+            let sid = ScopeId::parse(format!("org:extra_{s_idx}_{}", "a".repeat(24))).unwrap();
+            kernel
+                .ensure_scope(EnsureScopeRequest {
+                    id: sid.clone(),
+                    parent_id: None,
+                    ephemeral: false,
+                    protected: false,
+                })
+                .unwrap();
+            extra_roots.push(sid);
+        }
+
+        let chain = ScopeChainRequest {
+            primary: primary.clone(),
+            extra_roots,
+        };
+        let ctx = RequestContext::new(
+            Some(SessionId::parse("sess_p5prop").unwrap()),
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("cli").unwrap(),
+            chain.clone(),
+            None,
+        );
+
+        for (i, (title_len, body_len)) in pin_specs.iter().enumerate() {
+            let title = format!("P{i:02} {}", "x".repeat(*title_len));
+            let body = "y".repeat(*body_len);
+            kernel
+                .save_item(SaveItemRequest {
+                    ctx: ctx.clone(),
+                    scope: primary.clone(),
+                    kind: "rule".to_owned(),
+                    title,
+                    body,
+                    tags: format!("tag_{i:02} invariant"),
+                    pinned: true,
+                    supersedes_id: None,
+                    corrects_id: None,
+                    source_ids: Vec::new(),
+                    relies_on: Vec::new(),
+                    root_id: None,
+                    anchors: Vec::new(),
+                    meta: json!({}),
+                    approval: Some(approval()),
+                })
+                .unwrap();
+        }
+
+        let first = kernel
+            .compile_zone1(Zone1Request {
+                ctx: ctx.clone(),
+                scope_chain: chain.clone(),
+                force_cold_refresh: true,
+            })
+            .unwrap();
+        prop_assert!(
+            first.token_count.0 <= 800,
+            "P5 violated: Zone 1 token_count={} > 800 for {} pins",
+            first.token_count.0,
+            pin_specs.len()
+        );
+        prop_assert_eq!(TokenCount::estimate(&first.toc_markdown), first.token_count);
+
+        // P6: forced cold recompile over identical state must be byte-identical.
+        let second = kernel
+            .compile_zone1(Zone1Request {
+                ctx,
+                scope_chain: chain,
+                force_cold_refresh: true,
+            })
+            .unwrap();
+        prop_assert_eq!(first.toc_markdown, second.toc_markdown);
+        prop_assert_eq!(first.zone1_hash, second.zone1_hash);
+    }
 }

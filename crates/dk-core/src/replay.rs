@@ -15,6 +15,7 @@ pub(crate) fn replay_traces(
     conn: &Connection,
     req: &ReplayRequest,
 ) -> Result<ReplayReport, KernelError> {
+    req.validate()?;
     let limit = i64::try_from(if req.last_n == 0 { 50 } else { req.last_n }).unwrap_or(50);
     let mut stmt = conn.prepare(
         "SELECT trace_id, scope_id, channel, model_id, op_kind, latency_ms, zone1_hash,

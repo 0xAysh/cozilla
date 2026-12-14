@@ -63,7 +63,7 @@ fn keep_token(tok: &str) -> bool {
 /// - Split at the last uppercase letter of an uppercase run followed by a lowercase letter
 ///   (`JWTAuthError` -> `JWT`, `Auth`, `Error`; `HTTPServer` -> `HTTP`, `Server`)
 /// - Never split letter <-> digit (`v2`, `sha256` stay whole)
-pub fn split_camel_case(ident: &str) -> Vec<String> {
+fn split_camel_case(ident: &str) -> Vec<String> {
     let chars: Vec<char> = ident.chars().collect();
     if chars.is_empty() {
         return Vec::new();

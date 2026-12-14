@@ -28,13 +28,13 @@ fn open_test_kernel(model_id: &str) -> (TempDir, Kernel<SimClock, SimWorkspaceFs
 }
 
 fn ctx_for(scope: &str, sid: &str, channel: &str) -> RequestContext {
-    RequestContext {
-        session_id: Some(SessionId::parse(sid).unwrap()),
-        author_id: AuthorId::parse("alice:human").unwrap(),
-        channel: ChannelName::parse(channel).unwrap(),
-        binding: ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        workspace_root: None,
-    }
+    RequestContext::new(
+        Some(SessionId::parse(sid).unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse(channel).unwrap(),
+        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
+        None,
+    )
 }
 
 fn approval() -> HumanApproval {
@@ -100,10 +100,13 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(g1.gate_fired);
-    let t1 = kernel.get_trace(&g1.trace_id).unwrap();
+    let g1_tid = g1.trace_id.as_ref().expect("g1 trace_id");
+    let t1 = kernel.get_trace(g1_tid).unwrap();
     let p1: GateCandidatesPayload =
         serde_json::from_value(t1.candidates_json.clone().unwrap()).unwrap();
     assert!(matches!(
@@ -120,11 +123,11 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
 
     // Mark turn 1 cited + helped.
     let out1 = kernel
-        .record_turn_outcome(&g1.trace_id, "Updated verifySession carefully.")
+        .record_turn_outcome(g1_tid, "Updated verifySession carefully.")
         .unwrap();
     assert!(out1.cited);
     kernel
-        .record_feedback(&g1.trace_id, TraceFeedback::Helped)
+        .record_feedback(g1_tid, TraceFeedback::Helped)
         .unwrap();
 
     // 3. Gate turn 2 (warm Zone 1, silent NoCandidates).
@@ -136,10 +139,12 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(!g2.gate_fired);
-    let t2 = kernel.get_trace(&g2.trace_id).unwrap();
+    let t2 = kernel.get_trace(g2.trace_id.as_ref().unwrap()).unwrap();
     let p2: GateCandidatesPayload =
         serde_json::from_value(t2.candidates_json.clone().unwrap()).unwrap();
     assert_eq!(p2.decision_reason, Some(GateDecisionReason::NoCandidates));
@@ -155,10 +160,12 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(!g3.gate_fired);
-    let t3 = kernel.get_trace(&g3.trace_id).unwrap();
+    let t3 = kernel.get_trace(g3.trace_id.as_ref().unwrap()).unwrap();
     let p3: GateCandidatesPayload =
         serde_json::from_value(t3.candidates_json.clone().unwrap()).unwrap();
     assert!(matches!(
@@ -392,11 +399,14 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(g1.gate_fired);
+    let g1_tid = g1.trace_id.as_ref().expect("g1 trace_id");
     let outcome = kernel
-        .record_turn_outcome(&g1.trace_id, &format!("Used {}", item1.item.id))
+        .record_turn_outcome(g1_tid, &format!("Used {}", item1.item.id))
         .unwrap();
     assert!(outcome.cited);
 
@@ -410,7 +420,7 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
         )
         .unwrap();
 
-    let scrubbed = kernel.get_trace(&g1.trace_id).unwrap();
+    let scrubbed = kernel.get_trace(g1_tid).unwrap();
     assert_eq!(
         scrubbed.cited, None,
         "erasing the sole cited ID must clear cited to None"
@@ -449,6 +459,8 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     let rep_mixed = kernel
@@ -605,7 +617,36 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
         .unwrap();
     let ev_id = ev_rec[0].event_id.clone().unwrap();
 
-    // 1. run_gate auto-starts an unfinalized session_turns row with the Gate trace.
+    // 1. run_gate validates turn_cursor JSON object & 4096-byte cap BEFORE committing anything.
+    assert!(matches!(
+        kernel.run_gate(GateRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            prompt: "refactor verifySessionTokenGuard".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: Some(json!(["not", "an", "object"])),
+        }),
+        Err(KernelError::InvalidInput(_))
+    ));
+    assert!(matches!(
+        kernel.run_gate(GateRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            prompt: "refactor verifySessionTokenGuard".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: Some(json!({"blob": "x".repeat(4200)})),
+        }),
+        Err(KernelError::PayloadTooLarge(_))
+    ));
+
+    // 2. run_gate atomically starts an unfinalized session_turns row with Gate trace + turn_cursor.
+    let cursor = json!({"transcript_path": "/tmp/transcript.jsonl", "offset": 128});
     let gate = kernel
         .run_gate(GateRequest {
             ctx: ctx.clone(),
@@ -614,21 +655,12 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: Some(cursor.clone()),
         })
         .unwrap();
     assert!(gate.gate_fired);
-
-    // 2. set_turn_cursor validates JSON object & 4096-byte cap, and stores cursor on active turn.
-    assert!(matches!(
-        kernel.set_turn_cursor(&sid, json!(["not", "an", "object"])),
-        Err(KernelError::InvalidInput(_))
-    ));
-    assert!(matches!(
-        kernel.set_turn_cursor(&sid, json!({"blob": "x".repeat(4200)})),
-        Err(KernelError::PayloadTooLarge(_))
-    ));
-    let cursor = json!({"transcript_path": "/tmp/transcript.jsonl", "offset": 128});
-    kernel.set_turn_cursor(&sid, cursor.clone()).unwrap();
+    let gate_turn_id = gate.turn_id.clone().expect("bound session turn_id");
 
     // 3. search & slice_events auto-append their trace IDs to the active turn.
     let search_resp = kernel
@@ -653,14 +685,19 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
         })
         .unwrap();
 
-    // 4. active_turn returns all 3 trace IDs in order + cursor.
-    let active = kernel.active_turn(&sid).unwrap().expect("active turn");
+    // 4. get_turn returns all 3 trace IDs in order + cursor.
+    let active = kernel
+        .get_turn(&sid, Some(&gate_turn_id))
+        .unwrap()
+        .expect("active turn");
+    assert!(!active.finalized);
     assert_eq!(active.session_id, sid);
     assert_eq!(active.cursor, Some(cursor.clone()));
+    let gate_tid = gate.trace_id.clone().expect("gate trace_id");
     assert_eq!(
         active.trace_ids,
         vec![
-            gate.trace_id.clone(),
+            gate_tid.clone(),
             search_resp.trace_id.clone(),
             slice_resp.trace_id.clone(),
         ]
@@ -670,6 +707,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     assert!(matches!(
         kernel.finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id.clone()),
             assistant_text: "hi".to_owned(),
             observed_model: Some("   ".to_owned()),
         }),
@@ -678,6 +716,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     assert!(matches!(
         kernel.finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id.clone()),
             assistant_text: "hi".to_owned(),
             observed_model: Some("bad\nmodel".to_owned()),
         }),
@@ -686,6 +725,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     assert!(matches!(
         kernel.finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id.clone()),
             assistant_text: "hi".to_owned(),
             observed_model: Some("m".repeat(129)),
         }),
@@ -696,6 +736,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     let receipt = kernel
         .finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id.clone()),
             assistant_text: format!(
                 "Applied verifySessionTokenGuard ({}) and inspected sliceAnchorSymbol.",
                 saved.item.id
@@ -710,17 +751,19 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     assert_eq!(receipt.evaluated_trace_ids.len(), 3);
     assert_eq!(receipt.cited, Some(true));
     assert_eq!(receipt.outcomes.len(), 3);
-    for tid in [&gate.trace_id, &search_resp.trace_id, &slice_resp.trace_id] {
+    for tid in [&gate_tid, &search_resp.trace_id, &slice_resp.trace_id] {
         let tr = kernel.get_trace(tid).unwrap();
         assert_eq!(tr.model_id, "claude-opus-5-5");
         assert_eq!(tr.cited, Some(true));
     }
 
-    // 7. Second finalize_turn is idempotent (finalized == false) and active_turn is None.
-    assert_eq!(kernel.active_turn(&sid).unwrap(), None);
+    // 7. Second finalize_turn is idempotent (finalized == false) and get_turn preserves finalized row for dedup.
+    let finished = kernel.get_turn(&sid, Some(&gate_turn_id)).unwrap().unwrap();
+    assert!(finished.finalized);
     let repeat = kernel
         .finalize_turn(FinalizeTurnRequest {
             session_id: sid.clone(),
+            turn_id: Some(gate_turn_id),
             assistant_text: "duplicate stop".to_owned(),
             observed_model: Some("unknown".to_owned()),
         })
@@ -746,9 +789,11 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
-    assert!(kernel.active_turn(&tainted_sid).unwrap().is_some());
+    assert!(kernel.get_turn(&tainted_sid, None).unwrap().is_some());
 
     // Orphan session_turns row (search only -> no session_state row).
     let orphan_sid = SessionId::parse("sess_turn_orphan").unwrap();
@@ -765,7 +810,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             compact: true,
         })
         .unwrap();
-    assert!(kernel.active_turn(&orphan_sid).unwrap().is_some());
+    assert!(kernel.get_turn(&orphan_sid, None).unwrap().is_some());
 
     // Advance clock and prune with include_tainted = false:
     //  - clean session + orphan session_turns are pruned
@@ -774,9 +819,9 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     let prune1 = kernel.prune_sessions(cutoff, false, approval()).unwrap();
     assert_eq!(prune1.pruned_sessions, 1);
     assert_eq!(prune1.skipped_tainted, 1);
-    assert_eq!(kernel.active_turn(&orphan_sid).unwrap(), None);
+    assert_eq!(kernel.get_turn(&orphan_sid, None).unwrap(), None);
     assert!(
-        kernel.active_turn(&tainted_sid).unwrap().is_some(),
+        kernel.get_turn(&tainted_sid, None).unwrap().is_some(),
         "tainted session turn must survive prune when include_tainted=false"
     );
 
@@ -784,7 +829,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     let prune2 = kernel.prune_sessions(cutoff, true, approval()).unwrap();
     assert_eq!(prune2.pruned_sessions, 1);
     assert_eq!(prune2.skipped_tainted, 0);
-    assert_eq!(kernel.active_turn(&tainted_sid).unwrap(), None);
+    assert_eq!(kernel.get_turn(&tainted_sid, None).unwrap(), None);
 }
 
 #[test]
@@ -903,6 +948,8 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     let search = kernel
@@ -922,7 +969,8 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
         .list_traces_filtered(5, Some(&scope), Some(TraceOpKind::Save))
         .unwrap();
 
-    let gate_tr = kernel.get_trace(&gate.trace_id).unwrap();
+    let gate_tid = gate.trace_id.as_ref().expect("gate trace_id");
+    let gate_tr = kernel.get_trace(gate_tid).unwrap();
     let search_tr = kernel.get_trace(&search.trace_id).unwrap();
     let save_tr = &save_traces[0];
     assert!(gate_tr.gate_payload().is_some());
@@ -930,24 +978,24 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
     assert!(save_tr.gate_payload().is_none());
 
     let gate_fb = kernel
-        .record_feedback(&gate.trace_id, TraceFeedback::Helped)
+        .record_feedback(gate_tid, TraceFeedback::Helped)
         .unwrap();
-    assert_eq!(gate_fb.trace_id, gate.trace_id);
-    assert_eq!(gate_fb.op_kind, "gate");
+    assert_eq!(&gate_fb.trace_id, gate_tid);
+    assert_eq!(gate_fb.op_kind, TraceOpKind::Gate);
     assert_eq!(gate_fb.feedback, TraceFeedback::Helped);
     assert!(gate_fb.affects_replay);
 
     let search_fb = kernel
         .record_feedback(&search.trace_id, TraceFeedback::Hurt)
         .unwrap();
-    assert_eq!(search_fb.op_kind, "search");
+    assert_eq!(search_fb.op_kind, TraceOpKind::Search);
     assert_eq!(search_fb.feedback, TraceFeedback::Hurt);
     assert!(!search_fb.affects_replay);
 
     let save_fb = kernel
         .record_feedback(&save_tr.trace_id, TraceFeedback::Helped)
         .unwrap();
-    assert_eq!(save_fb.op_kind, "save");
+    assert_eq!(save_fb.op_kind, TraceOpKind::Save);
     assert!(!save_fb.affects_replay);
 
     let missing_id = TraceId::parse("tr_00000000000000000000000000").unwrap();

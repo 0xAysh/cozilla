@@ -13,7 +13,7 @@ use serde_json::{Value, json};
 
 use dk_core::{
     Clock, Entropy, EventId, ItemId, Kernel, KernelError, OsClock, OsEntropy, OsWorkspaceFs,
-    ScopeId, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, WorkspaceFs,
+    ScopeId, SessionId, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, WorkspaceFs,
 };
 
 pub use crate::config::{CliOverrides, LaunchConfig};
@@ -157,6 +157,30 @@ pub enum Commands {
         yes: bool,
         #[arg(long)]
         purge: bool,
+    },
+    /// Non-blocking review of quarantined items pending approval (`TNT-07`, `CLI-02`).
+    Inbox {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, default_value_t = 50)]
+        limit: usize,
+        /// Include tainted quarantined items (requires interactive `/dev/tty` confirmation).
+        #[arg(long)]
+        include_tainted: bool,
+    },
+    /// Human-approved promotion of quarantined items or clearing of Session Taint (`TNT-07`, `CLI-02`).
+    Approve {
+        /// One or more quarantined item IDs (`it_...`) to promote with a single TTY confirmation.
+        item_ids: Vec<String>,
+        /// Pin promoted items so they enter Zone 1 Hard Invariants.
+        #[arg(long)]
+        pin: bool,
+        /// Clear `Session Taint` for a session ID instead of approving items.
+        #[arg(long)]
+        session_id: Option<String>,
+        /// Operator approval reason recorded in the audit Event.
+        #[arg(long)]
+        reason: Option<String>,
     },
     /// Inspect recent traces, explain a Gate decision (`--explain`), or view dogfooding stats (`--stats`).
     Trace {
@@ -326,6 +350,13 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         workspace_root: cli.workspace_root,
     };
     let effective_launch = launch.with_cli_overrides(&overrides)?;
+    let mut env = commands::CommandEnv {
+        kernel,
+        launch: &effective_launch,
+        as_json: cli.json,
+        io,
+        tty,
+    };
 
     match cli.command {
         Commands::Ingest {
@@ -338,16 +369,14 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope_id = ScopeId::parse(scope)?;
             let parent_id = parent.map(ScopeId::parse).transpose()?;
             commands::cmd_ingest(
-                kernel,
-                &effective_launch,
-                scope_id,
-                channel,
-                parent_id,
-                file,
-                strict,
-                cli.json,
-                io,
-                tty,
+                &mut env,
+                commands::IngestArgs {
+                    scope: scope_id,
+                    channel,
+                    parent: parent_id,
+                    file,
+                    strict,
+                },
             )
         }
         Commands::Gate {
@@ -359,14 +388,13 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope_id = ScopeId::parse(scope)?;
             let extras = parse_scope_slice(&extra_roots)?;
             commands::cmd_gate(
-                kernel,
-                &effective_launch,
-                scope_id,
-                extras,
-                files,
-                force_cold,
-                cli.json,
-                io,
+                &mut env,
+                commands::GateArgs {
+                    scope: scope_id,
+                    extra_roots: extras,
+                    files_csv: files,
+                    force_cold,
+                },
             )
         }
         Commands::Hook {
@@ -378,16 +406,16 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                 effective_launch.resolve_hook_scopes(scope.as_deref(), &extra_roots)?;
             let payload = match pre_parsed_hook_payload {
                 Some(p) => p,
-                None => hooks::parse_hook_stdin(io.stdin)?,
+                None => hooks::parse_hook_stdin(env.io.stdin)?,
             };
             hooks::run_hook_with_payload(
-                kernel,
+                env.kernel,
                 event,
-                &effective_launch,
+                env.launch,
                 scope_chain,
-                cli.json,
+                env.as_json,
                 &payload,
-                io,
+                env.io,
             )?;
             Ok(0)
         }
@@ -404,18 +432,17 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope_id = ScopeId::parse(scope)?;
             let extras = parse_scope_slice(&extra_roots)?;
             commands::cmd_search(
-                kernel,
-                &effective_launch,
-                query,
-                scope_id,
-                extras,
-                kind,
-                limit,
-                !no_events,
-                !no_items,
-                !full,
-                cli.json,
-                io,
+                &mut env,
+                commands::SearchArgs {
+                    query,
+                    scope: scope_id,
+                    extra_roots: extras,
+                    kind,
+                    limit,
+                    include_events: !no_events,
+                    include_items: !no_items,
+                    compact: !full,
+                },
             )
         }
         Commands::Slice {
@@ -428,14 +455,13 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope_id = ScopeId::parse(scope)?;
             let extras = parse_scope_slice(&extra_roots)?;
             commands::cmd_slice(
-                kernel,
-                &effective_launch,
-                ev_id,
-                scope_id,
-                extras,
-                window,
-                cli.json,
-                io,
+                &mut env,
+                commands::SliceArgs {
+                    event_id: ev_id,
+                    scope: scope_id,
+                    extra_roots: extras,
+                    window,
+                },
             )
         }
         Commands::Save {
@@ -455,22 +481,20 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let sup_id = supersedes.map(ItemId::parse).transpose()?;
             let cor_id = corrects.map(ItemId::parse).transpose()?;
             commands::cmd_save(
-                kernel,
-                &effective_launch,
-                scope_id,
-                kind,
-                title,
-                body,
-                tags,
-                pin,
-                sup_id,
-                cor_id,
-                source_ids,
-                approve,
-                reason,
-                cli.json,
-                io,
-                tty,
+                &mut env,
+                commands::SaveArgs {
+                    scope: scope_id,
+                    kind,
+                    title,
+                    body,
+                    tags,
+                    pinned: pin,
+                    supersedes: sup_id,
+                    corrects: cor_id,
+                    source_ids,
+                    approve,
+                    reason,
+                },
             )
         }
         Commands::Forget {
@@ -481,15 +505,49 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         } => {
             let target = TombstoneTarget::parse(&target_id)?;
             commands::cmd_forget(
-                kernel,
-                &effective_launch,
-                target,
-                reason,
-                yes,
-                purge,
-                cli.json,
-                io,
-                tty,
+                &mut env,
+                commands::ForgetArgs {
+                    target,
+                    reason,
+                    yes,
+                    purge,
+                },
+            )
+        }
+        Commands::Inbox {
+            scope,
+            limit,
+            include_tainted,
+        } => {
+            let scope_id = scope.map(ScopeId::parse).transpose()?;
+            commands::cmd_inbox(
+                &mut env,
+                commands::InboxArgs {
+                    scope: scope_id,
+                    limit,
+                    include_tainted,
+                },
+            )
+        }
+        Commands::Approve {
+            item_ids,
+            pin,
+            session_id,
+            reason,
+        } => {
+            let parsed_ids = item_ids
+                .into_iter()
+                .map(ItemId::parse)
+                .collect::<Result<Vec<_>, _>>()?;
+            let parsed_session = session_id.map(SessionId::parse).transpose()?;
+            commands::cmd_approve(
+                &mut env,
+                commands::ApproveArgs {
+                    item_ids: parsed_ids,
+                    pin,
+                    session_id: parsed_session,
+                    reason,
+                },
             )
         }
         Commands::Trace {
@@ -503,7 +561,14 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let op_kind = op.as_deref().map(TraceOpKind::parse).transpose()?;
             let explain_id = explain.map(TraceId::parse).transpose()?;
             commands::cmd_trace(
-                kernel, last, scope_id, op_kind, explain_id, stats, cli.json, io,
+                &mut env,
+                commands::TraceArgs {
+                    last,
+                    scope: scope_id,
+                    op_kind,
+                    explain: explain_id,
+                    stats,
+                },
             )
         }
         Commands::Feedback { trace_id, verdict } => {
@@ -512,7 +577,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                 FeedbackArg::Helped => TraceFeedback::Helped,
                 FeedbackArg::Hurt => TraceFeedback::Hurt,
             };
-            commands::cmd_feedback(kernel, tid, fb, cli.json, io)
+            commands::cmd_feedback(env.kernel, tid, fb, env.as_json, env.io)
         }
         Commands::Diff {
             scope,
@@ -522,13 +587,12 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope_id = ScopeId::parse(scope)?;
             let extras = parse_scope_slice(&extra_roots)?;
             commands::cmd_diff(
-                kernel,
-                &effective_launch,
-                scope_id,
-                extras,
-                since,
-                cli.json,
-                io,
+                &mut env,
+                commands::DiffArgs {
+                    scope: scope_id,
+                    extra_roots: extras,
+                    since,
+                },
             )
         }
         Commands::Replay {
@@ -538,18 +602,18 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             mmr_lambda,
             max_card_tokens,
         } => commands::cmd_replay(
-            kernel,
-            last,
-            threshold,
-            margin,
-            mmr_lambda,
-            max_card_tokens,
-            cli.json,
-            io,
+            &mut env,
+            commands::ReplayArgs {
+                last,
+                threshold,
+                margin,
+                mmr_lambda,
+                max_card_tokens,
+            },
         ),
-        Commands::Doctor => commands::cmd_doctor(kernel, cli.json, io),
+        Commands::Doctor => commands::cmd_doctor(env.kernel, env.as_json, env.io),
         Commands::Mcp => {
-            mcp::run_mcp_with_kernel(kernel, &effective_launch, io)?;
+            mcp::run_mcp_with_kernel(env.kernel, env.launch, env.io)?;
             Ok(0)
         }
     }

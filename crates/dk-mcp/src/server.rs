@@ -34,12 +34,12 @@ pub struct McpServer<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
 
 impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
     /// Create a new `McpServer` bound to `ctx` (forcing `channel = "mcp-tool"` per `MCP-05`).
-    pub fn new(kernel: &'a Kernel<C, F, E>, mut ctx: RequestContext) -> Result<Self, KernelError> {
-        ctx.channel = ChannelName::parse("mcp-tool")?;
-        let resolver = SessionResolver::Fixed(ctx.session_id.clone());
+    pub fn new(kernel: &'a Kernel<C, F, E>, ctx: RequestContext) -> Result<Self, KernelError> {
+        let base_ctx = ctx.with_channel(ChannelName::parse("mcp-tool")?);
+        let resolver = SessionResolver::Fixed(base_ctx.session_id().cloned());
         Ok(Self {
             kernel,
-            base_ctx: ctx,
+            base_ctx,
             session_resolver: resolver,
             debug: false,
         })
@@ -49,13 +49,13 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
     /// on every `tools/call` when `MEM_SESSION_ID` was not statically bound (`OPEN-06`).
     pub fn new_with_pid_fallback(
         kernel: &'a Kernel<C, F, E>,
-        mut ctx: RequestContext,
+        ctx: RequestContext,
         mem_home: PathBuf,
         parent_pid: u32,
     ) -> Result<Self, KernelError> {
-        ctx.channel = ChannelName::parse("mcp-tool")?;
-        let resolver = if ctx.session_id.is_some() {
-            SessionResolver::Fixed(ctx.session_id.clone())
+        let base_ctx = ctx.with_channel(ChannelName::parse("mcp-tool")?);
+        let resolver = if base_ctx.session_id().is_some() {
+            SessionResolver::Fixed(base_ctx.session_id().cloned())
         } else {
             SessionResolver::PidMap {
                 mem_home,
@@ -64,7 +64,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
         };
         Ok(Self {
             kernel,
-            base_ctx: ctx,
+            base_ctx,
             session_resolver: resolver,
             debug: false,
         })
@@ -78,19 +78,14 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
 
     /// Resolve the current `RequestContext` (re-reading PID-map session file when dynamic).
     pub fn current_context(&self) -> RequestContext {
-        let mut ctx = self.base_ctx.clone();
-        match &self.session_resolver {
-            SessionResolver::Fixed(sid) => {
-                ctx.session_id = sid.clone();
-            }
+        let session_id = match &self.session_resolver {
+            SessionResolver::Fixed(sid) => sid.clone(),
             SessionResolver::PidMap {
                 mem_home,
                 parent_pid,
-            } => {
-                ctx.session_id = read_pid_session_file(mem_home, *parent_pid);
-            }
-        }
-        ctx
+            } => read_pid_session_file(mem_home, *parent_pid),
+        };
+        self.base_ctx.clone().with_session_id(session_id)
     }
 
     /// Borrow the base launch `RequestContext`.
@@ -226,7 +221,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
                 debug_log_mcp(
                     self.debug,
                     name,
-                    ctx.session_id.is_some(),
+                    ctx.session_id().is_some(),
                     duration_ms,
                     None,
                 );
@@ -253,7 +248,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
                 debug_log_mcp(
                     self.debug,
                     name,
-                    ctx.session_id.is_some(),
+                    ctx.session_id().is_some(),
                     duration_ms,
                     Some(&err),
                 );

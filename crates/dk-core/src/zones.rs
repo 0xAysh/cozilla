@@ -2,11 +2,11 @@
 
 use std::collections::BTreeMap;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::error::KernelError;
-use crate::sandbox::{SandboxedReadHandle, TrustedSql, hex_lower};
+use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::scopes::scope_chain_hash;
 use crate::seams::Clock;
 use crate::search::compact_snippet;
@@ -45,10 +45,9 @@ struct PinnedRow {
     body: String,
 }
 
-/// Prepare Zone 1 `L0 TOC` without committing to `session_state` yet (`ZON-01`, `ZON-02`).
+/// Prepare Zone 1 `L0 TOC` strictly on the read-only handle without holding the writer lock (`ZON-01`, `ZON-02`).
 pub(crate) fn prepare_zone1(
     handle: &SandboxedReadHandle,
-    writer: &Connection,
     ctx: &RequestContext,
     resolved_scopes: &[(ScopeId, usize)],
     force_cold_refresh: bool,
@@ -61,14 +60,17 @@ pub(crate) fn prepare_zone1(
     // Check existing session_state for warm-cache stability & pull-verified Pin invalidation (ZON-02).
     // On a warm turn we pull-verify ONLY the previously rendered Pin IDs (zero full Pin body scan!).
     let mut critical_invalidation = false;
-    if let Some(ref sid) = ctx.session_id {
-        let existing = read_warm_zone1(writer, sid)?;
+    let mut expected_prev_compiled_at: Option<i64> = None;
+    if let Some(sid) = ctx.session_id() {
+        let existing = read_warm_zone1(handle, sid)?;
+        expected_prev_compiled_at = existing.as_ref().and_then(|r| r.zone1_compiled_at);
 
         if let Some(WarmZone1Row {
             zone1_hash: Some(existing_hash_raw),
             pins_json,
             scope_chain_hash: existing_chain_hash,
             last_turn_at,
+            zone1_compiled_at: _,
         }) = existing
         {
             let existing_pins: Vec<ItemId> = serde_json::from_str::<Vec<String>>(&pins_json)
@@ -207,7 +209,7 @@ pub(crate) fn prepare_zone1(
     );
 
     let overflow_warning = if !omitted_pinned_ids.is_empty() {
-        let cite_counts = citation_counts_last_30_days(writer, now_ms)?;
+        let cite_counts = citation_counts_last_30_days(handle, now_ms)?;
         let mut ranked: Vec<(usize, ItemId)> = pinned_rows
             .iter()
             .map(|p| {
@@ -225,11 +227,11 @@ pub(crate) fn prepare_zone1(
         None
     };
 
-    let staged_update = if let Some(ref sid) = ctx.session_id {
+    let staged_update = if let Some(sid) = ctx.session_id() {
         let primary_scope = resolved_scopes
             .first()
             .map(|(s, _)| s.clone())
-            .unwrap_or_else(|| ctx.binding.primary.clone());
+            .unwrap_or_else(|| ctx.binding().primary.clone());
         let pins_json = serde_json::to_string(
             &included_pinned_ids
                 .iter()
@@ -239,10 +241,11 @@ pub(crate) fn prepare_zone1(
         Some(Zone1WriteUpdate {
             session_id: sid.clone(),
             primary_scope,
-            author_id: ctx.author_id.as_str().to_owned(),
+            author_id: ctx.author_id().as_str().to_owned(),
             zone1_hash: zone1_hash.clone(),
             pins_json,
             scope_chain_hash: current_chain_hash,
+            expected_prev_compiled_at,
             now_ms,
         })
     } else {
@@ -412,9 +415,5 @@ fn build_memory_map(
 fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
     let mut hasher = Sha256::new();
     hasher.update(bytes);
-    let hex = hex_lower(&hasher.finalize());
-    Sha256Hex::parse(hex).unwrap_or_else(|_| {
-        #[allow(clippy::expect_used)]
-        Sha256Hex::parse("0".repeat(64)).expect("valid zero sha256")
-    })
+    Sha256Hex::from_digest(hasher.finalize().into())
 }

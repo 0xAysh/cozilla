@@ -71,13 +71,13 @@ fn seed_item(
         .unwrap();
     let author = AuthorId::parse("local:human").unwrap();
     let approval = HumanApproval::from_explicit_human(author.clone(), "seed hook test").unwrap();
-    let ctx = RequestContext {
-        session_id: None,
-        author_id: author,
-        channel: ChannelName::parse("cli").unwrap(),
-        binding: ScopeChainRequest::single(scope.clone()),
-        workspace_root: None,
-    };
+    let ctx = RequestContext::new(
+        None,
+        author,
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
     let receipt = kernel
         .save_item(SaveItemRequest {
             ctx,
@@ -161,12 +161,14 @@ fn hook_user_prompt_submit_writes_pid_session_runs_gate_and_sets_cursor() {
         assert_eq!(mode, 0o600, "expected 0o600 permissions, got {mode:o}");
     }
 
-    // Verify active_turn has [gate_trace_id] and cursor {transcript_path, transcript_offset}.
+    // Verify get_turn has [gate_trace_id] and cursor {transcript_path, transcript_offset}.
     let sid = SessionId::parse("sess_hook_ups_1").unwrap();
+    let gate_turn_id = resp["turn_id"].as_str().expect("turn_id in gate response");
     let turn = kernel
-        .active_turn(&sid)
+        .get_turn(&sid, Some(gate_turn_id))
         .unwrap()
-        .expect("active_turn must be populated by user-prompt-submit");
+        .expect("turn must be populated atomically by user-prompt-submit");
+    assert!(!turn.finalized);
     assert_eq!(turn.trace_ids, vec![gate_tid]);
     assert_eq!(
         turn.cursor,
@@ -390,13 +392,13 @@ fn hook_stop_transcript_offset_model_backfill_double_stop_and_mcp_mid_turn_attri
     assert_eq!(kernel.get_trace(&gate_tid).unwrap().model_id, "unknown");
 
     // 2. Mid-turn MCP memory_search for jwtSkewWindow on the same session.
-    let mcp_ctx = RequestContext {
-        session_id: Some(sid.clone()),
-        author_id: AuthorId::parse("local:human").unwrap(),
-        channel: ChannelName::parse("mcp-tool").unwrap(),
-        binding: ScopeChainRequest::single(scope.clone()),
-        workspace_root: None,
-    };
+    let mcp_ctx = RequestContext::new(
+        Some(sid.clone()),
+        AuthorId::parse("local:human").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
     let mcp_server = McpServer::new(&kernel, mcp_ctx).unwrap();
     let mcp_req = json!({
         "jsonrpc": "2.0",
@@ -418,8 +420,9 @@ fn hook_stop_transcript_offset_model_backfill_double_stop_and_mcp_mid_turn_attri
     let mcp_resp: Value = serde_json::from_slice(&mcp_out).unwrap();
     assert_eq!(mcp_resp["result"]["isError"], false);
 
-    // Confirm active_turn tracks both [gate_tid, mcp_search_tid].
-    let turn_before_stop = kernel.active_turn(&sid).unwrap().unwrap();
+    // Confirm get_turn tracks both [gate_tid, mcp_search_tid].
+    let turn_before_stop = kernel.get_turn(&sid, None).unwrap().unwrap();
+    assert!(!turn_before_stop.finalized);
     assert_eq!(turn_before_stop.trace_ids.len(), 2);
     assert_eq!(turn_before_stop.trace_ids[0], gate_tid);
     let mcp_search_tid = turn_before_stop.trace_ids[1].clone();
@@ -493,13 +496,13 @@ fn hook_stop_transcript_offset_model_backfill_double_stop_and_mcp_mid_turn_attri
     // Verify ingested Stop turn event never read pre-offset ghost text.
     let diff = kernel
         .diff(
-            &RequestContext {
-                session_id: None,
-                author_id: AuthorId::parse("local:human").unwrap(),
-                channel: ChannelName::parse("cli").unwrap(),
-                binding: ScopeChainRequest::single(scope.clone()),
-                workspace_root: None,
-            },
+            &RequestContext::new(
+                None,
+                AuthorId::parse("local:human").unwrap(),
+                ChannelName::parse("cli").unwrap(),
+                ScopeChainRequest::single(scope.clone()),
+                None,
+            ),
             &ScopeChainRequest::single(scope.clone()),
             EpochMs(0),
         )
@@ -648,4 +651,311 @@ fn hook_exit_code_clamping_never_exits_2() {
     );
     assert_eq!(code, 1);
     assert!(io.stderr_str().contains("ERR_INVALID_INPUT"));
+}
+
+#[test]
+fn late_stop_for_turn_a_after_turn_b_starts_finalizes_only_turn_a() {
+    let (_dir, launch, kernel) = open_sim_kernel("unknown", 1005);
+    let scope = ScopeId::parse("repo:late_stop").unwrap();
+
+    let item_a = seed_item(
+        &kernel,
+        &scope,
+        "decision",
+        "Use alphaTokenGuard in src/alpha.rs",
+        "Always validate alphaTokenGuard before accepting requests.",
+        "alphaTokenGuard src/alpha.rs",
+    );
+    let item_b = seed_item(
+        &kernel,
+        &scope,
+        "decision",
+        "Use betaCacheFence in src/beta.rs",
+        "Always acquire betaCacheFence before updating cache rows.",
+        "betaCacheFence src/beta.rs",
+    );
+
+    let sid = SessionId::parse("sess_overlap").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Turn A starts (UserPromptSubmit).
+    let (code_a, io_a) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            "repo:late_stop",
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt": "How does alphaTokenGuard work in src/alpha.rs?",
+            "open_files": ["src/alpha.rs"],
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(code_a, 0, "stderr={}", io_a.stderr_str());
+    let resp_a = parse_stdout_json(&io_a);
+    assert_eq!(resp_a["gate_fired"], true);
+    let trace_a = TraceId::parse(resp_a["trace_id"].as_str().unwrap()).unwrap();
+    let turn_a_id = resp_a["turn_id"].as_str().unwrap().to_owned();
+
+    // 2. Turn B starts BEFORE Turn A's Stop arrives!
+    let (code_b, io_b) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            "repo:late_stop",
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt": "How does betaCacheFence work in src/beta.rs?",
+            "open_files": ["src/beta.rs"],
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(code_b, 0, "stderr={}", io_b.stderr_str());
+    let resp_b = parse_stdout_json(&io_b);
+    assert_eq!(resp_b["gate_fired"], true);
+    let trace_b = TraceId::parse(resp_b["trace_id"].as_str().unwrap()).unwrap();
+    let turn_b_id = resp_b["turn_id"].as_str().unwrap().to_owned();
+    assert_ne!(turn_a_id, turn_b_id);
+
+    // 3. Turn A's Stop arrives LATE carrying Turn A's turn_id and Turn A's assistant text.
+    let (stop_a_code, stop_a_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", "repo:late_stop"],
+        &json!({
+            "session_id": sid.as_str(),
+            "turn_id": turn_a_id,
+            "assistant_message": "Validated alphaTokenGuard in src/alpha.rs.",
+            "model": "model-turn-a",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(stop_a_code, 0, "stderr={}", stop_a_io.stderr_str());
+    let stop_a = parse_stdout_json(&stop_a_io);
+    assert_eq!(stop_a["turn_id"], turn_a_id);
+    assert_eq!(stop_a["cited"], true);
+
+    // Turn A's trace MUST be cited & backfilled; Turn B's trace MUST remain untouched (cited=None)!
+    let tr_a = kernel.get_trace(&trace_a).unwrap();
+    assert_eq!(tr_a.cited, Some(true));
+    assert!(tr_a.cited_ids.contains(&item_a));
+    assert_eq!(tr_a.model_id, "model-turn-a");
+
+    let tr_b_before = kernel.get_trace(&trace_b).unwrap();
+    assert_eq!(
+        tr_b_before.cited, None,
+        "late Stop for Turn A must NOT touch Turn B's trace"
+    );
+    assert_eq!(tr_b_before.model_id, "unknown");
+
+    // 4. Turn B's Stop arrives later and properly scores Turn B's trace against Turn B's text.
+    let (stop_b_code, stop_b_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", "repo:late_stop"],
+        &json!({
+            "session_id": sid.as_str(),
+            "turn_id": turn_b_id,
+            "assistant_message": "Acquired betaCacheFence in src/beta.rs.",
+            "model": "model-turn-b",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(stop_b_code, 0, "stderr={}", stop_b_io.stderr_str());
+    let stop_b = parse_stdout_json(&stop_b_io);
+    assert_eq!(stop_b["turn_id"], turn_b_id);
+    assert_eq!(stop_b["cited"], true);
+
+    let tr_b_after = kernel.get_trace(&trace_b).unwrap();
+    assert_eq!(tr_b_after.cited, Some(true));
+    assert!(tr_b_after.cited_ids.contains(&item_b));
+    assert_eq!(tr_b_after.model_id, "model-turn-b");
+}
+
+#[test]
+fn retried_finalized_inline_stop_deduplicates_event_and_missing_cursor_never_reads_byte_zero() {
+    let (dir, launch, kernel) = open_sim_kernel("claude-sonnet-4", 1006);
+    let scope = ScopeId::parse("repo:retry_stop").unwrap();
+
+    seed_item(
+        &kernel,
+        &scope,
+        "decision",
+        "Check idempotentInlineGuard in src/inline.rs",
+        "Inline stop retries must never duplicate Events.",
+        "idempotentInlineGuard src/inline.rs",
+    );
+
+    let sid = SessionId::parse("sess_retry_inline").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. UserPromptSubmit without transcript_path -> no cursor recorded.
+    let (ups_code, ups_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            "repo:retry_stop",
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt": "Review idempotentInlineGuard in src/inline.rs",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ups_code, 0, "stderr={}", ups_io.stderr_str());
+
+    // 2. First inline Stop (no explicit external_ref).
+    let inline_stop_payload = json!({
+        "session_id": sid.as_str(),
+        "assistant_message": "Verified idempotentInlineGuard in src/inline.rs.",
+    });
+    let (s1_code, s1_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "stop",
+            "--scope",
+            "repo:retry_stop",
+        ],
+        &inline_stop_payload.to_string(),
+        &mut tty,
+    );
+    assert_eq!(s1_code, 0, "stderr={}", s1_io.stderr_str());
+    let s1 = parse_stdout_json(&s1_io);
+    let ev1 = s1["event_id"]
+        .as_str()
+        .expect("first stop event_id")
+        .to_owned();
+    assert_eq!(s1["cited"], true);
+    assert_eq!(s1["updated_traces"].as_array().unwrap().len(), 1);
+
+    // 3. Exact retry of the ALREADY-FINALIZED inline Stop MUST return the same event_id (zero duplicates!).
+    let (s2_code, s2_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "stop",
+            "--scope",
+            "repo:retry_stop",
+        ],
+        &inline_stop_payload.to_string(),
+        &mut tty,
+    );
+    assert_eq!(s2_code, 0, "stderr={}", s2_io.stderr_str());
+    let s2 = parse_stdout_json(&s2_io);
+    assert_eq!(
+        s2["event_id"].as_str(),
+        Some(ev1.as_str()),
+        "retried finalized inline Stop must deduplicate to original Event"
+    );
+    assert_eq!(s2["updated_traces"], json!([]));
+
+    let diff = kernel
+        .diff(
+            &RequestContext::new(
+                None,
+                AuthorId::parse("local:human").unwrap(),
+                ChannelName::parse("cli").unwrap(),
+                ScopeChainRequest::single(scope.clone()),
+                None,
+            ),
+            &ScopeChainRequest::single(scope.clone()),
+            EpochMs(0),
+        )
+        .unwrap();
+    assert_eq!(
+        diff.events.len(),
+        1,
+        "retried inline Stop must not create a second Event row"
+    );
+
+    // 4. Bound session with NO persisted turn cursor MUST NEVER read transcript from byte 0.
+    let transcript_path = dir.path().join("no_cursor.jsonl");
+    fs::write(
+        &transcript_path,
+        json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "content": "Old reply mentioning idempotentInlineGuard from an earlier turn."
+            }
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let sid_nocursor = SessionId::parse("sess_no_cursor").unwrap();
+    let (ups2_code, ups2_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            "repo:retry_stop",
+        ],
+        &json!({
+            "session_id": sid_nocursor.as_str(),
+            "prompt": "Inspect idempotentInlineGuard",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ups2_code, 0, "stderr={}", ups2_io.stderr_str());
+    let (s3_code, s3_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "stop",
+            "--scope",
+            "repo:retry_stop",
+        ],
+        &json!({
+            "session_id": sid_nocursor.as_str(),
+            "transcript_path": transcript_path.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(s3_code, 0, "stderr={}", s3_io.stderr_str());
+    let s3 = parse_stdout_json(&s3_io);
+    assert_eq!(
+        s3["event_id"],
+        Value::Null,
+        "bound session without cursor must not read byte 0 of transcript"
+    );
+    assert_eq!(s3["cited"], Value::Null);
 }

@@ -2,13 +2,19 @@
 
 use rusqlite::{OptionalExtension, params};
 
-use crate::diff::row_to_event_record;
+use crate::diff::{row_to_event_record, scoped_events_sql};
 use crate::error::KernelError;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::types::{EventId, EventRecord, TrustTier};
 use crate::verify_invariant;
 
 const MAX_SLICE_WINDOW: usize = 20;
+
+const SQL_EVENT_BY_ID: &str = scoped_events_sql!("WHERE id = ?1");
+const SQL_EVENTS_BEFORE: &str =
+    scoped_events_sql!("WHERE lamport_ts < ?1 ORDER BY lamport_ts DESC LIMIT ?2");
+const SQL_EVENTS_AFTER: &str =
+    scoped_events_sql!("WHERE lamport_ts > ?1 ORDER BY lamport_ts ASC LIMIT ?2");
 
 /// Execute `slice_events` on a `SandboxedReadHandle` (`CON-08`).
 pub(crate) fn execute_slice(
@@ -23,13 +29,7 @@ pub(crate) fn execute_slice(
     }
 
     let center_opt: Option<EventRecord> = {
-        let mut stmt = handle.prepare_trusted(TrustedSql(
-            "SELECT id, scope_id, lamport_ts, root_id, author_id, session_id, channel,
-                    external_ref, trust_tier, kind, entities, title, body, raw, meta_json,
-                    event_time, ingested_at
-             FROM scoped_events
-             WHERE id = ?1",
-        ))?;
+        let mut stmt = handle.prepare_trusted(TrustedSql(SQL_EVENT_BY_ID))?;
         stmt.query_row(params![event_id.as_str()], row_to_event_record)
             .optional()?
             .transpose()?
@@ -44,15 +44,7 @@ pub(crate) fn execute_slice(
 
     let mut before: Vec<EventRecord> = Vec::new();
     if window > 0 {
-        let mut stmt = handle.prepare_trusted(TrustedSql(
-            "SELECT id, scope_id, lamport_ts, root_id, author_id, session_id, channel,
-                    external_ref, trust_tier, kind, entities, title, body, raw, meta_json,
-                    event_time, ingested_at
-             FROM scoped_events
-             WHERE lamport_ts < ?1
-             ORDER BY lamport_ts DESC
-             LIMIT ?2",
-        ))?;
+        let mut stmt = handle.prepare_trusted(TrustedSql(SQL_EVENTS_BEFORE))?;
         let rows = stmt.query_map(params![center_ts, win_i64], row_to_event_record)?;
         for r in rows {
             before.push(r??);
@@ -62,15 +54,7 @@ pub(crate) fn execute_slice(
 
     let mut after: Vec<EventRecord> = Vec::new();
     if window > 0 {
-        let mut stmt = handle.prepare_trusted(TrustedSql(
-            "SELECT id, scope_id, lamport_ts, root_id, author_id, session_id, channel,
-                    external_ref, trust_tier, kind, entities, title, body, raw, meta_json,
-                    event_time, ingested_at
-             FROM scoped_events
-             WHERE lamport_ts > ?1
-             ORDER BY lamport_ts ASC
-             LIMIT ?2",
-        ))?;
+        let mut stmt = handle.prepare_trusted(TrustedSql(SQL_EVENTS_AFTER))?;
         let rows = stmt.query_map(params![center_ts, win_i64], row_to_event_record)?;
         for r in rows {
             after.push(r??);

@@ -416,10 +416,28 @@ impl Sha256Hex {
         Ok(Self(s))
     }
 
+    /// Construct a guaranteed-valid `Sha256Hex` directly from a 32-byte SHA-256 digest.
+    pub(crate) fn from_digest(digest: [u8; 32]) -> Self {
+        Self(crate::sandbox::hex_lower(&digest))
+    }
+
     /// Borrow inner hex string slice.
     pub fn as_str(&self) -> &str {
         &self.0
     }
+}
+
+/// Shared open-string `kind` validation for Events and Items (`ING-01`, `TNT-03`).
+pub(crate) fn validate_kind(kind: &str) -> Result<(), KernelError> {
+    if kind.trim().is_empty()
+        || kind.len() > 64
+        || kind.chars().any(|c| c == '\0' || c.is_control())
+    {
+        return Err(KernelError::InvalidInput(
+            "kind must be 1..=64 non-control characters".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 impl TryFrom<String> for Sha256Hex {
@@ -480,7 +498,8 @@ impl fmt::Display for WorkspaceRoot {
 }
 
 /// Target of `Kernel::forget`: strictly an `EventId` or `ItemId`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[serde(try_from = "String", into = "String")]
 pub enum TombstoneTarget {
     /// Erase an L2 Event.
     Event(EventId),
@@ -508,6 +527,28 @@ impl TombstoneTarget {
             Self::Event(id) => id.as_str(),
             Self::Item(id) => id.as_str(),
         }
+    }
+}
+
+impl TryFrom<String> for TombstoneTarget {
+    type Error = KernelError;
+    fn try_from(value: String) -> Result<Self, Self::Error> {
+        Self::parse(&value)
+    }
+}
+
+impl From<TombstoneTarget> for String {
+    fn from(value: TombstoneTarget) -> Self {
+        match value {
+            TombstoneTarget::Event(id) => id.into(),
+            TombstoneTarget::Item(id) => id.into(),
+        }
+    }
+}
+
+impl fmt::Display for TombstoneTarget {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
     }
 }
 
@@ -542,18 +583,72 @@ impl ScopeChainRequest {
 }
 
 /// Caller identity bound by edge adapters from launch config, NEVER from LLM tool arguments (`CON-04`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+///
+/// Fields are sealed and `Deserialize` is intentionally omitted so untrusted wire payloads
+/// cannot deserialize a forged `RequestContext`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct RequestContext {
+    session_id: Option<SessionId>,
+    author_id: AuthorId,
+    channel: ChannelName,
+    binding: ScopeChainRequest,
+    workspace_root: Option<WorkspaceRoot>,
+}
+
+impl RequestContext {
+    /// Construct a transport-bound `RequestContext` from validated launch identity fields (`CON-04`).
+    pub fn new(
+        session_id: Option<SessionId>,
+        author_id: AuthorId,
+        channel: ChannelName,
+        binding: ScopeChainRequest,
+        workspace_root: Option<WorkspaceRoot>,
+    ) -> Self {
+        Self {
+            session_id,
+            author_id,
+            channel,
+            binding,
+            workspace_root,
+        }
+    }
+
     /// Active harness session ID, if bound.
-    pub session_id: Option<SessionId>,
+    pub fn session_id(&self) -> Option<&SessionId> {
+        self.session_id.as_ref()
+    }
+
     /// Acting human or agent instance ID.
-    pub author_id: AuthorId,
+    pub fn author_id(&self) -> &AuthorId {
+        &self.author_id
+    }
+
     /// Channel bound by the transport adapter.
-    pub channel: ChannelName,
+    pub fn channel(&self) -> &ChannelName {
+        &self.channel
+    }
+
     /// Widest Scope Chain this caller may read or write; requests may only narrow it.
-    pub binding: ScopeChainRequest,
+    pub fn binding(&self) -> &ScopeChainRequest {
+        &self.binding
+    }
+
     /// Per-request worktree root for read-time Anchor freshness (`OPEN-03`).
-    pub workspace_root: Option<WorkspaceRoot>,
+    pub fn workspace_root(&self) -> Option<&WorkspaceRoot> {
+        self.workspace_root.as_ref()
+    }
+
+    /// Return a copy of this context with an updated session ID (used by `OPEN-06` PID-map reload).
+    pub fn with_session_id(mut self, session_id: Option<SessionId>) -> Self {
+        self.session_id = session_id;
+        self
+    }
+
+    /// Return a copy of this context with an updated transport-bound channel (e.g. `mcp-tool`).
+    pub fn with_channel(mut self, channel: ChannelName) -> Self {
+        self.channel = channel;
+        self
+    }
 }
 
 /// Kernel-assigned provenance trust tier (`Tainted < Provisional < Trusted`).
@@ -992,6 +1087,31 @@ impl Default for GatePolicy {
     }
 }
 
+impl GatePolicy {
+    /// Validate that all floating-point policy knobs are finite and within valid ranges (`GAT-01`, `TRC-03`).
+    pub fn validate(&self) -> Result<(), KernelError> {
+        if !self.score_threshold.is_finite() || self.score_threshold < 0.0 {
+            return Err(KernelError::InvalidInput(format!(
+                "gate score_threshold must be finite and >= 0.0, got {}",
+                self.score_threshold
+            )));
+        }
+        if !self.margin_threshold.is_finite() || self.margin_threshold < 0.0 {
+            return Err(KernelError::InvalidInput(format!(
+                "gate margin_threshold must be finite and >= 0.0, got {}",
+                self.margin_threshold
+            )));
+        }
+        if !self.mmr_lambda.is_finite() || !(0.0..=1.0).contains(&self.mmr_lambda) {
+            return Err(KernelError::InvalidInput(format!(
+                "gate mmr_lambda must be finite and in 0.0..=1.0, got {}",
+                self.mmr_lambda
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Explicit typed feature flags (`ENG-04`; all off by default on Day 1).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KernelFeatures {
@@ -1279,7 +1399,7 @@ pub struct QuarantineReport {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TombstoneRecord {
     /// Tombstoned `EventId` or `ItemId`.
-    pub target_id: String,
+    pub target_id: TombstoneTarget,
     /// Erasure mode applied.
     pub mode: ForgetMode,
     /// Deletion timestamp.
@@ -1288,6 +1408,27 @@ pub struct TombstoneRecord {
     pub reason: String,
     /// Audit `EventId` emitted when `mode == ForgetMode::Purge`.
     pub purge_audit_event_id: Option<EventId>,
+}
+
+/// Read-only preview of a forget target for `CLI-02` dry-run inspection (`mem forget <id>`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForgetTargetPreview {
+    /// Target `EventId` or `ItemId`.
+    pub target_id: TombstoneTarget,
+    /// Scope owning the target record.
+    pub scope_id: ScopeId,
+    /// Record kind (`fact`, `rule`, `turn`, etc.).
+    pub kind: String,
+    /// Record title (or sanitized placeholder if already purged).
+    pub title: String,
+    /// Lifecycle status (`Some` for items, `None` for events).
+    pub status: Option<ItemStatus>,
+    /// Pin state (`Some` for items, `None` for events).
+    pub pinned: Option<bool>,
+    /// Trust tier (`trusted`, `provisional`, `tainted`).
+    pub trust_tier: TrustTier,
+    /// Whether a tombstone already exists for this target.
+    pub already_tombstoned: bool,
 }
 
 /// Persisted L2 Event record.
@@ -1363,12 +1504,16 @@ pub struct SessionState {
 }
 
 /// Query for `Kernel::list_quarantined` (`TNT-07`).
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default)]
 pub struct InboxRequest {
     /// Optional scope filter.
     pub scope_id: Option<ScopeId>,
-    /// Maximum number of quarantined items to return.
+    /// Maximum number of quarantined items to return (`0` defaults to `50`).
     pub limit: usize,
+    /// When `true`, also include `trust_tier = 'tainted'` quarantined items (requires `approval`).
+    pub include_tainted: bool,
+    /// Required when `include_tainted == true` (`TNT-02`, `CLI-02`).
+    pub approval: Option<HumanApproval>,
 }
 
 /// Whether a search/gate hit originated from an L0/L1 Item or L2 Event.
@@ -1546,6 +1691,10 @@ pub struct GateRequest {
     pub active_resources: Vec<ResourceKey>,
     /// Force Zone 1 cold-cache refresh (e.g. post-compaction).
     pub force_cold_refresh: bool,
+    /// Optional caller-supplied turn identifier (`1..=128` printable bytes); defaults to `turn_<trace_id>`.
+    pub turn_id: Option<String>,
+    /// Optional opaque harness cursor JSON object (`<= 4096` bytes), stored atomically with the turn ledger.
+    pub turn_cursor: Option<Value>,
 }
 
 /// Response from `Kernel::run_gate` (`GAT-02`, `GAT-03`).
@@ -1561,8 +1710,10 @@ pub struct GateResponse {
     pub injected_tokens: TokenCount,
     /// Whether the Gate emitted a Zone 2 Recall Card.
     pub gate_fired: bool,
-    /// Recorded Trace ID.
-    pub trace_id: TraceId,
+    /// Recorded Trace ID (`None` if writer lock was busy past the short Gate commit budget).
+    pub trace_id: Option<TraceId>,
+    /// Turn identifier recorded in `session_turns` when `ctx.session_id` is bound and commit succeeded.
+    pub turn_id: Option<String>,
 }
 
 /// Candidate summary stored inside `traces.candidates_json` for offline `mem replay` (`TRC-01`).
@@ -1780,7 +1931,7 @@ impl fmt::Display for TraceOpKind {
 
 /// Minimal candidate citation entry stored in slice traces and parsed by citation matching (`TRC-02`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct TraceCitationEntry {
+pub(crate) struct TraceCitationEntry {
     /// `ItemId` or `EventId`.
     pub id: String,
     /// Origin Root identifier.
@@ -1793,7 +1944,7 @@ pub struct TraceCitationEntry {
 
 /// Candidate entry stored inside `traces.candidates_json` for a `search` trace (`TRC-01`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SearchTraceCandidate {
+pub(crate) struct SearchTraceCandidate {
     /// `ItemId` or `EventId`.
     pub id: String,
     /// Origin Root identifier.
@@ -1822,7 +1973,7 @@ pub struct SearchTraceCandidate {
 
 /// Stored `candidates_json` payload for a `search` trace (`TRC-01`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SearchTracePayload {
+pub(crate) struct SearchTracePayload {
     /// Total candidate count prior to final `limit` truncation.
     pub total_candidates: usize,
     /// Selected candidates with score breakdown and citation tokens.
@@ -1831,7 +1982,7 @@ pub struct SearchTracePayload {
 
 /// Stored `candidates_json` payload for a `slice` trace (`TRC-01`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SliceTracePayload {
+pub(crate) struct SliceTracePayload {
     /// Sliced event citation entries.
     pub candidates: Vec<TraceCitationEntry>,
 }
@@ -1839,7 +1990,7 @@ pub struct SliceTracePayload {
 /// Closed classification of Item kinds stored in `save` traces (never leaks free-form caller `kind`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
-pub enum SaveKindClass {
+pub(crate) enum SaveKindClass {
     /// `rule` item.
     Rule,
     /// `principle` item.
@@ -1860,7 +2011,7 @@ pub enum SaveKindClass {
 
 impl SaveKindClass {
     /// Classify a caller-supplied item kind into the closed telemetry set.
-    pub fn classify(kind: &str) -> Self {
+    pub(crate) fn classify(kind: &str) -> Self {
         match kind {
             "rule" => Self::Rule,
             "principle" => Self::Principle,
@@ -1876,7 +2027,7 @@ impl SaveKindClass {
 
 /// Stored `candidates_json` payload for a `save` trace (`TRC-01`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SaveTracePayload {
+pub(crate) struct SaveTracePayload {
     /// Closed classification of the saved item's kind.
     pub kind_class: SaveKindClass,
     /// Resulting item lifecycle status.
@@ -1951,15 +2102,23 @@ impl GateCandidatesPayload {
         self.pairwise_jaccard.get(offset).copied().unwrap_or(0.0)
     }
 
-    /// Remove any candidates whose `id` or `root_id` is in `removed_ids`, compacting the upper-triangular
-    /// `pairwise_jaccard` matrix so its shape remains exact (`m*(m-1)/2`) and marking `erasure_affected = true`.
-    pub(crate) fn compact_removing_ids(&mut self, removed_ids: &BTreeSet<String>) -> bool {
+    /// Remove any candidates whose `id` (and optionally `root_id` during physical purge) is in `removed_ids`,
+    /// compacting the upper-triangular `pairwise_jaccard` matrix so its shape remains exact (`m*(m-1)/2`)
+    /// and marking `erasure_affected = true`.
+    pub(crate) fn compact_removing_ids(
+        &mut self,
+        removed_ids: &BTreeSet<String>,
+        match_root_id: bool,
+    ) -> bool {
         let n = self.candidates.len();
         let keep_indices: Vec<usize> = self
             .candidates
             .iter()
             .enumerate()
-            .filter(|(_, c)| !removed_ids.contains(&c.id) && !removed_ids.contains(&c.root_id))
+            .filter(|(_, c)| {
+                !removed_ids.contains(&c.id)
+                    && (!match_root_id || !removed_ids.contains(&c.root_id))
+            })
             .map(|(idx, _)| idx)
             .collect();
 
@@ -2110,7 +2269,7 @@ pub struct TraceRecord {
     /// Model ID label.
     pub model_id: String,
     /// Operation kind (`gate`, `search`, `slice`, `resume`, etc.).
-    pub op_kind: String,
+    pub op_kind: TraceOpKind,
     /// Measured wall-clock latency in milliseconds.
     pub latency_ms: f64,
     /// Active Zone 1 hash, if any.
@@ -2134,9 +2293,9 @@ pub struct TraceRecord {
 }
 
 impl TraceRecord {
-    /// Deserialize `candidates_json` as a `GateCandidatesPayload` when `op_kind == "gate"`.
+    /// Deserialize `candidates_json` as a `GateCandidatesPayload` when `op_kind == TraceOpKind::Gate`.
     pub fn gate_payload(&self) -> Option<GateCandidatesPayload> {
-        if self.op_kind != TraceOpKind::Gate.as_str() {
+        if self.op_kind != TraceOpKind::Gate {
             return None;
         }
         self.candidates_json
@@ -2162,14 +2321,14 @@ pub struct FeedbackReceipt {
     /// Trace updated.
     pub trace_id: TraceId,
     /// Operation kind of the updated trace (`gate`, `search`, `save`, ...).
-    pub op_kind: String,
+    pub op_kind: TraceOpKind,
     /// Recorded operator feedback.
     pub feedback: TraceFeedback,
-    /// True when `op_kind == "gate"` (only Gate traces are evaluated by `mem replay`).
+    /// True when `op_kind == TraceOpKind::Gate` (only Gate traces are evaluated by `mem replay`).
     pub affects_replay: bool,
 }
 
-/// Active unfinalized per-session turn trace ledger (`CON-02`, Sidecar 5 `session_turns`).
+/// Per-session turn trace ledger entry (`CON-02`, Sidecar 5 `session_turns`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionTurn {
     /// Session identifier.
@@ -2180,6 +2339,8 @@ pub struct SessionTurn {
     pub trace_ids: Vec<TraceId>,
     /// Optional opaque harness cursor metadata (e.g. transcript path + byte offset).
     pub cursor: Option<Value>,
+    /// Whether this turn has already been finalized.
+    pub finalized: bool,
     /// Last update timestamp in epoch ms.
     pub updated_at: EpochMs,
 }
@@ -2187,8 +2348,12 @@ pub struct SessionTurn {
 /// Request for `Kernel::finalize_turn` (`CON-02`, `TRC-02`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct FinalizeTurnRequest {
-    /// Active session whose unfinalized turn should be consumed.
+    /// Active session whose turn should be consumed.
     pub session_id: SessionId,
+    /// Optional exact turn identifier to finalize (prevents late Stops from finalizing a newer turn).
+    /// When `None`, finalizes the newest unfinalized turn for `session_id`.
+    #[serde(default)]
+    pub turn_id: Option<String>,
     /// Assistant response text used for deterministic `$0` citation matching (`TRC-02`).
     pub assistant_text: String,
     /// Optional model ID observed at turn completion (backfills `"unknown"` traces; `"unknown"` treated as `None`).
@@ -2239,6 +2404,18 @@ impl ReplayRequest {
             max_silence_drop: 0.02,
             max_token_delta: 0,
         }
+    }
+
+    /// Validate policy knobs and replay tolerances (rejects `NaN`, `inf`, and out-of-range floats).
+    pub fn validate(&self) -> Result<(), KernelError> {
+        self.candidate_policy.validate()?;
+        if !self.max_silence_drop.is_finite() || !(0.0..=1.0).contains(&self.max_silence_drop) {
+            return Err(KernelError::InvalidInput(format!(
+                "replay max_silence_drop must be finite and in 0.0..=1.0, got {}",
+                self.max_silence_drop
+            )));
+        }
+        Ok(())
     }
 }
 
@@ -2435,15 +2612,22 @@ mod tests {
         // Removing an absent ID is a no-op.
         let mut absent = BTreeSet::new();
         absent.insert("missing".to_owned());
-        assert!(!payload.compact_removing_ids(&absent));
+        assert!(!payload.compact_removing_ids(&absent, true));
         assert!(!payload.erasure_affected);
         assert_eq!(payload.candidates.len(), 4);
 
-        // Remove c1 by id and c2 by root_id; remaining candidates are [c0, c3] with pair (0,3)=0.3.
+        // With match_root_id = false, removing a root_id leaves the visible descendant intact.
+        let mut root_only = BTreeSet::new();
+        root_only.insert("r_shared".to_owned());
+        assert!(!payload.compact_removing_ids(&root_only, false));
+        assert!(!payload.erasure_affected);
+        assert_eq!(payload.candidates.len(), 4);
+
+        // Remove c1 by id and c2 by root_id (purge mode); remaining candidates are [c0, c3] with pair (0,3)=0.3.
         let mut removed = BTreeSet::new();
         removed.insert("c1".to_owned());
         removed.insert("r_shared".to_owned());
-        assert!(payload.compact_removing_ids(&removed));
+        assert!(payload.compact_removing_ids(&removed, true));
         assert!(payload.erasure_affected);
         assert!(payload.trigger_candidate_id.is_none());
         assert_eq!(
@@ -2466,7 +2650,7 @@ mod tests {
         );
         let mut rem_trig = BTreeSet::new();
         rem_trig.insert("orphan_trigger".to_owned());
-        assert!(trig_only.compact_removing_ids(&rem_trig));
+        assert!(trig_only.compact_removing_ids(&rem_trig, false));
         assert!(trig_only.trigger_candidate_id.is_none());
         assert!(trig_only.erasure_affected);
         assert_eq!(trig_only.candidates.len(), 1);
@@ -2483,7 +2667,7 @@ mod tests {
         );
         let mut rem_c1 = BTreeSet::new();
         rem_c1.insert("c1".to_owned());
-        assert!(bad_matrix.compact_removing_ids(&rem_c1));
+        assert!(bad_matrix.compact_removing_ids(&rem_c1, false));
         assert_eq!(bad_matrix.candidates.len(), 2);
         assert!(bad_matrix.pairwise_jaccard.is_empty());
         assert!(!bad_matrix.has_valid_pairwise_matrix());

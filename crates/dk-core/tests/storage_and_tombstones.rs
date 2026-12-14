@@ -8,6 +8,7 @@ use dk_core::{
     ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
 };
 use dk_testkit::{OracleItem, ReferenceOracle, SimClock, SimEntropy, SimWorkspaceFs};
+use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -26,16 +27,16 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
 }
 
 fn ctx_for(scope: &str, extra: &[&str], channel: &str) -> RequestContext {
-    RequestContext {
-        session_id: Some(SessionId::parse("sess_01").unwrap()),
-        author_id: AuthorId::parse("alice:human").unwrap(),
-        channel: ChannelName::parse(channel).unwrap(),
-        binding: ScopeChainRequest {
+    RequestContext::new(
+        Some(SessionId::parse("sess_01").unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse(channel).unwrap(),
+        ScopeChainRequest {
             primary: ScopeId::parse(scope).unwrap(),
             extra_roots: extra.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
         },
-        workspace_root: None,
-    }
+        None,
+    )
 }
 
 fn save_req(
@@ -71,7 +72,7 @@ fn sto_01_init_doctor_and_scope_cycle_guard() {
     let doc = kernel.doctor().unwrap();
     assert!(doc.ok, "doctor errors: {:?}", doc.errors);
     assert_eq!(doc.journal_mode.to_lowercase(), "wal");
-    assert_eq!(doc.user_version, 2);
+    assert_eq!(doc.user_version, 3);
     assert!(doc.events_fts_ok);
     assert!(doc.items_fts_ok);
     assert!(doc.view_self_test_ok);
@@ -618,13 +619,13 @@ fn review_regressions_governance_taint_policy_and_trace_purge() {
         )
         .unwrap();
     let mut spoof_req = save_req(
-        RequestContext {
-            session_id: Some(tainted_sid),
-            author_id: AuthorId::parse("agent:a").unwrap(),
-            channel: ChannelName::parse("mcp-tool").unwrap(),
-            binding: ScopeChainRequest::single(repo_a.clone()),
-            workspace_root: None,
-        },
+        RequestContext::new(
+            Some(tainted_sid),
+            AuthorId::parse("agent:a").unwrap(),
+            ChannelName::parse("mcp-tool").unwrap(),
+            ScopeChainRequest::single(repo_a.clone()),
+            None,
+        ),
         "repo:a",
         "Innocent looking fact",
         None,
@@ -693,6 +694,8 @@ fn review_regressions_governance_taint_policy_and_trace_purge() {
             open_files: Vec::new(),
             active_resources: Vec::new(),
             force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
         })
         .unwrap();
     assert!(g.gate_fired);
@@ -718,13 +721,12 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("v1_store.db");
 
-    // 1. Construct a genuine v1 database (all v1 tables WITHOUT session_turns, user_version = 1, seeded rows).
+    // 1. Construct a genuine v1 database (no session_turns table, user_version = 1).
+    let v1_schema = include_str!("../src/schema.sql")
+        .split("-- Sidecar 5:")
+        .next()
+        .expect("schema.sql must contain Sidecar 5 marker");
     {
-        let full_schema = include_str!("../src/schema.sql");
-        let v1_schema = full_schema
-            .split("-- Sidecar 5:")
-            .next()
-            .expect("schema.sql must contain Sidecar 5 marker");
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;\n\
@@ -793,10 +795,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         let doc = kernel.doctor().unwrap();
         assert!(
             doc.ok,
-            "doctor failed after v1->v2 migration: {:?}",
+            "doctor failed after v1->v3 migration: {:?}",
             doc.errors
         );
-        assert_eq!(doc.user_version, 2);
+        assert_eq!(doc.user_version, 3);
 
         // Verify seeded v1 rows are intact and readable.
         let scope = ScopeId::parse("repo:legacy").unwrap();
@@ -818,15 +820,22 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
                 open_files: Vec::new(),
                 active_resources: Vec::new(),
                 force_cold_refresh: false,
+                turn_id: None,
+                turn_cursor: Some(json!({"offset": 42})),
             })
             .unwrap();
-        let sid = ctx.session_id.unwrap();
-        let turn = kernel.active_turn(&sid).unwrap().expect("active turn");
-        assert_eq!(turn.trace_ids, vec![gate.trace_id]);
-        kernel.set_turn_cursor(&sid, json!({"offset": 42})).unwrap();
+        let sid = ctx.session_id().cloned().unwrap();
+        let tid = gate.turn_id.clone().expect("turn_id");
+        let turn = kernel
+            .get_turn(&sid, Some(&tid))
+            .unwrap()
+            .expect("active turn");
+        assert!(!turn.finalized);
+        assert_eq!(turn.trace_ids, vec![gate.trace_id.unwrap()]);
         let finalized = kernel
             .finalize_turn(dk_core::FinalizeTurnRequest {
                 session_id: sid,
+                turn_id: Some(tid),
                 assistant_text: "Used legacySymbol".to_owned(),
                 observed_model: Some("claude-opus-5-5".to_owned()),
             })
@@ -835,10 +844,53 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         assert_eq!(finalized.cursor, Some(json!({"offset": 42})));
     }
 
-    // 3. Future schema version (user_version = 3) MUST fail closed with KernelError::Storage.
+    // 2b. Verify v2 -> v3 migration preserves existing v2 session_turns rows cleanly.
+    {
+        let v2_dir = TempDir::new().unwrap();
+        let v2_path = v2_dir.path().join("v2_store.db");
+        let conn = rusqlite::Connection::open(&v2_path).unwrap();
+        conn.execute_batch(v1_schema).unwrap();
+        conn.execute_batch(
+            "CREATE TABLE session_turns (
+               session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
+               turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
+               trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
+               cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
+               finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
+               updated_at      INTEGER NOT NULL
+             );
+             INSERT INTO session_turns(session_id, turn_id, trace_ids_json, cursor_json, finalized, updated_at)
+             VALUES ('sess_v2', 'turn_v2_preserved', '[]', '{\"offset\":7}', 0, 1700000000000);
+             PRAGMA user_version = 2;",
+        )
+        .unwrap();
+        drop(conn);
+
+        let k2 = Kernel::open(
+            KernelConfig::for_db(&v2_path),
+            SimClock::default(),
+            SimWorkspaceFs::new(),
+            SimEntropy::default(),
+        )
+        .unwrap();
+        let d2 = k2.doctor().unwrap();
+        assert!(d2.ok, "doctor after v2->v3: {:?}", d2.errors);
+        assert_eq!(d2.user_version, 3);
+        let preserved = k2
+            .get_turn(
+                &SessionId::parse("sess_v2").unwrap(),
+                Some("turn_v2_preserved"),
+            )
+            .unwrap()
+            .expect("v2 row preserved");
+        assert!(!preserved.finalized);
+        assert_eq!(preserved.cursor, Some(json!({"offset": 7})));
+    }
+
+    // 3. Future schema version (user_version = 4) MUST fail closed with KernelError::Storage.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
     }
     let future_err = Kernel::open(
         KernelConfig::for_db(&db_path),
@@ -847,10 +899,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         SimEntropy::default(),
     )
     .err()
-    .expect("user_version = 3 must be rejected");
+    .expect("user_version = 4 must be rejected");
     assert!(
         matches!(future_err, KernelError::Storage(_)),
-        "expected Storage error for user_version=3, got {future_err:?}"
+        "expected Storage error for user_version=4, got {future_err:?}"
     );
 
     // 4. Negative schema version (user_version = -1) MUST also fail closed with KernelError::Storage.
@@ -980,4 +1032,384 @@ fn purge_scrubs_legacy_candidates_json_and_clears_residual_target_refs() {
         residual_after.candidates_json, None,
         "legacy payload with residual target_id outside candidates[] must be cleared to None"
     );
+}
+
+#[test]
+fn busy_checkpoint_purge_retry_is_idempotent_and_early_not_found_restores_secure_delete() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("store.db");
+    let mut cfg = KernelConfig::for_db(&db_path);
+    cfg.busy_timeout_ms = 50;
+    let kernel = Kernel::open(
+        cfg,
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::default(),
+    )
+    .unwrap();
+    let scope = ScopeId::parse("repo:purge-retry").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+
+    let approval = HumanApproval::from_explicit_human(
+        AuthorId::parse("alice:human").unwrap(),
+        "purge retry check",
+    )
+    .unwrap();
+
+    // 1. Early EventNotFound on Purge must NOT leave PRAGMA secure_delete = ON on the writer.
+    let missing_ev = dk_core::EventId::parse("ev_01J00000000000000000099999").unwrap();
+    let missing_err = kernel
+        .forget(
+            TombstoneTarget::Event(missing_ev),
+            ForgetMode::Purge,
+            "missing target",
+            approval.clone(),
+        )
+        .unwrap_err();
+    assert!(matches!(missing_err, KernelError::EventNotFound(_)));
+
+    // 2. Seed an event, hold a read transaction open on a second SQLite connection so
+    //    `PRAGMA wal_checkpoint(TRUNCATE)` returns busy != 0, then retry Purge once the reader closes.
+    let rec = kernel
+        .ingest(vec![IngestRequest {
+            scope: scope.clone(),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("cli").unwrap(),
+            event_time: EpochMs(1_765_000_000_000),
+            author: AuthorId::parse("alice:human").unwrap(),
+            session_id: None,
+            bound_session_id: None,
+            external_ref: None,
+            entities: "retryPurgeCanary".to_owned(),
+            title: "Purge retry canary".to_owned(),
+            body: "Secret retryPurgeCanary payload".to_owned(),
+            raw: String::new(),
+            kind: "note".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        }])
+        .unwrap();
+    let ev_id = rec[0].event_id.clone().unwrap();
+
+    // Hold a WAL read snapshot open on another connection to force `wal_checkpoint(TRUNCATE)` busy.
+    let reader =
+        rusqlite::Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap();
+    reader.execute_batch("BEGIN DEFERRED;").unwrap();
+    let _: i64 = reader
+        .query_row("SELECT COUNT(*) FROM events", [], |r| r.get(0))
+        .unwrap();
+
+    let busy_err = kernel
+        .forget(
+            TombstoneTarget::Event(ev_id.clone()),
+            ForgetMode::Purge,
+            "purge under busy reader",
+            approval.clone(),
+        )
+        .unwrap_err();
+    assert!(
+        matches!(busy_err, KernelError::Busy(_)),
+        "expected Busy when active reader blocks WAL truncate, got {busy_err:?}"
+    );
+
+    // Release reader snapshot and retry Purge: MUST succeed and MUST NOT duplicate the `purged` audit Event!
+    reader.execute_batch("COMMIT;").unwrap();
+    drop(reader);
+
+    let purged = kernel
+        .forget(
+            TombstoneTarget::Event(ev_id),
+            ForgetMode::Purge,
+            "purge under busy reader",
+            approval,
+        )
+        .unwrap();
+    assert!(purged.purge_audit_event_id.is_some());
+
+    let verify_conn = rusqlite::Connection::open(&db_path).unwrap();
+    let purge_audit_count: i64 = verify_conn
+        .query_row(
+            "SELECT COUNT(*) FROM events WHERE kind = 'purged'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(
+        purge_audit_count, 1,
+        "busy-checkpoint purge retry must not duplicate the `purged` audit Event"
+    );
+}
+
+#[derive(Clone, Debug)]
+enum OracleOp {
+    SaveItem {
+        scope_idx: usize,
+        trusted: bool,
+        pinned: bool,
+        with_approval: bool,
+        lineage: u8, // 0 = none, 1 = supersedes, 2 = corrects
+        target_idx: usize,
+    },
+    ApproveItem {
+        target_idx: usize,
+        pin: bool,
+    },
+    IngestEvent {
+        scope_idx: usize,
+        tainted_channel: bool,
+    },
+    ForgetItem {
+        target_idx: usize,
+        purge: bool,
+    },
+    ForgetEvent {
+        target_idx: usize,
+        purge: bool,
+    },
+}
+
+fn oracle_op_strategy() -> impl Strategy<Value = OracleOp> {
+    prop_oneof![
+        4 => (0usize..3, any::<bool>(), any::<bool>(), any::<bool>(), 0u8..3, 0usize..16).prop_map(
+            |(scope_idx, trusted, pinned, with_approval, lineage, target_idx)| OracleOp::SaveItem {
+                scope_idx,
+                trusted,
+                pinned,
+                with_approval,
+                lineage,
+                target_idx,
+            }
+        ),
+        2 => (0usize..16, any::<bool>()).prop_map(|(target_idx, pin)| OracleOp::ApproveItem { target_idx, pin }),
+        2 => (0usize..3, any::<bool>()).prop_map(|(scope_idx, tainted_channel)| OracleOp::IngestEvent {
+            scope_idx,
+            tainted_channel,
+        }),
+        2 => (0usize..16, any::<bool>()).prop_map(|(target_idx, purge)| OracleOp::ForgetItem { target_idx, purge }),
+        1 => (0usize..16, any::<bool>()).prop_map(|(target_idx, purge)| OracleOp::ForgetEvent { target_idx, purge }),
+    ]
+}
+
+proptest! {
+    #![proptest_config(ProptestConfig::with_cases(24))]
+
+    #[test]
+    fn ver_01_proptest_scoped_visibility_matches_reference_oracle(
+        ops in prop::collection::vec(oracle_op_strategy(), 1..=28)
+    ) {
+        let (_dir, kernel) = open_test_kernel();
+        let mut oracle = ReferenceOracle::new();
+        let scopes = [
+            ScopeId::parse("repo:prop").unwrap(),
+            ScopeId::parse("ws:prop-a").unwrap(),
+            ScopeId::parse("ws:prop-b").unwrap(),
+        ];
+        for (idx, sid) in scopes.iter().enumerate() {
+            let parent = if idx == 0 { None } else { Some(scopes[0].clone()) };
+            kernel
+                .ensure_scope(EnsureScopeRequest {
+                    id: sid.clone(),
+                    parent_id: parent.clone(),
+                    ephemeral: false,
+                    protected: false,
+                })
+                .unwrap();
+            oracle.ensure_scope(sid.clone(), parent, false, false).unwrap();
+        }
+
+        let approval = HumanApproval::from_explicit_human(
+            AuthorId::parse("alice:human").unwrap(),
+            "proptest oracle approval",
+        )
+        .unwrap();
+
+        let mut item_ids: Vec<ItemId> = Vec::new();
+        let mut event_ids: Vec<dk_core::EventId> = Vec::new();
+
+        for (step, op) in ops.into_iter().enumerate() {
+            match op {
+                OracleOp::SaveItem {
+                    scope_idx,
+                    trusted,
+                    pinned,
+                    with_approval,
+                    lineage,
+                    target_idx,
+                } => {
+                    let scope = &scopes[scope_idx];
+                    let channel = if trusted { "cli" } else { "mcp-tool" };
+                    let ctx = ctx_for(scope.as_str(), &[], channel);
+                    let target = if item_ids.is_empty() || lineage == 0 {
+                        None
+                    } else {
+                        Some(item_ids[target_idx % item_ids.len()].clone())
+                    };
+                    let (supersedes_id, corrects_id) = match lineage {
+                        1 => (target, None),
+                        2 => (None, target),
+                        _ => (None, None),
+                    };
+                    let res = kernel.save_item(SaveItemRequest {
+                        ctx,
+                        scope: scope.clone(),
+                        kind: "fact".to_owned(),
+                        title: format!("Prop item {step}"),
+                        body: format!("Body for step {step}"),
+                        tags: format!("prop_{step}"),
+                        pinned,
+                        supersedes_id: supersedes_id.clone(),
+                        corrects_id: corrects_id.clone(),
+                        source_ids: Vec::new(),
+                        relies_on: Vec::new(),
+                        root_id: None,
+                        anchors: Vec::new(),
+                        meta: json!({}),
+                        approval: if with_approval { Some(approval.clone()) } else { None },
+                    });
+                    if let Ok(rec) = res {
+                        oracle.record_item(OracleItem {
+                            id: rec.item.id.clone(),
+                            scope_id: rec.item.scope_id.clone(),
+                            status: rec.item.status,
+                            trust_tier: rec.item.trust_tier,
+                            supersedes_id: rec.item.supersedes_id.clone(),
+                            corrects_id: rec.item.corrects_id.clone(),
+                            pinned: rec.item.pinned,
+                        });
+                        item_ids.push(rec.item.id);
+                    }
+                }
+                OracleOp::ApproveItem { target_idx, pin } => {
+                    if !item_ids.is_empty() {
+                        let id = &item_ids[target_idx % item_ids.len()];
+                        if let Ok(approved) = kernel.approve_item(id, pin, approval.clone()) {
+                            oracle.record_item(OracleItem {
+                                id: approved.id.clone(),
+                                scope_id: approved.scope_id.clone(),
+                                status: approved.status,
+                                trust_tier: approved.trust_tier,
+                                supersedes_id: approved.supersedes_id.clone(),
+                                corrects_id: approved.corrects_id.clone(),
+                                pinned: approved.pinned,
+                            });
+                            // Approving emits an `item_approved` audit event in the item's scope;
+                            // track it in oracle via diff check or filter audit events below.
+                        }
+                    }
+                }
+                OracleOp::IngestEvent {
+                    scope_idx,
+                    tainted_channel,
+                } => {
+                    let scope = &scopes[scope_idx];
+                    let channel = if tainted_channel { "web-fetch" } else { "cli" };
+                    let recs = kernel
+                        .ingest(vec![IngestRequest {
+                            scope: scope.clone(),
+                            parent_scope: None,
+                            auto_create_scope: false,
+                            channel: ChannelName::parse(channel).unwrap(),
+                            event_time: EpochMs(1_765_000_000_000 + step as i64),
+                            author: AuthorId::parse("alice:human").unwrap(),
+                            session_id: None,
+                            bound_session_id: None,
+                            external_ref: Some(format!("prop:ev:{step}")),
+                            entities: format!("propSym_{step}"),
+                            title: format!("Prop event {step}"),
+                            body: format!("Event body {step}"),
+                            raw: String::new(),
+                            kind: "turn".to_owned(),
+                            root_id: None,
+                            meta: json!({}),
+                        }])
+                        .unwrap();
+                    if let Some(ev_id) = recs[0].event_id.clone() {
+                        oracle.record_event(ev_id.clone(), scope.clone(), recs[0].trust_tier);
+                        event_ids.push(ev_id);
+                    }
+                }
+                OracleOp::ForgetItem { target_idx, purge } => {
+                    if !item_ids.is_empty() {
+                        let id = item_ids[target_idx % item_ids.len()].clone();
+                        let mode = if purge { ForgetMode::Purge } else { ForgetMode::Hide };
+                        if let Ok(rec) = kernel.forget(
+                            TombstoneTarget::Item(id.clone()),
+                            mode,
+                            "proptest forget item",
+                            approval.clone(),
+                        ) {
+                            oracle.forget(&TombstoneTarget::Item(id), mode);
+                            if let Some(audit_id) = rec.purge_audit_event_id {
+                                let scope = oracle.items.get(&item_ids[target_idx % item_ids.len()]).unwrap().scope_id.clone();
+                                oracle.record_event(audit_id, scope, TrustTier::Trusted);
+                            }
+                        }
+                    }
+                }
+                OracleOp::ForgetEvent { target_idx, purge } => {
+                    if !event_ids.is_empty() {
+                        let id = event_ids[target_idx % event_ids.len()].clone();
+                        let mode = if purge { ForgetMode::Purge } else { ForgetMode::Hide };
+                        if let Ok(rec) = kernel.forget(
+                            TombstoneTarget::Event(id.clone()),
+                            mode,
+                            "proptest forget event",
+                            approval.clone(),
+                        ) {
+                            let scope = oracle.events.get(&id).unwrap().scope_id.clone();
+                            oracle.forget(&TombstoneTarget::Event(id), mode);
+                            if let Some(audit_id) = rec.purge_audit_event_id {
+                                oracle.record_event(audit_id, scope, TrustTier::Trusted);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // Verify 100% set-equality against ReferenceOracle across single-root and multi-root chains!
+        let chains = [
+            ScopeChainRequest::single(scopes[0].clone()),
+            ScopeChainRequest::single(scopes[1].clone()),
+            ScopeChainRequest::single(scopes[2].clone()),
+            ScopeChainRequest {
+                primary: scopes[1].clone(),
+                extra_roots: vec![scopes[2].clone()],
+            },
+        ];
+        for chain in chains {
+            let ctx = RequestContext::new(
+                None,
+                AuthorId::parse("alice:human").unwrap(),
+                ChannelName::parse("cli").unwrap(),
+                chain.clone(),
+                None,
+            );
+            let diff = kernel.diff(&ctx, &chain, EpochMs(0)).unwrap();
+
+            let actual_items: BTreeSet<ItemId> = diff.items.into_iter().map(|i| i.id).collect();
+            let expected_items: BTreeSet<ItemId> = oracle.visible_items(&chain).into_keys().collect();
+            prop_assert_eq!(actual_items, expected_items, "scoped_items diverged from ReferenceOracle for chain={:?}", chain);
+
+            // Compare all non-audit events (exclude `item_approved` audit events emitted internally by approve_item).
+            let actual_events: BTreeSet<dk_core::EventId> = diff
+                .events
+                .into_iter()
+                .filter(|e| e.kind != "item_approved")
+                .map(|e| e.id)
+                .collect();
+            let expected_events: BTreeSet<dk_core::EventId> =
+                oracle.visible_events(&chain).into_keys().collect();
+            prop_assert_eq!(actual_events, expected_events, "scoped_events diverged from ReferenceOracle for chain={:?}", chain);
+        }
+    }
 }

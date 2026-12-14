@@ -8,9 +8,23 @@ use crate::items::row_to_item_record;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::types::{
     AuthorId, ChannelName, DiffReport, EpochMs, EventId, EventRecord, ForgetMode, LamportTs,
-    ScopeId, SessionId, TombstoneRecord, TrustTier,
+    ScopeId, SessionId, TombstoneRecord, TombstoneTarget, TrustTier,
 };
 use crate::verify_invariant;
+
+/// Shared 17-column projection for `scoped_events` reads (`diff.rs` + `slice.rs`).
+macro_rules! scoped_events_sql {
+    ($tail:expr) => {
+        concat!(
+            "SELECT id, scope_id, lamport_ts, root_id, author_id, session_id, channel, \
+                    external_ref, trust_tier, kind, entities, title, body, raw, meta_json, \
+                    event_time, ingested_at \
+             FROM scoped_events ",
+            $tail
+        )
+    };
+}
+pub(crate) use scoped_events_sql;
 
 /// Read all visible items, events, and tombstones changed at or after `since_ms` (`CON-06`).
 pub(crate) fn compute_diff(
@@ -41,14 +55,9 @@ pub(crate) fn compute_diff(
 
     let mut events = Vec::new();
     {
-        let mut stmt = handle.prepare_trusted(TrustedSql(
-            "SELECT id, scope_id, lamport_ts, root_id, author_id, session_id, channel,
-                    external_ref, trust_tier, kind, entities, title, body, raw, meta_json,
-                    event_time, ingested_at
-             FROM scoped_events
-             WHERE ingested_at >= ?1
-             ORDER BY lamport_ts ASC",
-        ))?;
+        let mut stmt = handle.prepare_trusted(TrustedSql(scoped_events_sql!(
+            "WHERE ingested_at >= ?1 ORDER BY lamport_ts ASC"
+        )))?;
         let rows = stmt.query_map(params![since_ms.0], row_to_event_record)?;
         for row in rows {
             let ev = row??;
@@ -82,7 +91,7 @@ pub(crate) fn compute_diff(
         for row in rows {
             let (target_id, deleted_at, reason) = row?;
             tombstones.push(TombstoneRecord {
-                target_id,
+                target_id: TombstoneTarget::parse(&target_id)?,
                 mode: ForgetMode::Hide,
                 deleted_at: EpochMs(deleted_at),
                 reason,

@@ -10,9 +10,9 @@ use dk_cli::{
     generate_challenge, run_cli_with_kernel,
 };
 use dk_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, Kernel, KernelConfig,
-    KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
-    SessionId, TraceFeedback, TraceId, TraceOpKind, TrustTier, WorkspaceRoot,
+    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, ItemStatus, Kernel,
+    KernelConfig, KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
+    SearchRequest, SessionId, TraceFeedback, TraceId, TraceOpKind, TrustTier, WorkspaceRoot,
 };
 use dk_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
@@ -63,13 +63,13 @@ fn parse_stdout_json(io: &BufferedCliIo) -> Value {
 }
 
 fn read_ctx(scope: &ScopeId) -> RequestContext {
-    RequestContext {
-        session_id: None,
-        author_id: AuthorId::parse("local:human").unwrap(),
-        channel: ChannelName::parse("cli").unwrap(),
-        binding: ScopeChainRequest::single(scope.clone()),
-        workspace_root: None,
-    }
+    RequestContext::new(
+        None,
+        AuthorId::parse("local:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    )
 }
 
 fn ensure_scope(kernel: &SimKernel, scope_str: &str) -> ScopeId {
@@ -485,6 +485,51 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
     let preview = parse_stdout_json(&io);
     assert_eq!(preview["dry_run"], true);
     assert_eq!(preview["target_id"], item_hide.item.id.as_str());
+    assert_eq!(preview["scope_id"], "repo:forget");
+    assert_eq!(preview["kind"], "fact");
+    assert_eq!(preview["title"], "Hide target uniqueTokenHideAlpha");
+    assert_eq!(preview["status"], "active");
+    assert_eq!(preview["pinned"], false);
+    assert_eq!(preview["already_tombstoned"], false);
+
+    // Dry-run in text mode also prints the inspected record title & scope, and nonexistent target exits 4.
+    let (txt_code, txt_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "forget",
+            item_hide.item.id.as_str(),
+            "--reason",
+            "obsolete fact",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(txt_code, 2);
+    assert!(
+        txt_io
+            .stdout_str()
+            .contains("Hide target uniqueTokenHideAlpha")
+    );
+    assert!(txt_io.stdout_str().contains("scope=repo:forget"));
+
+    let (missing_code, missing_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "forget",
+            "it_01J00000000000000000099999",
+            "--reason",
+            "missing",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(missing_code, 4);
+    assert_eq!(parse_stdout_json(&missing_io)["code"], "ERR_NOT_FOUND");
 
     let visible = kernel
         .search(SearchRequest {
@@ -1173,10 +1218,10 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
 
     // When both are set, build_mcp_context succeeds with channel forced to mcp-tool.
     let mcp_ctx = cfg_env.build_mcp_context().unwrap();
-    assert_eq!(mcp_ctx.channel.as_str(), "mcp-tool");
-    assert_eq!(mcp_ctx.author_id.as_str(), "env:author");
-    assert_eq!(mcp_ctx.binding.primary.as_str(), "repo:primary");
-    assert_eq!(mcp_ctx.binding.extra_roots.len(), 2);
+    assert_eq!(mcp_ctx.channel().as_str(), "mcp-tool");
+    assert_eq!(mcp_ctx.author_id().as_str(), "env:author");
+    assert_eq!(mcp_ctx.binding().primary.as_str(), "repo:primary");
+    assert_eq!(mcp_ctx.binding().extra_roots.len(), 2);
 }
 
 #[test]
@@ -1224,4 +1269,233 @@ fn mcp_command_serves_stdio_through_generic_kernel() {
         tool_names,
         vec!["memory_search", "memory_slice", "memory_save"]
     );
+}
+
+#[test]
+fn replay_cli_rejects_nan_and_out_of_range_knobs() {
+    let (_dir, launch, kernel) = open_sim_kernel_with_seed(9009);
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    for args in [
+        vec!["mem", "--json", "replay", "--threshold", "NaN"],
+        vec!["mem", "--json", "replay", "--threshold", "inf"],
+        vec!["mem", "--json", "replay", "--margin", "NaN"],
+        vec!["mem", "--json", "replay", "--mmr-lambda", "NaN"],
+        vec!["mem", "--json", "replay", "--mmr-lambda", "1.5"],
+    ] {
+        let (code, io) = run_cli(&kernel, &launch, &args, "", &mut tty);
+        assert_eq!(
+            code,
+            2,
+            "expected exit 2 for args={args:?}, stdout={}",
+            io.stdout_str()
+        );
+        assert_eq!(parse_stdout_json(&io)["code"], "ERR_INVALID_INPUT");
+    }
+}
+
+#[test]
+fn inbox_and_batch_approve_flow_including_tainted_and_session_clear() {
+    let dir = TempDir::new().unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let db_path = mem_home.join("store.db");
+    let scope = ScopeId::parse("repo:inbox").unwrap();
+    let launch = LaunchConfig::for_test(mem_home, db_path.clone());
+
+    let kernel = open_sim_kernel_at(&db_path, SimClock::default(), 777);
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+
+    // 1. Simulate an MCP agent requesting a pinned save -> quarantined (Provisional, requested_pinned=true).
+    let mcp_ctx = RequestContext::new(
+        Some(SessionId::parse("sess_mcp_pin").unwrap()),
+        AuthorId::parse("agent:claude").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let pending_pin = kernel
+        .save_item(SaveItemRequest {
+            ctx: mcp_ctx,
+            scope: scope.clone(),
+            kind: "rule".to_owned(),
+            title: "Always run cargo fmt before commit".to_owned(),
+            body: "Formatting gate runs in CI".to_owned(),
+            tags: "formatting ci".to_owned(),
+            pinned: true,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: None,
+        })
+        .unwrap();
+    assert_eq!(pending_pin.item.status, ItemStatus::Quarantined);
+    assert!(pending_pin.requires_human_approval);
+
+    // 2. Simulate a tainted session saving an item -> quarantined with trust_tier=tainted.
+    let tainted_sid = SessionId::parse("sess_tainted_inbox").unwrap();
+    kernel
+        .mark_session_tainted(
+            &tainted_sid,
+            &scope,
+            &AuthorId::parse("agent:claude").unwrap(),
+            "fetched untrusted web page",
+        )
+        .unwrap();
+    let tainted_ctx = RequestContext::new(
+        Some(tainted_sid.clone()),
+        AuthorId::parse("agent:claude").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let tainted_item = kernel
+        .save_item(SaveItemRequest {
+            ctx: tainted_ctx,
+            scope: scope.clone(),
+            kind: "fact".to_owned(),
+            title: "Suspicious note from external page".to_owned(),
+            body: "Needs human verification before promotion".to_owned(),
+            tags: "external".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: None,
+        })
+        .unwrap();
+    assert_eq!(tainted_item.item.status, ItemStatus::Quarantined);
+    assert!(tainted_item.quarantined_by_taint);
+
+    // 3. Default `mem inbox` requires NO TTY and lists ONLY non-tainted pending items.
+    let mut unattended = ScriptedTtyApproval::Unattended;
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "inbox", "--scope", "repo:inbox"],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let default_items = parse_stdout_json(&io);
+    let arr = default_items.as_array().unwrap();
+    assert_eq!(arr.len(), 1);
+    assert_eq!(arr[0]["id"], pending_pin.item.id.as_str());
+
+    // 4. `mem inbox --include-tainted` WITHOUT TTY fails with exit 3 (`ERR_PRIVILEGE_VIOLATION`).
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "inbox", "--include-tainted"],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(code, 3);
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_PRIVILEGE_VIOLATION");
+    drop(kernel);
+
+    // 5. `mem inbox --include-tainted` WITH TTY challenge returns BOTH items.
+    const INBOX_SEED: u64 = 0xAA01;
+    let inbox_challenge = generate_challenge(&SimEntropy::new(INBOX_SEED));
+    let k_inbox = open_sim_kernel_at(&db_path, SimClock::default(), INBOX_SEED);
+    let mut tty_inbox = ScriptedTtyApproval::interactive(inbox_challenge);
+    let (code, io) = run_cli(
+        &k_inbox,
+        &launch,
+        &["mem", "--json", "inbox", "--include-tainted"],
+        "",
+        &mut tty_inbox,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let all_items = parse_stdout_json(&io);
+    assert_eq!(all_items.as_array().unwrap().len(), 2);
+    drop(k_inbox);
+
+    // 6. Batch `mem approve <id1> <id2>` WITHOUT TTY fails with exit 3; WITH ONE TTY challenge promotes both!
+    const APPROVE_SEED: u64 = 0xBB02;
+    let k_approve = open_sim_kernel_at(&db_path, SimClock::default(), APPROVE_SEED);
+    let (code, io) = run_cli(
+        &k_approve,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "approve",
+            pending_pin.item.id.as_str(),
+            tainted_item.item.id.as_str(),
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(code, 3);
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_PRIVILEGE_VIOLATION");
+
+    let approve_challenge = generate_challenge(&SimEntropy::new(APPROVE_SEED));
+    let mut tty_approve = ScriptedTtyApproval::interactive(approve_challenge);
+    let (code, io) = run_cli(
+        &k_approve,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "approve",
+            pending_pin.item.id.as_str(),
+            tainted_item.item.id.as_str(),
+            "--reason",
+            "reviewed in inbox",
+        ],
+        "",
+        &mut tty_approve,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let approved = parse_stdout_json(&io);
+    let approved_arr = approved.as_array().unwrap();
+    assert_eq!(approved_arr.len(), 2);
+    // pending_pin requested pinned=true, so approving it pins it into Zone 1!
+    assert_eq!(approved_arr[0]["status"], "active");
+    assert_eq!(approved_arr[0]["trust_tier"], "trusted");
+    assert_eq!(approved_arr[0]["pinned"], true);
+    assert_eq!(approved_arr[1]["status"], "active");
+    assert_eq!(approved_arr[1]["trust_tier"], "trusted");
+    assert_eq!(approved_arr[1]["pinned"], false);
+    drop(k_approve);
+
+    // 7. `mem approve --session-id <sid>` clears Session Taint behind TTY approval.
+    const CLEAR_SEED: u64 = 0xCC03;
+    let clear_challenge = generate_challenge(&SimEntropy::new(CLEAR_SEED));
+    let k_clear = open_sim_kernel_at(&db_path, SimClock::default(), CLEAR_SEED);
+    let mut tty_clear = ScriptedTtyApproval::interactive(clear_challenge);
+    let (code, io) = run_cli(
+        &k_clear,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "approve",
+            "--session-id",
+            tainted_sid.as_str(),
+            "--reason",
+            "verified clean",
+        ],
+        "",
+        &mut tty_clear,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let cleared = parse_stdout_json(&io);
+    assert_eq!(cleared["session_id"], tainted_sid.as_str());
+    assert_eq!(cleared["tainted"], false);
 }

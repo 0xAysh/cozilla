@@ -1,12 +1,13 @@
 //! Trace recording, deterministic `$0` citation tracking, feedback, and retention (`TRC-01`, `TRC-02`, `TRC-04`).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::KernelError;
+use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::seams::{Clock, Entropy};
 use crate::sessions::append_session_turn_trace_in_tx;
 use crate::tombstones::filter_tombstoned_ids_in_tx;
@@ -51,34 +52,30 @@ pub(crate) struct CommitReadTraceParams<'a> {
     pub emitted_ids: Vec<String>,
     pub payload: ReadTracePayload,
     pub start_us: u64,
-    pub retention_days: u32,
 }
 
 /// Revalidate emitted/candidate IDs against `tombstones`, insert the read trace, register it
-/// on the active `session_turns` row when `session_id.is_some()`, commit, and lazily purge expired traces.
+/// on the active `session_turns` row when `session_id.is_some()`, and commit.
+/// Returns `(trace_id, tombstoned_ids)` so callers keep response hits/events consistent with the trace.
 pub(crate) fn commit_read_trace(
     conn: &mut Connection,
     params: CommitReadTraceParams<'_>,
     clock: &dyn Clock,
     entropy: &dyn Entropy,
-) -> Result<TraceId, KernelError> {
+) -> Result<(TraceId, BTreeSet<String>), KernelError> {
     let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
+    // Check only candidate `id`s (NEVER `root_id`) so hiding an origin Event/Item does not
+    // strip citation tokens from still-visible descendants sharing that `root_id`.
     let (op_kind, check_ids) = match &params.payload {
         ReadTracePayload::Search { candidates, .. } => {
-            let mut ids: Vec<String> = candidates
-                .iter()
-                .flat_map(|c| [c.id.clone(), c.root_id.clone()])
-                .collect();
+            let mut ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
             ids.extend(params.emitted_ids.iter().cloned());
             (TraceOpKind::Search, ids)
         }
         ReadTracePayload::Slice { candidates } => {
-            let mut ids: Vec<String> = candidates
-                .iter()
-                .flat_map(|c| [c.id.clone(), c.root_id.clone()])
-                .collect();
+            let mut ids: Vec<String> = candidates.iter().map(|c| c.id.clone()).collect();
             ids.extend(params.emitted_ids.iter().cloned());
             (TraceOpKind::Slice, ids)
         }
@@ -98,17 +95,17 @@ pub(crate) fn commit_read_trace(
         } => {
             let live_candidates: Vec<SearchTraceCandidate> = candidates
                 .into_iter()
-                .filter(|c| !tombstoned.contains(&c.id) && !tombstoned.contains(&c.root_id))
+                .filter(|c| !tombstoned.contains(&c.id))
                 .collect();
             serde_json::to_string(&SearchTracePayload {
-                total_candidates,
+                total_candidates: total_candidates.saturating_sub(tombstoned.len()),
                 candidates: live_candidates,
             })?
         }
         ReadTracePayload::Slice { candidates } => {
             let live_candidates: Vec<TraceCitationEntry> = candidates
                 .into_iter()
-                .filter(|c| !tombstoned.contains(&c.id) && !tombstoned.contains(&c.root_id))
+                .filter(|c| !tombstoned.contains(&c.id))
                 .collect();
             serde_json::to_string(&SliceTracePayload {
                 candidates: live_candidates,
@@ -140,8 +137,7 @@ pub(crate) fn commit_read_trace(
     }
 
     tx.commit()?;
-    purge_expired_traces(conn, params.retention_days, now_ms)?;
-    Ok(trace_id)
+    Ok((trace_id, tombstoned))
 }
 
 /// Persist a Trace row inside the caller's active transaction (`TRC-01`).
@@ -297,7 +293,8 @@ pub(crate) fn compute_trace_stats(
     let mut latencies_by_op: BTreeMap<String, Vec<f64>> = BTreeMap::new();
 
     for tr in &traces {
-        *stats.counts_by_op.entry(tr.op_kind.clone()).or_insert(0) += 1;
+        let op_str = tr.op_kind.as_str();
+        *stats.counts_by_op.entry(op_str.to_owned()).or_insert(0) += 1;
         *stats
             .counts_by_model
             .entry(tr.model_id.clone())
@@ -307,7 +304,7 @@ pub(crate) fn compute_trace_stats(
             .entry(tr.channel.as_str().to_owned())
             .or_insert(0) += 1;
         latencies_by_op
-            .entry(tr.op_kind.clone())
+            .entry(op_str.to_owned())
             .or_default()
             .push(tr.latency_ms);
 
@@ -317,7 +314,7 @@ pub(crate) fn compute_trace_stats(
             None => {}
         }
 
-        if tr.op_kind == TraceOpKind::Gate.as_str() {
+        if tr.op_kind == TraceOpKind::Gate {
             stats.gate_total += 1;
             if tr.gate_fired {
                 stats.gate_fired += 1;
@@ -502,17 +499,18 @@ pub(crate) fn record_feedback(
     trace_id: &TraceId,
     feedback: TraceFeedback,
 ) -> Result<FeedbackReceipt, KernelError> {
-    let op_kind: Option<String> = conn
+    let op_kind_raw: Option<String> = conn
         .query_row(
             "UPDATE traces SET feedback = ?2 WHERE trace_id = ?1 RETURNING op_kind",
             params![trace_id.as_str(), feedback.as_str()],
             |r| r.get(0),
         )
         .optional()?;
-    let Some(op_kind) = op_kind else {
+    let Some(op_kind_raw) = op_kind_raw else {
         return Err(KernelError::TraceNotFound(trace_id.to_string()));
     };
-    let affects_replay = op_kind == TraceOpKind::Gate.as_str();
+    let op_kind = TraceOpKind::parse(&op_kind_raw)?;
+    let affects_replay = op_kind == TraceOpKind::Gate;
     Ok(FeedbackReceipt {
         trace_id: trace_id.clone(),
         op_kind,
@@ -567,16 +565,16 @@ pub(crate) fn update_trace_model_if_unknown(
     Ok(updated)
 }
 
-/// Count historical citations per ItemId in `traces` over the last 30 days (`ZON-01` unpin suggestions).
+/// Count historical citations per ItemId in `traces` over the last 30 days on a read-only handle (`ZON-01`).
 pub(crate) fn citation_counts_last_30_days(
-    conn: &Connection,
+    handle: &SandboxedReadHandle,
     now_ms: EpochMs,
 ) -> Result<BTreeMap<String, usize>, KernelError> {
     let cutoff = now_ms.0.saturating_sub(30 * MS_PER_DAY);
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stmt = conn.prepare(
+    let mut stmt = handle.prepare_trusted(TrustedSql(
         "SELECT cited_ids_json FROM traces WHERE created_at >= ?1 AND cited_ids_json IS NOT NULL",
-    )?;
+    ))?;
     let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
     for row in rows {
         let raw = row?;
@@ -633,7 +631,7 @@ pub(crate) fn row_to_trace(
             scope_id: ScopeId::parse(scope_raw)?,
             channel: ChannelName::parse(channel_raw)?,
             model_id,
-            op_kind,
+            op_kind: TraceOpKind::parse(&op_kind)?,
             latency_ms,
             zone1_hash,
             gate_fired: gate_fired_i != 0,

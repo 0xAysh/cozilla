@@ -15,7 +15,7 @@ pub(crate) fn run_mcp_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     io: &mut CliIo<'_>,
 ) -> Result<(), KernelError> {
     let ctx = launch.build_mcp_context()?;
-    launch.ensure_launch_scopes(kernel, &ctx.binding)?;
+    launch.ensure_launch_scopes(kernel, ctx.binding())?;
     let parent_pid = launch.harness_pid.unwrap_or(0);
     let server =
         McpServer::new_with_pid_fallback(kernel, ctx, launch.mem_home.clone(), parent_pid)?

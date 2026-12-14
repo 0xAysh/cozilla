@@ -4,13 +4,15 @@ use std::collections::BTreeMap;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use dk_core::seams::{is_safe_relative_path, is_secret_path};
-use dk_core::{FileMeta, KernelError, ReadOutcome, WorkspaceFs, WorkspaceRoot, WorkspaceSnapshot};
+use dk_core::{
+    EpochMs, FileMeta, KernelError, ReadOutcome, WorkspaceFs, WorkspaceRoot, WorkspaceSnapshot,
+    is_safe_relative_path, is_secret_path,
+};
 
 #[derive(Clone, Debug)]
 struct SimFile {
     bytes: Vec<u8>,
-    mtime_ms: i64,
+    mtime_ms: EpochMs,
 }
 
 #[derive(Default, Debug)]
@@ -49,7 +51,7 @@ impl SimWorkspaceFs {
             (root.as_str().to_owned(), rel_path.replace('\\', "/")),
             SimFile {
                 bytes: bytes.into(),
-                mtime_ms,
+                mtime_ms: EpochMs(mtime_ms),
             },
         );
     }
@@ -92,7 +94,7 @@ impl WorkspaceFs for SimWorkspaceFs {
             return Ok(FileMeta {
                 exists: false,
                 size_bytes: 0,
-                mtime_ms: 0,
+                mtime_ms: EpochMs(0),
                 is_secret_path: false,
             });
         }
@@ -100,7 +102,7 @@ impl WorkspaceFs for SimWorkspaceFs {
             return Ok(FileMeta {
                 exists: false,
                 size_bytes: 0,
-                mtime_ms: 0,
+                mtime_ms: EpochMs(0),
                 is_secret_path: true,
             });
         }
@@ -120,7 +122,7 @@ impl WorkspaceFs for SimWorkspaceFs {
             Ok(FileMeta {
                 exists: false,
                 size_bytes: 0,
-                mtime_ms: 0,
+                mtime_ms: EpochMs(0),
                 is_secret_path: false,
             })
         }

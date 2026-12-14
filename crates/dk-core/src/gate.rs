@@ -10,14 +10,15 @@ use crate::search::{
     select_mmr_indices,
 };
 use crate::sessions::{
-    apply_zone1_update_in_tx, start_session_turn_in_tx, touch_last_turn_at_in_tx,
+    Zone1WriteUpdate, apply_zone1_update_in_tx, start_session_turn_in_tx, touch_last_turn_at_in_tx,
+    validate_turn_cursor, validate_turn_id,
 };
 use crate::tokenizer::jaccard_similarity;
 use crate::tombstones::filter_tombstoned_ids_in_tx;
-use crate::traces::{NewTrace, insert_trace, purge_expired_traces};
+use crate::traces::{NewTrace, insert_trace};
 use crate::types::{
     GateCandidatesPayload, GateDecisionReason, GatePolicy, GateRequest, GateResponse, HitSource,
-    KernelConfig, ScopeId, TokenCount, TraceCandidateSummary, TraceOpKind, TrustTier,
+    KernelConfig, ScopeId, TokenCount, TraceCandidateSummary, TraceOpKind, TrustTier, Zone1Packet,
 };
 use crate::verify_invariant;
 use crate::zones::prepare_zone1;
@@ -67,7 +68,10 @@ pub(crate) fn evaluate_gate_policy(
         };
     };
 
-    if top.score < policy.score_threshold {
+    if !top.score.is_finite()
+        || !policy.score_threshold.is_finite()
+        || top.score < policy.score_threshold
+    {
         return GatePolicyEvaluation {
             gate_fired: false,
             decision_reason: GateDecisionReason::BelowThreshold {
@@ -208,28 +212,52 @@ pub(crate) fn evaluate_gate_policy(
     }
 }
 
-/// Execute `Kernel::run_gate` (`GAT-01`..`GAT-03`, `ZON-02`, `TRC-01`).
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn run_gate(
+/// Staged read-phase output of `prepare_gate`, committed strictly after the read handle closes
+/// so the writer mutex is never held across FTS5 retrieval, scoring, or Zone 1 compilation.
+pub(crate) struct PreparedGate {
+    primary_scope: ScopeId,
+    validated_cursor_json: Option<String>,
+    zone1_hash_str: String,
+    zone1_out: Option<Zone1Packet>,
+    zone1_write_update: Option<Zone1WriteUpdate>,
+    wrapper_open: String,
+    wrapper_close: &'static str,
+    formatted_lines: Vec<String>,
+    eval_candidate_ids: Vec<String>,
+    emitted_indices: Vec<usize>,
+    payload: GateCandidatesPayload,
+    gate_fired: bool,
+    zone2_xml: Option<String>,
+    emitted_ids: Vec<String>,
+    injected_tokens: TokenCount,
+}
+
+/// Phase A (read-only, zero writer lock): validate inputs, prepare Zone 1, retrieve & score
+/// candidates, compute pairwise Jaccard, evaluate policy, and build Zone 2 XML (`GAT-01`..`GAT-03`).
+pub(crate) fn prepare_gate(
     handle: &SandboxedReadHandle,
-    writer: &mut Connection,
     resolved_scopes: &[(ScopeId, usize)],
     req: &GateRequest,
     config: &KernelConfig,
     clock: &dyn Clock,
-    entropy: &dyn Entropy,
-    start_us: u64,
-) -> Result<GateResponse, KernelError> {
+) -> Result<PreparedGate, KernelError> {
     let policy = &config.gate_policy;
+    if let Some(ref tid) = req.turn_id {
+        validate_turn_id(tid)?;
+    }
+    let validated_cursor_json: Option<String> = req
+        .turn_cursor
+        .as_ref()
+        .map(validate_turn_cursor)
+        .transpose()?;
     let primary_scope = resolved_scopes
         .first()
-        .map(|(s, _)| s)
-        .unwrap_or(&req.scope_chain.primary);
+        .map(|(s, _)| s.clone())
+        .unwrap_or_else(|| req.scope_chain.primary.clone());
 
-    // 1. Prepare Zone 1 WITHOUT committing yet (committed atomically with last_turn_at & trace).
+    // 1. Prepare Zone 1 strictly on the read-only WAL snapshot (zero writer mutex held).
     let (zone1_pkt, zone1_write_update) = prepare_zone1(
         handle,
-        writer,
         &req.ctx,
         resolved_scopes,
         req.force_cold_refresh,
@@ -261,7 +289,7 @@ pub(crate) fn run_gate(
             include_events: true,
             include_items: true,
             compact: true,
-            exclude_session_id: req.ctx.session_id.as_ref(),
+            exclude_session_id: req.ctx.session_id(),
             exclude_pinned_items: true,
         },
     )?;
@@ -283,6 +311,7 @@ pub(crate) fn run_gate(
 
     // 4. Single pass over `eval_candidates`: format each line once and build TRC-01 candidate summaries.
     let mut formatted_lines = Vec::with_capacity(eval_candidates.len());
+    let mut eval_candidate_ids = Vec::with_capacity(eval_candidates.len());
     let mut summaries = Vec::with_capacity(eval_candidates.len());
     for cand in eval_candidates {
         let line = format_gate_line(cand);
@@ -290,6 +319,7 @@ pub(crate) fn run_gate(
         let line_bytes = u32::try_from(line_bytes_usize).unwrap_or(u32::MAX);
         let line_tokens = u32::try_from(line_bytes_usize.div_ceil(4)).unwrap_or(u32::MAX);
         formatted_lines.push(line);
+        eval_candidate_ids.push(cand.hit.id.clone());
         summaries.push(TraceCandidateSummary {
             id: cand.hit.id.clone(),
             source: cand.hit.source,
@@ -374,62 +404,177 @@ pub(crate) fn run_gate(
         zone2_xml = Some(xml);
     }
 
-    // 7. Single atomic BEGIN IMMEDIATE commit of Zone 1 update + last_turn_at + revalidated trace.
+    Ok(PreparedGate {
+        primary_scope,
+        validated_cursor_json,
+        zone1_hash_str,
+        zone1_out,
+        zone1_write_update,
+        wrapper_open,
+        wrapper_close,
+        formatted_lines,
+        eval_candidate_ids,
+        emitted_indices: eval.emitted_indices,
+        payload,
+        gate_fired,
+        zone2_xml,
+        emitted_ids,
+        injected_tokens,
+    })
+}
+
+/// Short SQLite `busy_timeout` for Gate commit so writer contention never stalls a prompt (`<50 ms` Gate).
+const GATE_COMMIT_BUSY_TIMEOUT_MS: u32 = 25;
+
+/// Phase B (short writer lock): atomically commit Zone 1 metadata, `last_turn_at`, revalidated
+/// Gate trace, and `session_turns` row inside one `BEGIN IMMEDIATE` transaction (zero trace purge on hot path).
+///
+/// Uses a bounded `<= 25 ms` `busy_timeout` so contention with a background writer skips trace/turn
+/// persistence and still returns the read-consistent Gate recall rather than stalling the turn.
+pub(crate) fn commit_gate(
+    writer: &mut Connection,
+    mut prepared: PreparedGate,
+    req: &GateRequest,
+    config: &KernelConfig,
+    clock: &dyn Clock,
+    entropy: &dyn Entropy,
+    start_us: u64,
+) -> Result<GateResponse, KernelError> {
+    let gate_busy_ms = config.busy_timeout_ms.min(GATE_COMMIT_BUSY_TIMEOUT_MS);
+    if gate_busy_ms != config.busy_timeout_ms {
+        writer.execute_batch(&format!("PRAGMA busy_timeout = {gate_busy_ms};"))?;
+    }
+
+    let commit_res = commit_gate_tx(writer, &mut prepared, req, config, clock, entropy, start_us);
+
+    if gate_busy_ms != config.busy_timeout_ms {
+        let _ = writer.execute_batch(&format!(
+            "PRAGMA busy_timeout = {};",
+            config.busy_timeout_ms
+        ));
+    }
+
+    match commit_res {
+        Ok((trace_id, recorded_turn_id)) => Ok(GateResponse {
+            zone1: prepared.zone1_out,
+            zone2_xml: prepared.zone2_xml,
+            emitted_ids: prepared.emitted_ids,
+            injected_tokens: prepared.injected_tokens,
+            gate_fired: prepared.gate_fired,
+            trace_id: Some(trace_id),
+            turn_id: recorded_turn_id,
+        }),
+        Err(KernelError::Busy(_)) => Ok(GateResponse {
+            zone1: prepared.zone1_out,
+            zone2_xml: prepared.zone2_xml,
+            emitted_ids: prepared.emitted_ids,
+            injected_tokens: prepared.injected_tokens,
+            gate_fired: prepared.gate_fired,
+            trace_id: None,
+            turn_id: None,
+        }),
+        Err(err) => Err(err),
+    }
+}
+
+fn commit_gate_tx(
+    writer: &mut Connection,
+    prepared: &mut PreparedGate,
+    req: &GateRequest,
+    config: &KernelConfig,
+    clock: &dyn Clock,
+    entropy: &dyn Entropy,
+    start_us: u64,
+) -> Result<(crate::types::TraceId, Option<String>), KernelError> {
     let now_ms = clock.now_ms();
     let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    if let Some(ref update) = zone1_write_update {
+    if let Some(ref update) = prepared.zone1_write_update {
         apply_zone1_update_in_tx(&tx, update)?;
     }
-    touch_last_turn_at_in_tx(&tx, &req.ctx, primary_scope, now_ms)?;
+    touch_last_turn_at_in_tx(&tx, &req.ctx, &prepared.primary_scope, now_ms)?;
 
-    // Revalidate all candidate/emitted IDs inside the write transaction so a concurrent ForgetMode::Purge
-    // between read-handle close and BEGIN IMMEDIATE can never be resurrected in the trace.
-    let mut trace_emitted_ids = emitted_ids.clone();
-    let check_ids: Vec<String> = payload
+    // Revalidate candidate `id`s (NEVER `root_id`, so hiding an origin keeps visible descendants intact)
+    // inside the write tx so a concurrent forget never leaks into EITHER the Trace OR the GateResponse.
+    let check_ids: Vec<String> = prepared
+        .payload
         .candidates
         .iter()
-        .flat_map(|c| [c.id.clone(), c.root_id.clone()])
+        .map(|c| c.id.clone())
         .collect();
     let tombstoned = filter_tombstoned_ids_in_tx(&tx, &check_ids)?;
     if !tombstoned.is_empty() {
-        payload.compact_removing_ids(&tombstoned);
-        trace_emitted_ids.retain(|id| !tombstoned.contains(id));
+        prepared.payload.compact_removing_ids(&tombstoned, false);
+        let emitted_affected = prepared
+            .emitted_ids
+            .iter()
+            .any(|id| tombstoned.contains(id));
+        if emitted_affected {
+            let surviving_indices: Vec<usize> = prepared
+                .emitted_indices
+                .iter()
+                .copied()
+                .filter(|&idx| !tombstoned.contains(&prepared.eval_candidate_ids[idx]))
+                .collect();
+            prepared.emitted_ids.clear();
+            if surviving_indices.is_empty() {
+                prepared.gate_fired = false;
+                prepared.zone2_xml = None;
+                prepared.injected_tokens = TokenCount(0);
+            } else {
+                let mut xml = String::from(&prepared.wrapper_open);
+                for idx in surviving_indices {
+                    xml.push_str(&prepared.formatted_lines[idx]);
+                    xml.push('\n');
+                    prepared
+                        .emitted_ids
+                        .push(prepared.eval_candidate_ids[idx].clone());
+                }
+                xml.push_str(prepared.wrapper_close);
+                prepared.injected_tokens = TokenCount::estimate(&xml);
+                prepared.zone2_xml = Some(xml);
+            }
+        }
     }
-    let candidates_json = serde_json::to_string(&payload)?;
+    let candidates_json = serde_json::to_string(&prepared.payload)?;
 
     let elapsed_ms = clock.monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
     let trace_id = insert_trace(
         &tx,
         NewTrace {
-            scope_id: primary_scope,
-            channel: &req.ctx.channel,
+            scope_id: &prepared.primary_scope,
+            channel: req.ctx.channel(),
             model_id: &config.default_model_id,
             op_kind: TraceOpKind::Gate,
             latency_ms: elapsed_ms,
-            zone1_hash: Some(&zone1_hash_str),
-            gate_fired,
-            injected_tokens: injected_tokens.0,
-            emitted_ids: &trace_emitted_ids,
+            zone1_hash: Some(&prepared.zone1_hash_str),
+            gate_fired: prepared.gate_fired,
+            injected_tokens: prepared.injected_tokens.0,
+            emitted_ids: &prepared.emitted_ids,
             candidates_json: Some(candidates_json),
         },
         clock,
         entropy,
     )?;
-    if let Some(ref sid) = req.ctx.session_id {
-        let turn_id = format!("turn_{}", trace_id.as_str());
-        start_session_turn_in_tx(&tx, sid, &turn_id, &trace_id, now_ms)?;
-    }
+    let recorded_turn_id = if let Some(sid) = req.ctx.session_id() {
+        let turn_id = req
+            .turn_id
+            .clone()
+            .unwrap_or_else(|| format!("turn_{}", trace_id.as_str()));
+        start_session_turn_in_tx(
+            &tx,
+            sid,
+            &turn_id,
+            &trace_id,
+            prepared.validated_cursor_json.as_deref(),
+            now_ms,
+        )?;
+        Some(turn_id)
+    } else {
+        None
+    };
     tx.commit()?;
-    purge_expired_traces(writer, config.trace_retention_days, now_ms)?;
 
-    Ok(GateResponse {
-        zone1: zone1_out,
-        zone2_xml,
-        emitted_ids,
-        injected_tokens,
-        gate_fired,
-        trace_id,
-    })
+    Ok((trace_id, recorded_turn_id))
 }
 
 fn format_gate_line(cand: &ScoredCandidate) -> String {
