@@ -51,7 +51,7 @@ Every `IngestRequest` enters `dk-core` exclusively through `IngestPipeline::vali
    - Derive `trust_tier` deterministically via `ChannelTrustPolicy` (`TNT-01`).
    - If `req.session_id` is `Some(sid)` AND the derived `trust_tier == TrustTier::Tainted`: atomically mark `session_state(sid).tainted = 1` in the same transaction (`TNT-02`).
    - **Taint is contagious to Events.** If `req.session_id` is `Some(sid)` AND `session_state(sid).tainted == 1` (before or because of this event), store the event with `trust_tier = 'tainted'` whatever its channel. Without this rule the MINJA path is open: web page → model → model's reply quoting it → `Stop` hook ingests the turn on a `trusted` harness channel → poisoned text is visible to every future search, Gate, and Resume, and the `Item` quarantine never runs.
-   - Persist the `events` row with monotonic `lamport_ts` (`STO-03`) and `session_id`, and insert one `event_resources` row per valid `ResourceKey` in `meta.resources[]` (invalid keys are dropped and counted in the receipt).
+   - Persist the `events` row with monotonic `lamport_ts` (`STO-03`) and `session_id`. Outer verticals such as `dk-coding` index `meta.resources[]` via typed `Link`s (`rel = "touches"`, `LNK-01`, `WCH-01`..`WCH-03`).
 
 ---
 
@@ -92,7 +92,9 @@ Every `IngestRequest` enters `dk-core` exclusively through `IngestPipeline::vali
 
 - **Persistence**: Stored in `session_state(session_id, scope_id, author_id, tainted, taint_reason, tainted_at, ...)` so short-lived CLI hook processes (`UserPromptSubmit`, `PostToolUse`, `Stop`) observe the exact same watermark across process restarts ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
 - **Always-on Runtime Invariant**: `mark_session_tainted` MUST NEVER downgrade `tainted` from `1` to `0`, and automated garbage collection (`STO-07`) MUST NEVER delete `session_state` rows. Only `clear_session_taint(session_id, approval: HumanApproval)` may reset `tainted = 0` (logging an audit event `kind = "taint_cleared"`, `channel = "cli"`), and only `prune_sessions(..., include_tainted = true, approval: HumanApproval)` may delete a tainted `session_state` row.
-- **Scope of the watermark**: while `tainted = 1`, *every* write attributed to the session is tainted, whether `Event` (`ING-06`) or `Item` (`TNT-05` Case A). Clearing taint is not retroactive: rows stored tainted stay tainted until `mem approve` promotes them individually or in batch.
+- **Scope of the watermark**: while `tainted = 1`, *every* Core write attributed to the session is tainted across all four Core data tables: `Events` (`ING-06`), `Items` (`TNT-05` Case A, also `status = 'quarantined'`), `State Slots` (`STA-03`, excluded from `scoped_state_slots`, `RT-31`), and `Links` (`LNK-03`, excluded from `scoped_links`, `RT-32`). Clearing taint is not retroactive: rows stored tainted stay tainted until `mem approve` promotes items individually or in batch. By contrast, `session_state.meta_json` (owned strictly by trusted local harness bookkeeping such as `dk-coding`'s Zone 1 cache and turn ledger, invisible to all scoped read views) remains writable under CAS so a tainted session's own harness can still finish its turn cleanly (`CLN-03`).
+- **Redaction across all Core tables**: `put_state` (`STA-02`) and `add_link` (`LNK-01`) run the exact same `ING-03` secret redaction pass over `value_json` / `meta_json` before persisting to SQLite (`P2`).
+- **Channel defaults for Layer 2 SDK & RPC**: `sdk` and `rpc` default to `TrustTier::Provisional` (never `trusted` without explicit operator config; `--channel cli` on `mem rpc` without a controlling TTY downgrades to `rpc`, `RPC-02`).
 - **Operator read path**: tainted rows are invisible to every agent surface by design. `mem inbox --include-tainted` (CLI only, behind the `CLI-02` TTY challenge; plus Post-v1 `mem query --include-tainted`) allows a human to review tainted items and events before approving anything.
 
 ### Tool Taint Policy (`TNT-08`)
@@ -137,9 +139,10 @@ When `Kernel::save_item(req)` executes:
 5. **Inline `corrects_id` Visibility-Filtered Dependent Discovery (`TNT-06`)**:
    - If `req.corrects_id == Some(bad_id)`:
      - Query active items that share `bad_id`'s `root_id`, list `bad_id` in `relies_on` (a first-class `SaveItemRequest` field, stored as `meta_json.relies_on`; `meta_json.derived_from` is accepted as a legacy alias), or intersect non-empty `source_ids` with `bad_id` — **strictly filtered through the caller's read visibility (`scoped_items` bound to `req.ctx.binding`)** so `receipt.dependent_item_ids` NEVER discloses private `ItemId`s from sibling scopes outside the caller's `Scope Binding` (`US-18`, `CON-08`).
-     - If `bad_id` had `pinned == 1` (and the correcting item is `Active` and not `Tainted`), warm `Zone 1` sessions automatically detect that `bad_id` is no longer visible in `scoped_items` via `zone1_pinned_ids_json` pull-verification (`ZON-02`) and recompile immediately on the next turn (`INV-03`).
-6. **Optional Initial Anchors**:
-   - If `req.anchors` is non-empty, insert each `Anchor` row atomically in the same transaction (computing initial fingerprint if omitted via `WorkspaceFs` using `req.ctx.workspace_root` per [05-RESUME-AND-SIDECARS.md](05-RESUME-AND-SIDECARS.md)).
+     - If `bad_id` had `pinned == 1` (and the correcting item is `Active` and not `Tainted`), warm `Zone 1` sessions in `dk-coding` automatically detect that `bad_id` is no longer visible in `scoped_items` via `zone1_pinned_ids` pull-verification (`ZON-02`) and recompile immediately on the next turn (`INV-03`).
+6. **Optional Bi-Temporal Window (`BTM-01`)**:
+   - Validate optional `valid_from` / `valid_to` (`>= 0`, `valid_to >= valid_from` when both present) and persist them on `items`.
+   - Coding-vertical `Anchor`s (`VS-02`) are attached by `dk-coding` as typed `Link`s (`rel = "anchored_to"`, `LNK-01`) after saving the `Item` rather than stored in a coding-specific core table.
 
 ### `list_quarantined`, `approve_item` & `quarantine_item` (`TNT-07`)
 
@@ -157,5 +160,5 @@ When `Kernel::save_item(req)` executes:
        - Set `status = 'quarantined'`, `pinned = 0`, `meta_json.quarantine_cause = target.id`.
     4. **Evidence siblings** (items whose `source_ids` overlap `target.source_ids`, when non-empty, and that are not already covered by step 3): set `meta_json.review_cause = target.id` and return them in `flagged_for_review`, but do NOT quarantine them. Sharing a source Event (often one long transcript turn) means sharing evidence, not depending on the wrong assertion (`US-22`).
     5. **Supersession protection**: Items that *superseded* `target` (`supersedes_id = target.id`) or were built on a superseded item MUST NOT be quarantined (crucial distinction between `Supersession` and `Correction`).
-    6. Any warm `Zone 1` rendering an affected pinned item detects its disappearance automatically via `zone1_pinned_ids_json` pull-verification (`ZON-02`).
+    6. Any warm `Zone 1` in `dk-coding` rendering an affected pinned item detects its disappearance automatically via `zone1_pinned_ids` pull-verification (`ZON-02`).
     7. Return `QuarantineReport { target_id, retired_copies, quarantined_dependents, flagged_for_review }`.

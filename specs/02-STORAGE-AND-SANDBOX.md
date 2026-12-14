@@ -11,13 +11,13 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-0
     1. Create parent directories if missing (`$MEM_HOME` with mode `0700`).
     2. Open the writer connection with `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_CREATE`.
     3. Outside any transaction, apply `PRAGMA journal_mode = WAL; PRAGMA synchronous = <level>; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;` (`<level>` is `NORMAL` unless **OPEN-05** chooses `FULL`), then read back `PRAGMA journal_mode` (must be `wal`) and `PRAGMA foreign_keys` (must be `1`), failing with `KernelError::Storage` otherwise. Inside a transaction SQLite silently ignores both PRAGMAs, so the read-back is the only proof they took effect.
-    4. Check `PRAGMA user_version`. If `< 0` or `> 2`, fail with `KernelError::Storage`. If `< 2`, open one `BEGIN IMMEDIATE` transaction, re-read `PRAGMA user_version`, and apply:
-       - `0`: run `store.sql` (`CON-02`, DDL only) and `PRAGMA user_version = 2`.
-       - `1`: run the `v1 -> v2` migration (creating Sidecar 5 `session_turns` and `idx_session_turns_updated`) and `PRAGMA user_version = 2`.
-       - `2`: already migrated by a concurrent opener; commit as a no-op.
+    4. Check `PRAGMA user_version`. If `< 0` or `> 4`, fail with `KernelError::Storage`. If `< 4`, open one `BEGIN IMMEDIATE` transaction, re-read `PRAGMA user_version`, and apply:
+       - `0`: run `store.sql` (`CON-02`, DDL only, 8 universal Core tables) and `PRAGMA user_version = 4`.
+       - `1..3`: apply ordered forward-only `MIGRATIONS` sequentially (`v1 -> v2`: initial `session_turns`; `v2 -> v3`: composite `session_turns`; `v3 -> v4`: add `items.{valid_from, valid_to}`, create `state_slots` and `links`, rebuild `session_state` with `meta_json`/`meta_version` migrating legacy `zone1`/`watchlist`/`session_turns` metadata under `meta_json["coding"]`, and drop legacy coding-specific tables per `STO-10`) advancing `PRAGMA user_version` after each step to `4`.
+       - `4`: already migrated by a concurrent opener; commit as a no-op.
   - `synchronous`, `foreign_keys`, and `busy_timeout` are per-connection: every connection the kernel opens (writer and every reader) applies them; `journal_mode = WAL` is persistent in the file.
   - Durability: with `synchronous = NORMAL` in WAL mode, a committed transaction survives a process crash but MAY roll back after power loss or an OS crash. Any surface that promises "durable after ACK" (`DAE-02`) inherits exactly this guarantee until **OPEN-05** decides otherwise.
-  - If `PRAGMA user_version < 0` or `PRAGMA user_version > 2`, `Kernel::open` MUST fail with `KernelError::Storage` describing the unsupported schema version (never silently downgrade or mutate).
+  - If `PRAGMA user_version < 0` or `PRAGMA user_version > 4`, `Kernel::open` MUST fail with `KernelError::Storage` describing the unsupported schema version (never silently downgrade or mutate).
 - **`STO-02` (Reader / Writer Isolation)**:
   - Every read operation MUST use a `SQLITE_OPEN_READONLY` connection (with `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`) separate from the writer connection, wrapped in a per-request `SandboxedReadHandle` (`SBX-05`).
   - Under SQLite WAL, concurrent read handles MUST proceed without blocking the writer and without seeing uncommitted writes.
@@ -50,10 +50,10 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-0
   - `gc_ephemeral_scopes(older_than_ms)` selects `scopes` where `ephemeral = 1 AND created_at < older_than_ms` AND no child scope references it AND no `pinned = 1` item lives in it.
   - For each eligible ephemeral scope:
     1. Insert `Tombstone` rows (reason `"ephemeral_scope_gc"`) for all non-tombstoned `events` and `items` in that scope (preserving causal audit without resurrecting data).
-    2. Delete `claims` bound to that scope and `anchors` (cascading to `anchor_cache`) of its items.
-    3. **NEVER delete `session_state` rows in automated GC.** Deleting a `session_state` row based on scope age would silently clear `Session Taint` (`tainted = 1 -> Absent -> Clean`) without `HumanApproval` (`TNT-02`, `INV-04`) and wipe active watchlists.
+    2. Delete `state_slots` and `links` bound to that scope (`STA-03`, `LNK-03`), which automatically cleans up ephemeral vertical caches, leases, and anchors stored there.
+    3. **NEVER delete `session_state` rows in automated GC.** Deleting a `session_state` row based on scope age would silently clear `Session Taint` (`tainted = 1 -> Absent -> Clean`) without `HumanApproval` (`TNT-02`, `INV-04`).
     4. Never delete the `scopes` row if FK-referenced by retained `events`/`items`/`session_state`; mark tombstoned active items `status = 'retired'` (leaving `quarantined` items `status = 'quarantined'`).
-  - **Human-approved session cleanup**: `prune_sessions(older_than_ms, include_tainted, approval: HumanApproval)` (`mem session prune`) deletes `session_state` rows with `updated_at < older_than_ms` (and matching or stale orphan `session_turns` rows) ONLY under explicit `HumanApproval`. When `include_tainted == false` (default), rows with `tainted == 1` (and their `session_turns`) are skipped and counted in `PruneReport.skipped_tainted`.
+  - **Human-approved session cleanup**: `prune_sessions(older_than_ms, include_tainted, approval: HumanApproval)` (`mem session prune`) deletes `session_state` rows (along with their `meta_json`) with `updated_at < older_than_ms` ONLY under explicit `HumanApproval`. When `include_tainted == false` (default), rows with `tainted == 1` are skipped and counted in `PruneReport.skipped_tainted`.
   - Default GC hides without reclaiming disk space; physical reclamation uses the purge path of `STO-09` ([ADR-0007](../docs/adr/0007-erasure-hide-vs-purge.md)).
 
 ### `scoped_items` Visibility & Precedence Rules (`STO-08`)
@@ -76,25 +76,28 @@ An `Item` `i` is visible in `scoped_items` at `scope_depth = s.depth` IF AND ONL
 ### Tombstones & Physical Purge (`STO-09`, [ADR-0007](../docs/adr/0007-erasure-hide-vs-purge.md))
 
 - `forget(target, mode, reason, approval)` MUST verify `HumanApproval` and insert `(target_id, clock.now_ms(), reason)` into `tombstones` (idempotent on existing tombstone).
-  - If `target` is an `ItemId`: delete its `anchors` (which cascades to `anchor_cache`), set `pinned = 0`, and if `items.status == 'active'`, update `items.status = 'retired'` (leave `status = 'quarantined'` untouched so never-approved items cannot begin shadowing predecessors under `STO-08`).
+  - If `target` is an `ItemId`: set `pinned = 0`, and if `items.status == 'active'`, update `items.status = 'retired'` (leave `status = 'quarantined'` untouched so never-approved items cannot begin shadowing predecessors under `STO-08`). Any `Link` referencing `target` (including `dk-coding` `Anchor` links) is immediately filtered out by `scoped_links`.
 - **Default (`ForgetMode::Hide`)**:
-  - A tombstoned `Event` or `Item` MUST NEVER appear in `scoped_events`, `scoped_items`, `memory_search`, `memory_slice`, `run_gate`, `compile_zone1`, or `memory_resume`.
-  - Because `compile_zone1` / `run_gate` pull-verify `session_state.zone1_pinned_ids_json` on every warm turn (`ZON-02`), forgetting a pinned `Item` removes it from every active warm `Zone 1` immediately on the next turn.
+  - A tombstoned `Event` or `Item` MUST NEVER appear in `scoped_events`, `scoped_items`, `scoped_links`, `search`, `slice_events`, `list_items`, `list_links`, or `dk-coding` `run_gate`/`compile_zone1`/`resume`.
+  - Because `dk-coding` `compile_zone1` / `run_gate` pull-verify `zone1_pinned_ids` on every warm turn (`ZON-02`), forgetting a pinned `Item` removes it from every active warm `Zone 1` immediately on the next turn.
   - Re-ingesting an event with the same `external_ref` whose prior event is tombstoned MUST NOT resurrect the tombstoned record (dedup hit returns `deduplicated: true, tombstoned: true` with no new row inserted).
   - Limits of `Hide` (state plainly to users): payload bytes stay in SQLite pages, `*_fts`, WAL, and backups; restoring a pre-forget backup restores the row without its tombstone; re-ingest under a different or absent `external_ref` is not blocked.
 - **Physical Purge (`ForgetMode::Purge`, `mem forget --purge`)**:
   - Performs all `Hide` steps, PLUS:
-    1. Overwrites the target row's payload columns (`title`, `body`, `raw`, `entities`, `meta_json`, `tags`) with `''` / `'{}'` while keeping `id`, `scope_id`, `lamport_ts`, and `root_id` intact so causal ordering and lineage survive.
-    2. Issues the FTS5 `'delete'` command with the old payload values, then runs `'optimize'` on the affected FTS5 index so old terms are physically removed from index segments.
-    3. Executes with `PRAGMA secure_delete = ON` followed by `PRAGMA wal_checkpoint(TRUNCATE)` so freed pages are zeroed and the WAL retains no prior payload bytes.
-    4. Appends a payload-free `kind = "purged"` audit `Event`.
+    1. Overwrites the target row's payload columns (`title`, `body`, `raw`, `entities`, `meta_json`, `tags`) with `''` / `'{}'` (for items, `title = '-'` to preserve `length(title) >= 1` while indexing 0 FTS5 tokens) while keeping `id`, `scope_id`, `lamport_ts`, and `root_id` intact so causal ordering and lineage survive.
+    2. Deletes all `links` where `src_id = target_id OR dst_id = target_id` (`LNK-03`) and scrubs residual target references from `traces`.
+    3. Issues the FTS5 `'delete'` command with the old payload values, then runs `'optimize'` on the affected FTS5 index so old terms are physically removed from index segments.
+    4. Executes with `PRAGMA secure_delete = ON` (always restored afterward, even on early error) followed by `PRAGMA wal_checkpoint(TRUNCATE)` so freed pages are zeroed and the WAL retains no prior payload bytes.
+    5. Appends a payload-free `kind = "purged"` audit `Event` (idempotent on `external_ref = "audit:purge:<target_id>"`).
   - Pre-existing external backups remain out of reach by construction.
+
+*Working-state (`STA-*`), typed-link (`LNK-*`), and bi-temporal (`BTM-*`) storage semantics are specified normatively in [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md).*
 
 ---
 
 ## 3. Scoped Read-Only Handle (`SBX-*`, Post-v1 Authorizer Sandbox)
 
-All kernel read helpers (`memory_search`, `memory_slice`, `run_gate`, `resume`, `compile_zone1`, `verify_items`, `list_active_claims`, `diff`) operate on a per-request `SandboxedReadHandle` (private to `dk-core`) running compile-time-constant `TrustedSql(&'static str)` queries over scoped `TEMP VIEW`s. Raw caller-supplied SQL (`memory_query`, C-level `sqlite3_set_authorizer` truth table `SBX-02`, function allowlist `SBX-03`, and `SBX-04` statement caps) is **deferred to Post-v1 (`VS-06`, [ADR-0004](../docs/adr/0004-double-view-sqlite-authorizer-sandbox.md))**. Every C-API call below has a safe `rusqlite` 0.43 wrapper, so both v1 and Post-v1 need zero `unsafe` (`ENG-02`).
+All `dk-core` read helpers (`search`, `slice_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) operate on a per-request `SandboxedReadHandle` (private to `dk-core`) running compile-time-constant `TrustedSql(&'static str)` queries over four scoped `TEMP VIEW`s (`scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`). Raw caller-supplied SQL (`memory_query`, C-level `sqlite3_set_authorizer` truth table `SBX-02`, function allowlist `SBX-03`, and `SBX-04` statement caps) is **deferred to Post-v1 (`VS-06`, [ADR-0004](../docs/adr/0004-double-view-sqlite-authorizer-sandbox.md))**. Every C-API call below has a safe `rusqlite` 0.43 wrapper, so both v1 and Post-v1 need zero `unsafe` (`ENG-02`).
 
 ### Connection Setup Sequence (`SBX-01`)
 
@@ -115,7 +118,7 @@ All kernel read helpers (`memory_search`, `memory_slice`, `run_gate`, `resume`, 
    - `SQLITE_LIMIT_VARIABLE_NUMBER = 64`
    - `SQLITE_LIMIT_ATTACHED = 0`
 4. Generate a fresh 128-bit lowercase hex `<nonce>` (32 chars) from the `Entropy` seam (`CON-05`: OS CSPRNG in production, seeded PRNG under DST) — never leaked to callers.
-5. Materialize `TEMP TABLE _ctx_scopes`, populate `(scope_id, depth)` from `scope_chain`, and create the double-layer views `_dk_ev_<nonce>`, `scoped_events`, `_dk_it_<nonce>`, and `scoped_items` (`CON-03`).
+5. Materialize `TEMP TABLE _ctx_scopes`, populate `(scope_id, depth)` from `scope_chain`, and create the double-layer views `_dk_ev_<nonce>` / `scoped_events`, `_dk_it_<nonce>` / `scoped_items`, `_dk_st_<nonce>` / `scoped_state_slots`, and `_dk_lk_<nonce>` / `scoped_links` (`CON-03`).
 6. Execute `PRAGMA query_only = ON;` (blocks all writes, including writes to `TEMP` tables such as `_ctx_scopes`!).
 7. Install the C-level authorizer (`SBX-02`) on every handle that will execute caller-supplied SQL (`memory_query`). Kernel read helpers execute only compile-time-constant SQL — a `TrustedSql(&'static str)` newtype with no public constructor — on handles without the authorizer. (The earlier alternative, a "trusted-FTS authorizer that permits `events_fts` only when joined against `scoped_events`", cannot be built: the authorizer sees one column read at a time, never the join structure.)
 8. Before executing any `memory_query`, arm `sqlite3_progress_handler(conn, 1000, callback)` checking `clock.monotonic_ms() >= deadline_ms` where `deadline_ms = start_ms + 500`.
@@ -138,7 +141,7 @@ Let `V_EV = format!("_dk_ev_{nonce}")` and `V_IT = format!("_dk_it_{nonce}")`. A
 | `SQLITE_READ` | `"pragma_*"` / `"dbstat"` / `"sqlite_dbpage"` / any other eponymous virtual table | any | any | any | **DENY** | `pragma_database_list` leaks the DB path, `pragma_table_info` the schema (covered by default-deny; listed so `RT-20` tests it) |
 | `SQLITE_RECURSIVE` | any | any | any | any | **DENY** | Prevents infinite/exponential recursive CTE CPU DoS |
 | `SQLITE_READ` | `"events_fts"` / `"items_fts"` / `"events_fts_*"` / `"items_fts_*"` | any | any | any | **DENY** | Blocks raw FTS5 bypass of `tombstones`/`tainted`/scopes |
-| `SQLITE_READ` | `"session_state"` / `"session_turns"` / `"anchors"` / `"claims"` / `"traces"` / `"scopes"` | any | any | any | **DENY** | Keeps `memory_query` strictly limited to scoped views |
+| `SQLITE_READ` | `"session_state"` / `"state_slots"` / `"links"` / `"traces"` / `"scopes"` | any | any | any | **DENY** | Keeps Post-v1 `memory_query` strictly limited to scoped views (add `_dk_st_<nonce>`/`_dk_lk_<nonce>` allow rows if exposing `scoped_state_slots`/`scoped_links` in `VS-06`) |
 | `SQLITE_READ` | `"sqlite_master"` / `"sqlite_schema"` / `"sqlite_temp_master"` / `"sqlite_temp_schema"` | any | any | any | **DENY** | Prevents leaking `<nonce>` or internal schema |
 | `SQLITE_PRAGMA` / `SQLITE_ATTACH` / `SQLITE_DETACH` / `SQLITE_INSERT` / `SQLITE_UPDATE` / `SQLITE_DELETE` / `SQLITE_CREATE_*` / `SQLITE_DROP_*` / `SQLITE_ALTER_*` / `SQLITE_REINDEX` / `SQLITE_ANALYZE` / `SQLITE_SAVEPOINT` / `SQLITE_TRANSACTION` | any | any | any | any | **DENY** | Zero mutations, zero schema probes, zero DB attaches |
 

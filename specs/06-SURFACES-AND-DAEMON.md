@@ -1,6 +1,6 @@
-# 06 — Outer Transport Surfaces (`memd`, MCP Stdio, CLI, Connectors)
+# 06 — Outer Transport Surfaces (`mem rpc` + SDKs, `mem mcp`, `mem` CLI, Optional `memd`, Connectors)
 
-Normative wire schemas and error codes live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-01`, `CON-07`..`CON-12`). All outer transport adapters live strictly outside `dk-core` and translate wire requests directly into `Kernel<C, F, E>` calls with zero duplicated domain logic. **Edge adapters (`dk-mcp`, `mem` CLI)** construct `RequestContext` (`CON-04`) from their own launch configuration and never from LLM tool arguments. When routing to the optional `memd` daemon, UDS carries the edge adapter's forwarded `RequestContext` explicitly, while loopback HTTP binds `channel` and `binding` to per-connector bearer tokens ([ADR-0008](../docs/adr/0008-transport-bound-identity-and-approval.md)).
+Normative wire schemas and error codes live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-01`, `CON-07`..`CON-12`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) (`RPC-*`). All outer transport adapters live strictly outside `dk-core` and translate wire requests directly into `dk_core::Kernel<C, F, E>` (Layer 1) or `dk_coding::CodingHarness<C, F, E>` (Layer 3) calls with zero duplicated domain logic and zero `rusqlite` imports. **Edge adapters (`dk-mcp`, `mem`, `mem rpc`)** construct `RequestContext` (`CON-04`) from their own launch configuration and never from LLM tool arguments. Neither `dk-mcp` nor `mem rpc` may ever construct `HumanApproval` ([ADR-0008](../docs/adr/0008-transport-bound-identity-and-approval.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)).
 
 ---
 
@@ -53,9 +53,19 @@ Single-agent and typical multi-agent CLI/MCP usage runs with **zero daemon** via
 
 ---
 
-## 2. Universal 6-Tool v1 MCP Stdio Adapter (`MCP-*`)
+## 2. Layer 2: Headless `mem rpc` & Thin Language SDKs (`RPC-*`, `Pre-VS-02`)
 
-`dk-mcp` (exposed via `mem mcp`) implements JSON-RPC 2.0 over `stdin`/`stdout` (newline-delimited JSON; all diagnostics strictly to `stderr`, NEVER `stdout`).
+`mem rpc` (`crates/dk-cli/src/rpc.rs`) exposes **Layer 1 (`dk-core`) universal primitives** over newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (all diagnostics strictly to `stderr`), enabling any non-Rust runtime to embed Debrief Kernel without reimplementing SQLite (modeled on `pi --mode rpc`). Full method and SDK specifications live in [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) §5:
+
+- **`RPC-01` (Core Method Surface & Strict Validation)**: Exposes `kernel.{info,doctor}`, `scope.{ensure,list,stats,gc}`, `event.{append,slice}`, `item.{put,get,list,inbox,quarantine}`, `state.{put,get,list,delete}`, `link.{add,remove,list}`, `recall`, `session.taint`, `trace.{list,stats,feedback}`, and `diff`. Every params struct enforces `serde(deny_unknown_fields)`; caller `trust_tier` returns `ERR_PRIVILEGE_VIOLATION`.
+- **`RPC-02` (Security & Privilege Isolation)**: `rpc.rs` MUST NEVER construct `HumanApproval` (enforced by `ast-grep`). Defaults to `channel = "rpc"` (`provisional`); `--channel cli` (or any trusted channel) without a controlling TTY MUST downgrade to `"rpc"` (`ADR-0008`). When `MEM_SCOPE` (+ optional `MEM_EXTRA_ROOTS`) is set at launch, every RPC call is strictly narrowed against that ceiling (`RT-33`).
+- **`RPC-03` (Zero-Dep TypeScript SDK & Vertical Recipes)**: `sdk/ts/` wraps `mem rpc` with zero runtime npm dependencies and exports `DebriefClient` + `ScopeClient` mirroring Rust's `ScopeHandle`; `examples/sdk/{state-agent.ts,personal-agent.ts}` demonstrate non-coding vertical recipes end-to-end.
+
+---
+
+## 3. Layer 3: Coding-Agent 6-Tool v1 MCP Stdio Adapter (`MCP-*`)
+
+`dk-mcp` (exposed via `mem mcp`) implements JSON-RPC 2.0 over `stdin`/`stdout` (newline-delimited JSON; all diagnostics strictly to `stderr`, NEVER `stdout`), routing Core calls through `dk-core` and coding-vertical calls (`memory_resume`, `memory_verify`, `memory_claim`, and turn-ledger trace registration) through `dk-coding`.
 
 - **`MCP-01` (Tool Registration)**: `tools/list` MUST advertise only implemented neutral tools from `CON-08` (never unimplemented stubs): `VS-01` ships the 3 core tools (`memory_search`, `memory_slice`, `memory_save`); `VS-02` adds `memory_resume` and `memory_verify` (5 tools); `VS-04` adds `memory_claim` (all 6 v1 tools; `memory_query` is deferred to Post-v1 `VS-06`). Every tool schema MUST declare `additionalProperties: false`, and the server MUST enforce the same schema itself (`serde(deny_unknown_fields)`), because MCP clients are not required to validate arguments: a `trust_tier` key yields `ERR_PRIVILEGE_VIOLATION`, any other unknown key `ERR_INVALID_INPUT` (`CON-07`).
 - **`MCP-02` (Compile-Time Privilege Isolation)**: `dk-mcp` MUST NEVER construct `HumanApproval`. Every `memory_save` received over MCP passes `approval: None`, guaranteeing at the Rust type level that an LLM agent cannot self-pin (`pinned = 1`), write unapproved rules to `protected = 1` scopes, or clear `Session Taint`.
@@ -63,8 +73,8 @@ Single-agent and typical multi-agent CLI/MCP usage runs with **zero daemon** via
   - By default (`VS-01`..`VS-03`), `dk-mcp` runs directly against embedded `Kernel::open(...)` with `OsClock` + `OsWorkspaceFs` + `OsEntropy`.
   - If an optional `memd` socket (`$MEM_SOCKET` or `$MEM_HOME/memd.sock`) is reachable in `VS-04+`, `dk-mcp` forwards calls over UDS carrying its launch-bound `RequestContext` in the `ctx` envelope (`DAE-01`).
 - **`MCP-04` (Structured Errors)**: Every `KernelError` maps to an MCP tool error payload `{ "isError": true, "content": [{ "type": "text", "text": "{\"code\":\"ERR_...\",\"message\":\"...\"}" }] }` using `CON-12` codes—never panicking or killing the stdio transport on bad queries or timeouts (which is why `verify_invariant!` fails closed with an error instead of panicking, `ENG-04`).
-- **`MCP-05` (Transport-Bound Identity & `OPEN-06` Session Linkage)**: `dk-mcp` builds one `RequestContext` at startup from its launch environment and uses it for every call:
-  - `MEM_SESSION_ID` → `session_id`. When absent, check `$MEM_HOME/sessions/<parent_pid>.session` (PID-map fallback written by `mem hook`, `OPEN-06`, [ADR-0008](../docs/adr/0008-transport-bound-identity-and-approval.md)). If still absent → `None` (`TNT-05` `unbound_session_policy` applies).
+- **`MCP-05` (Transport-Bound Identity & `OPEN-06` Session Linkage)**: `dk-mcp` binds immutable launch identity (`author_id`, `channel = "mcp-tool"`, `binding`, `workspace_root`) once at startup from its launch environment and uses it for every call — NEVER from LLM tool arguments:
+  - `MEM_SESSION_ID` → fixed `session_id` when set at launch. When `MEM_SESSION_ID` is absent at launch, `dk-mcp` checks `$MEM_HOME/sessions/<parent_pid>.session` (PID-map fallback written atomically by `mem hook user-prompt-submit`, `OPEN-06`, [ADR-0008](../docs/adr/0008-transport-bound-identity-and-approval.md)) dynamically on each tool call so first-launch timing (MCP spawned before the first prompt hook) and mid-process session rotation (`/clear`) stay linked to the active harness session without restarting MCP. If still absent → `None` (`TNT-05` `unbound_session_policy` applies).
   - `MEM_AUTHOR` → `author_id` (required; parallel agents MUST get distinct values, `WCH-*`).
   - `MEM_SCOPE` + `MEM_EXTRA_ROOTS` → `binding`. Tool-argument `scope`/`parent_scopes` may only select a sub-chain of it (`CON-08`).
   - `MEM_WORKSPACE_ROOT` (defaulting to current working directory when inside a repo) → `workspace_root` (`OPEN-03`).
@@ -73,7 +83,7 @@ Single-agent and typical multi-agent CLI/MCP usage runs with **zero daemon** via
 
 ---
 
-## 3. `mem` CLI Adapter (`CLI-*`)
+## 4. `mem` CLI Adapter (`CLI-*`)
 
 `dk-cli` compiles to the `mem` binary (`CON-11`).
 
@@ -97,10 +107,11 @@ Single-agent and typical multi-agent CLI/MCP usage runs with **zero daemon** via
 
 ---
 
-## 4. Reference ~30-Line External Connectors (`CNN-*`)
+## 5. Reference ~30-Line External Connectors & SDK Vertical Recipes (`CNN-*`)
 
-`examples/` MUST provide three tiny, standalone, zero-core-dependency reference connectors demonstrating `INV-05`:
+`examples/` MUST provide standalone, zero-core-dependency reference connectors and SDK recipes demonstrating `INV-05`:
 
 1. **`CNN-01` `examples/hooks/claude-code-hook.sh`**: Wires `UserPromptSubmit`, `PostToolUse`, and `Stop` to `mem hook <event>` (`CLI-05`) without modifying tracked repo files. It also documents (a) how the harness hands the same `MEM_SESSION_ID` / `MEM_AUTHOR` / `MEM_WORKSPACE_ROOT` to both hooks and MCP (with PID-map fallback in `$MEM_HOME/sessions/`, [ADR-0008](../docs/adr/0008-transport-bound-identity-and-approval.md)), (b) the Zone 1 prefix injection point (`ZON-02`), and (c) the recommended permission deny rules for `mem approve*` / `mem forget*` / `mem session prune*` / `mem save*--pin` / `mem save*--approve` (`CLI-02`). The taint decision itself is made by `TNT-08` in Rust, not by this script.
-2. **`CNN-02` `examples/connectors/jsonl-import.sh`**: Idempotent JSONL file/pipe importer using `external_ref` (`<channel>:<file>:<line_sha>`).
-3. **`CNN-03` `examples/connectors/markdown-watcher.py`** (Python 3 standard library only, so hermetic CI needs no Node toolchain): Watches a local Obsidian/Markdown directory, splits notes by `##` headings, attaches `markdown_section` anchors, and posts updates to `mem ingest` with `external_ref = <file>#<heading>@<sha256(section)[:12]>`, so an edited section becomes a new Event instead of a silently deduplicated one (`ING-05`).
+2. **`CNN-02` `examples/connectors/jsonl-import.sh`** (`VS-02`): Idempotent JSONL file/pipe importer using `external_ref` (`<channel>:<file>:<line_sha>`).
+3. **`CNN-03` `examples/connectors/markdown-watcher.py`** (`VS-02`, Python 3 standard library only): Watches a local Obsidian/Markdown directory, splits notes by `##` headings, attaches `markdown_section` anchors, and posts updates to `mem ingest` with `external_ref = <file>#<heading>@<sha256(section)[:12]>`, so an edited section becomes a new Event instead of a silently deduplicated one (`ING-05`).
+4. **`examples/sdk/{state-agent.ts,personal-agent.ts}`** (`Pre-VS-02`, `RPC-03`): Runnable TypeScript vertical recipes over `sdk/ts/` + `mem rpc` demonstrating CoW+CAS+TTL workflow state management and bi-temporal + typed-link personal memory.

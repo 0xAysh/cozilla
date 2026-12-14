@@ -1,10 +1,10 @@
-# 04 — Search, Calibrated `<50 ms` Gate, Two-Zone KV Compiler, and Collision Watchlist
+# 04 — Search (`dk-core`), Calibrated `<50 ms` Gate, Two-Zone KV Compiler, and Collision Watchlist (`dk-coding`)
 
-Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08`, `CON-10`). This spec defines the exact positive-is-better FTS5 scoring math, read-time lexical MMR, the `<50 ms` proactive `Gate`, the Two-Zone KV-cache compiler ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)), and the 4-layer collision `Watchlist`.
+Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08`, `CON-10`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Section 1 (`SRC-*`, bi-temporal `as_of`, and `RecallReranker`) lives in **Layer 1 (`dk-core`)**; Sections 2–4 (`GAT-*`, `ZON-*`, `WCH-*`) live in **Layer 3 (`dk-coding`)**, built strictly on `dk-core`'s public SDK with zero raw SQLite access ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
 
 ---
 
-## 1. 4-Slot Weighted FTS5 Search & Scoring (`SRC-*`)
+## 1. 4-Slot Weighted FTS5 Search, Bi-Temporal `as_of`, and Pluggable Reranking (`SRC-*`, `dk-core`)
 
 ### Query Preprocessing & Safe FTS5 Escaping (`SRC-01`)
 
@@ -13,7 +13,7 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-0
    - `code_tokens`: whole compound tokens containing `/`, `\`, `.`, `:`, `_`, or internal `camelCase`/`PascalCase` transitions (e.g., `src/auth/session.ts`, `verifySession`, `refresh_token`), plus each path's basename (`session.ts`). Their split sub-tokens (`src`, `ts`, `auth`) go to `raw_terms`, NOT to `code_tokens`. If sub-tokens counted as code tokens, any prompt that mentions any path would hand an exact-entity boost to every Item titled with `src` or `ts` (see `SRC-03` arithmetic).
 2. Construct a safe SQLite FTS5 `MATCH` expression by double-quoting each sanitized token (`"` escaped as `""`) and joining with `OR` (max 24 query tokens; never pass raw unescaped user text to `MATCH` so FTS5 syntax characters `-`, `:`, `*`, `NEAR`, `NOT`, `(` never trigger SQLite syntax errors or operator injection).
    - Each compound `code_token` is sent as an FTS5 *phrase* of its parts (`"src auth session ts"`), which matches the parts adjacent and in order. That is the only way to match a path exactly, since `unicode61` never keeps it as one term.
-   - Drop any single term whose document frequency exceeds 50% of the table's rows. Read the frequency from `temp` `fts5vocab` tables (`CREATE VIRTUAL TABLE temp.ev_vocab USING fts5vocab(main, events_fts, 'row')`), which must be created during `SBX-01` step 5, before `query_only` is switched on (verified to work on a read-only connection). Above that line FTS5 floors the term's IDF at `1e-6`, so it adds ~0 to `bm25()` (verified: a term in 20/22 rows scores `-1.9e-6`). All it adds is candidates, and every candidate must be joined, scored, and sorted inside the 50 ms budget.
+   - Drop any single term whose **scope-local** document frequency exceeds 50% of the visible rows in `scoped_items` / `scoped_events` (for scopes with `>= 8` visible rows). Measure this via bounded scoped FTS5 lookup (`SELECT 1 FROM items_fts f JOIN scoped_items i ON i.id = f.id WHERE items_fts MATCH ?1 LIMIT 1 OFFSET (total_rows / 2)`, and equivalently for `events_fts`/`scoped_events`) rather than global `fts5vocab` over the base table, so sibling scopes never leak corpus statistics across isolation boundaries and SQLite's native Porter stemmer is used directly. Above 50% DF, FTS5 floors the term's IDF at `1e-6`, adding ~0 to `bm25()` while flooding candidates inside the 50 ms budget.
 3. If `raw_terms` is empty after sanitization, return an empty hit list immediately (`0 ms`).
 
 ### Trusted Scoped FTS5 Execution (`SRC-02`)
@@ -43,6 +43,8 @@ LIMIT 40;
 ```
 
 *Cold-start fallback*: When an exact `code_token` is present and FTS5 returns `< 5` hits (e.g., punctuation-heavy path), also check `scoped_items`/`scoped_events` with bounded exact substring match (`instr(lower(entities || ' ' || title), ?1) > 0`, `LIMIT 10`) and assign `raw_bm25 = 0.0`.
+
+*SQL-level pre-LIMIT filters (`BTM-02`, `SDK-02`)*: Both FTS5 and fallback queries apply optional `as_of` (`(valid_from IS NULL OR valid_from <= ?as_of) AND (valid_to IS NULL OR valid_to > ?as_of)`), `exclude_pinned_items` (`pinned = 0`), and `exclude_session_id` (`events.session_id IS NULL OR events.session_id != ?sid`) inside SQL BEFORE `LIMIT`.
 
 ### Exact Positive-Is-Better Scoring Formula (`SRC-03`)
 
@@ -82,7 +84,8 @@ Applied strictly at **read time** (`memory_search` and `run_gate`)—NEVER at wr
 
 1. **Root deduplication**: Group candidates by `root_id`. Keep the highest-scoring candidate per `root_id` (tie-break: `Item > Event`, smaller `scope_depth`, newer timestamp, lexicographically smaller `id` for 100% determinism).
    - Compute `independent_roots` for claims sharing normalized titles across *distinct* `root_id`s (5 copies sharing one `root_id` = `1` source; 2 distinct `root_id`s from distinct authors = `2` independent confirmations).
-2. **Greedy Lexical MMR** (`mmr_lambda = 0.70`, configurable in `GatePolicy`):
+2. **Optional Pluggable `RecallReranker` (`SDK-02`)**: When invoked via `Kernel::search_with_reranker(req, Some(reranker))`, invoke `reranker.score(query, &hit)` on each root-deduplicated candidate (clamping non-finite/negative scores to `0.0`) and re-sort deterministically before MMR. `dk-coding` also uses this seam in `VS-02` to apply per-worktree `anchor_mult` cleanly without baking `Anchors` into `dk-core`!
+3. **Greedy Lexical MMR** (`mmr_lambda = 0.70`, configurable):
    - Tokenize each candidate's `title + body` into a lowercase word set $T(d)$.
    - Select top candidate $d_1 = \arg\max_d \text{score}(d)$.
    - For each subsequent slot up to `limit`, pick:
@@ -91,9 +94,9 @@ Applied strictly at **read time** (`memory_search` and `run_gate`)—NEVER at wr
 
 ---
 
-## 2. Calibrated `<50 ms` Proactive Gate (`GAT-*`)
+## 2. Calibrated `<50 ms` Proactive Gate (`GAT-*`, `dk-coding`)
 
-`Kernel::run_gate(req)` executes before the model streams a turn, targeting `<30 ms` median and `<50 ms` p99 locally with `$0` LLM calls.
+`CodingHarness::run_gate(req)` executes before the model streams a turn, targeting `<30 ms` median and `<50 ms` p99 locally with `$0` LLM calls, calling exclusively `dk-core`'s public SDK (`search_with_reranker` with `record_trace = false`, `list_items`, `scope_stats`, `get_session_state`, `update_session_meta`, `list_state`, `list_links`, and `record_trace` with `max_busy_ms = Some(25)`).
 
 ### `GatePolicy` Parameters (`GAT-01`)
 
@@ -130,6 +133,9 @@ pub struct GatePolicy {
 4. **Phase 4 — Token-Capped Zone-2 Emission**:
    - Pack collision alerts first (never dropped), then up to `policy.max_hits_in_card` compact pointer lines until `TokenCount <= policy.max_card_tokens`.
    - Always-on runtime invariant (`ENG-04`): assert `injected_tokens <= 250` for recall gate cards (up to `400` only when carrying a `[CONFLICT ESCALATION]` + peer alerts) and assert ZERO `tainted`, `quarantined`, `tombstoned`, or `missing`-anchored items appear in the emitted XML.
+5. **Phase 5 — Bounded Commit (`<50 ms` Latency Protection)**:
+   - All Gate reads run strictly via `dk-core`'s read-only SDK methods (no writer mutex held across retrieval or Zone 1 compilation, and zero trace-retention purge on the hot path).
+   - Final trace persistence uses `Kernel::record_trace` with `max_busy_ms = Some(25)` (`SDK-04`, always restoring `config.busy_timeout_ms`), and session metadata updates use `Kernel::update_session_meta` with `max_busy_ms = Some(25)`. If another writer holds SQLite's lock past 25 ms (`KernelError::Busy`), `run_gate` skips persisting the trace/turn row and returns the read-consistent Gate recall (`trace_id = None`, `turn_id = None`) rather than stalling the user's turn.
 
 ### Canonical Zone-2 Gate Card Format (`GAT-03`)
 
@@ -143,39 +149,39 @@ pub struct GatePolicy {
 
 ---
 
-## 3. Two-Zone KV-Cache Compiler (`ZON-*`)
+## 3. Two-Zone KV-Cache Compiler (`ZON-*`, `dk-coding`)
 
 ### Zone 1 `L0 TOC` Compilation & Hard `<= 800` Token Cap (`ZON-01`)
 
-`Kernel::compile_zone1(req)` builds the epoch-frozen `L0 TOC` for `req.scope_chain`:
+`CodingHarness::compile_zone1(req)` builds the epoch-frozen `L0 TOC` for `req.scope_chain` using `dk-core`'s `list_items(pinned = Some(true))` and `scope_stats`:
 
-1. Fetch all visible `pinned = 1` items from `scoped_items` ordered by `(scope_depth ASC, updated_at DESC, id ASC)`.
-2. Run opt-in anchor check on any anchored pinned items:
+1. Fetch all visible `pinned = 1` items via `kernel.list_items(...)` ordered by `(scope_depth ASC, updated_at DESC, id ASC)`.
+2. Run opt-in anchor check (`VS-02`) on any anchored pinned items:
    - If a pinned item's anchor is `missing`, exclude it from `Hard Invariants`, flag `critical_invalidation = true`, and append a one-line `[INVALIDATED PIN]` notice for the operator.
-3. Render `## Hard Invariants` (pinned items) and `## Memory Map` (per-scope active item/event counts bucketed per `CON-10` + top 5 frequent tags/entities for Information Scent).
+3. Render `## Hard Invariants` (pinned items) and `## Memory Map` (per-scope active item/event counts from `kernel.scope_stats` bucketed per `CON-10` + top 5 frequent tags/entities for Information Scent).
    - **Compile determinism**: two compiles with the same pinned set, the same bucketed counts, and the same top tags MUST produce byte-identical output (`P6`). Raw counts or timestamps in the TOC would change the bytes on every ingested turn and bust the KV cache at every recompile.
 4. **Hard `<= 800` Token Enforcement**:
    - Measure deterministic `TokenCount = ceil(utf8_bytes / 4)`.
    - Always-on runtime invariant: emitted `Zone 1` `L0 TOC` MUST satisfy `token_count <= 800`.
    - If pinned items exceed `800` tokens (leaving at least `120` tokens reserved for the `Memory Map` header/lines):
      - Include pinned items greedily in `(scope_depth ASC, updated_at DESC)` order while `tokens <= 680`.
-     - Populate `Zone1Packet.overflow_warning = Some(OverflowWarning { omitted_pinned_ids, suggested_unpin_ids })`, where `suggested_unpin_ids` ranks pinned items by **lowest historical citation count** in `traces` (last 30 days) so the user knows exactly which pinned rules to unpin.
-5. Compute `zone1_hash = sha256(toc_markdown)` (first 12 hex chars displayed in header, full 64 hex chars stored in `session_state.zone1_hash`) and persist the exact list of rendered pinned `ItemId`s in `session_state.zone1_pinned_ids_json`.
+     - Populate `Zone1Packet.overflow_warning = Some(OverflowWarning { omitted_pinned_ids, suggested_unpin_ids })`, where `suggested_unpin_ids` ranks pinned items by **lowest historical citation count** in `traces` (via `kernel.list_traces`, last 30 days) so the user knows exactly which pinned rules to unpin.
+5. Compute `zone1_hash = sha256(placeholder_toc)` over the deterministic placeholder-header TOC (before substituting the 12-char hash prefix into the `<!-- MEM L0 TOC ... -->` banner) so `zone1_hash` is a pure function of the compiled content, and persist `{ zone1_hash, zone1_compiled_at, zone1_pinned_ids, scope_chain_hash, last_turn_at }` inside `session_state.meta_json["coding"]["zone1"]` via `Kernel::update_session_meta` using optimistic CAS (`expected_version`) to prevent concurrent lost updates ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
 
 ### Cold-Cache Refresh & Pull-Verified Pin Invalidation Policy (`ZON-02`)
 
-`Zone 1` MUST remain byte-identical across turns while the prompt KV cache is warm (`INV-03`). When `req.ctx.session_id` has an existing `session_state.zone1_hash`:
+`Zone 1` MUST remain byte-identical across turns while the prompt KV cache is warm (`INV-03`). When `req.ctx.session_id` has an existing `zone1_hash` in `session_state.meta_json["coding"]["zone1"]`:
 
 | Condition | Action |
 | :--- | :--- |
-| `zone1_hash` is `NULL` (first turn or post-compaction) | Recompile Zone 1, persist `zone1_hash`, `zone1_compiled_at`, and `zone1_pinned_ids_json`, return `recompiled = true` |
-| **Pull-verified Pin invalidation**: any `ItemId` in `session_state.zone1_pinned_ids_json` is no longer visible with `pinned = 1` in `scoped_items` (due to `forget`, `corrects_id`, `quarantine_item`, or unpinning) OR now verifies as `Missing` anchor for `req.ctx.workspace_root` | Recompile Zone 1 immediately, update `session_state`, return `recompiled = true`, `critical_invalidation = true` |
-| Scope chain changed (`sha256(resolved chain) != session_state.scope_chain_hash`) — the whole chain including `extra_roots`, not just the primary scope | Recompile Zone 1, update `session_state`, return `recompiled = true` |
-| `clock.now_ms() - last_turn_at >= cold_cache_ttl_sec * 1000` (KV cache already cold) | Recompile Zone 1, update `session_state`, return `recompiled = true` |
-| `req.force_cold_refresh == true` (harness signals compaction or explicit refresh) | Recompile Zone 1, update `session_state`, return `recompiled = true` |
+| `zone1_hash` is absent (first turn or post-compaction) | Recompile Zone 1, persist `zone1_hash`, `zone1_compiled_at`, and `zone1_pinned_ids` in `session_state.meta_json["coding"]["zone1"]` (CAS), return `recompiled = true` |
+| **Pull-verified Pin invalidation**: any `ItemId` in `zone1_pinned_ids` is no longer visible with `pinned = 1` in `kernel.list_items(pinned = Some(true))` (due to `forget`, `corrects_id`, `quarantine_item`, or unpinning) OR now verifies as `Missing` anchor for `req.ctx.workspace_root` | Recompile Zone 1 immediately, update `session_state.meta_json` (CAS), return `recompiled = true`, `critical_invalidation = true` |
+| Scope chain changed (`sha256(resolved chain) != scope_chain_hash`) — the whole chain including `extra_roots`, not just the primary scope | Recompile Zone 1, update `session_state.meta_json` (CAS), return `recompiled = true` |
+| `clock.now_ms() - last_turn_at >= cold_cache_ttl_sec * 1000` (KV cache already cold) | Recompile Zone 1, update `session_state.meta_json` (CAS), return `recompiled = true` |
+| `req.force_cold_refresh == true` (harness signals compaction or explicit refresh) | Recompile Zone 1, update `session_state.meta_json` (CAS), return `recompiled = true` |
 | Otherwise (KV cache is **warm**; note that *newly added* Pins wait for the next cold-cache boundary) | Return `recompiled = false` with the frozen `zone1_hash` unchanged (zero KV prefix invalidation) |
 
-- **Why pull-verify `zone1_pinned_ids_json` instead of push-invalidation**: checking the ~5–20 rendered Pin IDs against `scoped_items` takes `<0.2 ms` indexed and makes it impossible for any write path (`forget`, `corrects_id`, `quarantine_item`, unpin, future sidecars) or multi-root `extra_roots` binding to keep serving a removed `Pin` in a warm `Zone 1` (`STO-09`, [ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
+- **Why pull-verify `zone1_pinned_ids` instead of push-invalidation**: checking the ~5–20 rendered Pin IDs against `kernel.list_items(pinned = Some(true))` takes `<0.2 ms` indexed and makes it impossible for any write path (`forget`, `corrects_id`, `quarantine_item`, unpin, future extensions) or multi-root `extra_roots` binding to keep serving a removed `Pin` in a warm `Zone 1` (`STO-09`, [ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
 - Every `run_gate` sets `last_turn_at = clock.now_ms()` after deciding. Coldness is measured from the **last use**, not from the last compile, because provider prompt caches refresh their TTL on every hit. Measuring from `zone1_compiled_at` recompiled a busy session every 5 minutes, and with live counts in the Memory Map every recompile busted a warm cache.
 - Comparing only `session_state.scope_id` missed `extra_roots` changes. A session first bound with `user:alice` and then rebound as a pair session kept serving Alice's private pinned items from a "warm" Zone 1, which violates `US-18`.
 - `cold_cache_ttl_sec` is a property of the model provider and harness (e.g. 5-minute vs 1-hour cache tiers), so it belongs in per-harness config, not a global constant.
@@ -184,33 +190,20 @@ pub struct GatePolicy {
 
 ---
 
-## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Circuit Breaker (`WCH-*`)
+## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Circuit Breaker (`WCH-*`, `dk-coding`, `VS-04`)
 
-Built on existing `events`, `claims`, `session_state`, and the `event_resources` sidecar (`CON-02`) with zero new core tables. A **peer** is a different `Author` (`CONTEXT.md`). Parallel agents MUST therefore run under distinct `AuthorId`s (`RequestContext`); two agents sharing one author id are invisible to each other here.
+Built in `dk-coding` strictly on `dk-core`'s universal primitives (`events`, `state_slots` for `Claims`, `links` with `rel = "touches"` for resource indexing, and `session_state.meta_json["coding"]["watchlist"]` for watched resources & causal cursor) with zero coding-specific Core tables ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). A **peer** is a different `Author` (`CONTEXT.md`). Parallel agents MUST therefore run under distinct `AuthorId`s (`RequestContext`); two agents sharing one author id are invisible to each other here.
 
 - **`WCH-01` (Forward Awareness)**: When `run_gate` receives `open_files` or `active_resources`:
-  1. Surface any non-expired `claims` held by `author_id != ctx.author_id` on overlapping resources across `scope_chain`.
-  2. Surface the most recent peer `file_change` or `contract` event (`author_id != ctx.author_id`, `ingested_at` within `conflict_window_sec`) touching those resources (via `event_resources`) so the agent sees *what + why + invariants* before editing.
+  1. Surface any non-expired `Claims` (`kernel.list_state(prefix = "coding:claim:")`) held by `author_id != ctx.author_id` on overlapping resources across `scope_chain`.
+  2. Surface the most recent peer `file_change` or `contract` event (`author_id != ctx.author_id`, `ingested_at` within `conflict_window_sec`) touching those resources via `kernel.list_links(node_ids = active_resources, direction = Incoming, rel = Some("touches"))` so the agent sees *what + why + invariants* before editing.
 - **`WCH-02` (Reverse Breakage Watchlist)**:
-  - Whenever an agent reads or edits files/symbols, the harness calls `record_watched_resources(session_id, resources)` (deduplicated, capped at `256` most recent resources in `session_state.watched_resources_json`).
-  - On the session's next `run_gate`, filter by resource **in SQL, before the limit**. The watched set is bound as one JSON-array parameter, because `query_only = ON` forbids filling a `temp` table on the handle:
-    ```sql
-    SELECT e.id, e.scope_id, e.author_id, e.lamport_ts, e.kind, e.title, e.body, e.meta_json
-    FROM scoped_events e
-    JOIN event_resources r ON r.event_id = e.id
-    JOIN json_each(?3) w ON w.value = r.resource
-    WHERE e.kind IN ('file_change', 'contract')
-      AND e.author_id != ?1
-      AND e.lamport_ts > ?2
-    GROUP BY e.id
-    ORDER BY e.lamport_ts ASC
-    LIMIT 20;
-    ```
-    The earlier form took `LIMIT 20` over *all* peer changes and filtered `meta_json` in Rust afterwards. In a 20–50 agent swarm, irrelevant changes filled every page, so relevant alerts arrived turns late, and the resource lookup had no index.
-  - Advance `session_state.last_watch_lamport_ts` to the max `lamport_ts` of the rows *returned* (not merely scanned) after constructing the alert card. Delivery is at-least-once with respect to a kernel crash. It is not exactly-once: a harness crash after the card is built loses that alert.
+  - Whenever an agent reads or edits files/symbols, the harness calls `CodingHarness::record_watched_resources(session_id, scope_id, author_id, resources)` (deduplicated, capped at `256` most recent resources in `session_state.meta_json["coding"]["watchlist"]["resources"]` via `update_session_meta` CAS).
+  - On the session's next `run_gate`, query `kernel.list_links(node_ids = watched_resources, direction = Incoming, rel = Some("touches"), since_ms = Some(last_watch_ts), limit = 50)` — which filters strictly by resource **in SQL before LIMIT** over `idx_links_dst(dst_id, rel)` on `scoped_links` (`LNK-02`), then resolves the linked peer `file_change`/`contract` events (`author_id != ctx.author_id`, `lamport_ts > last_watch_lamport_ts`).
+  - Advance `last_watch_lamport_ts` in `session_state.meta_json` (CAS) to the max `lamport_ts` of the rows *returned* after constructing the alert card. Delivery is at-least-once with respect to a kernel crash.
   - Emit `<mem-recall op="peer_change_alert" scope="...">` citing peer author, resource, what/why, and `memory_slice("<event_id>")`.
 - **`WCH-03` (Ping-Pong Conflict Escalation Circuit Breaker)**:
-  - For each watched/open resource touched by a new peer `file_change`, take the `file_change` events on that resource (via `event_resources`) with `ingested_at` in `[now - conflict_window_sec, now]`, ordered by `lamport_ts`. Use `ingested_at`, never the caller-supplied `event_time`: back-filled events would otherwise count as fresh edits.
+  - For each watched/open resource touched by a new peer `file_change`, inspect the `file_change` events linked via `rel = "touches"` with `ingested_at` in `[now - conflict_window_sec, now]`, ordered by `lamport_ts`. Use `ingested_at`, never the caller-supplied `event_time`: back-filled events would otherwise count as fresh edits.
   - Count **alternations**: consecutive edits whose authors differ.
   - If `distinct_authors >= policy.conflict_min_authors` (default `2`) AND `alternations >= policy.conflict_min_alternations` (default `3`, i.e. `A→B→A→B`):
     - Emit `<mem-recall op="conflict_escalation" scope="...">` with `[CONFLICT ESCALATION]` listing the competing authors, recent edit count, and event IDs, instructing the agent to pause editing and coordinate/escalate to the human operator.

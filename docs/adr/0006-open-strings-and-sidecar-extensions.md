@@ -10,3 +10,7 @@ We keep the 5 core tables (`scopes`, `events`, `items`, `tombstones`, `traces`) 
 
 - Neutral wire names (`memory_*`, `POST /v1/ingest`, `<mem-recall>`, `mem`/`memd`) and a single centralized `BrandConfig` keep external protocols stable even if the repository or product is renamed later.
 - Core validates structural invariants (non-empty bounded strings, valid UTF-8, valid JSON) while leaving domain taxonomy extensible.
+
+## Amendment (2026-12-11)
+
+- **Universal Core primitives graduate into schema `v4` ([ADR-0009](0009-layered-memory-kernel-sdk-and-verticals.md)).** Two general-purpose primitives—`state_slots` (scoped CoW JSON working memory with optimistic CAS and TTL) and `links` (scoped typed directed edges with automatic tombstone filtering)—graduate into the 8 universal Core tables alongside slim `session_state` (`meta_json` + `meta_version`) and `traces`. Coding-agent vertical features (`Anchors`, `anchor_cache`, `Claims`, `Watchlist` resource edges, and `TurnLedger`) are built in `dk-coding` directly on top of `links`, `state_slots`, and `session_state.meta_json` rather than dedicated coding-only SQLite tables, eliminating 5 single-vertical tables while giving every external vertical the exact same primitives.

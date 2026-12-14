@@ -1,6 +1,6 @@
 # 01 — Frozen Contracts (Single Source of Truth)
 
-This file is the **single source of truth** for the frozen database schema (`store.sql`), Rust `Kernel` interface and unrepresentable-state domain types, wire schemas (JSONL ingest, 6 v1 MCP tools + Post-v1 `memory_query`, optional HTTP/UDS endpoints, `<mem-recall>` / `L0 TOC` formats, CLI commands), and canonical error codes. All behavioral specs (`02`–`06`) reference these definitions without duplicating them.
+This file is the **single source of truth** for the frozen database schema (`store.sql`, schema `v4`), Layer 1 `dk-core` (`Kernel<C, F, E>` + `ScopeHandle`) and Layer 3 `dk-coding` (`CodingHarness`) Rust interfaces and domain types, wire schemas (JSONL ingest, Layer 2 headless `mem rpc`, 6 v1 MCP tools + Post-v1 `memory_query`, optional HTTP/UDS endpoints, `<mem-recall>` / `L0 TOC` formats, CLI commands), and canonical error codes. All behavioral specs (`02`–`06`, `PRE-VS-02`) reference these definitions without duplicating them.
 
 ---
 
@@ -19,13 +19,14 @@ This file is the **single source of truth** for the frozen database schema (`sto
 
 ---
 
-## 2. Frozen SQLite Schema (`store.sql`) (`CON-02`)
+## 2. Frozen SQLite Schema (`store.sql`, Schema `v4`) (`CON-02`)
 
-Executed verbatim on database initialization inside one `BEGIN IMMEDIATE` transaction that also sets `PRAGMA user_version = 2` (`STO-01`, with automatic `v1 -> v2` migration adding Sidecar 5 `session_turns`). `store.sql` contains DDL only: connection PRAGMAs (`journal_mode`, `synchronous`, `foreign_keys`, `busy_timeout`) are per-connection setup applied *before* any transaction (`STO-01`), because SQLite silently ignores `journal_mode` and `foreign_keys` changes inside a transaction (verified on SQLite 3.53.4: `journal_mode` stays `delete`, `foreign_keys` stays `0`). All five core tables plus the Day-1 sidecar tables (`anchors`, `anchor_cache`, `claims`, `session_state`, `event_resources`, `session_turns`) live in `main`. Per-connection read-view objects (`_ctx_scopes`, `_dk_ev_<nonce>`, `_dk_it_<nonce>`, `scoped_events`, `scoped_items`) live in `temp`.
+Executed verbatim on database initialization inside one `BEGIN IMMEDIATE` transaction that also sets `PRAGMA user_version = 4` (`STO-01`, `STO-10`, with automatic forward-only `v1 -> v2 -> v3 -> v4` migrations). `store.sql` contains DDL only: connection PRAGMAs (`journal_mode`, `synchronous`, `foreign_keys`, `busy_timeout`) are per-connection setup applied *before* any transaction (`STO-01`), because SQLite silently ignores `journal_mode` and `foreign_keys` changes inside a transaction. All **8 universal Core tables** (`scopes`, `events`, `items`, `tombstones`, `state_slots`, `links`, `session_state`, `traces`) plus `events_fts` and `items_fts` live in `main`; coding-agent vertical features (`dk-coding`: `Zone 1` cache, `TurnLedger`, `Anchors`, `anchor_cache`, `Claims`, `Watchlist`) build strictly on top of `links`, `state_slots`, and `session_state.meta_json` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Per-connection read-view objects (`_ctx_scopes`, `_dk_ev_<nonce>`, `_dk_it_<nonce>`, `_dk_st_<nonce>`, `_dk_lk_<nonce>`, `scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`) live in `temp`.
 
 ```sql
 -- ============================================================================
--- CORE TABLES (5: scopes, events, items, tombstones, traces)
+-- UNIVERSAL CORE TABLES (8: scopes, events, items, tombstones,
+--                           state_slots, links, session_state, traces)
 -- ============================================================================
 
 -- 1. CoW Hierarchical Scopes
@@ -78,7 +79,7 @@ CREATE TRIGGER IF NOT EXISTS trg_events_ai AFTER INSERT ON events BEGIN
   VALUES (new.rowid, new.id, new.entities, new.title, new.body, new.raw);
 END;
 
--- 3. L0 / L1: Versioned Knowledge Items (Open kind, CoW Supersession & Correction)
+-- 3. L0 / L1: Versioned Bi-Temporal Knowledge Items (Open kind, CoW Supersession & Correction)
 CREATE TABLE IF NOT EXISTS items (
   id            TEXT PRIMARY KEY,             -- ULID ("it_<26-char ULID>")
   scope_id      TEXT NOT NULL REFERENCES scopes(id),
@@ -94,13 +95,17 @@ CREATE TABLE IF NOT EXISTS items (
   corrects_id   TEXT REFERENCES items(id) CHECK (corrects_id IS NULL OR corrects_id != id),
   source_ids    TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(source_ids)),
   meta_json     TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
-  updated_at    INTEGER NOT NULL
+  valid_from    INTEGER CHECK (valid_from IS NULL OR valid_from >= 0),
+  valid_to      INTEGER CHECK (valid_to IS NULL OR valid_to >= 0),
+  updated_at    INTEGER NOT NULL,
+  CHECK (valid_from IS NULL OR valid_to IS NULL OR valid_to >= valid_from)
 );
 CREATE INDEX IF NOT EXISTS idx_items_scope      ON items(scope_id, pinned, status, trust_tier);
 CREATE INDEX IF NOT EXISTS idx_items_kind_time  ON items(scope_id, kind, updated_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_supersedes ON items(supersedes_id) WHERE supersedes_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_corrects   ON items(corrects_id)   WHERE corrects_id IS NOT NULL;
 CREATE INDEX IF NOT EXISTS idx_items_root       ON items(root_id);
+CREATE INDEX IF NOT EXISTS idx_items_valid      ON items(scope_id, valid_from, valid_to);
 
 CREATE VIRTUAL TABLE IF NOT EXISTS items_fts USING fts5(
   id UNINDEXED, tags, title, body,
@@ -121,19 +126,66 @@ CREATE TRIGGER IF NOT EXISTS trg_items_au AFTER UPDATE ON items BEGIN
   VALUES (new.rowid, new.id, new.tags, new.title, new.body);
 END;
 
--- 4. Tombstones & Non-Regression Traces (Always On)
+-- 4. Durable Tombstones (Hide + Purge)
 CREATE TABLE IF NOT EXISTS tombstones (
   target_id  TEXT PRIMARY KEY,
   deleted_at INTEGER NOT NULL,
   reason     TEXT NOT NULL
 );
 
+-- 5. Scoped Working State (CoW-inherited JSON slots with optimistic CAS, TTL & taint wall)
+CREATE TABLE IF NOT EXISTS state_slots (
+  scope_id    TEXT NOT NULL REFERENCES scopes(id),
+  slot_key    TEXT NOT NULL CHECK (length(slot_key) BETWEEN 1 AND 256),
+  value_json  TEXT NOT NULL CHECK (json_valid(value_json)),
+  version     INTEGER NOT NULL CHECK (version >= 1),
+  trust_tier  TEXT NOT NULL CHECK (trust_tier IN ('trusted', 'provisional', 'tainted')),
+  updated_by  TEXT NOT NULL CHECK (length(updated_by) BETWEEN 1 AND 128),
+  expires_at  INTEGER,
+  updated_at  INTEGER NOT NULL,
+  PRIMARY KEY (scope_id, slot_key)
+);
+CREATE INDEX IF NOT EXISTS idx_state_slots_exp
+  ON state_slots(expires_at) WHERE expires_at IS NOT NULL;
+
+-- 6. Scoped Typed Links (CoW-deduplicated, tombstone- & taint-filtered directed edges)
+CREATE TABLE IF NOT EXISTS links (
+  id          TEXT PRIMARY KEY,               -- ULID ("lk_<26-char ULID>")
+  scope_id    TEXT NOT NULL REFERENCES scopes(id),
+  src_id      TEXT NOT NULL CHECK (length(src_id) BETWEEN 1 AND 256),
+  dst_id      TEXT NOT NULL CHECK (length(dst_id) BETWEEN 1 AND 256),
+  rel         TEXT NOT NULL CHECK (length(rel) BETWEEN 1 AND 64),
+  weight      REAL NOT NULL DEFAULT 1.0 CHECK (weight >= 0.0),
+  trust_tier  TEXT NOT NULL CHECK (trust_tier IN ('trusted', 'provisional', 'tainted')),
+  meta_json   TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
+  created_at  INTEGER NOT NULL,
+  UNIQUE (scope_id, src_id, dst_id, rel)
+);
+CREATE INDEX IF NOT EXISTS idx_links_src   ON links(src_id, rel);
+CREATE INDEX IF NOT EXISTS idx_links_dst   ON links(dst_id, rel);
+CREATE INDEX IF NOT EXISTS idx_links_scope ON links(scope_id, created_at DESC);
+
+-- 7. Durable Per-Session Security Watermark & Generic Harness Metadata (never deleted by GC)
+CREATE TABLE IF NOT EXISTS session_state (
+  session_id    TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
+  scope_id      TEXT NOT NULL REFERENCES scopes(id),
+  author_id     TEXT NOT NULL CHECK (length(author_id) BETWEEN 1 AND 128),
+  tainted       INTEGER NOT NULL DEFAULT 0 CHECK (tainted IN (0, 1)),
+  taint_reason  TEXT,
+  tainted_at    INTEGER,
+  meta_json     TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
+  meta_version  INTEGER NOT NULL DEFAULT 0 CHECK (meta_version >= 0),
+  updated_at    INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_session_scope ON session_state(scope_id, updated_at DESC);
+
+-- 8. Generic Observability & Feedback Traces (Always On; scrubbed atomically on Purge)
 CREATE TABLE IF NOT EXISTS traces (
   trace_id         TEXT PRIMARY KEY,          -- ULID ("tr_<26-char ULID>")
   scope_id         TEXT NOT NULL,
   channel          TEXT NOT NULL,
   model_id         TEXT NOT NULL,
-  op_kind          TEXT NOT NULL,             -- "gate"|"resume"|"search"|"query"|"slice"|"save"|"verify"|"claim"
+  op_kind          TEXT NOT NULL CHECK (length(op_kind) BETWEEN 1 AND 32),
   latency_ms       REAL NOT NULL,
   zone1_hash       TEXT,
   gate_fired       INTEGER NOT NULL DEFAULT 0 CHECK (gate_fired IN (0, 1)),
@@ -147,80 +199,6 @@ CREATE TABLE IF NOT EXISTS traces (
 );
 CREATE INDEX IF NOT EXISTS idx_traces_time ON traces(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_scope_time ON traces(scope_id, created_at DESC);
-
--- ============================================================================
--- DAY-1 SIDECARS (Joined by item_id / scope_id / event_id — zero edits to core tables)
--- ============================================================================
-
--- Sidecar 1: Opt-In Ground-Truth Anchors + Per-Worktree Freshness Cache (OPEN-03)
-CREATE TABLE IF NOT EXISTS anchors (
-  id          TEXT PRIMARY KEY,               -- ULID ("an_<26-char ULID>")
-  item_id     TEXT NOT NULL REFERENCES items(id),
-  verifier    TEXT NOT NULL CHECK (length(verifier) BETWEEN 1 AND 64),
-  ref_json    TEXT NOT NULL CHECK (json_valid(ref_json)),
-  fingerprint TEXT NOT NULL,                  -- SHA-256 hex (64 lowercase hex chars) or "" for file_exists (Rust: Option<Sha256Hex>)
-  created_at  INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_anchors_item ON anchors(item_id);
-
-CREATE TABLE IF NOT EXISTS anchor_cache (
-  anchor_id        TEXT NOT NULL REFERENCES anchors(id) ON DELETE CASCADE,
-  workspace_root   TEXT NOT NULL CHECK (length(workspace_root) BETWEEN 1 AND 1024),
-  status           TEXT NOT NULL CHECK (status IN ('current', 'drifted', 'missing', 'unknown')),
-  cached_mtime_ms  INTEGER,
-  cached_size      INTEGER,
-  shifted_ref_json TEXT CHECK (shifted_ref_json IS NULL OR json_valid(shifted_ref_json)),
-  checked_at       INTEGER NOT NULL,
-  PRIMARY KEY (anchor_id, workspace_root)
-);
-
--- Sidecar 2: Short-TTL Advisory Claims
-CREATE TABLE IF NOT EXISTS claims (
-  scope_id   TEXT NOT NULL REFERENCES scopes(id),
-  resource   TEXT NOT NULL CHECK (length(resource) BETWEEN 1 AND 256),
-  author_id  TEXT NOT NULL CHECK (length(author_id) BETWEEN 1 AND 128),
-  intent     TEXT NOT NULL CHECK (length(intent) BETWEEN 1 AND 256),
-  expires_at INTEGER NOT NULL,
-  PRIMARY KEY (scope_id, resource, author_id)
-);
-CREATE INDEX IF NOT EXISTS idx_claims_scope_exp ON claims(scope_id, expires_at);
-
--- Sidecar 3: Durable Per-Session Runtime State (Survives short-lived hook processes; never deleted by GC)
-CREATE TABLE IF NOT EXISTS session_state (
-  session_id             TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
-  scope_id               TEXT NOT NULL REFERENCES scopes(id),
-  author_id              TEXT NOT NULL CHECK (length(author_id) BETWEEN 1 AND 128),
-  tainted                INTEGER NOT NULL DEFAULT 0 CHECK (tainted IN (0, 1)),
-  taint_reason           TEXT,
-  tainted_at             INTEGER,
-  last_watch_lamport_ts  INTEGER NOT NULL DEFAULT 0 CHECK (last_watch_lamport_ts >= 0),
-  watched_resources_json TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(watched_resources_json)),
-  zone1_hash             TEXT,
-  zone1_compiled_at      INTEGER,
-  zone1_pinned_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(zone1_pinned_ids_json)), -- rendered Pin IDs pull-verified on warm reads (ZON-02)
-  scope_chain_hash       TEXT,                  -- SHA-256 of the full resolved chain; any change forces Zone 1 recompile (ZON-02)
-  last_turn_at           INTEGER,               -- last run_gate call; KV-cache coldness is measured from here (ZON-02)
-  updated_at             INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_session_scope ON session_state(scope_id, updated_at DESC);
-
--- Sidecar 4: Resource index for the Watchlist (populated at ingest from meta.resources[]; WCH-01..03)
-CREATE TABLE IF NOT EXISTS event_resources (
-  resource TEXT NOT NULL CHECK (length(resource) BETWEEN 1 AND 256),
-  event_id TEXT NOT NULL REFERENCES events(id),
-  PRIMARY KEY (resource, event_id)
-) WITHOUT ROWID;
-
--- Sidecar 5: Active Per-Session Turn Trace Ledger (coordinates Gate + mid-turn read traces -> atomic finalize_turn)
-CREATE TABLE IF NOT EXISTS session_turns (
-  session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
-  turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
-  trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
-  cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
-  finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
-  updated_at      INTEGER NOT NULL
-);
-CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
 ```
 
 ### Per-Connection Scoped `TEMP` Views (`CON-03`)
@@ -267,6 +245,28 @@ WHERE t.target_id IS NULL
 
 CREATE TEMP VIEW scoped_items AS
 SELECT * FROM _dk_it_<nonce>;
+
+CREATE TEMP VIEW _dk_st_<nonce> AS
+SELECT st.*, s.depth AS scope_depth
+FROM state_slots st
+JOIN _ctx_scopes s ON s.scope_id = st.scope_id
+WHERE st.trust_tier != 'tainted';
+
+CREATE TEMP VIEW scoped_state_slots AS
+SELECT * FROM _dk_st_<nonce>;
+
+CREATE TEMP VIEW _dk_lk_<nonce> AS
+SELECT lk.*, s.depth AS scope_depth
+FROM links lk
+JOIN _ctx_scopes s ON s.scope_id = lk.scope_id
+LEFT JOIN tombstones ts ON ts.target_id = lk.src_id
+LEFT JOIN tombstones td ON td.target_id = lk.dst_id
+WHERE lk.trust_tier != 'tainted'
+  AND ts.target_id IS NULL
+  AND td.target_id IS NULL;
+
+CREATE TEMP VIEW scoped_links AS
+SELECT * FROM _dk_lk_<nonce>;
 ```
 
 ---
@@ -282,8 +282,9 @@ Every validated identifier and bounded scalar wraps a private inner value with a
 pub struct ScopeId(String);        // 1..=128 ASCII [a-zA-Z0-9:._/-]
 pub struct EventId(String);        // "ev_" + 26-char Crockford ULID
 pub struct ItemId(String);         // "it_" + 26-char Crockford ULID
+pub struct LinkId(String);         // "lk_" + 26-char Crockford ULID
 pub struct TraceId(String);        // "tr_" + 26-char Crockford ULID
-pub struct AnchorId(String);       // "an_" + 26-char Crockford ULID
+pub struct StateKey(String);       // 1..=256 non-control non-whitespace-only UTF-8
 pub struct SessionId(String);      // 1..=128 non-control UTF-8
 pub struct AuthorId(String);       // 1..=128 non-control UTF-8
 pub struct ChannelName(String);    // 1..=64 lowercase [a-z0-9._-]
@@ -294,6 +295,8 @@ pub struct TokenCount(u32);        // Deterministic ESTIMATE: ceil(utf8_bytes / 
                                    // every "token cap" in this kit caps this estimate, not a model tokenizer.
 pub struct Sha256Hex(String);      // Exactly 64 lowercase hex chars
 pub struct WorkspaceRoot(String);  // 1..=1024 canonical non-empty path without NUL (OPEN-03)
+// Coding-vertical types (`AnchorId`, `AnchorInput`, `AnchorStatus`, `GatePolicy`, `Zone1Packet`,
+// `ReplayReport`, `SessionTurn`, `Resume*`, `Claim*`) live in `crates/dk-coding/src/types.rs`.
 
 /// Target of `forget`: an Event or an Item, never an arbitrary string.
 pub enum TombstoneTarget { Event(EventId), Item(ItemId) }
@@ -302,16 +305,17 @@ pub enum TombstoneTarget { Event(EventId), Item(ItemId) }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ForgetMode { Hide, Purge }
 
-/// Identity of the caller, bound by edge transport adapters (`dk-mcp`, `mem`) from launch configuration
-/// (env / config file / CLI flags of the human operator) — NEVER from LLM tool arguments.
-/// Over UDS, edge adapters forward `RequestContext` explicitly to `memd`; over HTTP, `memd` binds
+/// Identity of the caller, sealed against untrusted deserialization (`!Deserialize`, private fields).
+/// Bound by edge transport adapters (`dk-mcp`, `mem`) via `RequestContext::new(...)` from launch
+/// configuration (env / config file / CLI flags of the human operator) — NEVER from LLM tool arguments.
+/// Over UDS, `memd` validates/derives identity from peer credentials; over HTTP, `memd` binds
 /// `channel` and `binding` from per-connector bearer tokens (`connectors.toml`). See ADR-0008 and MCP-05.
 pub struct RequestContext {
-    pub session_id: Option<SessionId>,         // None = unbound; TNT-05 applies `unbound_session_policy`
-    pub author_id: AuthorId,                   // one acting human or agent instance; parallel agents differ
-    pub channel: ChannelName,                  // bound by transport / connector token (ADR-0008)
-    pub binding: ScopeChainRequest,            // widest chain this caller may read/write; requests may only narrow it
-    pub workspace_root: Option<WorkspaceRoot>, // per-request worktree root for read-time Anchor freshness (OPEN-03)
+    session_id: Option<SessionId>,         // None = unbound; TNT-05 applies `unbound_session_policy`
+    author_id: AuthorId,                   // one acting human or agent instance; parallel agents differ
+    channel: ChannelName,                  // bound by transport / connector token (ADR-0008)
+    binding: ScopeChainRequest,            // widest chain this caller may read/write; requests may only narrow it
+    workspace_root: Option<WorkspaceRoot>, // per-request worktree root for read-time Anchor freshness (OPEN-03)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -376,7 +380,7 @@ pub enum ReadOutcome {
 pub struct FileMeta {
     pub exists: bool,
     pub size_bytes: u64,
-    pub mtime_ms: i64,
+    pub mtime_ms: EpochMs,
     pub is_secret_path: bool,
 }
 
@@ -398,90 +402,125 @@ pub trait WorkspaceFs: Send + Sync {
 }
 ```
 
-### Deep `Kernel` Interface (`CON-06`)
+### Deep `dk-core` Kernel Interface & Layer 3 `dk-coding` Vertical Interface (`CON-06`)
 
 ```rust
-pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> { /* private SQLite WAL conn + config + adapters */ }
+// ============================================================================
+// Layer 1: Universal Memory Kernel (`crates/dk-core`)
+// ============================================================================
+pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> { /* private SQLite WAL conn + config + adapters + hooks */ }
+
+impl Kernel<OsClock, OsWorkspaceFs, OsEntropy> {
+    pub fn open_local(db_path: impl Into<PathBuf>) -> Result<Self, KernelError>;
+}
 
 impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn open(config: KernelConfig, clock: C, fs: F, entropy: E) -> Result<Self, KernelError>;
+    pub fn scope(&self, scope_id: impl AsRef<str>) -> Result<ScopeHandle<'_, C, F, E>, KernelError>;
+    pub fn on_event<H: Fn(&MemoryEvent) + Send + Sync + 'static>(&self, hook: H);
+    pub fn config(&self) -> &KernelConfig;
+    pub fn clock(&self) -> &C;
+    pub fn fs(&self) -> &F;
+    pub fn entropy(&self) -> &E;
 
-    // Scopes (`resolve_scope_chain` is private `pub(crate)` — callers always pass `ScopeChainRequest`)
+    // Scopes (`resolve_scope_chain` is private `pub(crate)` — callers pass `ScopeChainRequest`)
     pub fn ensure_scope(&self, req: EnsureScopeRequest) -> Result<ScopeRecord, KernelError>;
+    pub fn list_scopes(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeRecord>, KernelError>;
+    pub fn scope_stats(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeStats>, KernelError>;
     pub fn gc_ephemeral_scopes(&self, older_than_ms: EpochMs) -> Result<GcReport, KernelError>;
 
-    // Ingest & Session State (single batch-only ingest entry point; automated GC never deletes session_state)
+    // Lossless L2 Events & Durable Session Security/Metadata
     pub fn ingest(&self, reqs: Vec<IngestRequest>) -> Result<Vec<IngestReceipt>, KernelError>;
+    pub fn get_session_state(&self, session_id: &SessionId) -> Result<Option<SessionState>, KernelError>;
+    pub fn update_session_meta(&self, req: UpdateSessionMetaRequest) -> Result<SessionState, KernelError>;
     pub fn mark_session_tainted(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, reason: &str) -> Result<SessionState, KernelError>;
     pub fn clear_session_taint(&self, session_id: &SessionId, approval: HumanApproval) -> Result<SessionState, KernelError>;
-    pub fn record_watched_resources(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, resources: &[ResourceKey]) -> Result<SessionState, KernelError>;
     pub fn prune_sessions(&self, older_than_ms: EpochMs, include_tainted: bool, approval: HumanApproval) -> Result<PruneReport, KernelError>;
 
-    // Items & Governance
+    // Curated Bi-Temporal L0/L1 Items, Governance & Erasure
     pub fn save_item(&self, req: SaveItemRequest) -> Result<SaveItemReceipt, KernelError>;
+    pub fn get_item(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, item_id: &ItemId) -> Result<Option<ItemRecord>, KernelError>;
+    pub fn list_items(&self, req: ListItemsRequest) -> Result<Vec<ItemRecord>, KernelError>;
     pub fn list_quarantined(&self, req: InboxRequest) -> Result<Vec<ItemRecord>, KernelError>;
     pub fn approve_item(&self, item_id: &ItemId, pin: bool, approval: HumanApproval) -> Result<ItemRecord, KernelError>;
     pub fn quarantine_item(&self, item_id: &ItemId, reason: &str) -> Result<QuarantineReport, KernelError>;
+    pub fn inspect_forget_target(&self, target: &TombstoneTarget) -> Result<ForgetTargetPreview, KernelError>;
     pub fn forget(&self, target: TombstoneTarget, mode: ForgetMode, reason: &str, approval: HumanApproval) -> Result<TombstoneRecord, KernelError>;
 
-    // Scoped Reads, Gate, Zones & Resume
+    // Scoped Working State (`state_slots`: CoW + CAS + TTL + taint wall)
+    pub fn put_state(&self, req: PutStateRequest) -> Result<StateSlotRecord, KernelError>;
+    pub fn get_state(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, key: &StateKey) -> Result<Option<StateSlotRecord>, KernelError>;
+    pub fn list_state(&self, req: ListStateRequest) -> Result<Vec<StateSlotRecord>, KernelError>;
+    pub fn delete_state(&self, req: DeleteStateRequest) -> Result<bool, KernelError>;
+
+    // Scoped Typed Links (`links`: CoW dedup + batch lookup + tombstone/taint wall)
+    pub fn add_link(&self, req: AddLinkRequest) -> Result<LinkRecord, KernelError>;
+    pub fn remove_link(&self, ctx: &RequestContext, scope: &ScopeId, link_id: &LinkId) -> Result<bool, KernelError>;
+    pub fn list_links(&self, req: ListLinksRequest) -> Result<Vec<LinkRecord>, KernelError>;
+
+    // Hybrid-Ready Retrieval & Causal Slice
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError>;
+    pub fn search_with_reranker(&self, req: SearchRequest, reranker: Option<&dyn RecallReranker>) -> Result<SearchResponse, KernelError>;
     pub fn slice_events(&self, req: SliceRequest) -> Result<SliceResponse, KernelError>;
-    pub fn compile_zone1(&self, req: Zone1Request) -> Result<Zone1Packet, KernelError>;
-    pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError>;
-    pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
     // Post-v1 deferred (VS-06, ADR-0004):
     // pub fn query_sql(&self, req: QuerySqlRequest) -> Result<QuerySqlResponse, KernelError>;
 
-    // Day-1 Sidecars
-    pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
-    pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
-    pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
-
-    // Observability, Turn Lifecycle, Replay & Diagnostics
-    pub fn active_turn(&self, session_id: &SessionId) -> Result<Option<SessionTurn>, KernelError>;
-    pub fn set_turn_cursor(&self, session_id: &SessionId, cursor: serde_json::Value) -> Result<(), KernelError>;
-    pub fn finalize_turn(&self, req: FinalizeTurnRequest) -> Result<FinalizeTurnReceipt, KernelError>;
+    // Generic Observability, Feedback & Diagnostics
+    pub fn record_trace(&self, req: RecordTraceRequest) -> Result<RecordTraceReceipt, KernelError>;
     pub fn list_traces(&self, limit: usize, scope_id: Option<&ScopeId>) -> Result<Vec<TraceRecord>, KernelError>;
-    pub fn list_traces_filtered(&self, limit: usize, scope_id: Option<&ScopeId>, op_kind: Option<TraceOpKind>) -> Result<Vec<TraceRecord>, KernelError>;
+    pub fn list_traces_filtered(&self, limit: usize, scope_id: Option<&ScopeId>, op_kind: Option<&str>) -> Result<Vec<TraceRecord>, KernelError>;
     pub fn get_trace(&self, trace_id: &TraceId) -> Result<TraceRecord, KernelError>;
-    pub fn trace_stats(&self, last_n: usize, scope_id: Option<&ScopeId>, op_kind: Option<TraceOpKind>) -> Result<TraceStats, KernelError>;
+    pub fn trace_stats(&self, last_n: usize, scope_id: Option<&ScopeId>, op_kind: Option<&str>) -> Result<TraceStats, KernelError>;
     pub fn record_turn_outcome(&self, trace_id: &TraceId, assistant_text: &str) -> Result<TurnOutcomeReceipt, KernelError>;
     pub fn update_trace_model_if_unknown(&self, trace_id: &TraceId, model_id: &str) -> Result<bool, KernelError>;
     pub fn record_feedback(&self, trace_id: &TraceId, feedback: TraceFeedback) -> Result<FeedbackReceipt, KernelError>;
     pub fn diff(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, since_ms: EpochMs) -> Result<DiffReport, KernelError>;
-    pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError>;
     pub fn doctor(&self) -> Result<DoctorReport, KernelError>;
-    // Conditional on VS-04 embedded WAL benchmark (OPEN-05):
-    // pub fn apply_writes(&self, ops: Vec<WriteOp>) -> Result<Vec<Result<WriteReceipt, KernelError>>, KernelError>;
+}
+
+// ============================================================================
+// Layer 3: Flagship Coding-Agent Vertical (`crates/dk-coding` — ZERO rusqlite!)
+// ============================================================================
+pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> { /* borrows &Kernel + GatePolicy */ }
+
+impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
+    pub fn new(kernel: &'a Kernel<C, F, E>, gate_policy: GatePolicy) -> Result<Self, KernelError>;
+
+    // Pre-VS-02 (extracted intact from VS-01)
+    pub fn compile_zone1(&self, req: Zone1Request) -> Result<Zone1Packet, KernelError>;
+    pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError>;
+    pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError>;
+    pub fn get_turn(&self, session_id: &SessionId, turn_id: Option<&str>) -> Result<Option<SessionTurn>, KernelError>;
+    pub fn register_turn_trace(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, trace_id: TraceId) -> Result<(), KernelError>;
+    pub fn finalize_turn(&self, req: FinalizeTurnRequest) -> Result<FinalizeTurnReceipt, KernelError>;
+
+    // VS-02 (built on dk-core links + state_slots + WorkspaceFs)
+    pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
+    pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
+
+    // VS-04 (built on dk-core state_slots + links + session_state.meta_json)
+    pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
+    pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
+    pub fn record_watched_resources(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, resources: &[ResourceKey]) -> Result<SessionState, KernelError>;
 }
 ```
 
 **Ordering & Concurrency Contract**:
-- Every write method runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`). Writes that append no `Event` (claims, session_state, anchor_cache, item status) do not touch `lamport_ts`; items, claims, and session rows carry no lamport column.
-- Every read method (`search`, `slice_events`, `compile_zone1`, `run_gate`, `resume`, `verify_items`, `list_active_claims`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
-- Read methods with durable side effects — `compile_zone1` / `run_gate` (`session_state.zone1_*`, `zone1_pinned_ids_json`, `last_turn_at`, `scope_chain_hash`, `last_watch_lamport_ts`) and per-worktree `anchor_cache` updates (`ANC-04`) — apply them through the writer path after the read completes. These writes are mandatory and never dropped under backpressure.
-- Every `run_gate`, `resume`, `search`, and `slice_events` call records a `traces` row (best-effort if DB is opened strictly read-only in diagnostic mode; mandatory in normal operation; the only write an optional `memd` may drop under backpressure, `DAE-02`).
+- Every write method in `dk-core` runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`). Post-commit `EventHook` callbacks fire strictly AFTER `COMMIT` and AFTER releasing the writer mutex.
+- Every read method (`search`, `slice_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
+- `dk-coding` methods compose `dk-core` read and CAS-guarded write calls (`update_session_meta`, `put_state`, `record_trace` with `max_busy_ms = Some(25)` on `Gate`) with zero raw SQLite queries.
 
-### Request / Response Types Frozen by `VS-01` (`CON-06a`)
+### Request / Response Types Partition (`CON-06a`)
 
-`VS-01` freezes every v1 core type below in `crates/dk-core/src/types.rs` (with rustdoc), adding slice-specific types cleanly as `VS-02`..`VS-04` land; anything not implied here is a contract change to this file.
+Starting in `Pre-VS-02`, `crates/dk-core/src/types/` is split cleanly into `ids.rs`, `context.rs`, `records.rs`, and `ops.rs` (`CLN-02`), while coding-vertical types live in `crates/dk-coding/src/types.rs`.
 
-| Type(s) | Fields already implied | Source |
+| Layer / Crate | Type Groups | Source |
 | :--- | :--- | :--- |
-| `RequestContext`, `ScopeChainRequest`, `WorkspaceRoot`, `ForgetMode` | Defined above / `primary`, `extra_roots` | `CON-04`, `STO-06`, `STO-09` |
-| `EnsureScopeRequest` | `id`, `parent_id`, `ephemeral`, `protected` | `STO-05`, `TNT-05` |
-| `IngestRequest` / `IngestReceipt` | §4.1 envelope + `RequestContext` / `event_id: Option<EventId>`, `deduplicated`, `tombstoned`, `content_mismatch`, `skipped_echo_only`, `redaction_count`, `trust_tier` | `ING-01`..`ING-06` |
-| `SaveItemRequest` / `SaveItemReceipt` | §4.2 `memory_save` input + `relies_on: Vec<ItemId>`, `root_id` (default: own `ItemId`), `approval: Option<HumanApproval>`, `ctx: RequestContext` / §4.2 output (`dependent_item_ids` filtered to caller visibility) | `TNT-03`..`TNT-06` |
-| `GateRequest` / `GateResponse` | `ctx`, `prompt`, `open_files`, `active_resources`, `force_cold_refresh` / `zone1: Option<Zone1Packet>` (present only when recompiled), `zone2_xml: Option<String>`, `emitted_ids`, `injected_tokens`, `gate_fired`, `trace_id` | `GAT-02`, `WCH-01`, `ZON-02` |
-| `Zone1Request` / `Zone1Packet`, `OverflowWarning` | `ctx`, `force_cold_refresh` / `toc_markdown`, `token_count`, `zone1_hash`, `pinned_ids`, `recompiled`, `critical_invalidation`, `overflow_warning` / `omitted_pinned_ids`, `suggested_unpin_ids` | `ZON-01`, `ZON-02` |
-| `SearchRequest` / `SearchResponse`, `SearchHit` | §4.2 `memory_search` / score components listed in `TRC-01` + `anchor_status`, `stale_badge` | `SRC-*` |
-| `SliceRequest/Response`, `ResumeRequest/Response`, `VerifyRequest/Response`, `ItemVerificationResult`, `ClaimRequest/Response`, `ClaimRecord`, `HashConflict` | §4.2 tool schemas, minus fields moved to `RequestContext` | `CON-08` |
-| `TurnOutcomeReceipt`, `FeedbackReceipt`, `TraceOpKind`, `ReplayRequest` / `ReplayReport` | `trace_id`, `cited`, `cited_ids` / `trace_id`, `op_kind`, `feedback`, `affects_replay` / `last_n`, `candidate_policy` / metrics in `TRC-03` incl. cited-ID retention | `TRC-02`, `TRC-03` |
-| `SessionTurn`, `FinalizeTurnRequest`, `FinalizeTurnReceipt` | Active per-session turn trace ledger (`session_turns`) + atomic model backfill & citation finalization | `CON-02`, `TRC-02` |
-| `InboxRequest`, `PruneReport` | `scope_id: Option<ScopeId>`, `limit` / `pruned_sessions`, `skipped_tainted` | `TNT-05`, `STO-07` |
-| `KernelConfig`, `GatePolicy`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures` | `GAT-01`, `TNT-01`, `TNT-08`, `ENG-04` | — |
-| `ScopeRecord`, `GcReport`, `SessionState`, `ItemRecord`, `EventRecord`, `ItemSummary`, `EventPointer`, `SimilarItemHit`, `AnchorInput`, `QuarantineReport`, `TombstoneRecord`, `TraceRecord`, `TraceFeedback`, `DiffReport`, `DoctorReport` | Defined cleanly in `VS-01` (`crates/dk-core/src/types.rs`) with rustdoc | — |
+| **`dk-core` (`types/ids.rs`)** | `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot` | `CON-04`, `STA-01`, `LNK-01` |
+| **`dk-core` (`types/context.rs`)** | `RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy` | `CON-04`, `STO-06`, `STO-09` |
+| **`dk-core` (`types/records.rs`)** | `ScopeRecord`, `ScopeStats`, `EventRecord`, `ItemRecord` (incl. `valid_from`/`valid_to`), `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState` (incl. `meta`/`meta_version`), `TombstoneRecord`, `TraceRecord`, `TraceFeedback`, `TraceStats`, `LatencySummary`, `MemoryEvent`, `HitSource`, `SearchHit`, `SimilarItemHit` | `CON-04`, `STA-*`, `LNK-*`, `BTM-*`, `SDK-*` |
+| **`dk-core` (`types/ops.rs`)** | `KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel`, `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `ListItemsRequest`, `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `UpdateSessionMetaRequest`, `RecordTraceRequest`/`RecordTraceReceipt`, `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `ForgetTargetPreview`, `DiffReport`, `DoctorReport` | `CON-06`, `PRE-VS-02` |
+| **`dk-coding` (`types.rs`)** | `GatePolicy`, `GateRequest`/`GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`, `ReplayRequest`/`ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`/`FinalizeTurnReceipt`, plus `VS-02` (`AnchorId`, `AnchorInput`, `AnchorStatus`, `ResumeRequest`/`ResumeResponse`, `VerifyRequest`/`VerifyResponse`, `ItemVerificationResult`, `ItemSummary`, `EventPointer`) and `VS-04` (`ClaimRequest`/`ClaimResponse`, `ClaimRecord`, `HashConflict`) | `CON-08`, `GAT-*`, `ZON-*`, `RES-*`, `ANC-*`, `CLM-*` |
 
 ---
 
@@ -521,7 +560,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 | `kind` | No | Default `"turn"`; open string (`1..=64` chars) |
 | `root_id` | No | Default: `external_ref` if present, else the generated `EventId` |
 | `session_id` | No | Persisted in `events.session_id`. When the transport binds a session (`RequestContext`), an envelope value MUST equal it (`ERR_PRIVILEGE_VIOLATION` otherwise). A `tainted` event flips `session_state.tainted = 1`; every event ingested while the session is tainted is itself stored `tainted` (`ING-06`) |
-| `meta` | No | Default `{}`; JSON object; secrets redacted before storage. `meta.resources?: string[]` lists `ResourceKey`s the event touched and populates `event_resources` (`WCH-*`) |
+| `meta` | No | Default `{}`; JSON object; secrets redacted before storage. `meta.resources?: string[]` lists `ResourceKey`s the event touched (indexed by `dk-coding` via typed `Link`s with `rel = "touches"`, `WCH-*`) |
 
 **Prohibited caller field**: An envelope containing a `trust_tier` key MUST be rejected with `ERR_PRIVILEGE_VIOLATION` on every surface (HTTP, UDS, CLI, MCP) so buggy connectors fail loudly instead of silently expecting self-certified trust. Any other unknown key is rejected with `ERR_INVALID_INPUT`.
 
@@ -553,6 +592,10 @@ Every MCP tool runs over JSON-RPC 2.0 stdio and returns structured JSON (plus re
 7. **`memory_query` *(Post-v1 — Deferred to `VS-06`, [ADR-0004](../docs/adr/0004-double-view-sqlite-authorizer-sandbox.md))***
    - Input: `{ "sql": string, "params"?: (string | number | null)[], "scope": string, "parent_scopes"?: string[] }`
    - Output: `{ "columns": string[], "rows": json[][], "truncated": bool, "row_count": int, "byte_count": int, "elapsed_ms": number, "trace_id": string }`
+
+### 4.2b Layer 2 Headless `mem rpc` JSON-Line Protocol (`CON-08b`, `Pre-VS-02`)
+
+Served by `mem rpc [--channel <ch>]` over newline-delimited JSON-RPC 2.0 (`stdin`/`stdout`; diagnostics strictly to `stderr`). Exposes strictly Layer 1 Universal Core primitives (`kernel.info`, `kernel.doctor`, `scope.{ensure,list,stats,gc}`, `event.{append,slice}`, `item.{put,get,list,inbox,quarantine}`, `state.{put,get,list,delete}`, `link.{add,remove,list}`, `recall`, `session.taint`, `trace.{list,stats,feedback}`, `diff`). Enforces `serde(deny_unknown_fields)`, `ERR_PRIVILEGE_VIOLATION` on caller `trust_tier`, TTY downgrade on trusted channel overrides, optional `MEM_SCOPE` ceiling narrowing, and compile-time prohibition of `HumanApproval` (`RPC-01`..`RPC-03`).
 
 ### 4.3 Optional `memd` HTTP / Unix Domain Socket Endpoints (`CON-09`)
 
@@ -612,8 +655,8 @@ Binary: `mem` (daemon binary: `memd`). All commands support `--json` for machine
 | `mem save --scope <id> --kind <k> --title <t> --body <b> [--tags <t>] [--pin] [--supersedes <id>] [--corrects <id>] [--approve]` | Save curated `Item`; `--pin` / `--approve` supplies `HumanApproval` only after the controlling-TTY challenge of `CLI-02` |
 | `mem verify <item_id...> --scope <id>` | Live per-worktree ground-truth `Anchor` check |
 | `mem claim <resource> --scope <id> --author <a> --intent <i> [--ttl <sec>] [--expected-hash <h>]` | Acquire/check advisory `Claim` |
-| `mem inbox [--scope <id>] [--include-tainted]` | Non-blocking review of quarantined/pending `Items` (`--include-tainted` also inspects tainted `Events` behind the `CLI-02` TTY challenge; `TNT-02`) |
-| `mem approve <item_id...> [--pin] [--reason <r>]` / `mem approve --session <id>` | Human approval promoting one or more quarantined items (one TTY challenge per batch) or clearing `Session Taint` |
+| `mem inbox [--scope <id>] [--limit <n>] [--include-tainted]` | Non-blocking review of quarantined/pending `Items` (no TTY needed for untainted pending saves; `--include-tainted` requires the `CLI-02` TTY challenge; `TNT-02`) |
+| `mem approve <item_id...> [--pin] [--reason <r>]` / `mem approve --session-id <id> [--reason <r>]` | Human approval promoting one or more quarantined items (one TTY challenge per batch) or clearing `Session Taint` |
 | `mem quarantine <item_id> --reason <r>` | Quarantine item and cascade to relying dependents |
 | `mem forget <target_id> --reason <r> --yes [--purge]` | Hide via `Tombstone` (default) or physically scrub SQLite/FTS5/WAL bytes (`--purge`, [ADR-0007](../docs/adr/0007-erasure-hide-vs-purge.md)) |
 | `mem session prune --older-than <duration> [--include-tainted] --reason <r>` | Human-approved deletion of old `session_state` rows (skips `tainted = 1` unless `--include-tainted`; `STO-07`) |
@@ -621,7 +664,8 @@ Binary: `mem` (daemon binary: `memd`). All commands support `--json` for machine
 | `mem diff --scope <id> --since <duration_or_ms>` | Show `Items`, `Events`, `Tombstones`, and `Anchors` changed since timestamp |
 | `mem replay [--last <n>] [--threshold <f>] [--margin <f>] [--mmr-lambda <f>] [--max-card-tokens <n>]` | Offline non-regression replay over logged `traces` (incl. cited-ID retention) |
 | `mem doctor` | Verify WAL integrity, FTS5 sync, view self-test, and optional socket health |
-| `mem mcp` | Run 6-tool v1 MCP stdio server |
+| `mem rpc [--channel <ch>]` | Run headless JSON-line JSON-RPC 2.0 server over stdio for Layer 2 SDK embedding (`RPC-01`..`RPC-02`) |
+| `mem mcp` | Run 6-tool v1 Coding-Agent MCP stdio server |
 | `mem query <sql> --scope <id> [--include-tainted]` *(Post-v1)* | Deferred to `VS-06`: run sandboxed read-only SQL |
 
 **Canonical Exit Codes**: `0` OK · `2` invalid arguments/input · `3` sandbox or privilege denied · `4` not found · `5` conflict (OCC hash mismatch or active peer claim) · `6` timeout / resource cap exceeded · `10` internal/storage error.
@@ -635,7 +679,8 @@ Every `KernelError` maps deterministically to one stable `code` string across Ru
 | `KernelError` Variant | Wire Code | HTTP | CLI Exit |
 | :--- | :--- | :--- | :--- |
 | `InvalidInput` | `ERR_INVALID_INPUT` | `400` | `2` |
-| `ScopeNotFound` / `ItemNotFound` / `EventNotFound` | `ERR_NOT_FOUND` | `404` | `4` |
+| `ScopeNotFound` / `ItemNotFound` / `EventNotFound` / `TraceNotFound` / `LinkNotFound` | `ERR_NOT_FOUND` | `404` | `4` |
+| `Conflict` (optimistic CAS `expected_version` mismatch on `state_slots` or `session_state.meta_version`) | `ERR_CONFLICT` | `409` | `5` |
 | `ScopeCycle` / `LineageCycle` | `ERR_CYCLE_DETECTED` | `409` | `5` |
 | `PrivilegeViolation` | `ERR_PRIVILEGE_VIOLATION` | `403` | `3` |
 | `Unauthorized` (missing/invalid `memd` bearer token, bad `Host`, `Origin` present) | `ERR_UNAUTHORIZED` | `401` | `3` |
@@ -672,3 +717,6 @@ Single source of truth for every number the behavioral specs enforce. If a numbe
 | Latency | Gate p50 `< 30 ms`, p99 `< 50 ms`; Resume `< 25 ms` excluding workspace-snapshot acquisition; both measured at the scale envelope below | `GAT-*`, `RES-01` |
 | Scale envelope | Provisional: `1M` events, `50k` items, `2 GB` store, laptop-class SSD (tunable after dogfooding `VS-01`..`VS-04`) | `VS-05` perf criteria |
 | Trace retention | `30` days (`KernelConfig.trace_retention_days`) | `TRC-04` |
+| Working State (`state_slots`) | `slot_key <= 256` chars; `value_json <= 256 KiB`; `list_state` default `100`, max `500` | `STA-01`, `STA-02` |
+| Typed Links (`links`) | `src_id`/`dst_id <= 256` chars; `rel <= 64` chars; `meta_json <= 64 KiB`; `list_links` `node_ids <= 256`, default limit `100`, max `500` | `LNK-01`, `LNK-02` |
+| `dk-core` production size budget | Target `5,500–6,500 LOC` (`crates/dk-core/src/**/*.rs`); review alarm `> 7,000 LOC` | `CLN-02` |
