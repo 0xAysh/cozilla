@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reference Claude Code hook adapter for Debrief Kernel (CNN-01, CLI-05).
+# Reference Claude Code hook adapter for Cozilla (CNN-01, CLI-05).
 #
 # Zero tracked repository files (such as AGENTS.md or CLAUDE.md) are ever modified (INV-03).
 # All taint classification (TNT-08) and citation tracking (TRC-02) execute inside tested Rust.

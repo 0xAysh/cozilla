@@ -2,7 +2,7 @@
 
 - **Status**: Review record (non-normative). **Blocks** execution of [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) until every `Critical` and `High` finding is resolved in the normative spec, [01-CONTRACTS.md](01-CONTRACTS.md), or an ADR.
 - **Date**: 2026-12-11
-- **Reviewed**: [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md), [docs/pre-vs-02.md](../docs/pre-vs-02.md), [CONTEXT.md](../CONTEXT.md), specs `00`, `01`, `03`, `06`, `09`, `README.md`, and the working-tree `dk-core` implementation (`schema.sql`, `kernel.rs`, `gate.rs`, `sessions.rs`, `zones.rs`, `search.rs`, `ingest.rs`), `Makefile`, and `ast-grep/rules/*.yml`.
+- **Reviewed**: [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md), [docs/pre-vs-02.md](../docs/pre-vs-02.md), [CONTEXT.md](../CONTEXT.md), specs `00`, `01`, `03`, `06`, `09`, `README.md`, and the working-tree `cz-core` implementation (`schema.sql`, `kernel.rs`, `gate.rs`, `sessions.rs`, `zones.rs`, `search.rs`, `ingest.rs`), `Makefile`, and `ast-grep/rules/*.yml`.
 - **Baseline observed**: working tree passes `73/73` workspace tests (`cargo test --workspace --locked`), schema `user_version = 3`. `HEAD` (`448f5c0`) is still `user_version = 2` with `60` tests — the baseline the spec depends on is **uncommitted**.
 
 Finding IDs use the prefix `PRV-` (Pre-VS-02 Review). Each carries a severity (`Critical` / `High` / `Medium` / `Low`) and a confidence level (`high` / `moderate` / `low`).
@@ -22,18 +22,18 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 - The problem statement in [00-INVARIANTS-AND-NON-GOALS.md](00-INVARIANTS-AND-NON-GOALS.md) is entirely coding-agent pain: stale code facts, the pull-skip cliff, KV-cache blowups, parallel-agent collisions, memory poisoning.
 - The "universal memory SDK for workflow agents and personal assistants" (`US-25`..`US-28`) has no user, no measured demand, and fixes no failure the flagship has. It enters a space already occupied by mem0, Letta, Zep, and Graphiti.
 - Pre-VS-02 bundles three projects into one gate:
-  1. **Refactor**: split `types.rs`, extract `dk-coding`.
+  1. **Refactor**: split `types.rs`, extract `cz-coding`.
   2. **Five new primitives**: `State Slots`, `Links`, validity windows, `RecallReranker`, `EventHook`.
   3. **Frozen wire contract + SDK**: `mem rpc`, `sdk/ts`, two recipes.
 - The primitives' shapes are designed from guesses about VS-02/VS-04, not from working code. §6 of the spec maps `Anchors`, `Claims`, `Watchlist`, and `Resume Packet` onto them, and that mapping is already wrong in at least five places (`PRV-09`..`PRV-13`). Freezing `mem rpc` and a TS SDK now freezes a contract that will break once VS-02 actually exercises the primitives.
 - The `pi-mono` analogy cuts the other way: layered stacks are typically extracted *after* the top layer works.
-- ADR-0009 rejects the feature-flag option on a weak argument. The real driver for the crate split is the "zero `rusqlite` in `dk-coding`" rule, which is what forces generic primitives. That is a legitimate reason; the ADR should state it.
+- ADR-0009 rejects the feature-flag option on a weak argument. The real driver for the crate split is the "zero `rusqlite` in `cz-coding`" rule, which is what forces generic primitives. That is a legitimate reason; the ADR should state it.
 
 **Required resolution — split the packet:**
 
 | Packet | Scope | When |
 | :--- | :--- | :--- |
-| **`PV2-A`** | Commit the VS-01 baseline; split `types.rs`; extract `dk-coding`; add only what `dk-coding` needs for VS-01 parity: `session_state.meta_json`, `state_slots`, `links`, `list_items`, `scope_stats`, a compound write (`PRV-04`), and the missing event reads (`PRV-06`). | Now |
+| **`PV2-A`** | Commit the VS-01 baseline; split `types.rs`; extract `cz-coding`; add only what `cz-coding` needs for VS-01 parity: `session_state.meta_json`, `state_slots`, `links`, `list_items`, `scope_stats`, a compound write (`PRV-04`), and the missing event reads (`PRV-06`). | Now |
 | **`PV2-B`** | `mem rpc`, `sdk/ts`, `examples/sdk/*`, `EventHook`, `ScopeHandle` sugar, `Kernel::open_local`, validity windows. | After VS-02 lands and has exercised the primitives |
 
 ---
@@ -60,7 +60,7 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ### `PRV-03` — RPC methods map to context-free core calls; the scope ceiling does not apply (Critical, confidence: high)
 
-- **Where**: [`RPC-01`](PRE-VS-02-CORE-SDK-AND-CLEANUP.md); [`kernel.rs:387`](../crates/dk-core/src/kernel.rs#L387).
+- **Where**: [`RPC-01`](PRE-VS-02-CORE-SDK-AND-CLEANUP.md); [`kernel.rs:387`](../crates/cz-core/src/kernel.rs#L387).
 - **Defects**:
   - `item.quarantine` → `quarantine_item(item_id, reason)` takes no `RequestContext`, no binding, no approval. Any RPC caller can quarantine any `Item` in any `Scope` by id, including the dependent cascade and pinned `Items` (which also forces `Zone 1` invalidation).
   - `trace.list` → `list_traces(limit, scope_id: Option<_>)` reads traces across all scopes.
@@ -71,7 +71,7 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ### `PRV-04` — Moving `Gate` onto the public SDK loses commit atomicity (Critical, confidence: high)
 
-- **Where**: [`gate.rs:480`](../crates/dk-core/src/gate.rs#L480) (`commit_gate_tx`); [`SDK-04`](PRE-VS-02-CORE-SDK-AND-CLEANUP.md).
+- **Where**: [`gate.rs:480`](../crates/cz-core/src/gate.rs#L480) (`commit_gate_tx`); [`SDK-04`](PRE-VS-02-CORE-SDK-AND-CLEANUP.md).
 - **Current behavior**: one `BEGIN IMMEDIATE` transaction performs the `Zone 1` update, the `last_turn_at` touch, tombstone revalidation of candidates (compacting the payload and re-evaluating emission), the trace insert, and the turn-ledger row. The code's own invariant: "a concurrent forget never leaks into EITHER the Trace OR the GateResponse."
 - **Spec behavior**: `record_trace` writes an opaque `candidates_json` and only *reports* `tombstoned_emitted_ids` afterward. The ledger update (`update_session_meta`) is a second transaction.
 - **Effects**:
@@ -100,23 +100,23 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 - **Defects**:
   - `Resume Packet` needs "recent `Events`" ([PRE-VS-02 §6](PRE-VS-02-CORE-SDK-AND-CLEANUP.md)). The only event reads are `slice_events(event_id, window)` and `search`; there is no `list_events(scope_chain, kind, since)`.
   - `Watchlist` ping-pong detection needs the author and `lamport_ts` of each `touches` event; there is no `get_events(ids)`.
-  - `scope_stats` is specified only as "top tags/entities". `Zone 1` must be byte-identical (`INV-03`), and the memory map in [`zones.rs:344`](../crates/dk-core/src/zones.rs#L344) has exact rules (tags first, fall back to entities, first 5 tokens per row, token length `>= 2`, count-desc then lexical sort, top 5). `scope_stats` must be specified to that precision or every `zone1_hash` changes.
-- **Pre-existing bug**: the entity fallback queries `ORDER BY id ASC LIMIT 200` ([`zones.rs:379`](../crates/dk-core/src/zones.rs#L379)) — the **oldest** 200 events — so a mature repo's memory map is frozen on ancient entities. Fix it deliberately with a replay / golden-fixture run (`VER-05`), not as a side effect of the move.
-- **Required resolution**: add `list_events` and `get_events(ids)` to the `dk-core` SDK and specify `scope_stats` exactly.
+  - `scope_stats` is specified only as "top tags/entities". `Zone 1` must be byte-identical (`INV-03`), and the memory map in [`zones.rs:344`](../crates/cz-core/src/zones.rs#L344) has exact rules (tags first, fall back to entities, first 5 tokens per row, token length `>= 2`, count-desc then lexical sort, top 5). `scope_stats` must be specified to that precision or every `zone1_hash` changes.
+- **Pre-existing bug**: the entity fallback queries `ORDER BY id ASC LIMIT 200` ([`zones.rs:379`](../crates/cz-core/src/zones.rs#L379)) — the **oldest** 200 events — so a mature repo's memory map is frozen on ancient entities. Fix it deliberately with a replay / golden-fixture run (`VER-05`), not as a side effect of the move.
+- **Required resolution**: add `list_events` and `get_events(ids)` to the `cz-core` SDK and specify `scope_stats` exactly.
 
 ### `PRV-07` — "Zero coding in core" is not true of what remains in core (High, confidence: high)
 
 - **Residue the spec does not address**:
-  - [`search.rs:627`](../crates/dk-core/src/search.rs#L627) hardcodes `kind_bonus` for `anti_pattern | warning | rule | file_change | contract | outcome`, plus an `anchor_mult` constant — `Gate` scoring inside core.
+  - [`search.rs:627`](../crates/cz-core/src/search.rs#L627) hardcodes `kind_bonus` for `anti_pattern | warning | rule | file_change | contract | outcome`, plus an `anchor_mult` constant — `Gate` scoring inside core.
   - The "generic" `traces` table keeps `zone1_hash`, `gate_fired`, `injected_tokens`.
   - Ingest echo-stripping knows the `<mem-recall>` and `L0 TOC` markers.
   - `os_adapters` exports harness-PID session-file helpers (`read_pid_session_file`, `write_pid_session_file`, `resolve_harness_pid_from`, `current_parent_pid`) — Claude Code hook glue.
-- **Required resolution**: move kind bonuses into a `ScoringProfile` in `KernelConfig` supplied by `dk-coding`; let the vertical register echo markers; move PID helpers to `dk-cli`; either move the trace columns into `meta_json` or record that they stay. State explicitly that core scoring changes fall under `dk-coding`'s `mem replay` non-regression law (`TRC-03`, `VER-05`).
+- **Required resolution**: move kind bonuses into a `ScoringProfile` in `KernelConfig` supplied by `cz-coding`; let the vertical register echo markers; move PID helpers to `cz-cli`; either move the trace columns into `meta_json` or record that they stay. State explicitly that core scoring changes fall under `cz-coding`'s `mem replay` non-regression law (`TRC-03`, `VER-05`).
 
 ### `PRV-08` — `WorkspaceFs` is a dead type parameter in core (High, confidence: high)
 
-- **Where**: [`kernel.rs:174`](../crates/dk-core/src/kernel.rs#L174).
-- **Defect**: `dk-core` never uses `fs()` beyond the accessor. Its only consumer (`Anchors`) is moving to `dk-coding`.
+- **Where**: [`kernel.rs:174`](../crates/cz-core/src/kernel.rs#L174).
+- **Defect**: `cz-core` never uses `fs()` beyond the accessor. Its only consumer (`Anchors`) is moving to `cz-coding`.
 - **Required resolution**: `Kernel<C, E>`; `CodingHarness` owns `F`. Every generic signature shrinks (`ScopeHandle<'_, C, F, E>` → `ScopeHandle<'_, C, E>`), consistent with AGENTS.md's port discipline.
 
 ---
@@ -143,8 +143,8 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ### `PRV-12` — Nothing creates `touches` links for non-hook ingest (High, confidence: high)
 
-- [`ingest.rs:192`](../crates/dk-core/src/ingest.rs#L192) currently indexes `meta.resources[]` into `event_resources` inside the ingest transaction (`ING-06`). The spec calls the table "unused", drops it, and delegates indexing to outer verticals.
-- Events arriving via `mem ingest` JSONL, `event.append` over RPC, `memd`, or another harness never pass through `dk-coding`; peers' edits become invisible to the `Watchlist`. Post-hoc indexing is non-atomic: a crash between event commit and link write leaves the event unindexed.
+- [`ingest.rs:192`](../crates/cz-core/src/ingest.rs#L192) currently indexes `meta.resources[]` into `event_resources` inside the ingest transaction (`ING-06`). The spec calls the table "unused", drops it, and delegates indexing to outer verticals.
+- Events arriving via `mem ingest` JSONL, `event.append` over RPC, `memd`, or another harness never pass through `cz-coding`; peers' edits become invisible to the `Watchlist`. Post-hoc indexing is non-atomic: a crash between event commit and link write leaves the event unindexed.
 - **Required resolution**: either a generic opt-in rule in core (e.g., `IngestRequest.links: Vec<LinkSpec>` written in the same transaction) or an explicit statement that coverage is hook-only.
 
 ### `PRV-13` — `Purge` leaves derived data behind (High, confidence: moderate)
@@ -187,14 +187,14 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ### `PRV-18` — Verification command 3 can never pass (Medium, confidence: high)
 
-- [PRE-VS-02 §7](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) command 3, `cargo tree -p dk-coding`, always lists `rusqlite` transitively through `dk-core`.
-- **Required resolution**: `cargo tree -p dk-coding --depth 1`, matching what the `Makefile` already does for `dk-mcp` / `dk-cli`.
+- [PRE-VS-02 §7](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) command 3, `cargo tree -p cz-coding`, always lists `rusqlite` transitively through `cz-core`.
+- **Required resolution**: `cargo tree -p cz-coding --depth 1`, matching what the `Makefile` already does for `cz-mcp` / `cz-cli`.
 
 ### `PRV-19` — LOC target is arithmetically implausible (Medium, confidence: moderate)
 
 | | LOC |
 | :--- | ---: |
-| `crates/dk-core/src/**/*.rs` today | `11,673` |
+| `crates/cz-core/src/**/*.rs` today | `11,673` |
 | Removed: `gate.rs`, `zones.rs`, `replay.rs`, coding parts of `sessions.rs`/`types.rs`, PID glue | `≈ −3,100 to −3,300` |
 | Added: `state.rs`, `links.rs`, `ScopeHandle` builders, v4 migration, list/stats/get APIs, session meta, reranker/hook, new types | `≈ +2,500 to +2,900` |
 | **Expected result** | **`≈ 10,500–11,000`** |
@@ -204,7 +204,7 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ### `PRV-20` — v3→v4 migration embeds coding knowledge in core (Medium, confidence: high)
 
-- Translating `zone1_*`, watchlist columns, and `session_turns` into `meta_json["coding"]` hardcodes `dk-coding`'s data layout inside `dk-core` (`INV-05`).
+- Translating `zone1_*`, watchlist columns, and `session_turns` into `meta_json["coding"]` hardcodes `cz-coding`'s data layout inside `cz-core` (`INV-05`).
 - `Zone 1` state is a cache (dropping it costs one KV-cache miss); unfinalized turns cost at most some lost citations.
 - **Required resolution**: drop that data in the migration instead of translating it.
 
@@ -216,8 +216,8 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ### `PRV-22` — `HumanApproval` ban in `rpc.rs` is lint-only (Medium, confidence: high)
 
-- `rpc.rs` lives in `dk-cli` next to modules that construct approvals. A call such as `commands::forget_with_tty(...)` never mentions the `HumanApproval` token, so `ast-grep/rules/forbid-human-approval-in-mcp.yml` cannot see it.
-- **Required resolution**: move RPC into its own `dk-rpc` crate under the same rule as `dk-mcp`.
+- `rpc.rs` lives in `cz-cli` next to modules that construct approvals. A call such as `commands::forget_with_tty(...)` never mentions the `HumanApproval` token, so `ast-grep/rules/forbid-human-approval-in-mcp.yml` cannot see it.
+- **Required resolution**: move RPC into its own `cz-rpc` crate under the same rule as `cz-mcp`.
 
 ---
 

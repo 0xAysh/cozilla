@@ -1,10 +1,10 @@
 # 05 — Cross-Model Resume, Coding Vertical Sidecars (`Anchors`, `Claims`), Traces/Replay, and Extension Seams
 
-Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-05`, `CON-06`, `CON-08`, `CON-10`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Sections 1–3 (`RES-*`, `ANC-*`, `CLM-*`) live in **Layer 3 (`dk-coding`)**, built strictly on `dk-core`'s universal `links`, `state_slots`, `list_items`, `list_scopes`, and `WorkspaceFs` primitives with **zero** coding-specific SQLite tables. Section 4 splits cleanly between `dk-core`'s generic `traces` / citation / feedback primitives (`TRC-01`, `TRC-02`, `TRC-04`) and `dk-coding`'s offline `mem replay` (`TRC-03`).
+Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-05`, `CON-06`, `CON-08`, `CON-10`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Sections 1–3 (`RES-*`, `ANC-*`, `CLM-*`) live in **Layer 3 (`cz-coding`)**, built strictly on `cz-core`'s universal `links`, `state_slots`, `list_items`, `list_scopes`, and `WorkspaceFs` primitives with **zero** coding-specific SQLite tables. Section 4 splits cleanly between `cz-core`'s generic `traces` / citation / feedback primitives (`TRC-01`, `TRC-02`, `TRC-04`) and `cz-coding`'s offline `mem replay` (`TRC-03`).
 
 ---
 
-## 1. Cross-Model `memory_resume(scope)` (`RES-*`, `dk-coding`, `VS-02`)
+## 1. Cross-Model `memory_resume(scope)` (`RES-*`, `cz-coding`, `VS-02`)
 
 `CodingHarness::resume(req)` compiles a crisp, live-verified `Zone 2` `Resume Packet` in `<25 ms` so a user can stop work in one model/harness and type `"continue <project>"` in another with zero raw-transcript replay.
 
@@ -47,18 +47,18 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-0
 
 ---
 
-## 2. Opt-In Per-Worktree Ground-Truth `Anchors` (`ANC-*`, `dk-coding`, `VS-02`)
+## 2. Opt-In Per-Worktree Ground-Truth `Anchors` (`ANC-*`, `cz-coding`, `VS-02`)
 
-`Anchors` eliminate stale-memory regressions (`MemDev-Bench`) while keeping `0 ms` disk overhead for personal notes and non-anchored items — implemented in `dk-coding` strictly on top of `dk-core`'s `links` and `state_slots` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
+`Anchors` eliminate stale-memory regressions (`MemDev-Bench`) while keeping `0 ms` disk overhead for personal notes and non-anchored items — implemented in `cz-coding` strictly on top of `cz-core`'s `links` and `state_slots` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
 
-**Storage mapping over `dk-core` (`OPEN-03` preserved)**:
+**Storage mapping over `cz-core` (`OPEN-03` preserved)**:
 - **Anchor definition**: stored as a scoped typed `Link` (`LNK-01`): `src_id = item_id`, `dst_id = "file:<normalized_path>"`, `rel = "anchored_to"`, `meta = { "verifier": "<verifier>", "ref": <ref_json>, "fingerprint": "<sha256_or_empty>" }`. Because `scoped_links` filters tombstoned `src_id` and `ForgetMode::Purge` deletes touching links automatically, anchor cleanup is free — AND `list_links(node_ids = ["file:<path>"], Incoming, rel = "anchored_to")` provides free O(1) reverse file-to-memory lookup!
 - **Per-worktree freshness cache (`anchor_cache`)**: stored as a `State Slot` (`STA-01`) under key `"coding:acache:<sha256(workspace_root)[:16]>:<link_id>"` (`ttl_ms = 7 days`) holding `{ status, cached_mtime_ms, cached_size, shifted_ref, checked_at }`. `Freshness` is NEVER written to `items.status`, so two agents on different Git branches never thrash shared item state. When `req.ctx.workspace_root` is `None`, anchored items resolve to `AnchorStatus::Unknown` with zero filesystem calls.
 
 ### Zero-Cost Opt-In Rule (`ANC-01`)
 
 - An `Item` with zero outgoing `rel = "anchored_to"` `Link`s MUST incur **zero** `WorkspaceFs` calls (`0 ms` no-op) during `verify_items`, `search`, `run_gate`, and `resume`, and is treated as `unanchored` (`anchor_mult = 1.0`).
-- Verification MUST run ONLY on explicit `verify_items(item_ids)` or on the top `<= 12` ranked candidates inside `dk-coding` (`search` via `RecallReranker` / `run_gate` / `resume` / `compile_zone1`), using `req.ctx.workspace_root` and batch `kernel.list_links(node_ids = top_item_ids, Outgoing, rel = Some("anchored_to"))`.
+- Verification MUST run ONLY on explicit `verify_items(item_ids)` or on the top `<= 12` ranked candidates inside `cz-coding` (`search` via `RecallReranker` / `run_gate` / `resume` / `compile_zone1`), using `req.ctx.workspace_root` and batch `kernel.list_links(node_ids = top_item_ids, Outgoing, rel = Some("anchored_to"))`.
 
 ### Secret & Size Guardrails (`ANC-02`)
 
@@ -89,14 +89,14 @@ Before reading any file via `WorkspaceFs`:
 
 ---
 
-## 3. Advisory `Claims` & Optimistic Concurrency (`CLM-*`, `dk-coding`, `VS-04`)
+## 3. Advisory `Claims` & Optimistic Concurrency (`CLM-*`, `cz-coding`, `VS-04`)
 
-Implemented in `dk-coding` strictly on top of `dk-core`'s `state_slots` (native CoW + TTL + CAS) and `list_scopes` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
+Implemented in `cz-coding` strictly on top of `cz-core`'s `state_slots` (native CoW + TTL + CAS) and `list_scopes` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
 
 - **`CLM-01` (Open-String Resources, Storage Key & TTL)**:
   - `ResourceKey` MUST follow `<prefix>:<value>` (recommended prefixes: `file:`, `sym:`, `task:`, `port:`, `env:`; any lowercase ASCII prefix `[a-z0-9_-]{1,16}:.+` is accepted).
   - Default `ttl_sec = 300` (5 min), clamped/validated to `30..=3600`. Stored in `state_slots` with `ttl_ms = Some(ttl_sec * 1000)` under key `"coding:claim:<resource>:<author_id>"` and JSON value `{ "resource", "author_id", "intent" }`.
-  - Expired rows (`expires_at <= clock.now_ms()`) are automatically filtered by `dk-core`'s `get_state`/`list_state` (`STA-01`).
+  - Expired rows (`expires_at <= clock.now_ms()`) are automatically filtered by `cz-core`'s `get_state`/`list_state` (`STA-01`).
   - **Where a claim lives**: `claim_resource` calls `kernel.list_scopes(ctx, scope_chain)` and picks the first (nearest) ancestor scope with `ephemeral == false`. Subagents run in private ephemeral scopes (`US-15`); storing the `State Slot` in the nearest non-ephemeral ancestor ensures siblings see the collision.
 - **`CLM-02` (Advisory Lease Acquisition & Renewal)**:
   - Calling `CodingHarness::claim_resource` with `check_only = false`:
@@ -109,17 +109,17 @@ Implemented in `dk-coding` strictly on top of `dk-core`'s `state_slots` (native 
 
 ---
 
-## 4. Traces (`dk-core`), Deterministic `$0` Citation Check, and Offline `mem replay` (`dk-coding`) (`TRC-*`)
+## 4. Traces (`cz-core`), Deterministic `$0` Citation Check, and Offline `mem replay` (`cz-coding`) (`TRC-*`)
 
-- **`TRC-01` (Trace Recording — `dk-core`)**:
-  - `dk-core` records a trace on `search` (when `record_trace = true`), `slice_events`, and `save_item`, and exposes `Kernel::record_trace(RecordTraceRequest)` (with optional `max_busy_ms` cap and concurrent-forget tombstone checking, `SDK-04`) so `dk-coding` (`run_gate`, `resume`) and custom verticals log structured telemetry cleanly.
+- **`TRC-01` (Trace Recording — `cz-core`)**:
+  - `cz-core` records a trace on `search` (when `record_trace = true`), `slice_events`, and `save_item`, and exposes `Kernel::record_trace(RecordTraceRequest)` (with optional `max_busy_ms` cap and concurrent-forget tombstone checking, `SDK-04`) so `cz-coding` (`run_gate`, `resume`) and custom verticals log structured telemetry cleanly.
   - `emitted_ids_json` stores the exact ordered list of `ItemId`/`EventId` strings emitted (along with their anchored file paths / distinctive symbols inside `candidates_json`) so citation matching and replay can check retention of specific cited evidence.
-  - `candidates_json` for `dk-coding` `run_gate` MUST store the top `10` scored candidate summaries (`{ id, source, score, raw_bm25, bm25_norm, entity_boost, scope_bonus, kind_bonus, trust_mult, anchor_mult, scope_depth, anchor_status, has_exact_entity_hit, token_cost, byte_cost, root_id, citation_tokens, pinned }`) plus the `10 × 10` pairwise lexical Jaccard matrix (45 floats) so `mem replay` can re-evaluate alternative thresholds, margins, `mmr_lambda`, and token caps offline.
-- **`TRC-02` (Kernel-Internal `$0` Turn Outcome & Cited-ID Recording — `dk-core`)**:
-  - `Kernel::record_turn_outcome(trace_id, assistant_text) -> Result<TurnOutcomeReceipt, KernelError>` lives inside `dk-core` (keeping citation logic out of outer harnesses).
+  - `candidates_json` for `cz-coding` `run_gate` MUST store the top `10` scored candidate summaries (`{ id, source, score, raw_bm25, bm25_norm, entity_boost, scope_bonus, kind_bonus, trust_mult, anchor_mult, scope_depth, anchor_status, has_exact_entity_hit, token_cost, byte_cost, root_id, citation_tokens, pinned }`) plus the `10 × 10` pairwise lexical Jaccard matrix (45 floats) so `mem replay` can re-evaluate alternative thresholds, margins, `mmr_lambda`, and token caps offline.
+- **`TRC-02` (Kernel-Internal `$0` Turn Outcome & Cited-ID Recording — `cz-core`)**:
+  - `Kernel::record_turn_outcome(trace_id, assistant_text) -> Result<TurnOutcomeReceipt, KernelError>` lives inside `cz-core` (keeping citation logic out of outer harnesses).
   - Purely deterministically (`$0` LLM), it checks each emitted ID in the trace's `emitted_ids_json` against `assistant_text`: an emitted candidate counts as cited if `assistant_text` references its `item_id`/`event_id`, its anchored file path, or a distinctive code symbol from `citation_tokens`.
   - Persists `cited = 1` if at least one emitted ID matched (else `0`) AND stores the matched IDs in `cited_ids_json`.
-- **`TRC-03` (Offline Non-Regression `mem replay` — `dk-coding`)**:
+- **`TRC-03` (Offline Non-Regression `mem replay` — `cz-coding`)**:
   - `CodingHarness::replay_traces(ReplayRequest { last_n, candidate_policy })` reads the last `N` `gate` traces (default 50) via `kernel.list_traces_filtered(last_n, None, Some("gate"))`, re-applies `candidate_policy` (`score_threshold`, `margin_threshold`, `mmr_lambda`, `max_card_tokens`) over each trace's saved `candidates_json` (computing both whether the Gate fires AND the exact set of `replayed_emitted_ids` packed within `max_card_tokens`), and reports:
     - `total_traces`, `baseline_fired`, `candidate_fired`, `silence_rate_baseline`, `silence_rate_candidate`
     - `newly_fired_ids`, `newly_silenced_ids`, `dropped_cited_trace_ids`
@@ -142,7 +142,7 @@ Implemented in `dk-coding` strictly on top of `dk-core`'s `state_slots` (native 
 
 ## 5. Future Extension Seams (Zero Core Edits — Do NOT Build on Day 1)
 
-Because `dk-core` exposes `RecallReranker`, post-commit `EventHook` (`MemoryEvent`), `state_slots`, `links`, and open-string kinds, future extensions snap on outside `dk-core` with zero schema edits:
+Because `cz-core` exposes `RecallReranker`, post-commit `EventHook` (`MemoryEvent`), `state_slots`, `links`, and open-string kinds, future extensions snap on outside `cz-core` with zero schema edits:
 
 | Future Capability | Out-of-Core Extension Seam | Attaches Via |
 | :--- | :--- | :--- |

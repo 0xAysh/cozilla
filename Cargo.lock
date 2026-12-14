@@ -241,34 +241,23 @@ dependencies = [
 ]
 
 [[package]]
-name = "digest"
-version = "0.11.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
-dependencies = [
- "block-buffer",
- "const-oid",
- "crypto-common",
-]
-
-[[package]]
-name = "dk-cli"
+name = "cz-cli"
 version = "0.1.0"
 dependencies = [
  "clap",
- "dk-core",
- "dk-mcp",
- "dk-testkit",
+ "cz-core",
+ "cz-mcp",
+ "cz-testkit",
  "serde",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "dk-core"
+name = "cz-core"
 version = "0.1.0"
 dependencies = [
- "dk-testkit",
+ "cz-testkit",
  "getrandom",
  "proptest",
  "regex",
@@ -281,23 +270,34 @@ dependencies = [
 ]
 
 [[package]]
-name = "dk-mcp"
+name = "cz-mcp"
 version = "0.1.0"
 dependencies = [
- "dk-core",
- "dk-testkit",
+ "cz-core",
+ "cz-testkit",
  "serde",
  "serde_json",
  "tempfile",
 ]
 
 [[package]]
-name = "dk-testkit"
+name = "cz-testkit"
 version = "0.1.0"
 dependencies = [
- "dk-core",
+ "cz-core",
  "serde_json",
  "sha2",
+]
+
+[[package]]
+name = "digest"
+version = "0.11.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "f1dd6dbb5841937940781866fa1281a1ff7bd3bf827091440879f9994983d5c2"
+dependencies = [
+ "block-buffer",
+ "const-oid",
+ "crypto-common",
 ]
 
 [[package]]

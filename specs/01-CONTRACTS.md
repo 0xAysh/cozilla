@@ -1,6 +1,6 @@
 # 01 — Frozen Contracts (Single Source of Truth)
 
-This file is the **single source of truth** for the frozen database schema (`store.sql`, schema `v4`), Layer 1 `dk-core` (`Kernel<C, F, E>` + `ScopeHandle`) and Layer 3 `dk-coding` (`CodingHarness`) Rust interfaces and domain types, wire schemas (JSONL ingest, Layer 2 headless `mem rpc`, 6 v1 MCP tools + Post-v1 `memory_query`, optional HTTP/UDS endpoints, `<mem-recall>` / `L0 TOC` formats, CLI commands), and canonical error codes. All behavioral specs (`02`–`06`, `PRE-VS-02`) reference these definitions without duplicating them.
+This file is the **single source of truth** for the frozen database schema (`store.sql`, schema `v4`), Layer 1 `cz-core` (`Kernel<C, F, E>` + `ScopeHandle`) and Layer 3 `cz-coding` (`CodingHarness`) Rust interfaces and domain types, wire schemas (JSONL ingest, Layer 2 headless `mem rpc`, 6 v1 MCP tools + Post-v1 `memory_query`, optional HTTP/UDS endpoints, `<mem-recall>` / `L0 TOC` formats, CLI commands), and canonical error codes. All behavioral specs (`02`–`06`, `PRE-VS-02`) reference these definitions without duplicating them.
 
 ---
 
@@ -9,11 +9,11 @@ This file is the **single source of truth** for the frozen database schema (`sto
 - External wire contracts MUST use brand-neutral identifiers so the repository or product can be renamed cleanly without breaking clients:
   - MCP tool prefix: `memory_*`
   - HTTP/UDS prefix: `/v1/*`
-  - Recall XML wrapper: `<mem-recall ...>...</mem-recall>` (echo-stripper MUST also recognize legacy aliases `<memkernel-recall>` and `<debrief-recall>`)
+  - Recall XML wrapper: `<mem-recall ...>...</mem-recall>` (echo-stripper MUST also recognize aliases `<cozilla-recall>`, `<memkernel-recall>`, and `<debrief-recall>`)
   - CLI & daemon binary names: `mem`, `memd`
   - Environment variables: `MEM_HOME`, `MEM_DB_PATH`, `MEM_SOCKET`, `MEM_HTTP_ADDR`, `MEM_WORKSPACE_ROOT`
-- All product-branded defaults MUST live in one `BrandConfig` struct in `dk-core`:
-  - `DEFAULT_DATA_DIR_NAME = ".debrief-kernel"`
+- All product-branded defaults MUST live in one `BrandConfig` struct in `cz-core`:
+  - `DEFAULT_DATA_DIR_NAME = ".cozilla"`
   - `DEFAULT_DB_FILENAME = "store.db"`
   - `DEFAULT_SOCKET_FILENAME = "memd.sock"`
 
@@ -21,7 +21,7 @@ This file is the **single source of truth** for the frozen database schema (`sto
 
 ## 2. Frozen SQLite Schema (`store.sql`, Schema `v4`) (`CON-02`)
 
-Executed verbatim on database initialization inside one `BEGIN IMMEDIATE` transaction that also sets `PRAGMA user_version = 4` (`STO-01`, `STO-10`, with automatic forward-only `v1 -> v2 -> v3 -> v4` migrations). `store.sql` contains DDL only: connection PRAGMAs (`journal_mode`, `synchronous`, `foreign_keys`, `busy_timeout`) are per-connection setup applied *before* any transaction (`STO-01`), because SQLite silently ignores `journal_mode` and `foreign_keys` changes inside a transaction. All **8 universal Core tables** (`scopes`, `events`, `items`, `tombstones`, `state_slots`, `links`, `session_state`, `traces`) plus `events_fts` and `items_fts` live in `main`; coding-agent vertical features (`dk-coding`: `Zone 1` cache, `TurnLedger`, `Anchors`, `anchor_cache`, `Claims`, `Watchlist`) build strictly on top of `links`, `state_slots`, and `session_state.meta_json` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Per-connection read-view objects (`_ctx_scopes`, `_dk_ev_<nonce>`, `_dk_it_<nonce>`, `_dk_st_<nonce>`, `_dk_lk_<nonce>`, `scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`) live in `temp`.
+Executed verbatim on database initialization inside one `BEGIN IMMEDIATE` transaction that also sets `PRAGMA user_version = 4` (`STO-01`, `STO-10`, with automatic forward-only `v1 -> v2 -> v3 -> v4` migrations). `store.sql` contains DDL only: connection PRAGMAs (`journal_mode`, `synchronous`, `foreign_keys`, `busy_timeout`) are per-connection setup applied *before* any transaction (`STO-01`), because SQLite silently ignores `journal_mode` and `foreign_keys` changes inside a transaction. All **8 universal Core tables** (`scopes`, `events`, `items`, `tombstones`, `state_slots`, `links`, `session_state`, `traces`) plus `events_fts` and `items_fts` live in `main`; coding-agent vertical features (`cz-coding`: `Zone 1` cache, `TurnLedger`, `Anchors`, `anchor_cache`, `Claims`, `Watchlist`) build strictly on top of `links`, `state_slots`, and `session_state.meta_json` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Per-connection read-view objects (`_ctx_scopes`, `_cz_ev_<nonce>`, `_cz_it_<nonce>`, `_cz_st_<nonce>`, `_cz_lk_<nonce>`, `scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`) live in `temp`.
 
 ```sql
 -- ============================================================================
@@ -211,7 +211,7 @@ CREATE TEMP TABLE _ctx_scopes (
   depth    INTEGER NOT NULL CHECK (depth >= 0)
 );
 
-CREATE TEMP VIEW _dk_ev_<nonce> AS
+CREATE TEMP VIEW _cz_ev_<nonce> AS
 SELECT e.*, s.depth AS scope_depth
 FROM events e
 JOIN _ctx_scopes s ON s.scope_id = e.scope_id
@@ -220,9 +220,9 @@ WHERE t.target_id IS NULL
   AND e.trust_tier != 'tainted';
 
 CREATE TEMP VIEW scoped_events AS
-SELECT * FROM _dk_ev_<nonce>;
+SELECT * FROM _cz_ev_<nonce>;
 
-CREATE TEMP VIEW _dk_it_<nonce> AS
+CREATE TEMP VIEW _cz_it_<nonce> AS
 SELECT i.*, s.depth AS scope_depth
 FROM items i
 JOIN _ctx_scopes s ON s.scope_id = i.scope_id
@@ -244,18 +244,18 @@ WHERE t.target_id IS NULL
   );
 
 CREATE TEMP VIEW scoped_items AS
-SELECT * FROM _dk_it_<nonce>;
+SELECT * FROM _cz_it_<nonce>;
 
-CREATE TEMP VIEW _dk_st_<nonce> AS
+CREATE TEMP VIEW _cz_st_<nonce> AS
 SELECT st.*, s.depth AS scope_depth
 FROM state_slots st
 JOIN _ctx_scopes s ON s.scope_id = st.scope_id
 WHERE st.trust_tier != 'tainted';
 
 CREATE TEMP VIEW scoped_state_slots AS
-SELECT * FROM _dk_st_<nonce>;
+SELECT * FROM _cz_st_<nonce>;
 
-CREATE TEMP VIEW _dk_lk_<nonce> AS
+CREATE TEMP VIEW _cz_lk_<nonce> AS
 SELECT lk.*, s.depth AS scope_depth
 FROM links lk
 JOIN _ctx_scopes s ON s.scope_id = lk.scope_id
@@ -266,7 +266,7 @@ WHERE lk.trust_tier != 'tainted'
   AND td.target_id IS NULL;
 
 CREATE TEMP VIEW scoped_links AS
-SELECT * FROM _dk_lk_<nonce>;
+SELECT * FROM _cz_lk_<nonce>;
 ```
 
 ---
@@ -296,7 +296,7 @@ pub struct TokenCount(u32);        // Deterministic ESTIMATE: ceil(utf8_bytes / 
 pub struct Sha256Hex(String);      // Exactly 64 lowercase hex chars
 pub struct WorkspaceRoot(String);  // 1..=1024 canonical non-empty path without NUL (OPEN-03)
 // Coding-vertical types (`AnchorId`, `AnchorInput`, `AnchorStatus`, `GatePolicy`, `Zone1Packet`,
-// `ReplayReport`, `SessionTurn`, `Resume*`, `Claim*`) live in `crates/dk-coding/src/types.rs`.
+// `ReplayReport`, `SessionTurn`, `Resume*`, `Claim*`) live in `crates/cz-coding/src/types.rs`.
 
 /// Target of `forget`: an Event or an Item, never an arbitrary string.
 pub enum TombstoneTarget { Event(EventId), Item(ItemId) }
@@ -306,7 +306,7 @@ pub enum TombstoneTarget { Event(EventId), Item(ItemId) }
 pub enum ForgetMode { Hide, Purge }
 
 /// Identity of the caller, sealed against untrusted deserialization (`!Deserialize`, private fields).
-/// Bound by edge transport adapters (`dk-mcp`, `mem`) via `RequestContext::new(...)` from launch
+/// Bound by edge transport adapters (`cz-mcp`, `mem`) via `RequestContext::new(...)` from launch
 /// configuration (env / config file / CLI flags of the human operator) — NEVER from LLM tool arguments.
 /// Over UDS, `memd` validates/derives identity from peer credentials; over HTTP, `memd` binds
 /// `channel` and `binding` from per-connector bearer tokens (`connectors.toml`). See ADR-0008 and MCP-05.
@@ -342,19 +342,19 @@ impl HumanApproval {
     pub fn from_explicit_human(approver: AuthorId, reason: impl Into<String>) -> Result<Self, KernelError>;
 }
 
-/// Private to dk-core! Constructible ONLY through Sandbox::open_read_only() after
+/// Private to cz-core! Constructible ONLY through Sandbox::open_read_only() after
 /// binding _ctx_scopes, double-layer nonce TEMP VIEWs, PRAGMA query_only=ON, and sqlite3_limit
 /// (plus sqlite3_set_authorizer and progress_handler in Post-v1 `memory_query`).
 pub(crate) struct SandboxedReadHandle { /* ... */ }
 
-/// Private to dk-core! Constructible ONLY through IngestPipeline::validate(), which applies
+/// Private to cz-core! Constructible ONLY through IngestPipeline::validate(), which applies
 /// channel TrustTier policy, secret redaction, echo stripping, and code tokenization.
 pub(crate) struct ValidatedEnvelope { /* ... */ }
 ```
 
 ### The Only Three Internal Seams (`CON-05`)
 
-No other trait ports exist inside `dk-core` (see [ADR-0002](../docs/adr/0002-deep-kernel-module-and-real-seams.md)). Each has exactly two real adapters: an OS adapter (`OsClock`, `OsWorkspaceFs`, `OsEntropy`) and a deterministic one in `dk-testkit` (`SimClock`, `SimWorkspaceFs`, `SimEntropy`).
+No other trait ports exist inside `cz-core` (see [ADR-0002](../docs/adr/0002-deep-kernel-module-and-real-seams.md)). Each has exactly two real adapters: an OS adapter (`OsClock`, `OsWorkspaceFs`, `OsEntropy`) and a deterministic one in `cz-testkit` (`SimClock`, `SimWorkspaceFs`, `SimEntropy`).
 
 ```rust
 pub trait Clock: Send + Sync {
@@ -363,7 +363,7 @@ pub trait Clock: Send + Sync {
     fn monotonic_ms(&self) -> u64;
 }
 
-/// Sole source of randomness in dk-core: view nonces (SBX-01) and the random bits of every
+/// Sole source of randomness in cz-core: view nonces (SBX-01) and the random bits of every
 /// ULID. Production: OS CSPRNG. DST: seeded PRNG, so a SIM_SEED replays to a byte-identical DB
 /// (VER-03 #6). Without this seam the DST determinism invariant is unachievable.
 pub trait Entropy: Send + Sync {
@@ -402,11 +402,11 @@ pub trait WorkspaceFs: Send + Sync {
 }
 ```
 
-### Deep `dk-core` Kernel Interface & Layer 3 `dk-coding` Vertical Interface (`CON-06`)
+### Deep `cz-core` Kernel Interface & Layer 3 `cz-coding` Vertical Interface (`CON-06`)
 
 ```rust
 // ============================================================================
-// Layer 1: Universal Memory Kernel (`crates/dk-core`)
+// Layer 1: Universal Memory Kernel (`crates/cz-core`)
 // ============================================================================
 pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> { /* private SQLite WAL conn + config + adapters + hooks */ }
 
@@ -479,7 +479,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 }
 
 // ============================================================================
-// Layer 3: Flagship Coding-Agent Vertical (`crates/dk-coding` — ZERO rusqlite!)
+// Layer 3: Flagship Coding-Agent Vertical (`crates/cz-coding` — ZERO rusqlite!)
 // ============================================================================
 pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> { /* borrows &Kernel + GatePolicy */ }
 
@@ -494,11 +494,11 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     pub fn register_turn_trace(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, trace_id: TraceId) -> Result<(), KernelError>;
     pub fn finalize_turn(&self, req: FinalizeTurnRequest) -> Result<FinalizeTurnReceipt, KernelError>;
 
-    // VS-02 (built on dk-core links + state_slots + WorkspaceFs)
+    // VS-02 (built on cz-core links + state_slots + WorkspaceFs)
     pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
     pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
 
-    // VS-04 (built on dk-core state_slots + links + session_state.meta_json)
+    // VS-04 (built on cz-core state_slots + links + session_state.meta_json)
     pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
     pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
     pub fn record_watched_resources(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, resources: &[ResourceKey]) -> Result<SessionState, KernelError>;
@@ -506,21 +506,21 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
 ```
 
 **Ordering & Concurrency Contract**:
-- Every write method in `dk-core` runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`). Post-commit `EventHook` callbacks fire strictly AFTER `COMMIT` and AFTER releasing the writer mutex.
+- Every write method in `cz-core` runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`). Post-commit `EventHook` callbacks fire strictly AFTER `COMMIT` and AFTER releasing the writer mutex.
 - Every read method (`search`, `slice_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
-- `dk-coding` methods compose `dk-core` read and CAS-guarded write calls (`update_session_meta`, `put_state`, `record_trace` with `max_busy_ms = Some(25)` on `Gate`) with zero raw SQLite queries.
+- `cz-coding` methods compose `cz-core` read and CAS-guarded write calls (`update_session_meta`, `put_state`, `record_trace` with `max_busy_ms = Some(25)` on `Gate`) with zero raw SQLite queries.
 
 ### Request / Response Types Partition (`CON-06a`)
 
-Starting in `Pre-VS-02`, `crates/dk-core/src/types/` is split cleanly into `ids.rs`, `context.rs`, `records.rs`, and `ops.rs` (`CLN-02`), while coding-vertical types live in `crates/dk-coding/src/types.rs`.
+Starting in `Pre-VS-02`, `crates/cz-core/src/types/` is split cleanly into `ids.rs`, `context.rs`, `records.rs`, and `ops.rs` (`CLN-02`), while coding-vertical types live in `crates/cz-coding/src/types.rs`.
 
 | Layer / Crate | Type Groups | Source |
 | :--- | :--- | :--- |
-| **`dk-core` (`types/ids.rs`)** | `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot` | `CON-04`, `STA-01`, `LNK-01` |
-| **`dk-core` (`types/context.rs`)** | `RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy` | `CON-04`, `STO-06`, `STO-09` |
-| **`dk-core` (`types/records.rs`)** | `ScopeRecord`, `ScopeStats`, `EventRecord`, `ItemRecord` (incl. `valid_from`/`valid_to`), `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState` (incl. `meta`/`meta_version`), `TombstoneRecord`, `TraceRecord`, `TraceFeedback`, `TraceStats`, `LatencySummary`, `MemoryEvent`, `HitSource`, `SearchHit`, `SimilarItemHit` | `CON-04`, `STA-*`, `LNK-*`, `BTM-*`, `SDK-*` |
-| **`dk-core` (`types/ops.rs`)** | `KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel`, `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `ListItemsRequest`, `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `UpdateSessionMetaRequest`, `RecordTraceRequest`/`RecordTraceReceipt`, `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `ForgetTargetPreview`, `DiffReport`, `DoctorReport` | `CON-06`, `PRE-VS-02` |
-| **`dk-coding` (`types.rs`)** | `GatePolicy`, `GateRequest`/`GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`, `ReplayRequest`/`ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`/`FinalizeTurnReceipt`, plus `VS-02` (`AnchorId`, `AnchorInput`, `AnchorStatus`, `ResumeRequest`/`ResumeResponse`, `VerifyRequest`/`VerifyResponse`, `ItemVerificationResult`, `ItemSummary`, `EventPointer`) and `VS-04` (`ClaimRequest`/`ClaimResponse`, `ClaimRecord`, `HashConflict`) | `CON-08`, `GAT-*`, `ZON-*`, `RES-*`, `ANC-*`, `CLM-*` |
+| **`cz-core` (`types/ids.rs`)** | `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot` | `CON-04`, `STA-01`, `LNK-01` |
+| **`cz-core` (`types/context.rs`)** | `RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy` | `CON-04`, `STO-06`, `STO-09` |
+| **`cz-core` (`types/records.rs`)** | `ScopeRecord`, `ScopeStats`, `EventRecord`, `ItemRecord` (incl. `valid_from`/`valid_to`), `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState` (incl. `meta`/`meta_version`), `TombstoneRecord`, `TraceRecord`, `TraceFeedback`, `TraceStats`, `LatencySummary`, `MemoryEvent`, `HitSource`, `SearchHit`, `SimilarItemHit` | `CON-04`, `STA-*`, `LNK-*`, `BTM-*`, `SDK-*` |
+| **`cz-core` (`types/ops.rs`)** | `KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel`, `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `ListItemsRequest`, `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `UpdateSessionMetaRequest`, `RecordTraceRequest`/`RecordTraceReceipt`, `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `ForgetTargetPreview`, `DiffReport`, `DoctorReport` | `CON-06`, `PRE-VS-02` |
+| **`cz-coding` (`types.rs`)** | `GatePolicy`, `GateRequest`/`GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`, `ReplayRequest`/`ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`/`FinalizeTurnReceipt`, plus `VS-02` (`AnchorId`, `AnchorInput`, `AnchorStatus`, `ResumeRequest`/`ResumeResponse`, `VerifyRequest`/`VerifyResponse`, `ItemVerificationResult`, `ItemSummary`, `EventPointer`) and `VS-04` (`ClaimRequest`/`ClaimResponse`, `ClaimRecord`, `HashConflict`) | `CON-08`, `GAT-*`, `ZON-*`, `RES-*`, `ANC-*`, `CLM-*` |
 
 ---
 
@@ -560,7 +560,7 @@ Starting in `Pre-VS-02`, `crates/dk-core/src/types/` is split cleanly into `ids.
 | `kind` | No | Default `"turn"`; open string (`1..=64` chars) |
 | `root_id` | No | Default: `external_ref` if present, else the generated `EventId` |
 | `session_id` | No | Persisted in `events.session_id`. When the transport binds a session (`RequestContext`), an envelope value MUST equal it (`ERR_PRIVILEGE_VIOLATION` otherwise). A `tainted` event flips `session_state.tainted = 1`; every event ingested while the session is tainted is itself stored `tainted` (`ING-06`) |
-| `meta` | No | Default `{}`; JSON object; secrets redacted before storage. `meta.resources?: string[]` lists `ResourceKey`s the event touched (indexed by `dk-coding` via typed `Link`s with `rel = "touches"`, `WCH-*`) |
+| `meta` | No | Default `{}`; JSON object; secrets redacted before storage. `meta.resources?: string[]` lists `ResourceKey`s the event touched (indexed by `cz-coding` via typed `Link`s with `rel = "touches"`, `WCH-*`) |
 
 **Prohibited caller field**: An envelope containing a `trust_tier` key MUST be rejected with `ERR_PRIVILEGE_VIOLATION` on every surface (HTTP, UDS, CLI, MCP) so buggy connectors fail loudly instead of silently expecting self-certified trust. Any other unknown key is rejected with `ERR_INVALID_INPUT`.
 
@@ -602,7 +602,7 @@ Served by `mem rpc [--channel <ch>]` over newline-delimited JSON-RPC 2.0 (`stdin
 Built in `VS-04` only if the embedded WAL `Fixture 6` benchmark or HTTP connector needs justify a daemon (**OPEN-05**). Served over Unix socket (`$MEM_HOME/memd.sock`, mode `0600`) and optional loopback-only HTTP (`127.0.0.1:<port>`, default `127.0.0.1:7742`, NEVER `0.0.0.0`).
 
 - **Per-client `RequestContext` contract ([ADR-0008](../docs/adr/0008-transport-bound-identity-and-approval.md))**:
-  - **UDS (`0600`, same UID)**: Edge adapters (`dk-mcp`, `mem`) forward their launch-bound `RequestContext` in an explicit `ctx` envelope field (`{ "ctx": { "session_id", "author_id", "channel", "binding", "workspace_root" }, "payload": ... }`). `memd` enforces narrowing against `ctx.binding` and NEVER accepts `HumanApproval` over the wire (approval commands run locally in `mem` CLI).
+  - **UDS (`0600`, same UID)**: Edge adapters (`cz-mcp`, `mem`) forward their launch-bound `RequestContext` in an explicit `ctx` envelope field (`{ "ctx": { "session_id", "author_id", "channel", "binding", "workspace_root" }, "payload": ... }`). `memd` enforces narrowing against `ctx.binding` and NEVER accepts `HumanApproval` over the wire (approval commands run locally in `mem` CLI).
   - **Loopback HTTP**: Every HTTP request MUST carry `Authorization: Bearer <token>` matching `$MEM_HOME/connectors.toml` (mode `0600`, which binds each token to `(allowed_channels, allowed_scopes)`), an exact `Host` header naming the bound loopback address, no `Origin` header (`403`), and JSON/NDJSON `Content-Type` (`DAE-01`). `memd` rejects any request whose `channel` or `scope` exceeds its token's grant (`ERR_PRIVILEGE_VIOLATION`).
 
 | Method & Path | Purpose | Sync Durability |
@@ -719,4 +719,4 @@ Single source of truth for every number the behavioral specs enforce. If a numbe
 | Trace retention | `30` days (`KernelConfig.trace_retention_days`) | `TRC-04` |
 | Working State (`state_slots`) | `slot_key <= 256` chars; `value_json <= 256 KiB`; `list_state` default `100`, max `500` | `STA-01`, `STA-02` |
 | Typed Links (`links`) | `src_id`/`dst_id <= 256` chars; `rel <= 64` chars; `meta_json <= 64 KiB`; `list_links` `node_ids <= 256`, default limit `100`, max `500` | `LNK-01`, `LNK-02` |
-| `dk-core` production size budget | Target `5,500–6,500 LOC` (`crates/dk-core/src/**/*.rs`); review alarm `> 7,000 LOC` | `CLN-02` |
+| `cz-core` production size budget | Target `5,500–6,500 LOC` (`crates/cz-core/src/**/*.rs`); review alarm `> 7,000 LOC` | `CLN-02` |

@@ -1,10 +1,10 @@
-# Debrief Kernel
+# Cozilla
 
-A lean, embedded, local-first **Memory Kernel SDK** (`dk-core` + `mem rpc` + thin SDKs) and flagship **Coding-Agent Vertical** (`dk-coding` + `mem mcp` + `mem` CLI) built on SQLite WAL, FTS5, CoW scopes, scoped working state, typed links, bi-temporal items, kernel taint isolation, and deterministic verification.
+A lean, embedded, local-first **Memory Kernel SDK** (`cz-core` + `mem rpc` + thin SDKs) and flagship **Coding-Agent Vertical** (`cz-coding` + `mem mcp` + `mem` CLI) built on SQLite WAL, FTS5, CoW scopes, scoped working state, typed links, bi-temporal items, kernel taint isolation, and deterministic verification.
 
 ## Language
 
-### Universal Core Memory Primitives (`dk-core`)
+### Universal Core Memory Primitives (`cz-core`)
 
 **Scope**:
 A named isolation context arranged in a parent-child hierarchy (such as a user, personal space, repository, workstream, workflow run, or ephemeral subagent) that governs visibility and Copy-on-Write overrides across `Events`, `Items`, `State Slots`, and `Links`.
@@ -63,18 +63,18 @@ A durable erasure marker that hides a forgotten `Event` or `Item` from all reads
 _Avoid_: Soft delete, archive flag, purge (a `Tombstone` hides; `--purge` removes bytes)
 
 **Recall Reranker**:
-An optional, caller-supplied scoring seam (`RecallReranker`) invoked after scoped FTS5 retrieval and `Origin Root` deduplication and before lexical MMR, enabling hybrid vector fusion, temporal decay, or vertical ranking without forking `dk-core`.
+An optional, caller-supplied scoring seam (`RecallReranker`) invoked after scoped FTS5 retrieval and `Origin Root` deduplication and before lexical MMR, enabling hybrid vector fusion, temporal decay, or vertical ranking without forking `cz-core`.
 _Avoid_: Embedding plugin, RAG model, search filter
 
 **Lifecycle Hook**:
-A post-commit observer callback (`EventHook`) receiving `MemoryEvent` notifications strictly after the SQLite writer lock is released, enabling external vector indexers, Markdown projectors, or telemetry without write-time LLMs in `dk-core`.
+A post-commit observer callback (`EventHook`) receiving `MemoryEvent` notifications strictly after the SQLite writer lock is released, enabling external vector indexers, Markdown projectors, or telemetry without write-time LLMs in `cz-core`.
 _Avoid_: Trigger, webhook, middleware
 
 **Vertical Pack**:
-A domain-specific memory harness built strictly on top of `dk-core`'s public SDK (or `mem rpc`) with zero direct SQLite access—such as `dk-coding` (coding agents), a state-managing workflow agent, or a personal assistant.
+A domain-specific memory harness built strictly on top of `cz-core`'s public SDK (or `mem rpc`) with zero direct SQLite access—such as `cz-coding` (coding agents), a state-managing workflow agent, or a personal assistant.
 _Avoid_: Plugin, microservice, extension backend
 
-### Provenance and Security (`dk-core`)
+### Provenance and Security (`cz-core`)
 
 **Channel**:
 The named source an `Event`, `Item`, `State Slot`, or `Link` arrived through (such as `cli`, `sdk`, `rpc`, `mcp-tool`, `slack`, or `web`), and the input to its default `Trust Tier`.
@@ -120,18 +120,18 @@ _Avoid_: Ingest gate, intake gate, 1-Gate
 A telemetry record of one kernel or vertical operation, later annotated with citation and `helped`/`hurt` feedback, used for observability and offline non-regression replay.
 _Avoid_: Audit log, span, metric
 
-### Flagship Coding-Agent Vertical (`dk-coding`)
+### Flagship Coding-Agent Vertical (`cz-coding`)
 
 **Checkpoint**:
 An `Item` (`kind = "checkpoint"`) that records a `Scope`'s semantic working state (goal, ruled-out paths, next step), written only by an agent or human and used as the spine of a `Resume Packet`.
 _Avoid_: Snapshot, save point, session summary
 
 **L0 TOC**:
-The compact, epoch-frozen Table of Contents of pinned invariants and memory-map signposts compiled by `dk-coding` for `Zone 1` to provide information scent without blowing token budgets.
+The compact, epoch-frozen Table of Contents of pinned invariants and memory-map signposts compiled by `cz-coding` for `Zone 1` to provide information scent without blowing token budgets.
 _Avoid_: System prompt dump, memory block, summary file
 
 **Zone 1**:
-The prefix region of a prompt compiled by `dk-coding` that stays byte-identical across turns while the prompt KV cache is warm, refreshed only at cold-cache boundaries or on critical `Pin` invalidation.
+The prefix region of a prompt compiled by `cz-coding` that stays byte-identical across turns while the prompt KV cache is warm, refreshed only at cold-cache boundaries or on critical `Pin` invalidation.
 _Avoid_: Static prompt, header, pinned context
 
 **Zone 2**:
@@ -139,7 +139,7 @@ The dynamic tail region appended near the current turn for `Recall Cards`, `Resu
 _Avoid_: RAG injection, suffix, dynamic prompt
 
 **Gate**:
-The pre-turn decision step in `dk-coding` that evaluates candidate recalls, active `Claims`, and peer changes, emitting a compact `Zone 2` `Recall Card` only when confidence or collision rules clear their bar and staying silent otherwise.
+The pre-turn decision step in `cz-coding` that evaluates candidate recalls, active `Claims`, and peer changes, emitting a compact `Zone 2` `Recall Card` only when confidence or collision rules clear their bar and staying silent otherwise.
 _Avoid_: Auto-RAG, pre-fetch, router, ingest gate, verification gate (use `Ingest Pipeline` and verification commands)
 
 **Recall Card**:
@@ -147,11 +147,11 @@ A compact `Zone 2` block emitted by the `Gate`, always marked with `<mem-recall>
 _Avoid_: RAG chunk, snippet, injection, pointer card
 
 **Resume Packet**:
-A compact, live-verified working-state handoff compiled by `dk-coding` for a `Scope` so a fresh model or harness can continue work mid-stride without replaying raw transcripts.
+A compact, live-verified working-state handoff compiled by `cz-coding` for a `Scope` so a fresh model or harness can continue work mid-stride without replaying raw transcripts.
 _Avoid_: Bootstrap dump, session summary, transcript replay
 
 **Anchor**:
-An opt-in binding (stored by `dk-coding` as a typed `Link` with `rel = "anchored_to"`) between an `Item` and an external ground-truth reference (such as a file path, code span, or Markdown section) whose content fingerprint is verified on read and cached per worktree in a `State Slot`.
+An opt-in binding (stored by `cz-coding` as a typed `Link` with `rel = "anchored_to"`) between an `Item` and an external ground-truth reference (such as a file path, code span, or Markdown section) whose content fingerprint is verified on read and cached per worktree in a `State Slot`.
 _Avoid_: Citation, file link, mtime check
 
 **Freshness**:
@@ -159,7 +159,7 @@ The verified per-worktree agreement between an `Anchor` and its ground truth: `c
 _Avoid_: Staleness score, validity, age
 
 **Claim**:
-A short-lived, expiring advisory lease (stored by `dk-coding` in a `State Slot` on the nearest non-ephemeral ancestor `Scope`) declaring that an `Author` is actively modifying a named resource (such as a file, symbol, task, or port).
+A short-lived, expiring advisory lease (stored by `cz-coding` in a `State Slot` on the nearest non-ephemeral ancestor `Scope`) declaring that an `Author` is actively modifying a named resource (such as a file, symbol, task, or port).
 _Avoid_: Lock, mutex, reservation, assertion (a `Claim` is never a factual statement)
 
 **Watchlist**:

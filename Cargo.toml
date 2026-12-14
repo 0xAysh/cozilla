@@ -1,10 +1,10 @@
 [workspace]
 resolver = "2"
 members = [
-    "crates/dk-core",
-    "crates/dk-mcp",
-    "crates/dk-cli",
-    "crates/dk-testkit",
+    "crates/cz-core",
+    "crates/cz-mcp",
+    "crates/cz-cli",
+    "crates/cz-testkit",
 ]
 
 [workspace.package]
@@ -29,9 +29,9 @@ unimplemented = "deny"
 dbg_macro = "deny"
 
 [workspace.dependencies]
-dk-core = { path = "crates/dk-core" }
-dk-mcp = { path = "crates/dk-mcp" }
-dk-testkit = { path = "crates/dk-testkit" }
+cz-core = { path = "crates/cz-core" }
+cz-mcp = { path = "crates/cz-mcp" }
+cz-testkit = { path = "crates/cz-testkit" }
 clap = { version = "4.6.10", features = ["derive"] }
 getrandom = "0.4.4"
 proptest = "1.12.0"

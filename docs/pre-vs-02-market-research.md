@@ -1,6 +1,6 @@
-# Debrief: who would switch, and who would pay?
+# Cozilla: who would switch, and who would pay?
 
-**December 11, 2026 · Market research, not a product specification.** Companion to the [technical and product review](pre-vs-02-validation.md). Prices are public offers in USD observed on this date unless labeled as experiments. No prospective customer has been contacted, charged or counted as a Debrief adopter in this research.
+**December 11, 2026 · Market research, not a product specification.** Companion to the [technical and product review](pre-vs-02-validation.md). Prices are public offers in USD observed on this date unless labeled as experiments. No prospective customer has been contacted, charged or counted as a Cozilla adopter in this research.
 
 ## Decision
 
@@ -15,7 +15,7 @@
 | Decision today | **Test first, moderate confidence.** Sell fewer repeated or wrong actions, not more retained context. | **Do not launch horizontally, high confidence.** Test one integration and upgrade offer alongside the coding trial. |
 | Missing proof | Advantage over the best installed alternative, voluntary reuse, paid continuation. | Independent adoption without compensating storage, maintenance savings, paid support renewal. |
 
-**The strongest case for starting with the SDK:** one integration could distribute Debrief to many end users without asking each developer to install hooks. Reverse the order if two independent non-coding teams replace existing storage with the same small interface and one funds production support while the coding trial cannot beat a file. A single commissioned adapter is consulting, not a platform.
+**The strongest case for starting with the SDK:** one integration could distribute Cozilla to many end users without asking each developer to install hooks. Reverse the order if two independent non-coding teams replace existing storage with the same small interface and one funds production support while the coding trial cannot beat a file. A single commissioned adapter is consulting, not a platform.
 
 ## What the survey actually measures
 
@@ -74,7 +74,7 @@ Languages overlap and describe general development, not preferred bindings. **Do
 | [Claude Code #68593](https://github.com/anthropics/claude-code/issues/68593) describes overwriting an active ticket; [#24382](https://github.com/anthropics/claude-code/issues/24382) requests shared repository learning. [Copilot Memory](https://docs.github.com/en/copilot/concepts/prompting-and-context/copilot-memory) already checks repository citations against the current branch. | Keep task progress private to its worktree; allow reviewed knowledge to travel. Demonstrate a changed or missing reference in **uncommitted** work. Do not claim citation checks alone are new. |
 | [Entire](https://www.entire.io/pricing) includes session storage and continuous memory free during early access. [WorkLedger](https://workledger-ai.com/pricing) includes all features free through ten people and quotes larger rollouts. [Context Mode](https://contextmode.ai/pricing) offers 10,000 requests/month free; $500/month pools ten million requests plus team rules and private memory. | A small team has credible free choices. The possible budget is for rollout, reliable host upgrades and measured rework avoided, not the right to store more text. No price here isolates the proposed outcome. |
 
-An [operator’s public case study](https://github.com/alessandropcostabr/claude-mem-case-study) reports 22,718 observations over 68 active days on three machines and hundreds of silent daily search errors after a migration. This is one customized installation, not retention evidence for Debrief. It suggests a fallback offer: **inspect what the next agent will actually see and flag missing evidence**, without replacing the existing store. Test this if users refuse another writer or want deliberate resets.
+An [operator’s public case study](https://github.com/alessandropcostabr/claude-mem-case-study) reports 22,718 observations over 68 active days on three machines and hundreds of silent daily search errors after a migration. This is one customized installation, not retention evidence for Cozilla. It suggests a fallback offer: **inspect what the next agent will actually see and flag missing evidence**, without replacing the existing store. Test this if users refuse another writer or want deliberate resets.
 
 ### SDK alternatives and buying triggers
 
@@ -130,7 +130,7 @@ Round each division up. Halving conversion doubles required reach. At just 40 **
 
 ### SDK: sell one maintenance burden removed
 
-1. **Source:** seek ten maintainers through desktop-agent, local-first and workflow integration communities. Ask for a recent customer deployment, storage incident, existing stack, support hours, allowed dependencies, budget holder and release deadline. Exclude teams that simply want hosted extraction. Recruit one outside coding client and two unrelated non-coding teams; do not count `dk-coding` as outside demand.
+1. **Source:** seek ten maintainers through desktop-agent, local-first and workflow integration communities. Ask for a recent customer deployment, storage incident, existing stack, support hours, allowed dependencies, budget holder and release deadline. Exclude teams that simply want hosted extraction. Recruit one outside coding client and two unrelated non-coding teams; do not count `cz-coding` as outside demand.
 2. **Observe:** first test a disposable integration against synthetic data, not a promised stable wire contract. Compare their store with a scoped write → restart → explanation → `Correction` → erasure → populated upgrade. Record independent engineering time, unassisted repeat use after a week, missing semantics, and the code they actually remove. A mock walkthrough can reject a design; it cannot qualify as adoption.
 3. **Charge:** quote $1,500 for a bounded migration evaluation, credited against a $6,000 annual compatibility and upgrade agreement. Require two independent non-coding teams using the same interface without private SQL or a second correctness store, plus at least one funded evaluation before prioritizing the SDK. Require an actual annual agreement before treating support as recurring. If only one host wants it, maintain that adapter; if all need bespoke work, reject the general SDK hypothesis.
 

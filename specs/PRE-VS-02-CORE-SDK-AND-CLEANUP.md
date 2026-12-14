@@ -9,18 +9,18 @@
 
 ## 1. Motivation & Design Goal
 
-`VS-01` proved the storage, scoped read-view, FTS5, taint, and observability foundation, but it packed two different responsibilities into one `~11.9k LOC` `dk-core` crate:
+`VS-01` proved the storage, scoped read-view, FTS5, taint, and observability foundation, but it packed two different responsibilities into one `~11.9k LOC` `cz-core` crate:
 
 1. **Universal Memory Kernel substrate (`~5.0k LOC`)**: hierarchical CoW `Scope`s, lossless append-only L2 `Event`s, curated versioned L0/L1 `Item`s, `Tombstone` Hide + `--purge`, fail-closed redaction, deterministic tokenizer, 4-slot FTS5 + lexical MMR, scoped read-only `TEMP VIEW`s, `Trust Tier` / monotonic `Session Taint`, and deterministic `Clock`/`WorkspaceFs`/`Entropy` seams.
 2. **Opinionated Coding-Agent Vertical (`~3.1k LOC` + half of `2,675 LOC` `types.rs`)**: `<mem-recall>` XML formatting, `<!-- MEM L0 TOC -->` Markdown rendering, `<50 ms` `Gate` policy, `Zone 1` KV-cache state, `session_turns` ledgers, and offline `mem replay`.
 
-Meanwhile, builders creating their own agent memory systems (state-managing workflow agents, personal assistants, custom coding harnesses) lack four universal primitives inside `dk-core`: **scoped working state (`State Slot`s)**, **scoped typed `Link`s**, **bi-temporal validity (`valid_from`/`valid_to`/`as_of`)**, and **pluggable retrieval/lifecycle seams (`RecallReranker`, `EventHook`)** exposed over a zero-ceremony Rust SDK and headless JSON-line `mem rpc`.
+Meanwhile, builders creating their own agent memory systems (state-managing workflow agents, personal assistants, custom coding harnesses) lack four universal primitives inside `cz-core`: **scoped working state (`State Slot`s)**, **scoped typed `Link`s**, **bi-temporal validity (`valid_from`/`valid_to`/`as_of`)**, and **pluggable retrieval/lifecycle seams (`RecallReranker`, `EventHook`)** exposed over a zero-ceremony Rust SDK and headless JSON-line `mem rpc`.
 
 **`Pre-VS-02` achieves the best of both worlds** (modeled on `pi-mono`'s `pi-ai` → `pi-agent-core` → `pi-coding-agent` stack):
 
-1. **Clean up and shrink `dk-core`** into a razor-sharp, embeddable **Universal Memory Kernel** (`5,500–6,500 LOC`) with zero coding-agent XML/Markdown/Gate/Zone-1/turn-ledger ceremony.
+1. **Clean up and shrink `cz-core`** into a razor-sharp, embeddable **Universal Memory Kernel** (`5,500–6,500 LOC`) with zero coding-agent XML/Markdown/Gate/Zone-1/turn-ledger ceremony.
 2. **Add the missing universal Core primitives** (`state_slots`, `links`, bi-temporal `items`, `get_item`/`list_items`/`scope_stats`/`list_scopes`, `RecallReranker`, `EventHook`, `ScopeHandle` SDK, `Kernel::open_local`) and ship **headless `mem rpc` + a zero-dep TypeScript SDK** with runnable non-coding vertical recipes.
-3. **Extract our flagship Coding-Agent Vertical into `crates/dk-coding/`** — keeping `Gate`, `Zone 1`/`Zone 2`, `Replay`, and turn ledgers 100% intact, while proving by construction that a rich vertical builds **exclusively on `dk-core`'s public SDK with zero `rusqlite` outside `dk-core`**.
+3. **Extract our flagship Coding-Agent Vertical into `crates/cz-coding/`** — keeping `Gate`, `Zone 1`/`Zone 2`, `Replay`, and turn ledgers 100% intact, while proving by construction that a rich vertical builds **exclusively on `cz-core`'s public SDK with zero `rusqlite` outside `cz-core`**.
 
 ---
 
@@ -28,47 +28,47 @@ Meanwhile, builders creating their own agent memory systems (state-managing work
 
 ```text
 Layer 1 — Universal Memory Kernel (embeddable, zero coding opinions, zero async/net)
-  └── crates/dk-core/          # Deep SQLite WAL + FTS5 kernel behind Kernel<C, F, E> + ScopeHandle
+  └── crates/cz-core/          # Deep SQLite WAL + FTS5 kernel behind Kernel<C, F, E> + ScopeHandle
                                # Owns ALL rusqlite access (8 universal Core tables)
 
 Layer 2 — Language-Agnostic Embedding Surface
-  ├── crates/dk-cli/src/rpc.rs # Headless JSON-line JSON-RPC 2.0 server (`mem rpc`) over Layer 1
+  ├── crates/cz-cli/src/rpc.rs # Headless JSON-line JSON-RPC 2.0 server (`mem rpc`) over Layer 1
   ├── sdk/ts/                  # Zero-dependency TypeScript SDK wrapping `mem rpc`
   └── examples/sdk/            # Runnable vertical recipes (state-agent.ts, personal-agent.ts)
 
 Layer 3 — Flagship Coding-Agent Vertical (dogfoods Layer 1 — ZERO rusqlite!)
-  ├── crates/dk-coding/        # CodingHarness<C, F, E>: Gate, Zone 1/2, Replay, TurnLedger
+  ├── crates/cz-coding/        # CodingHarness<C, F, E>: Gate, Zone 1/2, Replay, TurnLedger
   │                            #   + VS-02: Anchors + Resume Packet
   │                            #   + VS-04: Claims + Watchlist + Conflict Escalation
-  ├── crates/dk-mcp/           # Coding-agent MCP stdio adapter (depends on dk-core + dk-coding)
-  ├── crates/dk-cli/           # `mem` binary: Core commands + `mem rpc` + Coding vertical commands/hooks
-  └── crates/dk-daemon/        # Optional VS-04 `memd` (conditional on OPEN-05)
+  ├── crates/cz-mcp/           # Coding-agent MCP stdio adapter (depends on cz-core + cz-coding)
+  ├── crates/cz-cli/           # `mem` binary: Core commands + `mem rpc` + Coding vertical commands/hooks
+  └── crates/cz-daemon/        # Optional VS-04 `memd` (conditional on OPEN-05)
 
 Verification & Simulation Harness
-  └── crates/dk-testkit/       # SimClock, SimWorkspaceFs, SimEntropy, ReferenceOracle (Core + Coding), DST, Evals
+  └── crates/cz-testkit/       # SimClock, SimWorkspaceFs, SimEntropy, ReferenceOracle (Core + Coding), DST, Evals
 ```
 
 ### Physical Crate Seam Rules (`CLN-01`)
-- `dk-core` MUST NOT depend on `dk-coding`, `dk-mcp`, `dk-cli`, `dk-daemon`, any async/HTTP runtime (`tokio`, `hyper`, `axum`, `reqwest`), or any external channel SDK.
-- `dk-coding` MUST depend ONLY on `dk-core` (plus pure value/serialization crates `serde`, `serde_json`, `sha2`). `dk-coding` MUST NOT depend on `rusqlite` and MUST obey the same `clippy.toml` bans on direct OS clock/FS/RNG calls (reading time, files, and entropy solely through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()` so DST remains deterministic).
-- `dk-mcp` and `crates/dk-cli/src/rpc.rs` MUST NEVER construct `HumanApproval` (enforced by `ast-grep/rules/forbid-human-approval-in-mcp.yml`, extended to cover `rpc.rs`).
+- `cz-core` MUST NOT depend on `cz-coding`, `cz-mcp`, `cz-cli`, `cz-daemon`, any async/HTTP runtime (`tokio`, `hyper`, `axum`, `reqwest`), or any external channel SDK.
+- `cz-coding` MUST depend ONLY on `cz-core` (plus pure value/serialization crates `serde`, `serde_json`, `sha2`). `cz-coding` MUST NOT depend on `rusqlite` and MUST obey the same `clippy.toml` bans on direct OS clock/FS/RNG calls (reading time, files, and entropy solely through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()` so DST remains deterministic).
+- `cz-mcp` and `crates/cz-cli/src/rpc.rs` MUST NEVER construct `HumanApproval` (enforced by `ast-grep/rules/forbid-human-approval-in-mcp.yml`, extended to cover `rpc.rs`).
 
 ### Cleanup & De-Bloating Targets (`CLN-02`)
-1. **Split monolithic `crates/dk-core/src/types.rs` (`2,675 LOC`)** into focused domain submodules:
-   - `crates/dk-core/src/types/mod.rs` (re-exports)
-   - `crates/dk-core/src/types/ids.rs` (newtype IDs and scalars: `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot`)
-   - `crates/dk-core/src/types/context.rs` (`RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy`)
-   - `crates/dk-core/src/types/records.rs` (`ScopeRecord`, `EventRecord`, `ItemRecord`, `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState`, `TombstoneRecord`, `TraceRecord`, `MemoryEvent`, `ScopeStats`)
-   - `crates/dk-core/src/types/ops.rs` (`KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, and Core request/receipt types)
-2. **Move all Coding-Agent Vertical modules and types out of `dk-core` into `crates/dk-coding/`**:
-   - Move `gate.rs`, `zones.rs`, `replay.rs`, and the coding-specific parts of `sessions.rs` (Zone 1 cache state, `TurnLedger` / `finalize_turn`, watchlist helpers) to `crates/dk-coding/src/{gate.rs,zones.rs,replay.rs,turns.rs,types.rs,lib.rs}`.
-   - Keep `dk-core/src/sessions.rs` strictly for durable `Session Taint` monotonicity, `prune_sessions`, and generic CAS-guarded `session_state.meta_json` accessors.
-   - Move `GatePolicy`, `GateRequest`, `GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`, `Zone1Packet`, `OverflowWarning`, `ReplayRequest`, `ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`, `FinalizeTurnReceipt`, `AnchorInput`, and `AnchorStatus` into `dk-coding`.
-3. **Eliminate unused coding-vertical SQLite tables from `dk-core`'s schema (`v4`)**:
+1. **Split monolithic `crates/cz-core/src/types.rs` (`2,675 LOC`)** into focused domain submodules:
+   - `crates/cz-core/src/types/mod.rs` (re-exports)
+   - `crates/cz-core/src/types/ids.rs` (newtype IDs and scalars: `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot`)
+   - `crates/cz-core/src/types/context.rs` (`RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy`)
+   - `crates/cz-core/src/types/records.rs` (`ScopeRecord`, `EventRecord`, `ItemRecord`, `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState`, `TombstoneRecord`, `TraceRecord`, `MemoryEvent`, `ScopeStats`)
+   - `crates/cz-core/src/types/ops.rs` (`KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, and Core request/receipt types)
+2. **Move all Coding-Agent Vertical modules and types out of `cz-core` into `crates/cz-coding/`**:
+   - Move `gate.rs`, `zones.rs`, `replay.rs`, and the coding-specific parts of `sessions.rs` (Zone 1 cache state, `TurnLedger` / `finalize_turn`, watchlist helpers) to `crates/cz-coding/src/{gate.rs,zones.rs,replay.rs,turns.rs,types.rs,lib.rs}`.
+   - Keep `cz-core/src/sessions.rs` strictly for durable `Session Taint` monotonicity, `prune_sessions`, and generic CAS-guarded `session_state.meta_json` accessors.
+   - Move `GatePolicy`, `GateRequest`, `GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`, `Zone1Packet`, `OverflowWarning`, `ReplayRequest`, `ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`, `FinalizeTurnReceipt`, `AnchorInput`, and `AnchorStatus` into `cz-coding`.
+3. **Eliminate unused coding-vertical SQLite tables from `cz-core`'s schema (`v4`)**:
    - Fresh `v4` stores contain **8 universal Core tables** (`scopes`, `events`, `items`, `tombstones`, `state_slots`, `links`, `session_state`, `traces`) plus `events_fts` and `items_fts`.
-   - Unused `VS-02`/`VS-04` tables (`anchors`, `anchor_cache`, `claims`, `event_resources`) and `session_turns` are removed from `schema.sql` because `dk-coding` builds all of them cleanly on top of `links`, `state_slots`, and `session_state.meta_json` (Section 6).
+   - Unused `VS-02`/`VS-04` tables (`anchors`, `anchor_cache`, `claims`, `event_resources`) and `session_turns` are removed from `schema.sql` because `cz-coding` builds all of them cleanly on top of `links`, `state_slots`, and `session_state.meta_json` (Section 6).
 4. **LOC & Hygiene Discipline**:
-   - Target production LOC for `crates/dk-core/src/`: `5,500–6,500 LOC` (hard review alarm above `7,000 LOC`).
+   - Target production LOC for `crates/cz-core/src/`: `5,500–6,500 LOC` (hard review alarm above `7,000 LOC`).
    - Zero dead code (`dead_code = "deny"`), zero `#[allow(clippy::too_many_arguments)]`, zero compatibility shims.
 
 ---
@@ -77,7 +77,7 @@ Verification & Simulation Harness
 
 Schema version advances from `user_version = 3` to `user_version = 4`.
 
-### New & Updated Tables in `crates/dk-core/src/schema.sql`
+### New & Updated Tables in `crates/cz-core/src/schema.sql`
 
 1. **`items` — Bi-Temporal Validity Columns (`BTM-01`)**:
    ```sql
@@ -142,28 +142,28 @@ Schema version advances from `user_version = 3` to `user_version = 4`.
    CREATE INDEX IF NOT EXISTS idx_session_scope ON session_state(scope_id, updated_at DESC);
    ```
    - `tainted` monotonicity and GC immunity (`STO-07`, `RT-27`) remain identical to `VS-01`.
-   - `meta_json` + `meta_version` give any outer vertical (starting with `dk-coding`) durable, CAS-guarded per-session runtime state across short-lived hook processes without polluting `dk-core`'s schema with vertical-specific columns.
+   - `meta_json` + `meta_version` give any outer vertical (starting with `cz-coding`) durable, CAS-guarded per-session runtime state across short-lived hook processes without polluting `cz-core`'s schema with vertical-specific columns.
 
 5. **`traces` — Generic Observability Table**:
-   - Retains all existing `traces` columns unchanged so existing dogfooded traces stay readable and `ForgetMode::Purge` continues scrubbing trace payloads atomically inside `dk-core`.
+   - Retains all existing `traces` columns unchanged so existing dogfooded traces stay readable and `ForgetMode::Purge` continues scrubbing trace payloads atomically inside `cz-core`.
    - `op_kind` remains an open validated string (`1..=32` ASCII `[a-z0-9_-]`) so both Core ops (`search`, `slice`, `save`) and vertical ops (`gate`, `resume`, `verify`, `claim`, or custom builder ops) write cleanly via `Kernel::record_trace`.
 
 ### Scoped Read Views (`CON-03` Extended)
 Every `SandboxedReadHandle` materializes four scoped `TEMP VIEW`s on top of `_ctx_scopes`:
-- `scoped_events` (via `_dk_ev_<nonce>`) — unchanged.
-- `scoped_items` (via `_dk_it_<nonce>`) — unchanged (`valid_from` and `valid_to` projected automatically via `i.*`).
-- `scoped_state_slots` (via `_dk_st_<nonce>`):
+- `scoped_events` (via `_cz_ev_<nonce>`) — unchanged.
+- `scoped_items` (via `_cz_it_<nonce>`) — unchanged (`valid_from` and `valid_to` projected automatically via `i.*`).
+- `scoped_state_slots` (via `_cz_st_<nonce>`):
   ```sql
-  CREATE TEMP VIEW _dk_st_<nonce> AS
+  CREATE TEMP VIEW _cz_st_<nonce> AS
   SELECT st.*, s.depth AS scope_depth
   FROM state_slots st
   JOIN _ctx_scopes s ON s.scope_id = st.scope_id
   WHERE st.trust_tier != 'tainted';
-  CREATE TEMP VIEW scoped_state_slots AS SELECT * FROM _dk_st_<nonce>;
+  CREATE TEMP VIEW scoped_state_slots AS SELECT * FROM _cz_st_<nonce>;
   ```
-- `scoped_links` (via `_dk_lk_<nonce>`):
+- `scoped_links` (via `_cz_lk_<nonce>`):
   ```sql
-  CREATE TEMP VIEW _dk_lk_<nonce> AS
+  CREATE TEMP VIEW _cz_lk_<nonce> AS
   SELECT lk.*, s.depth AS scope_depth
   FROM links lk
   JOIN _ctx_scopes s ON s.scope_id = lk.scope_id
@@ -172,7 +172,7 @@ Every `SandboxedReadHandle` materializes four scoped `TEMP VIEW`s on top of `_ct
   WHERE lk.trust_tier != 'tainted'
     AND ts.target_id IS NULL
     AND td.target_id IS NULL;
-  CREATE TEMP VIEW scoped_links AS SELECT * FROM _dk_lk_<nonce>;
+  CREATE TEMP VIEW scoped_links AS SELECT * FROM _cz_lk_<nonce>;
   ```
 
 ### Forward-Only Migration `v3 -> v4` (`STO-10`)
@@ -241,22 +241,22 @@ Result: a DB migrated `v1 -> v2 -> v3 -> v4` is schema-identical to a fresh `v4`
   - `Kernel::get_item(ctx, scope_chain, item_id) -> Result<Option<ItemRecord>, KernelError>` (via `scoped_items`).
   - `Kernel::list_items(ListItemsRequest { ctx, scope_chain, kind, pinned, as_of, limit }) -> Result<Vec<ItemRecord>, KernelError>` (ordered by `scope_depth ASC, updated_at DESC, id ASC`, cap `500`).
   - `Kernel::list_scopes(ctx, scope_chain) -> Result<Vec<ScopeRecord>, KernelError>` (returns resolved chain scopes in depth order with `ephemeral`/`protected` metadata).
-  - `Kernel::scope_stats(ctx, scope_chain) -> Result<Vec<ScopeStats>, KernelError>` (per-scope active item count, event count, and top tags/entities — powers both general dashboard inspection and `dk-coding`'s Zone 1 Memory Map without raw SQL!).
+  - `Kernel::scope_stats(ctx, scope_chain) -> Result<Vec<ScopeStats>, KernelError>` (per-scope active item count, event count, and top tags/entities — powers both general dashboard inspection and `cz-coding`'s Zone 1 Memory Map without raw SQL!).
   - `Kernel::get_session_state(session_id)` and `Kernel::update_session_meta(UpdateSessionMetaRequest { session_id, scope_id, author_id, expected_version, meta, max_busy_ms })` (CAS-guarded per-session runtime metadata; never alters `tainted`!).
 - **`SDK-02` (Hybrid Retrieval & `RecallReranker` Seam)**:
   - `SearchRequest` gains:
     - `as_of: Option<EpochMs>`
     - `exclude_session_id: Option<SessionId>` (skips self-session L2 Events)
     - `exclude_pinned_items: bool` (skips already-pinned L0 items)
-    - `record_trace: bool` (default `true`; outer verticals like `dk-coding::run_gate` pass `false` when recording a composite trace)
+    - `record_trace: bool` (default `true`; outer verticals like `cz-coding::run_gate` pass `false` when recording a composite trace)
   - `SearchHit` includes `raw_bm25: f64` and `pinned: bool` so rerankers and vertical policies have complete score transparency.
   - `pub trait RecallReranker`: `fn score(&self, query: &str, hit: &SearchHit) -> f64;` (implemented for closures `Fn(&str, &SearchHit) -> f64`).
   - `Kernel::search_with_reranker(req, reranker: Option<&dyn RecallReranker>)` runs the reranker after FTS5 + `Origin Root` dedup and before final lexical MMR selection; non-finite/negative scores clamp to `0.0`.
-  - Export `dk_core::lexical_jaccard(a: &str, b: &str) -> f64` and `dk_core::extract_citation_tokens(title, body, tags_or_entities)` so outer verticals share exact deterministic tokenization.
+  - Export `cz_core::lexical_jaccard(a: &str, b: &str) -> f64` and `cz_core::extract_citation_tokens(title, body, tags_or_entities)` so outer verticals share exact deterministic tokenization.
 - **`SDK-03` (Post-Commit Lifecycle `EventHook`)**:
   - `pub enum MemoryEvent`: `EventIngested`, `ItemSaved`, `StateUpdated`, `StateDeleted`, `LinkAdded`, `LinkRemoved`, `Forgotten`.
   - `Kernel::on_event(&self, hook: impl Fn(&MemoryEvent) + Send + Sync + 'static)` registers an observer invoked strictly **after** the SQLite writer transaction commits and the writer mutex is released (so hooks may safely re-enter `Kernel` without deadlocking).
-  - Enables out-of-core vector indexers, Markdown/Obsidian projectors, or telemetry streams with zero write-time LLMs inside `dk-core` (`INV-01`, `INV-05`).
+  - Enables out-of-core vector indexers, Markdown/Obsidian projectors, or telemetry streams with zero write-time LLMs inside `cz-core` (`INV-01`, `INV-05`).
 - **`SDK-04` (Generic Trace Recording with Bounded Busy Timeout)**:
   - `Kernel::record_trace(RecordTraceRequest { ..., max_busy_ms: Option<u32> }) -> Result<RecordTraceReceipt, KernelError>`:
     - Checks `tombstones` against `emitted_ids` inside the commit transaction and returns `tombstoned_emitted_ids` so callers preserve concurrent-forget response/trace parity.
@@ -293,31 +293,31 @@ Modeled directly on `pi --mode rpc`, `mem rpc` turns the compiled Rust binary in
   - Channel binding (`ADR-0008`): defaults to `channel = "rpc"` (`provisional`); `--channel cli` (or any trusted channel override) without a controlling TTY MUST downgrade to `"rpc"`.
   - Scope ceiling: if `MEM_SCOPE` (+ optional `MEM_EXTRA_ROOTS`) is set in launch env, every RPC request is strictly narrowed against that ceiling (`ERR_PRIVILEGE_VIOLATION` on widening). If unset, `mem rpc` runs in local SDK mode where each request binds to its requested scope chain (still enforcing `Session Taint`, `Quarantine`, and secret redaction).
 - **`RPC-03` (Zero-Dep TypeScript SDK & Runnable Vertical Recipes)**:
-  - `sdk/ts/` (`package.json`, `index.ts`): zero runtime npm dependencies (Node/Bun built-ins only), full TypeScript types, `DebriefClient.spawn(...)` managing a single long-lived `mem rpc` child process, fluent `ScopeClient` mirroring Rust `ScopeHandle`, and optional client-side `rerank` callback over returned candidates.
+  - `sdk/ts/` (`package.json`, `index.ts`): zero runtime npm dependencies (Node/Bun built-ins only), full TypeScript types, `CozillaClient.spawn(...)` managing a single long-lived `mem rpc` child process, fluent `ScopeClient` mirroring Rust `ScopeHandle`, and optional client-side `rerank` callback over returned candidates.
   - `examples/sdk/state-agent.ts`: runnable recipe demonstrating a state-managing workflow agent using CoW branch scopes, CAS optimistic locks (`expectedVersion`), TTL leases, and audit `Event`s.
   - `examples/sdk/personal-agent.ts`: runnable recipe demonstrating a personal assistant using bi-temporal `validFrom`/`validTo` + `asOf`, `Supersession` vs `Correction`, typed entity `Link`s (`person:maya --lives_in--> city:sf`), and hybrid recall.
 
 ---
 
-## 6. Layer 3: Flagship Coding-Agent Vertical (`dk-coding`) (`CLN-04`)
+## 6. Layer 3: Flagship Coding-Agent Vertical (`cz-coding`) (`CLN-04`)
 
-`crates/dk-coding/` wraps `&Kernel<C, F, E>` via `CodingHarness<'a, C, F, E>` (or owning `CodingKernel<C, F, E>`) and implements our entire original coding-agent product **strictly through `dk-core`'s public SDK** (zero `rusqlite`!).
+`crates/cz-coding/` wraps `&Kernel<C, F, E>` via `CodingHarness<'a, C, F, E>` (or owning `CodingKernel<C, F, E>`) and implements our entire original coding-agent product **strictly through `cz-core`'s public SDK** (zero `rusqlite`!).
 
-### Exact Mapping of Existing `VS-01` Coding Features onto `dk-core`
-| Coding Feature | Former Implementation (in `dk-core`) | New Implementation (in `dk-coding`, zero raw SQL) |
+### Exact Mapping of Existing `VS-01` Coding Features onto `cz-core`
+| Coding Feature | Former Implementation (in `cz-core`) | New Implementation (in `cz-coding`, zero raw SQL) |
 | :--- | :--- | :--- |
-| **`Gate` (`<50 ms`)** | `dk-core/src/gate.rs` (raw SQL + `sessions.rs`) | `dk-coding/src/gate.rs`: calls `kernel.search(record_trace=false, exclude_session_id, exclude_pinned_items)`, `compile_zone1`, `kernel.record_trace(max_busy_ms=25)`, and updates turn ledger via `update_session_meta` |
-| **`Zone 1` Compiler** | `dk-core/src/zones.rs` (raw SQL on `scoped_items` + `session_state`) | `dk-coding/src/zones.rs`: calls `kernel.list_items(pinned=true)`, `kernel.scope_stats(...)`, `kernel.get_session_state(...)` (reading `meta.coding.zone1`), `kernel.update_session_meta(expected_version=...)` (CAS lost-update guard!) |
-| **`TurnLedger` (`session_turns`)** | `dk-core/src/sessions.rs` (`session_turns` table) | `dk-coding/src/turns.rs`: stores bounded active/recent turns inside `session_state.meta_json["coding"]["turns"]` using `update_session_meta` CAS; `finalize_turn` atomically backfills model + calls `kernel.record_turn_outcome` |
-| **`Replay` (`mem replay`)** | `dk-core/src/replay.rs` | `dk-coding/src/replay.rs`: reads `gate` traces via `kernel.list_traces_filtered(..., Some("gate"))`, replays `GatePolicy` over stored `candidates_json`, checks all 4 `TRC-03` non-regression conditions |
-| **`dk-mcp` & `dk-cli` hooks** | Direct `dk_core::Kernel` Gate/Zone/Turn calls | Calls `dk-core` for universal ops (`ingest`, `save`, `search`, `slice`, `forget`, `inbox`, `approve`, `diff`, `doctor`, `rpc`) and `dk-coding` for `gate`, `hook`, `replay`, and MCP turn-ledger registration |
+| **`Gate` (`<50 ms`)** | `cz-core/src/gate.rs` (raw SQL + `sessions.rs`) | `cz-coding/src/gate.rs`: calls `kernel.search(record_trace=false, exclude_session_id, exclude_pinned_items)`, `compile_zone1`, `kernel.record_trace(max_busy_ms=25)`, and updates turn ledger via `update_session_meta` |
+| **`Zone 1` Compiler** | `cz-core/src/zones.rs` (raw SQL on `scoped_items` + `session_state`) | `cz-coding/src/zones.rs`: calls `kernel.list_items(pinned=true)`, `kernel.scope_stats(...)`, `kernel.get_session_state(...)` (reading `meta.coding.zone1`), `kernel.update_session_meta(expected_version=...)` (CAS lost-update guard!) |
+| **`TurnLedger` (`session_turns`)** | `cz-core/src/sessions.rs` (`session_turns` table) | `cz-coding/src/turns.rs`: stores bounded active/recent turns inside `session_state.meta_json["coding"]["turns"]` using `update_session_meta` CAS; `finalize_turn` atomically backfills model + calls `kernel.record_turn_outcome` |
+| **`Replay` (`mem replay`)** | `cz-core/src/replay.rs` | `cz-coding/src/replay.rs`: reads `gate` traces via `kernel.list_traces_filtered(..., Some("gate"))`, replays `GatePolicy` over stored `candidates_json`, checks all 4 `TRC-03` non-regression conditions |
+| **`cz-mcp` & `cz-cli` hooks** | Direct `cz_core::Kernel` Gate/Zone/Turn calls | Calls `cz-core` for universal ops (`ingest`, `save`, `search`, `slice`, `forget`, `inbox`, `approve`, `diff`, `doctor`, `rpc`) and `cz-coding` for `gate`, `hook`, `replay`, and MCP turn-ledger registration |
 
-### How Upcoming `VS-02` and `VS-04` Snap Cleanly Into `dk-coding` (Zero Core Schema Edits!)
+### How Upcoming `VS-02` and `VS-04` Snap Cleanly Into `cz-coding` (Zero Core Schema Edits!)
 - **`VS-02` `Anchors` & `anchor_cache`**:
   - Anchor definitions stored as typed `Link`s (`src_id = item_id`, `dst_id = "file:<path>"`, `rel = "anchored_to"`, `meta = { verifier, ref, fingerprint }`) — automatically tombstone-filtered and purged with the `Item`, PLUS free reverse lookup (`list_links(node = "file:<path>", Incoming)`)!
   - Per-worktree freshness cache stored in `state_slots` (`key = "coding:acache:<worktree_hash>:<link_id>"`, TTL 7 days) — zero mutations to `items.status` (`OPEN-03`)!
 - **`VS-02` `Resume Packet`**:
-  - Built in `dk-coding/src/resume.rs` from `list_items(kind="checkpoint")`, `list_items(kind="anti_pattern")`, `kernel.fs().workspace_snapshot(root)`, `list_state(prefix="coding:claim:")`, and recent `events`.
+  - Built in `cz-coding/src/resume.rs` from `list_items(kind="checkpoint")`, `list_items(kind="anti_pattern")`, `kernel.fs().workspace_snapshot(root)`, `list_state(prefix="coding:claim:")`, and recent `events`.
 - **`VS-04` `Claims` & `Watchlist`**:
   - Advisory `Claim`s stored in `state_slots` in the nearest non-ephemeral ancestor (discovered via `kernel.list_scopes`) under key `"coding:claim:<resource>:<author_id>"` with native `ttl_ms` and `expected_hash` verified via `kernel.fs()`.
   - `Watchlist` resource index stored as typed `Link`s (`src_id = event_id`, `dst_id = resource_key`, `rel = "touches"`), queried in one batch via `kernel.list_links(node_ids = watched_resources, Incoming, rel = "touches")`, with watched resources and cursor persisted in `session_state.meta_json["coding"]`!
@@ -328,27 +328,27 @@ Modeled directly on `pi --mode rpc`, `mem rpc` turns the compiled Rust binary in
 
 ### Owned Paths for `Pre-VS-02`
 - `Cargo.toml`, `Makefile`, `.github/workflows/ci.yml`, `ast-grep/rules/*.yml`
-- `crates/dk-core/**` (cleaned up, modular `types/`, v4 schema + migration, `state.rs`, `links.rs`, `sdk.rs`, zero Gate/Zone/Replay/turn-ledger code)
-- `crates/dk-coding/**` (new flagship vertical crate: `gate.rs`, `zones.rs`, `replay.rs`, `turns.rs`, `types.rs`, `lib.rs`, plus moved Gate/Zone/Replay/Turn integration tests)
-- `crates/dk-mcp/**` (updated to use `dk-core` + `dk-coding`)
-- `crates/dk-cli/**` (updated to use `dk-core` + `dk-coding`, plus `src/rpc.rs` for `mem rpc`)
-- `crates/dk-testkit/**` (extended `ReferenceOracle` covering `state_slots`, `links`, and bi-temporal `as_of`)
+- `crates/cz-core/**` (cleaned up, modular `types/`, v4 schema + migration, `state.rs`, `links.rs`, `sdk.rs`, zero Gate/Zone/Replay/turn-ledger code)
+- `crates/cz-coding/**` (new flagship vertical crate: `gate.rs`, `zones.rs`, `replay.rs`, `turns.rs`, `types.rs`, `lib.rs`, plus moved Gate/Zone/Replay/Turn integration tests)
+- `crates/cz-mcp/**` (updated to use `cz-core` + `cz-coding`)
+- `crates/cz-cli/**` (updated to use `cz-core` + `cz-coding`, plus `src/rpc.rs` for `mem rpc`)
+- `crates/cz-testkit/**` (extended `ReferenceOracle` covering `state_slots`, `links`, and bi-temporal `as_of`)
 - `sdk/ts/{package.json,index.ts}` and `examples/sdk/{state-agent.ts,personal-agent.ts}`
 
 ### Verification Commands
-1. `make check-fast` (fmt, clippy `-D warnings`, all workspace tests including `dk-core`, `dk-coding`, `dk-mcp`, `dk-cli`, `dk-testkit`, plus `make check-boundary`).
-2. `cargo tree -p dk-core` — assert zero `dk-coding`, `dk-mcp`, `dk-cli`, `tokio`, `reqwest`, `hyper`, `axum`.
-3. `cargo tree -p dk-coding` — assert zero `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`.
-4. `cargo test -p dk-core --test sdk_primitives --locked --offline` — full SDK primitive suite (`state_slots`, `links`, bi-temporal `as_of`, `RecallReranker`, `EventHook`, `ScopeHandle`).
-5. `cargo test -p dk-cli --test cli_commands rpc_ --locked --offline` — `mem rpc` protocol, ceiling enforcement, taint/quarantine, and TTY channel downgrade.
+1. `make check-fast` (fmt, clippy `-D warnings`, all workspace tests including `cz-core`, `cz-coding`, `cz-mcp`, `cz-cli`, `cz-testkit`, plus `make check-boundary`).
+2. `cargo tree -p cz-core` — assert zero `cz-coding`, `cz-mcp`, `cz-cli`, `tokio`, `reqwest`, `hyper`, `axum`.
+3. `cargo tree -p cz-coding` — assert zero `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`.
+4. `cargo test -p cz-core --test sdk_primitives --locked --offline` — full SDK primitive suite (`state_slots`, `links`, bi-temporal `as_of`, `RecallReranker`, `EventHook`, `ScopeHandle`).
+5. `cargo test -p cz-cli --test cli_commands rpc_ --locked --offline` — `mem rpc` protocol, ceiling enforcement, taint/quarantine, and TTY channel downgrade.
 6. Run `examples/sdk/state-agent.ts` and `examples/sdk/personal-agent.ts` against the compiled `mem` binary (`node` / `bun`) and assert exit `0` + clean output.
-7. Measure production LOC (`wc -l crates/dk-core/src/**/*.rs`) and confirm `dk-core` sits within `5,500–6,500 LOC`.
+7. Measure production LOC (`wc -l crates/cz-core/src/**/*.rs`) and confirm `cz-core` sits within `5,500–6,500 LOC`.
 
 ### Exhaustive Completion Criteria
-- [ ] **All 73 existing `VS-01` tests remain green** (distributed cleanly across `dk-core`, `dk-coding`, `dk-mcp`, and `dk-cli` with zero behavioral regression on Gate `<50 ms`, Zone 1 stability, pull-verified Pin invalidation `RT-29`, scope-chain recompile `RT-26`, replay `RT-30`, Purge, MCP, or Claude Code hooks).
-- [ ] **`dk-core` contains zero coding-agent vertical code** (zero `<mem-recall>` XML rendering outside echo-stripper, zero `L0 TOC` Markdown rendering, zero `GatePolicy`, zero `ReplayReport`, zero `session_turns`) and sits within `5,500–6,500` production LOC.
-- [ ] **`dk-core/src/types/` is split cleanly** into `ids.rs`, `context.rs`, `records.rs`, `ops.rs` (no single file > 900 LOC).
-- [ ] **`dk-coding` builds 100% on `dk-core`'s public SDK** with zero `rusqlite` dependency and passes `make check-boundary` + `ast-grep` rules.
+- [ ] **All 73 existing `VS-01` tests remain green** (distributed cleanly across `cz-core`, `cz-coding`, `cz-mcp`, and `cz-cli` with zero behavioral regression on Gate `<50 ms`, Zone 1 stability, pull-verified Pin invalidation `RT-29`, scope-chain recompile `RT-26`, replay `RT-30`, Purge, MCP, or Claude Code hooks).
+- [ ] **`cz-core` contains zero coding-agent vertical code** (zero `<mem-recall>` XML rendering outside echo-stripper, zero `L0 TOC` Markdown rendering, zero `GatePolicy`, zero `ReplayReport`, zero `session_turns`) and sits within `5,500–6,500` production LOC.
+- [ ] **`cz-core/src/types/` is split cleanly** into `ids.rs`, `context.rs`, `records.rs`, `ops.rs` (no single file > 900 LOC).
+- [ ] **`cz-coding` builds 100% on `cz-core`'s public SDK** with zero `rusqlite` dependency and passes `make check-boundary` + `ast-grep` rules.
 - [ ] **Schema v4 + migration `v1 -> v2 -> v3 -> v4`** passes `doctor` and preserves existing `v1`/`v2`/`v3` events, items, session taint, and Zone 1/turn metadata cleanly while rejecting `user_version < 0` or `> 4`.
 - [ ] **`state_slots`** passes CoW shadowing, CAS `expected_version` (`None`, `Some(0)`, `Some(v)` -> `ERR_CONFLICT`), TTL expiry, prefix listing, secret redaction (`P2`), ephemeral GC cleanup, and taint isolation (`RT-31`).
 - [ ] **`links`** passes idempotent upsert, CoW dedup, batch `node_ids` lookup (`1..=256`), `Incoming`/`Outgoing`/`Both` + `rel` + `since_ms` filters, automatic tombstone filtering, Purge deletion, ephemeral GC cleanup, and taint isolation (`RT-32`).

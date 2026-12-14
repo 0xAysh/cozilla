@@ -1,12 +1,12 @@
 # 08 — Verification Oracle, DST, Red-Team Matrix, Golden Fixtures, and Evals
 
-This spec defines every executable proof that `debrief-kernel` satisfies `00`–`07`. All test harnesses live in `crates/dk-testkit` and run 100% offline with zero network calls (`ENG-05`).
+This spec defines every executable proof that `cozilla` satisfies `00`–`07`. All test harnesses live in `crates/cz-testkit` and run 100% offline with zero network calls (`ENG-05`).
 
 ---
 
 ## 1. Differential Conformance Oracle (`ReferenceOracle`) (`VER-01`)
 
-`crates/dk-testkit/src/oracle.rs` MUST implement a pure in-memory Rust model (`ReferenceOracle`) using plain `BTreeMap`/`BTreeSet` structures (zero SQLite!) mirroring:
+`crates/cz-testkit/src/oracle.rs` MUST implement a pure in-memory Rust model (`ReferenceOracle`) using plain `BTreeMap`/`BTreeSet` structures (zero SQLite!) mirroring:
 - `scopes: BTreeMap<ScopeId, ScopeRow>`
 - `events: BTreeMap<EventId, EventRow>` (with `(ScopeId, String) -> EventId` extref map + monotonic `lamport_ts`)
 - `items: BTreeMap<ItemId, ItemRow>` (including optional bi-temporal `valid_from` / `valid_to`)
@@ -59,7 +59,7 @@ After **every single operation**, pick `1..=3` random `ScopeChain` queries (incl
 
 ## 3. Seeded Multi-Agent Deterministic Simulation Testing (DST) (`VER-03`)
 
-`crates/dk-testkit/src/dst.rs` runs seeded simulations (`SIM_SEED=<u64>`, default 20 seeds in `check-deep`):
+`crates/cz-testkit/src/dst.rs` runs seeded simulations (`SIM_SEED=<u64>`, default 20 seeds in `check-deep`):
 
 - **Simulated World**: `20..50` virtual agents sharing 1 SQLite WAL file across:
   - 1 root `org:acme`, 2 repos, 4 branch worktrees (`ws:*`), 2 shared `run:*` scopes, and 10 ephemeral `sub:*` subagents (`ephemeral = 1`), plus 2 private `user:*` scopes.
@@ -138,14 +138,14 @@ Snapshot-tested (`insta`) and run deterministically in CI:
 ## 6. Mutation Testing & External Benchmark Adapter (`VER-06`, `EVL-01`)
 
 - **`VER-06` (Mutation Testing Gate)**:
-  - Run `cargo mutants` over `dk-core/src/{taint,items,state,links}.rs` and `dk-coding/src/{gate,anchors,claims}.rs` (plus `dk-core/src/sandbox.rs` once Post-v1 `VS-06` ships).
+  - Run `cargo mutants` over `cz-core/src/{taint,items,state,links}.rs` and `cz-coding/src/{gate,anchors,claims}.rs` (plus `cz-core/src/sandbox.rs` once Post-v1 `VS-06` ships).
   - Target: `>= 85%` overall caught ratio and `0` surviving mutants on taint monotonicity, secret redaction, shadowing predicates, CAS conflict checks, or Zone-1 cap enforcement.
 - **`EVL-01` (4-Way Ablation Adapter Spec — `VS-05`)**:
-  - `crates/dk-testkit/src/eval_adapter.rs` defines a clean CLI/JSON adapter (`mem-eval-adapter`) accepting standardized benchmark episode streams (compatible with **MemDev-Bench**, **VibeMemBench**, and **LongMemEval-M**; add primary-source links for each before publishing results) and comparing four arms:
+  - `crates/cz-testkit/src/eval_adapter.rs` defines a clean CLI/JSON adapter (`mem-eval-adapter`) accepting standardized benchmark episode streams (compatible with **MemDev-Bench**, **VibeMemBench**, and **LongMemEval-M**; add primary-source links for each before publishing results) and comparing four arms:
     1. `no_memory`
     2. `raw_l2_fts5` (bare L2 `events` + SQL/FTS5 pull tools only, Gate disabled, Anchors disabled)
     3. `always_on_rag` (top-`k` search hits injected into Zone 2 every turn, Gate threshold disabled). This is the strawman in Problem Statement #3; without this arm the claim that a silent Gate beats naive auto-RAG is never measured.
-    4. `debrief_kernel_core` (full L0/L1/L2 + Gate + Anchors + Zone 1/2)
+    4. `cozilla_core` (full L0/L1/L2 + Gate + Anchors + Zone 1/2)
   - Emits 4 mandatory ship metrics per run:
     - **Pass Rate & Average Hops**
     - **Memory Regression Rate** (`tasks_hurt / baseline_passed` — target `~0%`)

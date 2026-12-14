@@ -17,24 +17,24 @@ check-release: check-deep
 check-boundary:
 	@echo "Checking crate graph, rusqlite, env, and privilege boundaries..."
 	@bash -euo pipefail -c '\
-	  TREE=$$(cargo tree -p dk-core $(CARGO_FLAGS)); \
-	  if echo "$$TREE" | grep -Eq "(^|[^[:alnum:]_-])(tokio|reqwest|hyper|axum|dk-daemon|dk-mcp|dk-cli)([^[:alnum:]_-]|$$)"; then \
-	    echo "Forbidden dependency found in dk-core (ENG-01)!"; exit 1; \
+	  TREE=$$(cargo tree -p cz-core $(CARGO_FLAGS)); \
+	  if echo "$$TREE" | grep -Eq "(^|[^[:alnum:]_-])(tokio|reqwest|hyper|axum|cz-daemon|cz-mcp|cz-cli)([^[:alnum:]_-]|$$)"; then \
+	    echo "Forbidden dependency found in cz-core (ENG-01)!"; exit 1; \
 	  fi; \
-	  for crate in dk-mcp dk-cli; do \
+	  for crate in cz-mcp cz-cli; do \
 	    DIRECT=$$(cargo tree -p "$$crate" --depth 1 $(CARGO_FLAGS)); \
 	    if echo "$$DIRECT" | grep -Eq "(^|[^[:alnum:]_-])rusqlite([^[:alnum:]_-]|$$)"; then \
 	      echo "Forbidden direct rusqlite dependency in $$crate (ENG-01)!"; exit 1; \
 	    fi; \
 	  done; \
-	  if grep -rn "" crates/dk-mcp/src | sed "s|//.*||" | grep -Eq "(^|[^[:alnum:]_])HumanApproval([^[:alnum:]_]|$$)"; then \
-	    echo "Forbidden HumanApproval reference in dk-mcp/src (MCP-02)!"; exit 1; \
+	  if grep -rn "" crates/cz-mcp/src | sed "s|//.*||" | grep -Eq "(^|[^[:alnum:]_])HumanApproval([^[:alnum:]_]|$$)"; then \
+	    echo "Forbidden HumanApproval reference in cz-mcp/src (MCP-02)!"; exit 1; \
 	  fi; \
-	  if grep -rn "" crates/dk-mcp crates/dk-cli | sed "s|//.*||" | grep -Eq "(^|[^[:alnum:]_])rusqlite([^[:alnum:]_]|$$)"; then \
-	    echo "Forbidden rusqlite reference outside dk-core (ENG-01)!"; exit 1; \
+	  if grep -rn "" crates/cz-mcp crates/cz-cli | sed "s|//.*||" | grep -Eq "(^|[^[:alnum:]_])rusqlite([^[:alnum:]_]|$$)"; then \
+	    echo "Forbidden rusqlite reference outside cz-core (ENG-01)!"; exit 1; \
 	  fi; \
-	  if grep -rn "" crates/dk-core/src | sed "s|//.*||" | grep -Eq "env::var(_os)?[[:space:]]*\("; then \
-	    echo "Forbidden env::var call inside dk-core/src (ENG-02)!"; exit 1; \
+	  if grep -rn "" crates/cz-core/src | sed "s|//.*||" | grep -Eq "env::var(_os)?[[:space:]]*\("; then \
+	    echo "Forbidden env::var call inside cz-core/src (ENG-02)!"; exit 1; \
 	  fi; \
 	  if command -v ast-grep >/dev/null 2>&1; then \
 	    ast-grep scan --error; \

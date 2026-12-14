@@ -1,6 +1,6 @@
 # 07 — Engineering Standards (6 Active Pillars)
 
-This spec codifies the non-negotiable engineering walls enforced across `debrief-kernel`. Formal proof assistants (TLA+/Lean/Z3) are explicitly deferred; all six remaining pillars apply from Vertical Slice 1 (`VS-01`).
+This spec codifies the non-negotiable engineering walls enforced across `cozilla`. Formal proof assistants (TLA+/Lean/Z3) are explicitly deferred; all six remaining pillars apply from Vertical Slice 1 (`VS-01`).
 
 ---
 
@@ -10,28 +10,28 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
 
 - **Workspace Crate Graph (Physical 3-Layer Seam Enforcement, [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md))**:
   ```text
-  debrief-kernel/
+  cozilla/
   ├── Cargo.toml                 # Workspace root + shared lints table
-  ├── clippy.toml                # Disallowed OS clock/FS/RNG/env methods in dk-core & dk-coding
+  ├── clippy.toml                # Disallowed OS clock/FS/RNG/env methods in cz-core & cz-coding
   ├── ast-grep/                  # Structural codemod & invariant rules
   ├── sdk/ts/                    # Layer 2: zero-dep TypeScript SDK wrapping `mem rpc`
   ├── examples/                  # Coding hooks, external connectors, and SDK vertical recipes
   └── crates/
-      ├── dk-core/               # Layer 1: Universal Memory Kernel ONLY (SQLite WAL + 8 Core tables, target 5.5–6.5k LOC)
-      ├── dk-coding/             # Layer 3: Flagship Coding-Agent Vertical (depends ONLY on dk-core; ZERO rusqlite!)
-      ├── dk-mcp/                # Layer 3: MCP stdio adapter (depends on: dk-core, dk-coding)
-      ├── dk-cli/                # Layer 2+3: `mem` binary (`mem rpc`, Core CLI, Coding CLI/hooks, `mem mcp`)
-      ├── dk-daemon/             # Layer 3 (conditional VS-04): `memd` binary
-      └── dk-testkit/            # dev/test harness: ReferenceOracle, SimClock, SimFs, SimEntropy, DST, evals
+      ├── cz-core/               # Layer 1: Universal Memory Kernel ONLY (SQLite WAL + 8 Core tables, target 5.5–6.5k LOC)
+      ├── cz-coding/             # Layer 3: Flagship Coding-Agent Vertical (depends ONLY on cz-core; ZERO rusqlite!)
+      ├── cz-mcp/                # Layer 3: MCP stdio adapter (depends on: cz-core, cz-coding)
+      ├── cz-cli/                # Layer 2+3: `mem` binary (`mem rpc`, Core CLI, Coding CLI/hooks, `mem mcp`)
+      ├── cz-daemon/             # Layer 3 (conditional VS-04): `memd` binary
+      └── cz-testkit/            # dev/test harness: ReferenceOracle, SimClock, SimFs, SimEntropy, DST, evals
   ```
 - **Forbidden Reverse Dependencies & Size Discipline**:
-  - `dk-core` MUST NOT depend on `dk-coding`, `dk-daemon`, `dk-mcp`, `dk-cli`, any HTTP/web/async-runtime crate (`tokio`, `hyper`, `axum`, `reqwest`), or any external channel SDK. `dk-core` is synchronous, pure Rust + bundled `rusqlite`, and targets `5,500–6,500` production LOC (`CLN-02`, review alarm `> 7,000 LOC`).
-  - `dk-coding` MUST depend ONLY on `dk-core` (plus pure value/serialization crates `serde`, `serde_json`, `sha2`) — zero `rusqlite`, zero async/network crates, and zero direct OS clock/FS/RNG calls (all time/FS/entropy reads flow through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()` so DST stays deterministic).
-  - Only `dk-core` imports `rusqlite` directly. Every outer crate (`dk-coding`, `dk-daemon`, `dk-mcp`, `dk-cli`) MUST interact with storage exclusively through `dk_core::Kernel` / `ScopeHandle` (zero raw SQL outside `dk-core`).
+  - `cz-core` MUST NOT depend on `cz-coding`, `cz-daemon`, `cz-mcp`, `cz-cli`, any HTTP/web/async-runtime crate (`tokio`, `hyper`, `axum`, `reqwest`), or any external channel SDK. `cz-core` is synchronous, pure Rust + bundled `rusqlite`, and targets `5,500–6,500` production LOC (`CLN-02`, review alarm `> 7,000 LOC`).
+  - `cz-coding` MUST depend ONLY on `cz-core` (plus pure value/serialization crates `serde`, `serde_json`, `sha2`) — zero `rusqlite`, zero async/network crates, and zero direct OS clock/FS/RNG calls (all time/FS/entropy reads flow through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()` so DST stays deterministic).
+  - Only `cz-core` imports `rusqlite` directly. Every outer crate (`cz-coding`, `cz-daemon`, `cz-mcp`, `cz-cli`) MUST interact with storage exclusively through `cz_core::Kernel` / `ScopeHandle` (zero raw SQL outside `cz-core`).
 - **Make Illegal States Unrepresentable**:
-  - Domain IDs and scalars use validated newtypes (`CON-04`, modularized under `dk-core/src/types/`); raw `String`s never cross internal invariants unvalidated.
+  - Domain IDs and scalars use validated newtypes (`CON-04`, modularized under `cz-core/src/types/`); raw `String`s never cross internal invariants unvalidated.
   - `SandboxedReadHandle` and `ValidatedEnvelope` are `pub(crate)` with private fields—only constructible via their security-enforcing constructors.
-  - `HumanApproval` has a private `_sealed: ()` field and is unconstructible from `dk-mcp` (`MCP-02`) and `dk-cli/src/rpc.rs` (`RPC-02`, enforced by `ast-grep`).
+  - `HumanApproval` has a private `_sealed: ()` field and is unconstructible from `cz-mcp` (`MCP-02`) and `cz-cli/src/rpc.rs` (`RPC-02`, enforced by `ast-grep`).
 - **AST Codemods & Zero Dead Code**:
   - Repo-wide structural refactors MUST use `ast-grep` rules stored in `ast-grep/rules/` rather than blind find-and-replace.
   - Zero compatibility shims, zero commented-out code, zero `#[allow(dead_code)]` on unused functions or legacy APIs.
@@ -47,7 +47,7 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
   - `dead_code = "deny"`, `unused_imports = "deny"`, `unused_must_use = "deny"`, `unreachable_pub = "warn"`.
   - `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"` in non-test library code (`#[cfg(not(test))]`).
 - **Seam Enforcement via `clippy.toml` (`disallowed-methods` & `disallowed-types`)**:
-  - Inside `dk-core` (outside the `OsClock`, `OsWorkspaceFs`, and `OsEntropy` adapter module, which carries `#[allow(clippy::disallowed_methods)]` at module level), `clippy.toml` MUST forbid:
+  - Inside `cz-core` (outside the `OsClock`, `OsWorkspaceFs`, and `OsEntropy` adapter module, which carries `#[allow(clippy::disallowed_methods)]` at module level), `clippy.toml` MUST forbid:
     - `std::time::SystemTime::now`
     - `std::time::Instant::now`
     - `std::fs::read`, `std::fs::read_to_string`, `std::fs::metadata`, `std::fs::File::open`, `std::fs::OpenOptions::open`
@@ -56,11 +56,11 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
     - `std::env::var`, `std::env::var_os` (configuration arrives in `KernelConfig`)
     - `std::thread::sleep`
     - Hidden clocks and RNGs in dependencies: `ulid::Ulid::new`, `ulid::Generator::generate` (both read the system clock), `uuid::Uuid::new_v4`, `rand::thread_rng`, `rand::rng`, `getrandom::getrandom`, `getrandom::fill`. Build ULIDs from `Clock::now_ms()` plus `Entropy::fill()`.
-  - All core timestamps, timeouts, randomness, and workspace file reads MUST flow through the injected `Clock`, `Entropy`, and `WorkspaceFs` adapters so DST is deterministic. `clippy` catches only *direct* calls, so `cargo tree -p dk-core` (below) must also reject crates that read the clock or OS RNG internally unless they are behind one of these seams.
+  - All core timestamps, timeouts, randomness, and workspace file reads MUST flow through the injected `Clock`, `Entropy`, and `WorkspaceFs` adapters so DST is deterministic. `clippy` catches only *direct* calls, so `cargo tree -p cz-core` (below) must also reject crates that read the clock or OS RNG internally unless they are behind one of these seams.
 - **Formatting & Dependency Hygiene**:
   - `cargo fmt --all -- --check` MUST pass with zero diffs.
   - `cargo clippy --workspace --all-targets -- -D warnings` MUST pass with zero warnings.
-  - CI runs an explicit workspace import-graph check (`make check-boundary`: `cargo tree -p dk-core` asserting zero `dk-coding`, `dk-daemon`, `dk-mcp`, `dk-cli`, `tokio`, `reqwest`, `hyper`, `axum`; and `cargo tree -p dk-coding` asserting zero `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`).
+  - CI runs an explicit workspace import-graph check (`make check-boundary`: `cargo tree -p cz-core` asserting zero `cz-coding`, `cz-daemon`, `cz-mcp`, `cz-cli`, `tokio`, `reqwest`, `hyper`, `axum`; and `cargo tree -p cz-coding` asserting zero `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`).
 
 ---
 
@@ -70,9 +70,9 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
 
 1. **Integration & E2E Tests (Primary Layer)**:
    - Test through `Kernel<C, F, E>` against real SQLite WAL files (in tempdir) and through real `memd` UDS sockets / `mem mcp` stdio pipes / `mem` CLI subprocesses.
-   - Do NOT write brittle unit tests mocking private helpers inside `dk-core`. If an internal module is refactored without changing `Kernel` behavior, zero tests should break.
+   - Do NOT write brittle unit tests mocking private helpers inside `cz-core`. If an internal module is refactored without changing `Kernel` behavior, zero tests should break.
 2. **Differential / Model-Based Testing (`ReferenceOracle`)**:
-   - `dk-testkit` maintains a pure in-memory `ReferenceOracle` implementing exact `scopes`, `events`, `items` (including bi-temporal `valid_from`/`valid_to` + `as_of`), `tombstones`, `state_slots` (CoW + CAS + TTL + taint), `links` (CoW + tombstone + taint), and `session_state` visibility rules. It must stay obviously simpler than the SQL it checks: plain loops over `BTreeMap`s, no indexes, no caching. An oracle as clever as the system under test is a second bug source, not a check.
+   - `cz-testkit` maintains a pure in-memory `ReferenceOracle` implementing exact `scopes`, `events`, `items` (including bi-temporal `valid_from`/`valid_to` + `as_of`), `tombstones`, `state_slots` (CoW + CAS + TTL + taint), `links` (CoW + tombstone + taint), and `session_state` visibility rules. It must stay obviously simpler than the SQL it checks: plain loops over `BTreeMap`s, no indexes, no caching. An oracle as clever as the system under test is a second bug source, not a check.
    - `proptest` generates random sequences of operations and asserts SQLite matches `ReferenceOracle` identically at every step (`VER-01`).
 3. **Property-Based Testing & Fuzzing**:
    - `proptest` properties on SQLite `Sandbox` (arbitrary SQL / adversarial grammars), `IngestPipeline` (idempotency, redaction, echo-strip, tokenizer), scoring monotonicity, and Zone-1 token budgets (`VER-02`).
@@ -80,7 +80,7 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
 4. **Snapshot / Golden Tests (`insta`)**:
    - Byte-exact golden snapshots for Zone 1 `L0 TOC`, Zone 2 `<mem-recall>` cards, `memory_resume` packets, `peer_change_alert`, `[CONFLICT ESCALATION]`, and `mem replay` diff reports (`VER-05`).
 5. **Mutation Testing (`cargo-mutants`)**:
-   - Mandatory CI/release gate on security and correctness hotspots across `dk-core` (`taint`/`ingest`/`items`/`state`/`links`/`sandbox`) and `dk-coding` (`gate`/`anchors`/`claims`) (`>= 85%` mutation score, `0` surviving mutants on security predicates).
+   - Mandatory CI/release gate on security and correctness hotspots across `cz-core` (`taint`/`ingest`/`items`/`state`/`links`/`sandbox`) and `cz-coding` (`gate`/`anchors`/`claims`) (`>= 85%` mutation score, `0` surviving mutants on security predicates).
 
 ---
 
@@ -89,7 +89,7 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
 *Catch what actually happens at runtime and reproduce every race deterministically.*
 
 - **Always-On Security & Budget Invariants**:
-  - Define a `verify_invariant!(cond, "...")` macro in `dk-core` that is never compiled out in `--release` and **fails closed without panicking**: on violation it logs the invariant name and returns `Err(KernelError::InvariantViolation)` (`ERR_INTERNAL_INVARIANT`), so the offending output is never emitted. Under `cfg(test)` and in DST it additionally panics, so violations fail tests loudly. A release-mode `assert!` would crash `memd` for every connected agent and kill the MCP stdio transport (contradicting `MCP-04`). A panic inside a `rusqlite` authorizer or progress-handler callback is also unwinding across an FFI boundary. Invariants checked:
+  - Define a `verify_invariant!(cond, "...")` macro in `cz-core` that is never compiled out in `--release` and **fails closed without panicking**: on violation it logs the invariant name and returns `Err(KernelError::InvariantViolation)` (`ERR_INTERNAL_INVARIANT`), so the offending output is never emitted. Under `cfg(test)` and in DST it additionally panics, so violations fail tests loudly. A release-mode `assert!` would crash `memd` for every connected agent and kill the MCP stdio transport (contradicting `MCP-04`). A panic inside a `rusqlite` authorizer or progress-handler callback is also unwinding across an FFI boundary. Invariants checked:
     1. `Zone 1` `L0 TOC` `token_count <= 800`.
     2. Zero `tainted`, `quarantined`, `retired`, or `tombstoned` IDs emitted by `search`, `run_gate`, `resume`, `compile_zone1`, or `slice_events`.
     3. `memory_query` output satisfies `rows.len() <= 50 && byte_count <= 16_384` and error messages contain zero `<nonce>` bytes.
@@ -110,7 +110,7 @@ This spec codifies the non-negotiable engineering walls enforced across `debrief
 
 *Zero network access, deterministic builds, tiered speed so agents iterate in seconds.*
 
-- **Hermetic Network Ban**: Test runner sets/asserts zero outbound network sockets; `dk-core` has zero network dependencies. `Cargo.lock` is tracked in git and CI enforces `--locked` on every Cargo command (`.github/workflows/ci.yml`), while `vendor/` and `.cargo/config.toml` remain gitignored local offline-cache artifacts populated on demand via `make vendor` (when `vendor/` is present locally, `Makefile` automatically appends `--offline` alongside `--locked`).
+- **Hermetic Network Ban**: Test runner sets/asserts zero outbound network sockets; `cz-core` has zero network dependencies. `Cargo.lock` is tracked in git and CI enforces `--locked` on every Cargo command (`.github/workflows/ci.yml`), while `vendor/` and `.cargo/config.toml` remain gitignored local offline-cache artifacts populated on demand via `make vendor` (when `vendor/` is present locally, `Makefile` automatically appends `--offline` alongside `--locked`).
 - **Tiered Verification Commands** (wired via a root `Makefile` and enforced in `.github/workflows/ci.yml`):
 
 | Tier | Target Time (warm incremental build) | Exact Commands | When Run |

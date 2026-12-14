@@ -1,10 +1,10 @@
 id: forbid-rusqlite-outside-core
 language: rust
 severity: error
-message: "Only dk-core may reference rusqlite directly (ENG-01)."
+message: "Only cz-core may reference rusqlite directly (ENG-01)."
 files:
-  - crates/dk-mcp/**/*.rs
-  - crates/dk-cli/**/*.rs
+  - crates/cz-mcp/**/*.rs
+  - crates/cz-cli/**/*.rs
 rule:
   any:
     - pattern: use rusqlite::$REST

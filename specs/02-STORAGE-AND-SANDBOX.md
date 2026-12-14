@@ -76,10 +76,10 @@ An `Item` `i` is visible in `scoped_items` at `scope_depth = s.depth` IF AND ONL
 ### Tombstones & Physical Purge (`STO-09`, [ADR-0007](../docs/adr/0007-erasure-hide-vs-purge.md))
 
 - `forget(target, mode, reason, approval)` MUST verify `HumanApproval` and insert `(target_id, clock.now_ms(), reason)` into `tombstones` (idempotent on existing tombstone).
-  - If `target` is an `ItemId`: set `pinned = 0`, and if `items.status == 'active'`, update `items.status = 'retired'` (leave `status = 'quarantined'` untouched so never-approved items cannot begin shadowing predecessors under `STO-08`). Any `Link` referencing `target` (including `dk-coding` `Anchor` links) is immediately filtered out by `scoped_links`.
+  - If `target` is an `ItemId`: set `pinned = 0`, and if `items.status == 'active'`, update `items.status = 'retired'` (leave `status = 'quarantined'` untouched so never-approved items cannot begin shadowing predecessors under `STO-08`). Any `Link` referencing `target` (including `cz-coding` `Anchor` links) is immediately filtered out by `scoped_links`.
 - **Default (`ForgetMode::Hide`)**:
-  - A tombstoned `Event` or `Item` MUST NEVER appear in `scoped_events`, `scoped_items`, `scoped_links`, `search`, `slice_events`, `list_items`, `list_links`, or `dk-coding` `run_gate`/`compile_zone1`/`resume`.
-  - Because `dk-coding` `compile_zone1` / `run_gate` pull-verify `zone1_pinned_ids` on every warm turn (`ZON-02`), forgetting a pinned `Item` removes it from every active warm `Zone 1` immediately on the next turn.
+  - A tombstoned `Event` or `Item` MUST NEVER appear in `scoped_events`, `scoped_items`, `scoped_links`, `search`, `slice_events`, `list_items`, `list_links`, or `cz-coding` `run_gate`/`compile_zone1`/`resume`.
+  - Because `cz-coding` `compile_zone1` / `run_gate` pull-verify `zone1_pinned_ids` on every warm turn (`ZON-02`), forgetting a pinned `Item` removes it from every active warm `Zone 1` immediately on the next turn.
   - Re-ingesting an event with the same `external_ref` whose prior event is tombstoned MUST NOT resurrect the tombstoned record (dedup hit returns `deduplicated: true, tombstoned: true` with no new row inserted).
   - Limits of `Hide` (state plainly to users): payload bytes stay in SQLite pages, `*_fts`, WAL, and backups; restoring a pre-forget backup restores the row without its tombstone; re-ingest under a different or absent `external_ref` is not blocked.
 - **Physical Purge (`ForgetMode::Purge`, `mem forget --purge`)**:
@@ -97,7 +97,7 @@ An `Item` `i` is visible in `scoped_items` at `scope_depth = s.depth` IF AND ONL
 
 ## 3. Scoped Read-Only Handle (`SBX-*`, Post-v1 Authorizer Sandbox)
 
-All `dk-core` read helpers (`search`, `slice_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) operate on a per-request `SandboxedReadHandle` (private to `dk-core`) running compile-time-constant `TrustedSql(&'static str)` queries over four scoped `TEMP VIEW`s (`scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`). Raw caller-supplied SQL (`memory_query`, C-level `sqlite3_set_authorizer` truth table `SBX-02`, function allowlist `SBX-03`, and `SBX-04` statement caps) is **deferred to Post-v1 (`VS-06`, [ADR-0004](../docs/adr/0004-double-view-sqlite-authorizer-sandbox.md))**. Every C-API call below has a safe `rusqlite` 0.43 wrapper, so both v1 and Post-v1 need zero `unsafe` (`ENG-02`).
+All `cz-core` read helpers (`search`, `slice_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) operate on a per-request `SandboxedReadHandle` (private to `cz-core`) running compile-time-constant `TrustedSql(&'static str)` queries over four scoped `TEMP VIEW`s (`scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`). Raw caller-supplied SQL (`memory_query`, C-level `sqlite3_set_authorizer` truth table `SBX-02`, function allowlist `SBX-03`, and `SBX-04` statement caps) is **deferred to Post-v1 (`VS-06`, [ADR-0004](../docs/adr/0004-double-view-sqlite-authorizer-sandbox.md))**. Every C-API call below has a safe `rusqlite` 0.43 wrapper, so both v1 and Post-v1 need zero `unsafe` (`ENG-02`).
 
 ### Connection Setup Sequence (`SBX-01`)
 
@@ -118,19 +118,19 @@ All `dk-core` read helpers (`search`, `slice_events`, `get_item`, `list_items`, 
    - `SQLITE_LIMIT_VARIABLE_NUMBER = 64`
    - `SQLITE_LIMIT_ATTACHED = 0`
 4. Generate a fresh 128-bit lowercase hex `<nonce>` (32 chars) from the `Entropy` seam (`CON-05`: OS CSPRNG in production, seeded PRNG under DST) — never leaked to callers.
-5. Materialize `TEMP TABLE _ctx_scopes`, populate `(scope_id, depth)` from `scope_chain`, and create the double-layer views `_dk_ev_<nonce>` / `scoped_events`, `_dk_it_<nonce>` / `scoped_items`, `_dk_st_<nonce>` / `scoped_state_slots`, and `_dk_lk_<nonce>` / `scoped_links` (`CON-03`).
+5. Materialize `TEMP TABLE _ctx_scopes`, populate `(scope_id, depth)` from `scope_chain`, and create the double-layer views `_cz_ev_<nonce>` / `scoped_events`, `_cz_it_<nonce>` / `scoped_items`, `_cz_st_<nonce>` / `scoped_state_slots`, and `_cz_lk_<nonce>` / `scoped_links` (`CON-03`).
 6. Execute `PRAGMA query_only = ON;` (blocks all writes, including writes to `TEMP` tables such as `_ctx_scopes`!).
 7. Install the C-level authorizer (`SBX-02`) on every handle that will execute caller-supplied SQL (`memory_query`). Kernel read helpers execute only compile-time-constant SQL — a `TrustedSql(&'static str)` newtype with no public constructor — on handles without the authorizer. (The earlier alternative, a "trusted-FTS authorizer that permits `events_fts` only when joined against `scoped_events`", cannot be built: the authorizer sees one column read at a time, never the join structure.)
 8. Before executing any `memory_query`, arm `sqlite3_progress_handler(conn, 1000, callback)` checking `clock.monotonic_ms() >= deadline_ms` where `deadline_ms = start_ms + 500`.
 
 ### Exact SQLite Authorizer Truth Table for `memory_query` (`SBX-02`)
 
-Let `V_EV = format!("_dk_ev_{nonce}")` and `V_IT = format!("_dk_it_{nonce}")`. Any `(action, arg1, arg2, db_name, source)` NOT explicitly listed as `ALLOW` MUST return `SQLITE_DENY` (default-deny!):
+Let `V_EV = format!("_cz_ev_{nonce}")` and `V_IT = format!("_cz_it_{nonce}")`. Any `(action, arg1, arg2, db_name, source)` NOT explicitly listed as `ALLOW` MUST return `SQLITE_DENY` (default-deny!):
 
 | SQLite Action | `arg1` (table / object) | `arg2` (column / fn) | `db_name` | `source` (`zTriggerOrView`) | Verdict | Rationale |
 | :--- | :--- | :--- | :--- | :--- | :--- | :--- |
 | `SQLITE_SELECT` | `None` | `None` | `None` | any | **ALLOW** | Top-level `SELECT`, subqueries, and CTEs |
-| `SQLITE_READ` | `"scoped_events"` or `"scoped_items"` | any | `"temp"` | `None` or any non-`_dk_*` CTE | **ALLOW** | Direct reads and legitimate user CTEs (`WITH x AS (SELECT * FROM scoped_items)`) |
+| `SQLITE_READ` | `"scoped_events"` or `"scoped_items"` | any | `"temp"` | `None` or any non-`_cz_*` CTE | **ALLOW** | Direct reads and legitimate user CTEs (`WITH x AS (SELECT * FROM scoped_items)`) |
 | `SQLITE_READ` | `V_EV` | any | `"temp"` | `"scoped_events"` | **ALLOW** | Public view expanding into private nonce view |
 | `SQLITE_READ` | `V_IT` | any | `"temp"` | `"scoped_items"` | **ALLOW** | Public view expanding into private nonce view |
 | `SQLITE_READ` | `"events"` or `"tombstones"` | any | `"main"` | `V_EV` | **ALLOW** | Private view reading underlying tables (unforgeable by CTE masquerading!) |
@@ -141,7 +141,7 @@ Let `V_EV = format!("_dk_ev_{nonce}")` and `V_IT = format!("_dk_it_{nonce}")`. A
 | `SQLITE_READ` | `"pragma_*"` / `"dbstat"` / `"sqlite_dbpage"` / any other eponymous virtual table | any | any | any | **DENY** | `pragma_database_list` leaks the DB path, `pragma_table_info` the schema (covered by default-deny; listed so `RT-20` tests it) |
 | `SQLITE_RECURSIVE` | any | any | any | any | **DENY** | Prevents infinite/exponential recursive CTE CPU DoS |
 | `SQLITE_READ` | `"events_fts"` / `"items_fts"` / `"events_fts_*"` / `"items_fts_*"` | any | any | any | **DENY** | Blocks raw FTS5 bypass of `tombstones`/`tainted`/scopes |
-| `SQLITE_READ` | `"session_state"` / `"state_slots"` / `"links"` / `"traces"` / `"scopes"` | any | any | any | **DENY** | Keeps Post-v1 `memory_query` strictly limited to scoped views (add `_dk_st_<nonce>`/`_dk_lk_<nonce>` allow rows if exposing `scoped_state_slots`/`scoped_links` in `VS-06`) |
+| `SQLITE_READ` | `"session_state"` / `"state_slots"` / `"links"` / `"traces"` / `"scopes"` | any | any | any | **DENY** | Keeps Post-v1 `memory_query` strictly limited to scoped views (add `_cz_st_<nonce>`/`_cz_lk_<nonce>` allow rows if exposing `scoped_state_slots`/`scoped_links` in `VS-06`) |
 | `SQLITE_READ` | `"sqlite_master"` / `"sqlite_schema"` / `"sqlite_temp_master"` / `"sqlite_temp_schema"` | any | any | any | **DENY** | Prevents leaking `<nonce>` or internal schema |
 | `SQLITE_PRAGMA` / `SQLITE_ATTACH` / `SQLITE_DETACH` / `SQLITE_INSERT` / `SQLITE_UPDATE` / `SQLITE_DELETE` / `SQLITE_CREATE_*` / `SQLITE_DROP_*` / `SQLITE_ALTER_*` / `SQLITE_REINDEX` / `SQLITE_ANALYZE` / `SQLITE_SAVEPOINT` / `SQLITE_TRANSACTION` | any | any | any | any | **DENY** | Zero mutations, zero schema probes, zero DB attaches |
 

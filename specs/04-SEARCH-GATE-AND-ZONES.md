@@ -1,10 +1,10 @@
-# 04 — Search (`dk-core`), Calibrated `<50 ms` Gate, Two-Zone KV Compiler, and Collision Watchlist (`dk-coding`)
+# 04 — Search (`cz-core`), Calibrated `<50 ms` Gate, Two-Zone KV Compiler, and Collision Watchlist (`cz-coding`)
 
-Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08`, `CON-10`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Section 1 (`SRC-*`, bi-temporal `as_of`, and `RecallReranker`) lives in **Layer 1 (`dk-core`)**; Sections 2–4 (`GAT-*`, `ZON-*`, `WCH-*`) live in **Layer 3 (`dk-coding`)**, built strictly on `dk-core`'s public SDK with zero raw SQLite access ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
+Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08`, `CON-10`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Section 1 (`SRC-*`, bi-temporal `as_of`, and `RecallReranker`) lives in **Layer 1 (`cz-core`)**; Sections 2–4 (`GAT-*`, `ZON-*`, `WCH-*`) live in **Layer 3 (`cz-coding`)**, built strictly on `cz-core`'s public SDK with zero raw SQLite access ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
 
 ---
 
-## 1. 4-Slot Weighted FTS5 Search, Bi-Temporal `as_of`, and Pluggable Reranking (`SRC-*`, `dk-core`)
+## 1. 4-Slot Weighted FTS5 Search, Bi-Temporal `as_of`, and Pluggable Reranking (`SRC-*`, `cz-core`)
 
 ### Query Preprocessing & Safe FTS5 Escaping (`SRC-01`)
 
@@ -84,7 +84,7 @@ Applied strictly at **read time** (`memory_search` and `run_gate`)—NEVER at wr
 
 1. **Root deduplication**: Group candidates by `root_id`. Keep the highest-scoring candidate per `root_id` (tie-break: `Item > Event`, smaller `scope_depth`, newer timestamp, lexicographically smaller `id` for 100% determinism).
    - Compute `independent_roots` for claims sharing normalized titles across *distinct* `root_id`s (5 copies sharing one `root_id` = `1` source; 2 distinct `root_id`s from distinct authors = `2` independent confirmations).
-2. **Optional Pluggable `RecallReranker` (`SDK-02`)**: When invoked via `Kernel::search_with_reranker(req, Some(reranker))`, invoke `reranker.score(query, &hit)` on each root-deduplicated candidate (clamping non-finite/negative scores to `0.0`) and re-sort deterministically before MMR. `dk-coding` also uses this seam in `VS-02` to apply per-worktree `anchor_mult` cleanly without baking `Anchors` into `dk-core`!
+2. **Optional Pluggable `RecallReranker` (`SDK-02`)**: When invoked via `Kernel::search_with_reranker(req, Some(reranker))`, invoke `reranker.score(query, &hit)` on each root-deduplicated candidate (clamping non-finite/negative scores to `0.0`) and re-sort deterministically before MMR. `cz-coding` also uses this seam in `VS-02` to apply per-worktree `anchor_mult` cleanly without baking `Anchors` into `cz-core`!
 3. **Greedy Lexical MMR** (`mmr_lambda = 0.70`, configurable):
    - Tokenize each candidate's `title + body` into a lowercase word set $T(d)$.
    - Select top candidate $d_1 = \arg\max_d \text{score}(d)$.
@@ -94,9 +94,9 @@ Applied strictly at **read time** (`memory_search` and `run_gate`)—NEVER at wr
 
 ---
 
-## 2. Calibrated `<50 ms` Proactive Gate (`GAT-*`, `dk-coding`)
+## 2. Calibrated `<50 ms` Proactive Gate (`GAT-*`, `cz-coding`)
 
-`CodingHarness::run_gate(req)` executes before the model streams a turn, targeting `<30 ms` median and `<50 ms` p99 locally with `$0` LLM calls, calling exclusively `dk-core`'s public SDK (`search_with_reranker` with `record_trace = false`, `list_items`, `scope_stats`, `get_session_state`, `update_session_meta`, `list_state`, `list_links`, and `record_trace` with `max_busy_ms = Some(25)`).
+`CodingHarness::run_gate(req)` executes before the model streams a turn, targeting `<30 ms` median and `<50 ms` p99 locally with `$0` LLM calls, calling exclusively `cz-core`'s public SDK (`search_with_reranker` with `record_trace = false`, `list_items`, `scope_stats`, `get_session_state`, `update_session_meta`, `list_state`, `list_links`, and `record_trace` with `max_busy_ms = Some(25)`).
 
 ### `GatePolicy` Parameters (`GAT-01`)
 
@@ -134,7 +134,7 @@ pub struct GatePolicy {
    - Pack collision alerts first (never dropped), then up to `policy.max_hits_in_card` compact pointer lines until `TokenCount <= policy.max_card_tokens`.
    - Always-on runtime invariant (`ENG-04`): assert `injected_tokens <= 250` for recall gate cards (up to `400` only when carrying a `[CONFLICT ESCALATION]` + peer alerts) and assert ZERO `tainted`, `quarantined`, `tombstoned`, or `missing`-anchored items appear in the emitted XML.
 5. **Phase 5 — Bounded Commit (`<50 ms` Latency Protection)**:
-   - All Gate reads run strictly via `dk-core`'s read-only SDK methods (no writer mutex held across retrieval or Zone 1 compilation, and zero trace-retention purge on the hot path).
+   - All Gate reads run strictly via `cz-core`'s read-only SDK methods (no writer mutex held across retrieval or Zone 1 compilation, and zero trace-retention purge on the hot path).
    - Final trace persistence uses `Kernel::record_trace` with `max_busy_ms = Some(25)` (`SDK-04`, always restoring `config.busy_timeout_ms`), and session metadata updates use `Kernel::update_session_meta` with `max_busy_ms = Some(25)`. If another writer holds SQLite's lock past 25 ms (`KernelError::Busy`), `run_gate` skips persisting the trace/turn row and returns the read-consistent Gate recall (`trace_id = None`, `turn_id = None`) rather than stalling the user's turn.
 
 ### Canonical Zone-2 Gate Card Format (`GAT-03`)
@@ -149,11 +149,11 @@ pub struct GatePolicy {
 
 ---
 
-## 3. Two-Zone KV-Cache Compiler (`ZON-*`, `dk-coding`)
+## 3. Two-Zone KV-Cache Compiler (`ZON-*`, `cz-coding`)
 
 ### Zone 1 `L0 TOC` Compilation & Hard `<= 800` Token Cap (`ZON-01`)
 
-`CodingHarness::compile_zone1(req)` builds the epoch-frozen `L0 TOC` for `req.scope_chain` using `dk-core`'s `list_items(pinned = Some(true))` and `scope_stats`:
+`CodingHarness::compile_zone1(req)` builds the epoch-frozen `L0 TOC` for `req.scope_chain` using `cz-core`'s `list_items(pinned = Some(true))` and `scope_stats`:
 
 1. Fetch all visible `pinned = 1` items via `kernel.list_items(...)` ordered by `(scope_depth ASC, updated_at DESC, id ASC)`.
 2. Run opt-in anchor check (`VS-02`) on any anchored pinned items:
@@ -190,9 +190,9 @@ pub struct GatePolicy {
 
 ---
 
-## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Circuit Breaker (`WCH-*`, `dk-coding`, `VS-04`)
+## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Circuit Breaker (`WCH-*`, `cz-coding`, `VS-04`)
 
-Built in `dk-coding` strictly on `dk-core`'s universal primitives (`events`, `state_slots` for `Claims`, `links` with `rel = "touches"` for resource indexing, and `session_state.meta_json["coding"]["watchlist"]` for watched resources & causal cursor) with zero coding-specific Core tables ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). A **peer** is a different `Author` (`CONTEXT.md`). Parallel agents MUST therefore run under distinct `AuthorId`s (`RequestContext`); two agents sharing one author id are invisible to each other here.
+Built in `cz-coding` strictly on `cz-core`'s universal primitives (`events`, `state_slots` for `Claims`, `links` with `rel = "touches"` for resource indexing, and `session_state.meta_json["coding"]["watchlist"]` for watched resources & causal cursor) with zero coding-specific Core tables ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). A **peer** is a different `Author` (`CONTEXT.md`). Parallel agents MUST therefore run under distinct `AuthorId`s (`RequestContext`); two agents sharing one author id are invisible to each other here.
 
 - **`WCH-01` (Forward Awareness)**: When `run_gate` receives `open_files` or `active_resources`:
   1. Surface any non-expired `Claims` (`kernel.list_state(prefix = "coding:claim:")`) held by `author_id != ctx.author_id` on overlapping resources across `scope_chain`.
