@@ -35,7 +35,7 @@ pub struct MmrKey<'a> {
 
 impl MmrKey<'_> {
     /// Deterministic ranking comparator: `score DESC`, `scope_depth ASC`, `id ASC`.
-    pub fn cmp_rank(&self, other: &Self) -> Ordering {
+    pub(crate) fn cmp_rank(&self, other: &Self) -> Ordering {
         other
             .score
             .total_cmp(&self.score)

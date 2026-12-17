@@ -248,8 +248,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// Keyset-paginated scoped read of visible L0/L1 Items ordered `(scope_depth ASC, updated_at DESC, id ASC)` (`CON-06`, `PRV-06`).
     ///
     /// `kind` and `pinned` filters apply before `LIMIT`; `cursor` is exclusive. With `pinned = Some(true)`
-    /// the concatenated pages equal the Zone 1 pin order. `source_ids` keep external references and drop
-    /// Event/Item ids the caller cannot see, exactly as `search` does.
+    /// the concatenated pages equal the Zone 1 pin order. `source_ids` drop Event/Item ids the caller cannot see, as `search` does,
+    /// but keep external references (`keep_external = true`; `search` drops them).
     pub fn list_items(&self, req: ListItemsRequest) -> Result<ItemPage, KernelError> {
         if req.limit == 0 || req.limit > MAX_LIST_ITEMS_LIMIT {
             return Err(invalid_limit("list_items", MAX_LIST_ITEMS_LIMIT, req.limit));

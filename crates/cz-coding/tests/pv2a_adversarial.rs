@@ -259,7 +259,7 @@ fn rt39_retry_after_restart_same_turn_id_matches_v3_core_path() {
         serde_json::to_string_pretty(&coding).unwrap()
     );
 
-    // v3 semantics (O-1), pinned explicitly: a retry writes a NEW gate trace and REPLACES the
+    // v3 semantics (RT-39), pinned explicitly: a retry writes a NEW gate trace and REPLACES the
     // ledger row (trace ids, cursor) with `finalized = false`, even after finalize.
     assert_eq!(ledger_trace_count(&core[1], 0), 2, "gate + mid-turn search");
     assert_eq!(core[2]["gate_trace_count"], 2);

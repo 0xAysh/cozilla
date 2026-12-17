@@ -990,7 +990,7 @@ fn commit_recall_accepts_valid_trigger_and_large_but_bounded_payload() {
 }
 
 // ============================================================================
-// v3 turn-ledger parity (O-1, RT-39): commit_recall == run_gate's start_session_turn_in_tx
+// v3 turn-ledger parity (RT-39): commit_recall == run_gate's start_session_turn_in_tx
 // ============================================================================
 
 fn silent_commit(kernel: &SimKernel, sid: &str, turn_id: &str, cursor: Option<Value>) {
@@ -1116,7 +1116,7 @@ fn rt39_turn_ledger_semantics_match_v3_run_gate_exactly() {
     let dir = TempDir::new().unwrap();
     let v3 = ledger_scenario(dir.path());
     assert_eq!(v3.iter().map(|s| s.1).collect::<Vec<_>>(), [1, 2, 2, 3, 5]);
-    // Pin down what v3 actually does (O-1): ON CONFLICT replaces trace_ids/cursor, resets finalized.
+    // Pin down what v3 actually does (RT-39): ON CONFLICT replaces trace_ids/cursor, resets finalized.
     let a = |sid: &str, tid: &str, n: usize, cursor: Option<Value>, fin: bool| {
         (sid.to_owned(), tid.to_owned(), n, cursor, fin)
     };

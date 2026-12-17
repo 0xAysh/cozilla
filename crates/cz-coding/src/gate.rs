@@ -441,7 +441,7 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     })
 }
 
-/// Execute the Gate: Phase A reads, then `commit_recall` with the `O-10` retry loop.
+/// Execute the Gate: Phase A reads, then `commit_recall` with the `CON-06` retry loop.
 pub(crate) fn run_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     policy: &GatePolicy,

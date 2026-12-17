@@ -23,7 +23,7 @@ struct ScopeDepthTable(&'static str);
 /// Scope-depth table materialized on every `SandboxedReadHandle` (`CON-03`).
 const READ_SCOPES: ScopeDepthTable = ScopeDepthTable("_ctx_scopes");
 
-/// Scope-depth table materialized inside a writer transaction for commit-time revalidation (O-4).
+/// Scope-depth table materialized inside a writer transaction for commit-time revalidation (`CON-06`).
 const WRITER_SCOPES: ScopeDepthTable = ScopeDepthTable("_cz_writer_scopes");
 
 /// The ONE SQL source of `Event` visibility (`CON-03`, `SBX-01`): scope chain, Tombstones, Trust Tier.
@@ -90,7 +90,7 @@ pub(crate) struct WriterVisibleItem {
     pub pinned: bool,
 }
 
-/// Writer-transaction binding of the SAME visibility SQL the read views use (O-4, `RT-36`, `RT-40`).
+/// Writer-transaction binding of the SAME visibility SQL the read views use (`CON-06`, `RT-36`, `RT-40`).
 ///
 /// Materializes the resolved Scope Chain into a TEMP scope-depth table on the writer connection inside
 /// the caller's `BEGIN IMMEDIATE` transaction, so commit-time verdicts see exactly the rows a
@@ -323,7 +323,7 @@ mod tests {
     use super::*;
 
     /// The read views generated from the shared visibility source are byte-identical to the
-    /// pre-O-4 hand-written DDL (frozen here as the oracle).
+    /// hand-written v3 DDL (frozen here as the oracle).
     #[test]
     fn generated_read_views_are_byte_identical_to_v3_ddl() {
         let nonce = "0123456789abcdef0123456789abcdef";

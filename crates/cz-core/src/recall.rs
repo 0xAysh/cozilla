@@ -528,7 +528,7 @@ mod tests {
     }
 
     // ------------------------------------------------------------------------
-    // O-4 differential: writer-side verdict == read-handle view membership.
+    // `RT-36` differential: writer-side verdict == read-handle view membership.
     // ------------------------------------------------------------------------
 
     const SCOPES: [(&str, Option<&str>); 4] = [
