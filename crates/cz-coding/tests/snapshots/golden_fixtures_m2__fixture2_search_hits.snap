@@ -1,0 +1,20 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: search_json
+---
+[
+  {
+    "anchor_mult": 1.0,
+    "anchor_status": "current",
+    "id": "<it:session>",
+    "stale_badge": null,
+    "title": "JWT refresh mutex in src/auth/session.ts"
+  },
+  {
+    "anchor_mult": 0.25,
+    "anchor_status": "missing",
+    "id": "<it:verify>",
+    "stale_badge": "[STALE · MISSING]",
+    "title": "JWT refresh verification in src/auth/verify.ts"
+  }
+]

@@ -1,0 +1,7 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: aliases.redact_text(&card)
+---
+<mem-recall op="gate" scope="ws:auth">
+[RECALL · <it:session> · CURRENT] fact: JWT refresh mutex in src/auth/session.ts (Serialize concurrent refresh calls with runExclusive.)
+</mem-recall>

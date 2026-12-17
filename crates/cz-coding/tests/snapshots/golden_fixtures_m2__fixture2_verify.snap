@@ -1,0 +1,34 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: verify_json
+---
+[
+  {
+    "item_id": "<it:verify>",
+    "status": "missing",
+    "anchors": [
+      {
+        "anchor_id": "<an:verify>",
+        "verifier": "code_span",
+        "status": "missing",
+        "shifted_to": null
+      }
+    ]
+  },
+  {
+    "item_id": "<it:session>",
+    "status": "current",
+    "anchors": [
+      {
+        "anchor_id": "<an:session>",
+        "verifier": "code_span",
+        "status": "current",
+        "shifted_to": {
+          "end_line": 7,
+          "path": "src/auth/session.ts",
+          "start_line": 5
+        }
+      }
+    ]
+  }
+]

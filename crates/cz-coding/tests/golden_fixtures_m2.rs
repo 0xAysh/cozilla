@@ -1334,3 +1334,371 @@ fn fixture3_cross_model_resume_variants_m2() {
 
     insta::assert_snapshot!("fixture3_resume_variants", variants_bundle);
 }
+
+fn fixture_fact(ctx: &cz_core::RequestContext, title: &str, body: &str) -> SaveItemRequest {
+    SaveItemRequest {
+        ctx: ctx.clone(),
+        scope: ctx.binding().primary.clone(),
+        kind: "fact".to_owned(),
+        title: title.to_owned(),
+        body: body.to_owned(),
+        tags: String::new(),
+        pinned: false,
+        supersedes_id: None,
+        corrects_id: None,
+        source_ids: Vec::new(),
+        relies_on: Vec::new(),
+        root_id: None,
+        anchors: Vec::new(),
+        meta: json!({}),
+        approval: Some(approval()),
+    }
+}
+
+fn fixture_item_search(ctx: &cz_core::RequestContext, query: &str) -> cz_core::SearchRequest {
+    cz_core::SearchRequest {
+        ctx: ctx.clone(),
+        scope_chain: ctx.binding().clone(),
+        query: query.to_owned(),
+        kind: None,
+        limit: 10,
+        include_events: false,
+        include_items: true,
+        verify_anchors: true,
+        compact: true,
+    }
+}
+
+fn fixture_gate(ctx: &cz_core::RequestContext, prompt: &str) -> GateRequest {
+    GateRequest {
+        ctx: ctx.clone(),
+        scope_chain: ctx.binding().clone(),
+        prompt: prompt.to_owned(),
+        open_files: Vec::new(),
+        active_resources: Vec::new(),
+        force_cold_refresh: false,
+        turn_id: None,
+        turn_cursor: None,
+    }
+}
+
+/// Golden Fixture 1 (`VER-05`): Supersession changes Maya's profile while L2 retains March.
+#[test]
+fn fixture1_maya_personal_fact_shift() {
+    use cz_coding::VerifyRequest;
+    use cz_core::{EventId, ListItemsRequest, WorkspaceRoot};
+
+    const MARCH: &str = "Maya lives in Brooklyn and is vegan";
+    const NOVEMBER: &str = "Maya moved to SF and is pescatarian";
+    const PROFILE: &str = "profile:maya";
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 1_772_323_200_000, 0xF1); // 2026-03-01 UTC
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    ensure_scope(&kernel, "user:maya", None);
+    let sc = chain("user:maya", &[]);
+    // Bind a root so the no-workspace fast path cannot mask accidental FS calls.
+    let root = WorkspaceRoot::parse("/work/personal").unwrap();
+    let ctx = fixture3_ctx(Some("sess_fixture1"), sc.clone(), Some(&root));
+    let mut aliases = AliasMap::new();
+
+    // The original Event and both versions of the same profile share one Origin Root.
+    let source = ingest_historical_event(
+        &kernel,
+        &sc.primary,
+        SeededEventSpec {
+            alias: "<ev:march>",
+            kind: "note",
+            entities: "Maya",
+            title: "March update from Maya",
+            body: MARCH,
+            external_ref: PROFILE,
+        },
+        &mut aliases,
+    );
+    let profile = |title| SaveItemRequest {
+        root_id: Some(PROFILE.to_owned()),
+        tags: "cook dinner".to_owned(),
+        ..fixture_fact(&ctx, title, "")
+    };
+    let march = kernel
+        .save_item(SaveItemRequest {
+            source_ids: vec![source.clone()],
+            ..profile(MARCH)
+        })
+        .unwrap()
+        .item;
+    aliases.register(march.id.as_str(), "<it:march>");
+    let search = |query| {
+        harness
+            .search(fixture_item_search(&ctx, query))
+            .unwrap()
+            .hits
+    };
+    let old_query = "Brooklyn vegan";
+    let before = search(old_query);
+    assert_eq!(before.len(), 1);
+    assert_eq!(before[0].id, march.id.as_str());
+    assert_eq!(before[0].source_ids, [source.as_str()]);
+
+    kernel.clock().set_now_ms(1_793_491_200_000); // 2026-11-01 UTC
+    let november = kernel
+        .save_item(SaveItemRequest {
+            supersedes_id: Some(march.id.clone()),
+            ..profile(NOVEMBER)
+        })
+        .unwrap()
+        .item;
+    aliases.register(november.id.as_str(), "<it:november>");
+    let page = kernel
+        .list_items(ListItemsRequest {
+            ctx: ctx.clone(),
+            scope_chain: sc.clone(),
+            kind: None,
+            pinned: None,
+            cursor: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    let visible = &page.items[0];
+    assert_eq!(visible.id, november.id);
+    assert_eq!(visible.supersedes_id.as_ref(), Some(&march.id));
+    assert_eq!(visible.title, NOVEMBER);
+    // A March-only query also checks shadowing independently of Origin Root deduplication.
+    assert!(search(old_query).is_empty());
+    let hits = search("Maya");
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, november.id.as_str());
+    assert_eq!(hits[0].title, NOVEMBER);
+
+    let history = kernel
+        .get_events(GetEventsRequest {
+            ctx: ctx.clone(),
+            scope_chain: sc.clone(),
+            event_ids: vec![EventId::parse(&source).unwrap()],
+        })
+        .unwrap();
+    assert_eq!(history.len(), 1);
+    assert_eq!(history[0].id.as_str(), source);
+    assert_eq!(history[0].body, MARCH);
+    assert!(history[0].event_time < november.updated_at);
+
+    let verified = harness
+        .verify_items(VerifyRequest {
+            ctx: ctx.clone(),
+            scope_chain: sc,
+            item_ids: vec![november.id.clone()],
+        })
+        .unwrap();
+    assert_eq!(verified.results.len(), 1);
+    assert_eq!(verified.results[0].item_id, november.id);
+    assert_eq!(verified.results[0].status, None);
+    assert!(verified.results[0].anchors.is_empty());
+    assert_eq!(kernel.fs().stat_calls(), 0);
+    assert_eq!(kernel.fs().read_calls(), 0);
+
+    // Give FTS5 a personal history in which Maya and cooking are distinctive terms.
+    for fact in [
+        "Sam lives in Portland and cycles to work",
+        "Jo teaches piano on Saturday mornings",
+        "Ana takes her coffee black",
+        "Leo travels by train from Seattle",
+        "Nora prefers window seats on flights",
+        "Priya has a peanut allergy",
+    ] {
+        kernel.save_item(fixture_fact(&ctx, fact, "")).unwrap();
+    }
+    let gate = harness
+        .run_gate(fixture_gate(
+            &ctx,
+            "what should I cook for Maya tonight, she's coming over",
+        ))
+        .unwrap();
+    assert!(gate.gate_fired);
+    assert_eq!(gate.emitted_ids, [november.id.as_str()]);
+    let card = gate.zone2_xml.unwrap();
+    assert!(card.contains(NOVEMBER));
+    assert!(!card.contains("Brooklyn") && !card.contains("vegan"));
+    assert_eq!(kernel.fs().stat_calls(), 0);
+    assert_eq!(kernel.fs().read_calls(), 0);
+
+    let summary = json!({
+        "visible_item": {"id": visible.id, "title": visible.title, "supersedes_id": visible.supersedes_id},
+        "search_hit": hits[0].id,
+        "retained_event": {"id": history[0].id, "body": history[0].body},
+        "verify": verified.results,
+        "stat_calls": kernel.fs().stat_calls(),
+        "read_calls": kernel.fs().read_calls(),
+        "emitted_ids": gate.emitted_ids,
+    });
+    let summary_json = aliases.redact_text(&serde_json::to_string_pretty(&summary).unwrap());
+    insta::assert_snapshot!("fixture1_summary", summary_json);
+    insta::assert_snapshot!("fixture1_gate_card", aliases.redact_text(&card));
+}
+
+/// Golden Fixture 2 (`VER-05`): move verification into session.ts above the JWT refresh mutex.
+#[test]
+fn fixture2_auth_refactor_verify_to_session() {
+    use cz_coding::VerifyRequest;
+    use cz_core::{AnchorInput, AnchorStatus, WorkspaceRoot};
+
+    const VERIFY: &str = "src/auth/verify.ts";
+    const SESSION: &str = "src/auth/session.ts";
+    const PROMPT: &str = "Check the JWT refresh mutex in src/auth/session.ts";
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), START_MS, 0xF2);
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    ensure_scope(&kernel, "ws:auth", None);
+    let root = WorkspaceRoot::parse("/work/auth").unwrap();
+    let sc = chain("ws:auth", &[]);
+    let ctx = fixture3_ctx(Some("sess_fixture2"), sc.clone(), Some(&root));
+    let mut aliases = AliasMap::new();
+
+    let verify_ts = concat!(
+        "export function verifyRefresh(token: string) {\n",
+        "  return verifyJwt(token, publicKey);\n",
+        "}\n",
+    );
+    let session_ts = concat!(
+        "const mutex = new Mutex();\n",
+        "export function refresh() {\n",
+        "  return mutex.runExclusive(refreshJwt);\n",
+        "}\n",
+    );
+    let fs = kernel.fs();
+    fs.write_file(&root, VERIFY, verify_ts.as_bytes(), START_MS);
+    fs.write_file(&root, SESSION, session_ts.as_bytes(), START_MS);
+    let save_span = |path: &str, start: usize, end: usize, title: &str, body: &str| {
+        let anchors = harness
+            .fingerprint_anchors(
+                &ctx,
+                vec![AnchorInput {
+                    verifier: "code_span".to_owned(),
+                    ref_json: json!({"path": path, "start_line": start, "end_line": end}),
+                    fingerprint: None,
+                }],
+            )
+            .unwrap();
+        assert!(anchors[0].fingerprint.is_some());
+        kernel
+            .save_item(SaveItemRequest {
+                anchors,
+                ..fixture_fact(&ctx, title, body)
+            })
+            .unwrap()
+            .item
+            .id
+    };
+    let verify_item = save_span(
+        VERIFY,
+        1,
+        3,
+        "JWT refresh verification in src/auth/verify.ts",
+        "Check the token signature before refreshing.",
+    );
+    let mutex_item = save_span(
+        SESSION,
+        2,
+        4,
+        "JWT refresh mutex in src/auth/session.ts",
+        "Serialize concurrent refresh calls with runExclusive.",
+    );
+    aliases.register(verify_item.as_str(), "<it:verify>");
+    aliases.register(mutex_item.as_str(), "<it:session>");
+
+    // The original file disappears even though its code survives elsewhere.
+    kernel.clock().advance_ms(3_000);
+    fs.remove_file(&root, VERIFY);
+    fs.write_file(
+        &root,
+        SESSION,
+        format!("{verify_ts}{session_ts}").into_bytes(),
+        kernel.clock().now_ms().0,
+    );
+    let verified = harness
+        .verify_items(VerifyRequest {
+            ctx: ctx.clone(),
+            scope_chain: sc,
+            item_ids: vec![verify_item.clone(), mutex_item.clone()],
+        })
+        .unwrap();
+    assert_eq!(verified.results.len(), 2);
+    let (missing, current) = (&verified.results[0], &verified.results[1]);
+    assert_eq!(missing.item_id, verify_item);
+    assert_eq!(missing.status, Some(AnchorStatus::Missing));
+    assert_eq!(current.item_id, mutex_item);
+    assert_eq!(current.status, Some(AnchorStatus::Current));
+    let shift = verify_ts.lines().count();
+    assert_eq!(
+        current.anchors[0].shifted_to,
+        Some(json!({
+            "path": SESSION, "start_line": 2 + shift, "end_line": 4 + shift
+        }))
+    );
+    aliases.register(missing.anchors[0].anchor_id.as_str(), "<an:verify>");
+    aliases.register(current.anchors[0].anchor_id.as_str(), "<an:session>");
+
+    // Both Items match the Gate prompt. Only explicit search may surface the Missing one.
+    let search = harness.search(fixture_item_search(&ctx, PROMPT)).unwrap();
+    assert_eq!(search.hits.len(), 2);
+    let (live, stale) = (&search.hits[0], &search.hits[1]);
+    assert_eq!(live.id, mutex_item.as_str());
+    assert_eq!(live.anchor_status, Some(AnchorStatus::Current));
+    assert_eq!(live.anchor_mult, 1.0);
+    assert_eq!(live.stale_badge, None);
+    assert_eq!(stale.id, verify_item.as_str());
+    assert_eq!(stale.anchor_status, Some(AnchorStatus::Missing));
+    assert_eq!(stale.anchor_mult, 0.25);
+    assert_eq!(stale.stale_badge.as_deref(), Some("[STALE · MISSING]"));
+
+    let gate = harness.run_gate(fixture_gate(&ctx, PROMPT)).unwrap();
+    assert!(gate.gate_fired);
+    assert_eq!(gate.emitted_ids, [mutex_item.as_str()]);
+    let card = gate.zone2_xml.unwrap();
+    assert!(card.contains(&format!("[RECALL · {} · CURRENT]", mutex_item.as_str())));
+    assert!(!card.contains(verify_item.as_str()) && !card.contains(VERIFY));
+    let trace_id = gate.trace_id.unwrap();
+    let payload = kernel.get_trace(&trace_id).unwrap().gate_payload().unwrap();
+    assert_eq!(payload.candidates.len(), 1);
+    assert_eq!(payload.candidates[0].id, mutex_item.as_str());
+
+    // Cite the mutex so replay must retain the relocated Item without filesystem access.
+    let outcome = kernel
+        .record_turn_outcome(
+            &trace_id,
+            &format!("Kept the mutex from {}", mutex_item.as_str()),
+        )
+        .unwrap();
+    assert!(outcome.cited);
+    let calls = (fs.stat_calls(), fs.read_calls());
+    let replay = harness
+        .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
+        .unwrap();
+    assert_eq!((fs.stat_calls(), fs.read_calls()), calls);
+    assert!(replay.passed_non_regression, "{replay:?}");
+    assert_eq!(replay.total_traces, 1);
+    assert_eq!(replay.candidate_fired, 1);
+    assert_eq!(replay.helped_retained, 1);
+    assert!(replay.dropped_cited_trace_ids.is_empty());
+    assert_eq!(replay.token_delta_total, 0);
+
+    let verify_json =
+        aliases.redact_text(&serde_json::to_string_pretty(&verified.results).unwrap());
+    let hits: Vec<_> = search
+        .hits
+        .iter()
+        .map(|hit| {
+            json!({
+                "id": aliases.alias_id(&hit.id),
+                "title": hit.title,
+                "anchor_status": hit.anchor_status,
+                "anchor_mult": hit.anchor_mult,
+                "stale_badge": hit.stale_badge,
+            })
+        })
+        .collect();
+    let search_json = serde_json::to_string_pretty(&hits).unwrap();
+    insta::assert_snapshot!("fixture2_verify", verify_json);
+    insta::assert_snapshot!("fixture2_search_hits", search_json);
+    insta::assert_snapshot!("fixture2_gate_card", aliases.redact_text(&card));
+}

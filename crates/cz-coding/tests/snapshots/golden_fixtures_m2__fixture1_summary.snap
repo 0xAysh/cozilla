@@ -1,0 +1,28 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: summary_json
+---
+{
+  "emitted_ids": [
+    "<it:november>"
+  ],
+  "read_calls": 0,
+  "retained_event": {
+    "body": "Maya lives in Brooklyn and is vegan",
+    "id": "<ev:march>"
+  },
+  "search_hit": "<it:november>",
+  "stat_calls": 0,
+  "verify": [
+    {
+      "anchors": [],
+      "item_id": "<it:november>",
+      "status": null
+    }
+  ],
+  "visible_item": {
+    "id": "<it:november>",
+    "supersedes_id": "<it:march>",
+    "title": "Maya moved to SF and is pescatarian"
+  }
+}

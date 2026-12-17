@@ -1,0 +1,7 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: aliases.redact_text(&card)
+---
+<mem-recall op="gate" scope="user:maya">
+[RECALL · <it:november>] fact: Maya moved to SF and is pescatarian
+</mem-recall>
