@@ -1395,3 +1395,1087 @@ fn per_worktree_cache_isolation_and_wire_serde_roundtrip() {
     let decoded: VerifyResponse = serde_json::from_str(&wire_json).unwrap();
     assert_eq!(decoded, resp_a2);
 }
+
+// ============================================================================
+// Slice D: Cross-Model Resume (`RES-01`..`RES-04`, `CON-06`, `CON-08`)
+// ============================================================================
+
+mod resume_tests {
+    use cz_coding::{
+        CodingHarness, EventPointer, ItemSummary, ResumeRequest, ResumeResponse, WorkspaceSource,
+    };
+    use cz_core::{
+        AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, EventId, ForgetMode,
+        IngestRequest, ItemId, KernelError, RequestContext, SaveItemRequest, ScopeId, SessionId,
+        TokenCount, TombstoneTarget, TraceOpKind, WorkspaceRoot, WorkspaceSnapshot,
+    };
+    use serde_json::{Value, json};
+    use tempfile::TempDir;
+
+    use super::support_helpers::{
+        START_MS, SimKernel, approval, chain, ctx_with_root, ensure_scope, open,
+    };
+
+    #[allow(clippy::too_many_arguments)]
+    fn save_typed_item(
+        kernel: &SimKernel,
+        ctx: &RequestContext,
+        scope: &str,
+        kind: &str,
+        title: &str,
+        body: &str,
+        source_ids: Vec<String>,
+        anchors: Vec<AnchorInput>,
+        meta: Value,
+    ) -> ItemId {
+        kernel.clock().advance_ms(5);
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: ctx.clone(),
+                scope: ScopeId::parse(scope).unwrap(),
+                kind: kind.to_owned(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+                tags: "resume".to_owned(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids,
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors,
+                meta,
+                approval: Some(approval()),
+            })
+            .unwrap()
+            .item
+            .id
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn ingest_event(
+        kernel: &SimKernel,
+        scope: &str,
+        kind: &str,
+        author: &str,
+        title: &str,
+        body: &str,
+        external_ref: &str,
+        meta: Value,
+    ) -> EventId {
+        kernel.clock().advance_ms(5);
+        let event_time = kernel.clock().now_ms();
+        let receipts = kernel
+            .ingest(vec![IngestRequest {
+                scope: ScopeId::parse(scope).unwrap(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse("claude-code").unwrap(),
+                event_time,
+                author: AuthorId::parse(author).unwrap(),
+                session_id: Some(SessionId::parse("sess_prev").unwrap()),
+                bound_session_id: Some(SessionId::parse("sess_prev").unwrap()),
+                external_ref: Some(external_ref.to_owned()),
+                entities: "src/auth/session.ts".to_owned(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+                raw: String::new(),
+                kind: kind.to_owned(),
+                root_id: None,
+                meta,
+            }])
+            .unwrap();
+        receipts[0].event_id.clone().unwrap()
+    }
+
+    #[test]
+    fn resume_with_checkpoint_anti_patterns_reported_workspace_l2_and_trace() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 101);
+        ensure_scope(&kernel, "repo:app", None);
+        ensure_scope(&kernel, "ws:feat-jwt", Some("repo:app"));
+
+        let root = WorkspaceRoot::parse("/work/feat-jwt").unwrap();
+        kernel.fs().write_file(
+            &root,
+            "src/auth/session.ts",
+            b"export function refresh() {}\n",
+            START_MS - 10_000,
+        );
+
+        let sc = chain("ws:feat-jwt", &[]);
+        let ctx = ctx_with_root(Some("sess_res"), sc.clone(), Some(&root));
+
+        let ev_incident = ingest_event(
+            &kernel,
+            "repo:app",
+            "outcome",
+            "alice:human",
+            "PgBouncer retry outage",
+            "Unbounded retries exhausted PgBouncer connections.",
+            "ev:incident-1",
+            json!({}),
+        );
+        let ev_tombstoned = ingest_event(
+            &kernel,
+            "ws:feat-jwt",
+            "turn",
+            "alice:codex",
+            "Secret forgotten turn",
+            "Should never appear after forget.",
+            "ev:forgotten-1",
+            json!({}),
+        );
+        let ev_recent = ingest_event(
+            &kernel,
+            "ws:feat-jwt",
+            "diff",
+            "alice:codex",
+            "Added JWT refresh mutex in session.ts",
+            "Wrapped token refresh with per-user mutex.",
+            "ev:diff-1",
+            json!({}),
+        );
+
+        // Hide ev_tombstoned before checkpoint resume.
+        kernel
+            .forget(
+                TombstoneTarget::Event(ev_tombstoned.clone()),
+                ForgetMode::Hide,
+                "redact",
+                approval(),
+            )
+            .unwrap();
+
+        let ap_id = save_typed_item(
+            &kernel,
+            &ctx,
+            "repo:app",
+            "anti_pattern",
+            "Never add >2 auto-retries on JWT refresh",
+            "Retry storms saturate PgBouncer.",
+            vec![ev_incident.as_str().to_owned()],
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/auth/session.ts"}),
+                fingerprint: None,
+            }],
+            json!({"author_id": "alice:human"}),
+        );
+
+        let cp_id = save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:feat-jwt",
+            "checkpoint",
+            "Fix JWT refresh mutex",
+            "Goal: serialize concurrent refresh calls.\nNext: add timeout regression test.",
+            vec![
+                ev_recent.as_str().to_owned(),
+                ev_tombstoned.as_str().to_owned(),
+            ],
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/auth/session.ts"}),
+                fingerprint: None,
+            }],
+            json!({"author_id": "alice:codex"}),
+        );
+
+        // Advance clock by exactly 4 minutes so relative age renders as "4m ago".
+        kernel.clock().advance_ms(4 * 60_000);
+
+        let snap = WorkspaceSnapshot {
+            branch: Some("feat-jwt".to_owned()),
+            head_sha: Some("abcdef1234567890abcdef1234567890abcdef12".to_owned()),
+            status_lines: vec!["M src/auth/session.ts (+38/-11)".to_owned()],
+            last_test_summary: Some("PASS".to_owned()),
+        };
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let resp: ResumeResponse = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: Some(snap.clone()),
+            })
+            .unwrap();
+
+        assert_eq!(resp.token_count, TokenCount::estimate(&resp.packet_xml));
+        assert!(resp.token_count.0 <= 650);
+        assert_eq!(resp.workspace, Some(snap));
+        assert_eq!(resp.workspace_source, Some(WorkspaceSource::Reported));
+
+        let cp: &ItemSummary = resp.checkpoint.as_ref().expect("checkpoint present");
+        assert_eq!(cp.id, cp_id);
+        assert_eq!(cp.kind, "checkpoint");
+        assert_eq!(cp.title, "Fix JWT refresh mutex");
+        assert_eq!(
+            cp.author_id.as_ref().map(AuthorId::as_str),
+            Some("alice:codex")
+        );
+        assert_eq!(cp.anchor_status, Some(AnchorStatus::Current));
+
+        assert_eq!(resp.anti_patterns.len(), 1);
+        assert_eq!(resp.anti_patterns[0].id, ap_id);
+        assert_eq!(
+            resp.anti_patterns[0].anchor_status,
+            Some(AnchorStatus::Current)
+        );
+
+        // Tombstoned source event is stripped; ev_recent is deduplicated to 1 pointer.
+        assert_eq!(resp.l2_pointers.len(), 1);
+        let ptr: &EventPointer = &resp.l2_pointers[0];
+        assert_eq!(ptr.event_id, ev_recent);
+        assert_eq!(ptr.title, "Added JWT refresh mutex in session.ts");
+        assert!(!ptr.prompt_only);
+
+        assert!(
+            resp.packet_xml
+                .starts_with("<mem-recall op=\"resume\" scope=\"ws:feat-jwt\">\n")
+        );
+        assert!(resp.packet_xml.ends_with("</mem-recall>"));
+        assert!(resp.packet_xml.contains(&format!(
+            "[CHECKPOINT · {cp_id} · author: alice:codex · 4m ago]"
+        )));
+        assert!(resp.packet_xml.contains("  Title: Fix JWT refresh mutex"));
+        assert!(
+            resp.packet_xml.contains(
+                "[WORKSPACE (reported)] branch: feat-jwt | M src/auth/session.ts (+38/-11) | tests: PASS"
+            )
+        );
+        assert!(resp.packet_xml.contains(&format!(
+            "  - [{ap_id}] Never add >2 auto-retries on JWT refresh ({ev_incident})"
+        )));
+        assert!(resp.packet_xml.contains(&format!(
+            "  - memory_slice(\"{ev_recent}\") — Added JWT refresh mutex in session.ts"
+        )));
+        assert!(!resp.packet_xml.contains(ev_tombstoned.as_str()));
+
+        // Trace recorded with ResumeTracePayload.
+        let trace = kernel.get_trace(&resp.trace_id).unwrap();
+        assert_eq!(trace.op_kind, TraceOpKind::Resume);
+        let payload = trace.resume_payload().expect("resume trace payload");
+        assert_eq!(payload.checkpoint_id, Some(cp_id.clone()));
+        assert_eq!(payload.token_count, resp.token_count.0);
+        assert!(payload.has_workspace_snapshot);
+        assert!(payload.emitted_ids.contains(&cp_id.as_str().to_owned()));
+        assert!(payload.emitted_ids.contains(&ap_id.as_str().to_owned()));
+        assert!(payload.emitted_ids.contains(&ev_recent.as_str().to_owned()));
+        assert!(
+            !payload
+                .emitted_ids
+                .contains(&ev_tombstoned.as_str().to_owned())
+        );
+
+        // Serde wire round-trip.
+        let wire = serde_json::to_string(&resp).unwrap();
+        let decoded: ResumeResponse = serde_json::from_str(&wire).unwrap();
+        assert_eq!(decoded, resp);
+    }
+
+    #[test]
+    fn resume_without_checkpoint_surfaces_last_recorded_turn_and_prompt_only_label() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 102);
+        ensure_scope(&kernel, "ws:no-cp", None);
+
+        let sc = chain("ws:no-cp", &[]);
+        let ctx = ctx_with_root(Some("sess_1"), sc.clone(), None);
+
+        let ev_turn = ingest_event(
+            &kernel,
+            "ws:no-cp",
+            "turn",
+            "alice:claude",
+            "agent turn",
+            "Please investigate why connection pool drains on retries.",
+            "ev:prompt-only-1",
+            json!({"capture": "prompt_only", "title": "Investigate pool drain"}),
+        );
+        kernel.clock().advance_ms(120_000);
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let resp = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+
+        assert!(resp.checkpoint.is_none());
+        assert_eq!(resp.l2_pointers.len(), 1);
+        assert_eq!(resp.l2_pointers[0].event_id, ev_turn);
+        assert!(resp.l2_pointers[0].prompt_only);
+        assert!(
+            resp.packet_xml
+                .contains("[CHECKPOINT] none (showing last recorded turn; unverified)")
+        );
+        assert!(resp.packet_xml.contains(&format!(
+            "[LAST RECORDED TURN · {ev_turn} · author: alice:claude · 2m ago · prompt-only]"
+        )));
+        assert!(resp.packet_xml.contains("[prompt-only]"));
+        assert!(!resp.packet_xml.contains("tests: PASS"));
+
+        let trace = kernel.get_trace(&resp.trace_id).unwrap();
+        let payload = trace.resume_payload().unwrap();
+        assert_eq!(payload.checkpoint_id, None);
+        assert!(payload.emitted_ids.contains(&ev_turn.as_str().to_owned()));
+        assert!(!payload.has_workspace_snapshot);
+    }
+
+    #[test]
+    fn resume_empty_worktree_states_explicit_absence_without_inventing() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 103);
+        ensure_scope(&kernel, "ws:empty", None);
+
+        let sc = chain("ws:empty", &[]);
+        let ctx = ctx_with_root(Some("sess_empty"), sc.clone(), None);
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let resp = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+
+        assert_eq!(kernel.fs().stat_calls(), 0);
+        assert_eq!(kernel.fs().read_calls(), 0);
+        assert!(resp.checkpoint.is_none());
+        assert!(resp.anti_patterns.is_empty());
+        assert!(resp.l2_pointers.is_empty());
+        assert!(resp.workspace.is_none());
+        assert!(resp.workspace_source.is_none());
+        assert!(
+            resp.packet_xml
+                .contains("[CHECKPOINT] none (no checkpoint or recorded turns in primary scope)")
+        );
+        assert!(
+            resp.packet_xml
+                .contains("[WORKSPACE] unknown (no workspace root bound)")
+        );
+        assert!(!resp.packet_xml.contains("[ANTI-PATTERNS]"));
+        assert!(!resp.packet_xml.contains("[L2 POINTERS]"));
+        assert!(!resp.packet_xml.contains("PASS"));
+        assert!(!resp.packet_xml.contains("clean"));
+    }
+
+    #[test]
+    fn resume_conflicting_newer_parent_checkpoint_is_not_used() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 104);
+        ensure_scope(&kernel, "repo:main", None);
+        ensure_scope(&kernel, "ws:branch-a", Some("repo:main"));
+        ensure_scope(&kernel, "ws:branch-b", Some("repo:main"));
+
+        let sc_a = chain("ws:branch-a", &[]);
+        let sc_b = chain("ws:branch-b", &[]);
+        let ctx_a = ctx_with_root(Some("sess_a"), sc_a.clone(), None);
+        let ctx_b = ctx_with_root(Some("sess_b"), sc_b.clone(), None);
+
+        // Save older checkpoint on ws:branch-a, then a NEWER checkpoint on parent repo:main.
+        let cp_a = save_typed_item(
+            &kernel,
+            &ctx_a,
+            "ws:branch-a",
+            "checkpoint",
+            "Branch A task",
+            "Working strictly on branch A.",
+            Vec::new(),
+            Vec::new(),
+            json!({"author_id": "alice:codex"}),
+        );
+        kernel.clock().advance_ms(60_000);
+        let _cp_parent = save_typed_item(
+            &kernel,
+            &ctx_a,
+            "repo:main",
+            "checkpoint",
+            "Newer parent repo task",
+            "Unrelated parent task must never hijack worktree resume.",
+            Vec::new(),
+            Vec::new(),
+            json!({"author_id": "bob:claude"}),
+        );
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+        // ws:branch-a keeps its own older checkpoint (not parent's newer one).
+        let resp_a = harness
+            .resume(ResumeRequest {
+                ctx: ctx_a,
+                scope_chain: sc_a,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+        assert_eq!(resp_a.checkpoint.as_ref().map(|c| &c.id), Some(&cp_a));
+        assert!(resp_a.packet_xml.contains("Branch A task"));
+        assert!(!resp_a.packet_xml.contains("Newer parent repo task"));
+
+        // ws:branch-b has NO primary checkpoint -> must NOT substitute parent's checkpoint!
+        let resp_b = harness
+            .resume(ResumeRequest {
+                ctx: ctx_b,
+                scope_chain: sc_b,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+        assert!(resp_b.checkpoint.is_none());
+        assert!(!resp_b.packet_xml.contains("Newer parent repo task"));
+        assert!(
+            resp_b
+                .packet_xml
+                .contains("[CHECKPOINT] none (no checkpoint or recorded turns in primary scope)")
+        );
+    }
+
+    #[test]
+    fn resume_missing_anchored_checkpoint_withholds_instructions() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 105);
+        ensure_scope(&kernel, "ws:stale-cp", None);
+
+        let root = WorkspaceRoot::parse("/work/stale-cp").unwrap();
+        // Do NOT create src/auth/verify.ts -> Missing anchor.
+        let sc = chain("ws:stale-cp", &[]);
+        let ctx = ctx_with_root(Some("sess_stale"), sc.clone(), Some(&root));
+
+        let cp_id = save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:stale-cp",
+            "checkpoint",
+            "Edit deleted verify.ts",
+            "SECRET_STALE_INSTRUCTION: patch verify.ts line 12 immediately.",
+            Vec::new(),
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/auth/verify.ts"}),
+                fingerprint: None,
+            }],
+            json!({"author_id": "alice:codex"}),
+        );
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let resp = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+
+        let cp = resp
+            .checkpoint
+            .as_ref()
+            .expect("checkpoint metadata present");
+        assert_eq!(cp.id, cp_id);
+        assert_eq!(cp.anchor_status, Some(AnchorStatus::Missing));
+        assert!(!cp.body.contains("SECRET_STALE_INSTRUCTION"));
+        assert!(cp.body.contains("withheld"));
+        assert!(!resp.packet_xml.contains("SECRET_STALE_INSTRUCTION"));
+        assert!(resp.packet_xml.contains("anchor: missing"));
+        assert!(resp.packet_xml.contains("withheld"));
+    }
+
+    #[test]
+    fn resume_drifted_and_unknown_checkpoint_anchors_are_labelled() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 106);
+        ensure_scope(&kernel, "ws:drift", None);
+        ensure_scope(&kernel, "ws:unk", None);
+
+        let root = WorkspaceRoot::parse("/work/drift").unwrap();
+        kernel.fs().write_file(
+            &root,
+            "src/session.ts",
+            b"line1\nline2\nline3\n",
+            START_MS - 10_000,
+        );
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+        // 1. Drifted code_span anchor.
+        let sc_drift = chain("ws:drift", &[]);
+        let ctx_drift = ctx_with_root(Some("sess_d"), sc_drift.clone(), Some(&root));
+        let anchors = harness
+            .fingerprint_anchors(
+                &ctx_drift,
+                vec![AnchorInput {
+                    verifier: "code_span".to_owned(),
+                    ref_json: json!({"path": "src/session.ts", "start_line": 1, "end_line": 2}),
+                    fingerprint: None,
+                }],
+            )
+            .unwrap();
+        save_typed_item(
+            &kernel,
+            &ctx_drift,
+            "ws:drift",
+            "checkpoint",
+            "Drifted checkpoint",
+            "Continue refactoring session.ts.",
+            Vec::new(),
+            anchors,
+            json!({}),
+        );
+        // Modify anchored span so it drifts.
+        kernel.fs().write_file(
+            &root,
+            "src/session.ts",
+            b"changed1\nchanged2\nline3\n",
+            START_MS,
+        );
+
+        let resp_drift = harness
+            .resume(ResumeRequest {
+                ctx: ctx_drift,
+                scope_chain: sc_drift,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+        assert_eq!(
+            resp_drift.checkpoint.as_ref().and_then(|c| c.anchor_status),
+            Some(AnchorStatus::Drifted)
+        );
+        assert!(resp_drift.packet_xml.contains("anchor: drifted"));
+        assert!(resp_drift.packet_xml.contains("author: unknown"));
+        assert!(
+            resp_drift
+                .packet_xml
+                .contains("Continue refactoring session.ts.")
+        );
+
+        // 2. Unknown anchor (no workspace root bound -> Unknown with 0 FS calls).
+        let sc_unk = chain("ws:unk", &[]);
+        let ctx_unk = ctx_with_root(Some("sess_u"), sc_unk.clone(), None);
+        save_typed_item(
+            &kernel,
+            &ctx_unk,
+            "ws:unk",
+            "checkpoint",
+            "Unbound root checkpoint",
+            "Check anchor status label.",
+            Vec::new(),
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/session.ts"}),
+                fingerprint: None,
+            }],
+            json!({}),
+        );
+        let stats_before = kernel.fs().stat_calls();
+        let reads_before = kernel.fs().read_calls();
+        let resp_unk = harness
+            .resume(ResumeRequest {
+                ctx: ctx_unk,
+                scope_chain: sc_unk,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+        assert_eq!(kernel.fs().stat_calls(), stats_before);
+        assert_eq!(kernel.fs().read_calls(), reads_before);
+        assert_eq!(
+            resp_unk.checkpoint.as_ref().and_then(|c| c.anchor_status),
+            Some(AnchorStatus::Unknown)
+        );
+        assert!(resp_unk.packet_xml.contains("anchor: unknown"));
+    }
+
+    #[test]
+    fn resume_excludes_missing_anchored_anti_pattern_dedups_and_caps_at_three() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 107);
+        ensure_scope(&kernel, "repo:ap", None);
+        ensure_scope(&kernel, "ws:ap", Some("repo:ap"));
+
+        let root = WorkspaceRoot::parse("/work/ap").unwrap();
+        kernel
+            .fs()
+            .write_file(&root, "src/live.rs", b"fn live() {}\n", START_MS - 10_000);
+
+        let sc = chain("ws:ap", &[]);
+        let ctx = ctx_with_root(Some("sess_ap"), sc.clone(), Some(&root));
+
+        // Checkpoint body already mentions one anti-pattern title verbatim -> must be deduplicated.
+        save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:ap",
+            "checkpoint",
+            "Checkpoint with embedded warning",
+            "Already noted: Avoid blocking inside async mutex.",
+            Vec::new(),
+            Vec::new(),
+            json!({}),
+        );
+
+        let ap_dup = save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:ap",
+            "anti_pattern",
+            "Avoid blocking inside async mutex.",
+            "Duplicate of checkpoint body.",
+            Vec::new(),
+            Vec::new(),
+            json!({}),
+        );
+        let ap_missing = save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:ap",
+            "anti_pattern",
+            "Stale deleted file warning",
+            "Should be excluded because anchor is missing.",
+            Vec::new(),
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/deleted.rs"}),
+                fingerprint: None,
+            }],
+            json!({}),
+        );
+
+        // Save 4 valid anti_pattern/warning items; only top 3 should be included.
+        let mut valid_ids = Vec::new();
+        for i in 0..4 {
+            let kind = if i % 2 == 0 {
+                "anti_pattern"
+            } else {
+                "warning"
+            };
+            valid_ids.push(save_typed_item(
+                &kernel,
+                &ctx,
+                "repo:ap",
+                kind,
+                &format!("Valid caution #{i}"),
+                &format!("Details for caution #{i}."),
+                Vec::new(),
+                vec![AnchorInput {
+                    verifier: "file_exists".to_owned(),
+                    ref_json: json!({"path": "src/live.rs"}),
+                    fingerprint: None,
+                }],
+                json!({}),
+            ));
+        }
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let resp = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+
+        assert_eq!(resp.anti_patterns.len(), 3);
+        let got_ids: Vec<&ItemId> = resp.anti_patterns.iter().map(|a| &a.id).collect();
+        assert!(!got_ids.contains(&&ap_missing));
+        assert!(!got_ids.contains(&&ap_dup));
+        assert!(!resp.packet_xml.contains(ap_missing.as_str()));
+        assert!(!resp.packet_xml.contains(ap_dup.as_str()));
+        // Most recent 3 of the 4 valid cautions (indexes 3, 2, 1).
+        assert_eq!(got_ids, vec![&valid_ids[3], &valid_ids[2], &valid_ids[1]]);
+    }
+
+    #[test]
+    fn resume_workspace_live_vs_reported_unknown_fields_and_zero_fs_without_root() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 108);
+        ensure_scope(&kernel, "ws:snap", None);
+
+        let root = WorkspaceRoot::parse("/work/snap").unwrap();
+        kernel.fs().set_snapshot(
+            &root,
+            WorkspaceSnapshot {
+                branch: Some("live-branch".to_owned()),
+                head_sha: Some("1111111111111111111111111111111111111111".to_owned()),
+                status_lines: Vec::new(),
+                last_test_summary: None,
+            },
+        );
+
+        let sc = chain("ws:snap", &[]);
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+        // 1. Live snapshot when workspace_root bound and caller snapshot is None.
+        let ctx_live = ctx_with_root(Some("sess_live"), sc.clone(), Some(&root));
+        let resp_live = harness
+            .resume(ResumeRequest {
+                ctx: ctx_live.clone(),
+                scope_chain: sc.clone(),
+                workspace_snapshot: None,
+            })
+            .unwrap();
+        assert_eq!(resp_live.workspace_source, Some(WorkspaceSource::Live));
+        assert!(
+            resp_live.packet_xml.contains(
+                "[WORKSPACE (live)] branch: live-branch | status: unknown | tests: unknown"
+            )
+        );
+
+        // 2. Reported snapshot overrides live snapshot and renders unknown for absent status/tests.
+        let resp_reported = harness
+            .resume(ResumeRequest {
+                ctx: ctx_live,
+                scope_chain: sc.clone(),
+                workspace_snapshot: Some(WorkspaceSnapshot {
+                    branch: Some("reported-branch".to_owned()),
+                    head_sha: None,
+                    status_lines: Vec::new(),
+                    last_test_summary: None,
+                }),
+            })
+            .unwrap();
+        assert_eq!(
+            resp_reported.workspace_source,
+            Some(WorkspaceSource::Reported)
+        );
+        assert!(resp_reported.packet_xml.contains(
+            "[WORKSPACE (reported)] branch: reported-branch | status: unknown | tests: unknown"
+        ));
+        assert!(!resp_reported.packet_xml.contains("live-branch"));
+
+        // 3. No workspace root and no snapshot -> 0 FS calls.
+        let ctx_no_root = ctx_with_root(Some("sess_noroot"), sc.clone(), None);
+        let stats_before = kernel.fs().stat_calls();
+        let reads_before = kernel.fs().read_calls();
+        let resp_none = harness
+            .resume(ResumeRequest {
+                ctx: ctx_no_root,
+                scope_chain: sc,
+                workspace_snapshot: None,
+            })
+            .unwrap();
+        assert_eq!(kernel.fs().stat_calls(), stats_before);
+        assert_eq!(kernel.fs().read_calls(), reads_before);
+        assert!(resp_none.workspace.is_none());
+        assert!(resp_none.workspace_source.is_none());
+    }
+
+    #[test]
+    fn resume_enforces_650_token_cap_truncates_huge_checkpoint_and_preserves_priority() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 109);
+        ensure_scope(&kernel, "ws:budget", None);
+
+        let sc = chain("ws:budget", &[]);
+        let ctx = ctx_with_root(Some("sess_budget"), sc.clone(), None);
+
+        // Huge checkpoint body (~800 tokens > 320 token body cap).
+        let huge_body = "detailed state line for mutex worktree debugging; ".repeat(65);
+        assert!(TokenCount::estimate(&huge_body).0 > 320);
+        save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:budget",
+            "checkpoint",
+            "Huge checkpoint",
+            &huge_body,
+            Vec::new(),
+            Vec::new(),
+            json!({"author_id": "alice:codex"}),
+        );
+
+        // Add 3 long anti-patterns and 3 long L2 events to stress the 650-token cap.
+        for i in 0..3 {
+            save_typed_item(
+                &kernel,
+                &ctx,
+                "ws:budget",
+                "anti_pattern",
+                &format!("Caution {i}: {}", "never violate pool limits ".repeat(12)),
+                "body",
+                Vec::new(),
+                Vec::new(),
+                json!({}),
+            );
+            ingest_event(
+                &kernel,
+                "ws:budget",
+                "turn",
+                "alice:codex",
+                &format!(
+                    "Long event {i}: {}",
+                    "investigated race condition ".repeat(10)
+                ),
+                "details",
+                &format!("ev:budget:{i}"),
+                json!({}),
+            );
+        }
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let resp = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: Some(WorkspaceSnapshot {
+                    branch: Some("feat-budget".to_owned()),
+                    head_sha: None,
+                    status_lines: (0..25)
+                        .map(|i| format!("M src/module_{i:02}.rs (+10/-2)"))
+                        .collect(),
+                    last_test_summary: Some("12 passed, 0 failed".to_owned()),
+                }),
+            })
+            .unwrap();
+
+        assert_eq!(resp.token_count, TokenCount::estimate(&resp.packet_xml));
+        assert!(
+            resp.token_count.0 <= 650,
+            "resume packet exceeded 650 tokens: {}",
+            resp.token_count.0
+        );
+        let cp = resp.checkpoint.as_ref().unwrap();
+        assert!(cp.body.ends_with("...[cut by kernel]"));
+        assert!(TokenCount::estimate(&cp.body).0 <= 320);
+        assert!(resp.packet_xml.contains("...[cut by kernel]"));
+        // Priority tiers 1 and 2 (Checkpoint and Workspace) MUST be preserved.
+        assert!(resp.packet_xml.contains("[CHECKPOINT · "));
+        assert!(resp.packet_xml.contains("[WORKSPACE (reported)]"));
+    }
+
+    #[test]
+    fn resume_rejects_scope_widening_with_privilege_violation() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 110);
+        ensure_scope(&kernel, "ws:allowed", None);
+        ensure_scope(&kernel, "ws:forbidden", None);
+
+        let ctx = ctx_with_root(Some("sess_sec"), chain("ws:allowed", &[]), None);
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let err = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: chain("ws:forbidden", &[]),
+                workspace_snapshot: None,
+            })
+            .unwrap_err();
+        assert!(matches!(err, KernelError::PrivilegeViolation(_)));
+        assert_eq!(kernel.fs().stat_calls(), 0);
+        assert_eq!(kernel.fs().read_calls(), 0);
+        assert!(kernel.list_traces(10, None).unwrap().is_empty());
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn resume_completes_under_25ms_on_seeded_store() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 111);
+        ensure_scope(&kernel, "repo:perf-res", None);
+        ensure_scope(&kernel, "ws:perf-res", Some("repo:perf-res"));
+
+        let sc = chain("ws:perf-res", &[]);
+        let ctx = ctx_with_root(Some("sess_perf_res"), sc.clone(), None);
+
+        for i in 0..50 {
+            save_typed_item(
+                &kernel,
+                &ctx,
+                "repo:perf-res",
+                if i < 6 { "anti_pattern" } else { "fact" },
+                &format!("Seeded item #{i:02} for authSession_{i:02}"),
+                &format!("Guidance #{i:02} for session refresh and pool handling."),
+                Vec::new(),
+                Vec::new(),
+                json!({}),
+            );
+        }
+        let mut batch = Vec::with_capacity(120);
+        for i in 0..120 {
+            batch.push(IngestRequest {
+                scope: ScopeId::parse(if i % 4 == 0 {
+                    "ws:perf-res"
+                } else {
+                    "repo:perf-res"
+                })
+                .unwrap(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse("claude-code").unwrap(),
+                event_time: cz_core::EpochMs(START_MS + i),
+                author: AuthorId::parse("alice:codex").unwrap(),
+                session_id: Some(SessionId::parse("sess_prev").unwrap()),
+                bound_session_id: Some(SessionId::parse("sess_prev").unwrap()),
+                external_ref: Some(format!("perf:res:ev:{i}")),
+                entities: format!("src/mod_{i:03}.rs"),
+                title: format!("Worktree event {i:03}"),
+                body: format!("Completed step {i:03}."),
+                raw: String::new(),
+                kind: "turn".to_owned(),
+                root_id: None,
+                meta: json!({}),
+            });
+        }
+        let receipts = kernel.ingest(batch).unwrap();
+        let src_ev = receipts
+            .last()
+            .unwrap()
+            .event_id
+            .as_ref()
+            .unwrap()
+            .as_str()
+            .to_owned();
+        save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:perf-res",
+            "checkpoint",
+            "Finish JWT refresh mutex",
+            "Goal: serialize concurrent refresh calls and verify timeout behavior.",
+            vec![src_ev],
+            Vec::new(),
+            json!({"author_id": "alice:codex"}),
+        );
+
+        let snap = WorkspaceSnapshot {
+            branch: Some("feat-jwt".to_owned()),
+            head_sha: Some("0123456789abcdef0123456789abcdef01234567".to_owned()),
+            status_lines: vec!["M src/auth/session.ts (+38/-11)".to_owned()],
+            last_test_summary: Some("PASS".to_owned()),
+        };
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        // Warmup once.
+        let _ = harness
+            .resume(ResumeRequest {
+                ctx: ctx.clone(),
+                scope_chain: sc.clone(),
+                workspace_snapshot: Some(snap.clone()),
+            })
+            .unwrap();
+
+        let mut durations_ms = Vec::with_capacity(10);
+        for _ in 0..10 {
+            let start = std::time::Instant::now();
+            let resp = harness
+                .resume(ResumeRequest {
+                    ctx: ctx.clone(),
+                    scope_chain: sc.clone(),
+                    workspace_snapshot: Some(snap.clone()),
+                })
+                .unwrap();
+            durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);
+            assert!(resp.token_count.0 <= 650);
+        }
+        durations_ms.sort_by(f64::total_cmp);
+        let median_ms = durations_ms[durations_ms.len() / 2];
+        eprintln!(
+            "resume_completes_under_25ms_on_seeded_store: median={median_ms:.2}ms all={durations_ms:?}"
+        );
+        assert!(
+            median_ms < 25.0,
+            "Resume median latency must be <25 ms on seeded store; got median={median_ms:.2}ms all={durations_ms:?}"
+        );
+    }
+
+    #[test]
+    fn resume_caps_anchor_verification_at_12_and_handles_multiline_and_drifted_warnings() {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir.path().join("store.db"), START_MS, 112);
+        ensure_scope(&kernel, "ws:cap12", None);
+
+        let root = WorkspaceRoot::parse("/work/cap12").unwrap();
+        for i in 0..16 {
+            kernel.fs().write_file(
+                &root,
+                &format!("src/f_{i:02}.rs"),
+                format!("fn f_{i:02}() {{}}\n").into_bytes(),
+                START_MS - 10_000,
+            );
+        }
+
+        let sc = chain("ws:cap12", &[]);
+        let ctx = ctx_with_root(Some("sess_cap12"), sc.clone(), Some(&root));
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+        // Save an anchored checkpoint with 400 newlines in its body (tests indentation budget trim).
+        let nl_body = "x\n".repeat(400);
+        save_typed_item(
+            &kernel,
+            &ctx,
+            "ws:cap12",
+            "checkpoint",
+            "Many-line checkpoint",
+            &nl_body,
+            Vec::new(),
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/f_00.rs"}),
+                fingerprint: None,
+            }],
+            json!({"author": "alice:codex"}),
+        );
+
+        // Save 15 anchored warnings (each pointing to a distinct file).
+        for i in 1..=15 {
+            let anchors = if i == 15 {
+                // Make newest warning drifted so we also verify drifted anti-pattern label.
+                let fp = harness
+                    .fingerprint_anchors(
+                        &ctx,
+                        vec![AnchorInput {
+                            verifier: "code_span".to_owned(),
+                            ref_json: json!({"path": "src/f_15.rs", "start_line": 1, "end_line": 1}),
+                            fingerprint: None,
+                        }],
+                    )
+                    .unwrap();
+                kernel
+                    .fs()
+                    .write_file(&root, "src/f_15.rs", b"fn f_15_changed() {}\n", START_MS);
+                fp
+            } else {
+                vec![AnchorInput {
+                    verifier: "file_exists".to_owned(),
+                    ref_json: json!({"path": format!("src/f_{i:02}.rs")}),
+                    fingerprint: None,
+                }]
+            };
+            save_typed_item(
+                &kernel,
+                &ctx,
+                "ws:cap12",
+                "warning",
+                &format!("Anchored warning #{i:02}"),
+                "details",
+                Vec::new(),
+                anchors,
+                json!({}),
+            );
+        }
+
+        let stats_before = kernel.fs().stat_calls();
+        let resp = harness
+            .resume(ResumeRequest {
+                ctx,
+                scope_chain: sc,
+                workspace_snapshot: Some(WorkspaceSnapshot {
+                    branch: None,
+                    head_sha: Some("deadbeef0123456789abcdef0123456789abcdef".to_owned()),
+                    status_lines: Vec::new(),
+                    last_test_summary: None,
+                }),
+            })
+            .unwrap();
+        let stats_used = kernel.fs().stat_calls() - stats_before;
+
+        // Hard <= 12 items verified cap across checkpoint + anti-patterns (ANC-01).
+        assert!(
+            stats_used <= 12,
+            "resume must verify at most 12 anchored items, performed {stats_used} stats"
+        );
+        assert!(resp.token_count.0 <= 650);
+        assert_eq!(resp.token_count, TokenCount::estimate(&resp.packet_xml));
+        assert!(resp.packet_xml.contains("head: deadbeef0123"));
+        assert!(resp.packet_xml.contains("· drifted]"));
+    }
+}

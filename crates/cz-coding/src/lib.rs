@@ -9,6 +9,7 @@ mod gate;
 mod harness;
 mod policy;
 mod replay;
+mod resume;
 mod types;
 mod zones;
 
@@ -17,7 +18,7 @@ pub use policy::{
     apply_coding_policy, coding_echo_markers, coding_kernel_config, coding_scoring_profile,
 };
 pub use types::{
-    AnchorVerification, GatePolicy, GateRequest, GateResponse, ItemVerificationResult,
-    OverflowWarning, ReplayReport, ReplayRequest, VerifyRequest, VerifyResponse, Zone1Packet,
-    Zone1Request,
+    AnchorVerification, EventPointer, GatePolicy, GateRequest, GateResponse, ItemSummary,
+    ItemVerificationResult, OverflowWarning, ReplayReport, ReplayRequest, ResumeRequest,
+    ResumeResponse, VerifyRequest, VerifyResponse, WorkspaceSource, Zone1Packet, Zone1Request,
 };

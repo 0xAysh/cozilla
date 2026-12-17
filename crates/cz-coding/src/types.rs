@@ -5,8 +5,8 @@
 //! stored JSON, CLI output, and the PV2-A parity golden stay byte-identical.
 
 use cz_core::{
-    AnchorId, AnchorStatus, ItemId, KernelError, RequestContext, ResourceKey, ScopeChainRequest,
-    Sha256Hex, TokenCount, TraceId,
+    AnchorId, AnchorStatus, AuthorId, EpochMs, EventId, ItemId, KernelError, RequestContext,
+    ResourceKey, ScopeChainRequest, Sha256Hex, TokenCount, TraceId, WorkspaceSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -278,5 +278,83 @@ pub struct VerifyResponse {
     /// Measured verification latency in milliseconds.
     pub elapsed_ms: f64,
     /// Recorded `verify` trace identifier.
+    pub trace_id: TraceId,
+}
+
+/// Request for `CodingHarness::resume` (`CON-06`, `CON-08`, `RES-01`).
+#[derive(Clone, Debug)]
+pub struct ResumeRequest {
+    /// Transport-bound caller identity (including optional per-worktree `workspace_root`).
+    pub ctx: RequestContext,
+    /// Scope chain to compile resume context from (must narrow `ctx.binding`).
+    pub scope_chain: ScopeChainRequest,
+    /// Optional caller-supplied workspace reality snapshot (`[WORKSPACE (reported)]`).
+    pub workspace_snapshot: Option<WorkspaceSnapshot>,
+}
+
+/// Provenance of the workspace snapshot embedded in a `ResumeResponse` (`RES-01`, `RES-03`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WorkspaceSource {
+    /// Caller-supplied snapshot (`[WORKSPACE (reported)]`).
+    Reported,
+    /// Live workspace metadata read via `kernel.fs().workspace_snapshot` (`[WORKSPACE (live)]`).
+    Live,
+}
+
+/// Compact curated Item summary returned in `ResumeResponse` (`CON-06`, `CON-08`, `RES-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemSummary {
+    /// Curated Item identifier (`it_<ULID>`).
+    pub id: ItemId,
+    /// Item kind (`checkpoint`, `anti_pattern`, `warning`, etc.).
+    pub kind: String,
+    /// Item title.
+    pub title: String,
+    /// Item body (truncated with `...[cut by kernel]` when `> 320` tokens, or withheld on `Missing` anchors).
+    pub body: String,
+    /// Optional author identifier read from `ItemRecord.meta` (`author_id` / `author`).
+    pub author_id: Option<AuthorId>,
+    /// Last update timestamp in epoch milliseconds.
+    pub updated_at: EpochMs,
+    /// Verified per-worktree anchor freshness status (`None` when unanchored).
+    pub anchor_status: Option<AnchorStatus>,
+}
+
+/// L2 Event drill-down pointer returned in `ResumeResponse` (`CON-06`, `CON-08`, `RES-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EventPointer {
+    /// Event identifier (`ev_<ULID>`) for on-demand `memory_slice`.
+    pub event_id: EventId,
+    /// Event kind (`diff`, `file_change`, `outcome`, `turn`, etc.).
+    pub kind: String,
+    /// Compact display title for the Event.
+    pub title: String,
+    /// Author who recorded the Event.
+    pub author_id: AuthorId,
+    /// Event occurrence timestamp in epoch milliseconds.
+    pub event_time: EpochMs,
+    /// True when the Event captured only a user prompt with no assistant reply (`RES-01`).
+    pub prompt_only: bool,
+}
+
+/// Response from `CodingHarness::resume` (`CON-06`, `CON-08`, `RES-01`..`RES-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeResponse {
+    /// Canonical `<mem-recall op="resume" ...>` Zone-2 packet (`<= 650` tokens).
+    pub packet_xml: String,
+    /// Deterministic estimated token count of `packet_xml` (`<= 650`).
+    pub token_count: TokenCount,
+    /// Latest visible primary-scope Checkpoint (`None` when no primary-scope checkpoint exists).
+    pub checkpoint: Option<ItemSummary>,
+    /// Emitted non-`Missing` anti-patterns and warnings across the scope chain (up to 3).
+    pub anti_patterns: Vec<ItemSummary>,
+    /// Workspace reality snapshot included in the packet, if available.
+    pub workspace: Option<WorkspaceSnapshot>,
+    /// Source of `workspace` (`Reported` vs `Live`), or `None` when `workspace` is `None`.
+    pub workspace_source: Option<WorkspaceSource>,
+    /// Emitted L2 Event drill-down pointers for on-demand `memory_slice`.
+    pub l2_pointers: Vec<EventPointer>,
+    /// Recorded `resume` trace identifier.
     pub trace_id: TraceId,
 }

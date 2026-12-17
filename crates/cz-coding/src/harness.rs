@@ -6,10 +6,10 @@ use cz_core::{
 };
 
 use crate::types::{
-    GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, VerifyRequest,
-    VerifyResponse, Zone1Packet, Zone1Request,
+    GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, ResumeRequest,
+    ResumeResponse, VerifyRequest, VerifyResponse, Zone1Packet, Zone1Request,
 };
-use crate::{anchors, gate, replay, zones};
+use crate::{anchors, gate, replay, resume, zones};
 
 /// Coding-vertical harness: Zone 1 compilation, the pre-turn Gate, and offline replay, built only
 /// on `Kernel`'s public interface.
@@ -92,5 +92,15 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// is bound and records a `TraceOpKind::Verify` trace.
     pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError> {
         anchors::verify_items(self.kernel, req)
+    }
+
+    /// Compile a bounded (`<= 650` tokens) Zone-2 `<mem-recall op="resume">` handoff packet for a
+    /// worktree Scope (`CON-06`, `CON-08`, `RES-01`..`RES-04`).
+    ///
+    /// Selects a Checkpoint strictly in `scope_chain.primary`, verifies anchors for up to 12 items,
+    /// includes reported or live workspace state without inventing status/test results, and records
+    /// a `TraceOpKind::Resume` trace.
+    pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError> {
+        resume::resume(self.kernel, req)
     }
 }
