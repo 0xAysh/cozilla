@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/cz-core",
+    "crates/cz-coding",
     "crates/cz-mcp",
     "crates/cz-cli",
     "crates/cz-testkit",
@@ -30,6 +31,7 @@ dbg_macro = "deny"
 
 [workspace.dependencies]
 cz-core = { path = "crates/cz-core" }
+cz-coding = { path = "crates/cz-coding" }
 cz-mcp = { path = "crates/cz-mcp" }
 cz-testkit = { path = "crates/cz-testkit" }
 clap = { version = "4.6.10", features = ["derive"] }

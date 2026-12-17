@@ -254,6 +254,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "cz-coding"
+version = "0.1.0"
+dependencies = [
+ "cz-core",
+ "cz-testkit",
+ "proptest",
+ "regex",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+]
+
+[[package]]
 name = "cz-core"
 version = "0.1.0"
 dependencies = [

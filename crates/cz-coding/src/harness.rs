@@ -1,0 +1,55 @@
+//! `CodingHarness`: the coding vertical's deep entry module over one `Kernel` (`CON-06`, ADR-0009).
+
+use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
+
+use crate::types::{
+    GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, Zone1Packet, Zone1Request,
+};
+use crate::{gate, replay, zones};
+
+/// Coding-vertical harness: Zone 1 compilation, the pre-turn Gate, and offline replay, built only
+/// on `Kernel`'s public interface.
+///
+/// The `GatePolicy` is validated once at construction, so an invalid policy is unrepresentable.
+pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
+    kernel: &'a Kernel<C, F, E>,
+    gate_policy: GatePolicy,
+}
+
+impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
+    /// Bind a harness to `kernel` with an explicit, validated `GatePolicy`.
+    pub fn new(kernel: &'a Kernel<C, F, E>, gate_policy: GatePolicy) -> Result<Self, KernelError> {
+        gate_policy.validate()?;
+        Ok(Self {
+            kernel,
+            gate_policy,
+        })
+    }
+
+    /// Bind a harness to `kernel` with `GatePolicy::default()`.
+    pub fn with_default_policy(kernel: &'a Kernel<C, F, E>) -> Result<Self, KernelError> {
+        Self::new(kernel, GatePolicy::default())
+    }
+
+    /// Compile or warm-verify Zone 1 `L0 TOC` (`ZON-01`, `ZON-02`).
+    ///
+    /// Reads run on scoped read handles; a recompile for a bound Session is persisted through
+    /// `Kernel::commit_zone1`, which revalidates every rendered Pin.
+    pub fn compile_zone1(&self, req: Zone1Request) -> Result<Zone1Packet, KernelError> {
+        zones::compile_zone1(self.kernel, &self.gate_policy, req)
+    }
+
+    /// Execute the calibrated `<50 ms` pre-turn Gate (`GAT-01`..`GAT-03`, `ZON-02`, `TRC-01`).
+    ///
+    /// Renders `<mem-recall>` only from ids accepted by `Kernel::commit_recall`; a concurrent
+    /// visibility change re-plans from fresh reads. If the writer stays busy past the short commit
+    /// budget the read-consistent card is returned with `trace_id: None, turn_id: None`.
+    pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError> {
+        gate::run_gate(self.kernel, &self.gate_policy, &req)
+    }
+
+    /// Run offline non-regression replay over logged `gate` traces (`TRC-03`, `RT-30`).
+    pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError> {
+        replay::replay_traces(self.kernel, &req)
+    }
+}

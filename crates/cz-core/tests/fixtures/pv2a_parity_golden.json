@@ -3054,7 +3054,7 @@
           "ID#13"
         ],
         "turn_id": "turn_01",
-        "updated_at": 1765000031118
+        "updated_at": 1765000031120
       }
     },
     {
@@ -3099,7 +3099,7 @@
           "ID#14"
         ],
         "turn_id": "turn_02",
-        "updated_at": 1765000061118
+        "updated_at": 1765000061120
       }
     },
     {
@@ -3148,7 +3148,7 @@
           "ID#15"
         ],
         "turn_id": "turn_03",
-        "updated_at": 1765000091118
+        "updated_at": 1765000091120
       }
     },
     {
@@ -3212,7 +3212,7 @@
           "ID#16"
         ],
         "turn_id": "turn_03b",
-        "updated_at": 1765000121118
+        "updated_at": 1765000121120
       }
     },
     {
@@ -3340,7 +3340,7 @@
           "ID#17"
         ],
         "turn_id": "turn_04",
-        "updated_at": 1765000151118
+        "updated_at": 1765000151120
       },
       "session_turn_after_mid_turn_slice": {
         "cursor": null,
@@ -3351,7 +3351,7 @@
           "ID#18"
         ],
         "turn_id": "turn_04",
-        "updated_at": 1765000151118
+        "updated_at": 1765000151122
       }
     },
     {
@@ -3361,7 +3361,7 @@
         "top_score": 0.5895810271650918
       },
       "forget_pin_receipt": {
-        "deleted_at": 1765000151120,
+        "deleted_at": 1765000151124,
         "mode": "hide",
         "purge_audit_event_id": null,
         "reason": "obsolete pin",
@@ -3416,7 +3416,7 @@
           "ID#19"
         ],
         "turn_id": "turn_05",
-        "updated_at": 1765000181120
+        "updated_at": 1765000181124
       }
     },
     {
@@ -3474,7 +3474,7 @@
           "ID#20"
         ],
         "turn_id": "turn_06",
-        "updated_at": 1765000512120
+        "updated_at": 1765000512124
       }
     },
     {
@@ -3519,7 +3519,7 @@
           "ID#21"
         ],
         "turn_id": "turn_07",
-        "updated_at": 1765000542120
+        "updated_at": 1765000542124
       }
     },
     {
@@ -3569,7 +3569,7 @@
           "ID#22"
         ],
         "turn_id": "turn_08",
-        "updated_at": 1765000572120
+        "updated_at": 1765000572124
       }
     },
     {
@@ -3616,7 +3616,7 @@
           "ID#23"
         ],
         "turn_id": "turn_09",
-        "updated_at": 1765000602120
+        "updated_at": 1765000602124
       }
     },
     {
@@ -3664,7 +3664,7 @@
           "ID#24"
         ],
         "turn_id": "turn_10",
-        "updated_at": 1765000632120
+        "updated_at": 1765000632124
       }
     },
     {
@@ -3707,7 +3707,7 @@
           "ID#25"
         ],
         "turn_id": "turn_11",
-        "updated_at": 1765000662120
+        "updated_at": 1765000662124
       }
     },
     {
@@ -3767,7 +3767,7 @@
           "ID#26"
         ],
         "turn_id": "turn_ID#26",
-        "updated_at": 1765000692120
+        "updated_at": 1765000692124
       }
     },
     {
@@ -3873,7 +3873,7 @@
           "ID#28"
         ],
         "turn_id": "turn_14",
-        "updated_at": 1765000752120
+        "updated_at": 1765000752124
       }
     }
   ],
@@ -3917,7 +3917,7 @@
         "session_id": "sess_main",
         "trace_ids": [],
         "turn_id": "turn_01",
-        "updated_at": 1765000031118
+        "updated_at": 1765000031120
       },
       "turn_id": "turn_01"
     },
@@ -3961,7 +3961,7 @@
         "session_id": "sess_main",
         "trace_ids": [],
         "turn_id": "turn_04",
-        "updated_at": 1765000151118
+        "updated_at": 1765000151122
       },
       "turn_id": "turn_04"
     },
@@ -4002,7 +4002,7 @@
         "session_id": "sess_events",
         "trace_ids": [],
         "turn_id": "turn_14",
-        "updated_at": 1765000752120
+        "updated_at": 1765000752124
       },
       "turn_id": "turn_14"
     }
@@ -7284,7 +7284,7 @@
         "$it_anti",
         "$ev_orig"
       ],
-      "created_at": 1765000031118,
+      "created_at": 1765000031120,
       "emitted_ids": [
         "$it_anti",
         "$ev_orig",
@@ -7318,7 +7318,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000061118,
+      "created_at": 1765000061120,
       "emitted_ids": [],
       "feedback": null,
       "gate_fired": false,
@@ -7399,7 +7399,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000091118,
+      "created_at": 1765000091120,
       "emitted_ids": [],
       "feedback": null,
       "gate_fired": false,
@@ -7502,7 +7502,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000121118,
+      "created_at": 1765000121120,
       "emitted_ids": [
         "$ev_same_sess",
         "$it_superseded_new",
@@ -7517,53 +7517,6 @@
       "scope_id": "ws:feat-jwt",
       "trace_id": "ID#16",
       "zone1_hash": "185174535abe2e017b6296bd0c1685e09c310ab89dfc5206c69a5fe63a26ea37"
-    },
-    {
-      "candidates_json": {
-        "candidates": [
-          {
-            "citation_tokens": [
-              "jwtskewwindow",
-              "src/auth/jwt.ts",
-              "jwt.ts"
-            ],
-            "id": "$ev_orig",
-            "root_id": "$ev_orig"
-          },
-          {
-            "citation_tokens": [
-              "samesessionechoguard"
-            ],
-            "id": "$ev_same_sess",
-            "root_id": "$ev_same_sess"
-          },
-          {
-            "citation_tokens": [
-              "retrybackoffjitter"
-            ],
-            "id": "$ev_outcome",
-            "root_id": "$ev_outcome"
-          }
-        ]
-      },
-      "channel": "cli",
-      "cited": false,
-      "cited_ids": [],
-      "created_at": 1765000151118,
-      "emitted_ids": [
-        "$ev_orig",
-        "$ev_same_sess",
-        "$ev_outcome"
-      ],
-      "feedback": null,
-      "gate_fired": false,
-      "injected_tokens": 0,
-      "latency_ms": 0.0,
-      "model_id": "claude-opus-5-5",
-      "op_kind": "slice",
-      "scope_id": "ws:feat-jwt",
-      "trace_id": "ID#18",
-      "zone1_hash": null
     },
     {
       "candidates_json": {
@@ -7659,7 +7612,7 @@
       "channel": "cli",
       "cited": false,
       "cited_ids": [],
-      "created_at": 1765000151118,
+      "created_at": 1765000151120,
       "emitted_ids": [
         "$it_warn",
         "$ev_outcome",
@@ -7674,6 +7627,53 @@
       "scope_id": "ws:feat-jwt",
       "trace_id": "ID#17",
       "zone1_hash": "9ae826a2911106a5a55c6e1f5a52a67562458532abcde2f7fceccddcad80ab2b"
+    },
+    {
+      "candidates_json": {
+        "candidates": [
+          {
+            "citation_tokens": [
+              "jwtskewwindow",
+              "src/auth/jwt.ts",
+              "jwt.ts"
+            ],
+            "id": "$ev_orig",
+            "root_id": "$ev_orig"
+          },
+          {
+            "citation_tokens": [
+              "samesessionechoguard"
+            ],
+            "id": "$ev_same_sess",
+            "root_id": "$ev_same_sess"
+          },
+          {
+            "citation_tokens": [
+              "retrybackoffjitter"
+            ],
+            "id": "$ev_outcome",
+            "root_id": "$ev_outcome"
+          }
+        ]
+      },
+      "channel": "cli",
+      "cited": false,
+      "cited_ids": [],
+      "created_at": 1765000151122,
+      "emitted_ids": [
+        "$ev_orig",
+        "$ev_same_sess",
+        "$ev_outcome"
+      ],
+      "feedback": null,
+      "gate_fired": false,
+      "injected_tokens": 0,
+      "latency_ms": 0.0,
+      "model_id": "claude-opus-5-5",
+      "op_kind": "slice",
+      "scope_id": "ws:feat-jwt",
+      "trace_id": "ID#18",
+      "zone1_hash": null
     },
     {
       "candidates_json": {
@@ -7719,7 +7719,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000181120,
+      "created_at": 1765000181124,
       "emitted_ids": [
         "$it_warn"
       ],
@@ -7825,7 +7825,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000512120,
+      "created_at": 1765000512124,
       "emitted_ids": [],
       "feedback": null,
       "gate_fired": false,
@@ -7879,7 +7879,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000542120,
+      "created_at": 1765000542124,
       "emitted_ids": [],
       "feedback": null,
       "gate_fired": false,
@@ -7955,7 +7955,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000572120,
+      "created_at": 1765000572124,
       "emitted_ids": [
         "$it_rate_shallow",
         "$it_rate_deep"
@@ -8010,7 +8010,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000602120,
+      "created_at": 1765000602124,
       "emitted_ids": [
         "$it_solo"
       ],
@@ -8091,7 +8091,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000632120,
+      "created_at": 1765000632124,
       "emitted_ids": [
         "$it_superseded_new",
         "$it_fact_a"
@@ -8123,7 +8123,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000662120,
+      "created_at": 1765000662124,
       "emitted_ids": [],
       "feedback": null,
       "gate_fired": false,
@@ -8227,7 +8227,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000692120,
+      "created_at": 1765000692124,
       "emitted_ids": [
         "$it_anti",
         "$ev_orig",
@@ -8362,7 +8362,7 @@
       "channel": "cli",
       "cited": null,
       "cited_ids": [],
-      "created_at": 1765000722120,
+      "created_at": 1765000722124,
       "emitted_ids": [
         "$it_anti",
         "$ev_orig",
@@ -8527,7 +8527,7 @@
         "$ev_fb3",
         "$ev_fb6"
       ],
-      "created_at": 1765000752120,
+      "created_at": 1765000752124,
       "emitted_ids": [
         "$ev_fb3",
         "$ev_fb1",
@@ -8890,7 +8890,7 @@
         "$ov_19",
         "$ov_20"
       ],
-      "created_at": 1765000782120,
+      "created_at": 1765000782124,
       "emitted_ids": [
         "$ov_01",
         "$ov_02",
@@ -9255,7 +9255,7 @@
         "$ov_03",
         "$ov_09"
       ],
-      "created_at": 1765000782122,
+      "created_at": 1765000782126,
       "emitted_ids": [
         "$ov_01",
         "$ov_02",
@@ -9817,7 +9817,7 @@
     }
   ],
   "11_purge_receipt": {
-    "deleted_at": 1765000872124,
+    "deleted_at": 1765000872128,
     "mode": "purge",
     "purge_audit_event_id": "ID#66",
     "reason": "purge candidate evidence",
@@ -9957,7 +9957,7 @@
           "channel": "cli",
           "cited": null,
           "cited_ids": [],
-          "created_at": 1765000512120,
+          "created_at": 1765000512124,
           "emitted_ids": [],
           "feedback": null,
           "gate_fired": false,
@@ -10014,7 +10014,7 @@
           "channel": "cli",
           "cited": null,
           "cited_ids": [],
-          "created_at": 1765000572120,
+          "created_at": 1765000572124,
           "emitted_ids": [
             "$it_rate_shallow"
           ],

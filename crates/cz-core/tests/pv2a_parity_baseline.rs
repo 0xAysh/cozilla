@@ -1131,6 +1131,8 @@ fn run_scenario(kernel: &TestKernel, entry: &dyn CodingEntry) -> Value {
     assert!(t1.response.gate_fired, "turn_01 must fire");
     let t1_trace = t1.response.trace_id.clone().unwrap();
     let mut t1_record = t1.record;
+    // Distinct millisecond so trace order never falls back to the ULID random tie-break.
+    tick(kernel);
     t1_record["mid_turn_search"] = search_json(
         kernel,
         human_ctx(Some("sess_main"), WIDE),
@@ -1216,6 +1218,7 @@ fn run_scenario(kernel: &TestKernel, entry: &dyn CodingEntry) -> Value {
     let t4_trace = t4.response.trace_id.clone().unwrap();
     let mut t4_record = t4.record;
     {
+        tick(kernel);
         let slice = kernel
             .slice_events(SliceRequest {
                 ctx: human_ctx(Some("sess_main"), WIDE),
