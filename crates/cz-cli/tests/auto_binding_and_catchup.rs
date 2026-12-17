@@ -2539,3 +2539,179 @@ fn prompt_id_acts_as_turn_id_so_delayed_stop_dedups_a_without_touching_b() {
     assert_eq!(prec_code, 0, "stderr={}", prec_io.stderr_str());
     assert_eq!(parse_stdout_json(&prec_io)["turn_id"], "codex-turn-wins");
 }
+
+#[test]
+fn catchup_skips_current_turn_on_same_prompt_id_retry_and_preserves_stop_attribution() {
+    let dir = TempDir::new().unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let launch = LaunchConfig::for_test(mem_home, dir.path().join("store.db"));
+    let kernel = Kernel::open(
+        launch.kernel_config(Some("unknown")),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(2209),
+    )
+    .unwrap();
+
+    let scope = ScopeId::parse("repo:catchup_retry_same").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let author = AuthorId::parse("local:human").unwrap();
+    let approval = HumanApproval::from_explicit_human(author.clone(), "seed retry test").unwrap();
+    let seed_ctx = RequestContext::new(
+        None,
+        author,
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let item_x = kernel
+        .save_item(SaveItemRequest {
+            ctx: seed_ctx,
+            scope: scope.clone(),
+            kind: "decision".to_owned(),
+            title: "Use retryFenceGuard in src/retry_fence.rs".to_owned(),
+            body: "Always check retryFenceGuard before mutating session state.".to_owned(),
+            tags: "retryFenceGuard src/retry_fence.rs".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval),
+        })
+        .unwrap()
+        .item
+        .id;
+
+    let transcript = dir.path().join("retry_same.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid_str = "sess_retry_same_1";
+    let sid = SessionId::parse(sid_str).unwrap();
+    let prompt_id_x = "xxxxxxxx-xxxx-4xxx-8xxx-xxxxxxxxxxxx";
+
+    // 1. Submit with `prompt_id` X and a transcript.
+    let submit_payload = json!({
+        "session_id": sid_str,
+        "prompt_id": prompt_id_x,
+        "prompt": "How does retryFenceGuard work in src/retry_fence.rs?",
+        "open_files": ["src/retry_fence.rs"],
+        "transcript_path": transcript.to_str().unwrap(),
+    });
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &submit_payload.to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    let resp1 = parse_stdout_json(&io1);
+    assert_eq!(resp1["turn_id"], prompt_id_x);
+    assert_eq!(resp1["gate_fired"], true);
+    let trace_x1 = TraceId::parse(resp1["trace_id"].as_str().unwrap()).unwrap();
+
+    // 2. Append an assistant line to the transcript while turn X is in-flight, then retry submit with SAME `prompt_id` X.
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-partial",
+                "content": "Partial output during retry that catch-up must not consume."
+            }
+        }),
+    );
+
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &submit_payload.to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    let resp2 = parse_stdout_json(&io2);
+    assert_eq!(resp2["turn_id"], prompt_id_x);
+    assert_eq!(resp2["catchup"]["status"], "current_turn");
+    assert_eq!(resp2["catchup"]["turn_id"], prompt_id_x);
+    assert_eq!(resp2["catchup"]["event_id"], Value::Null);
+    assert_eq!(resp2["catchup"]["bytes_read"], 0);
+    assert_eq!(resp2["catchup"]["finalized"], false);
+    let trace_x2 = TraceId::parse(resp2["trace_id"].as_str().unwrap()).unwrap();
+
+    // No Event was ingested, turn X is still unfinalized, and the original trace was NOT prematurely scored.
+    assert!(scope_events(&kernel, &scope).is_empty());
+    assert!(
+        !kernel
+            .get_turn(&sid, Some(prompt_id_x))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert_eq!(kernel.get_trace(&trace_x1).unwrap().cited, None);
+
+    // 3. Stop arrives with `prompt_id` X -> Event ingested once and X finalized with Stop's text.
+    let stop_text = "Checked retryFenceGuard in src/retry_fence.rs before mutating state.";
+    let (sc, sio) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": prompt_id_x,
+            "last_assistant_message": stop_text,
+            "model": "claude-stop-x",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(sc, 0, "stderr={}", sio.stderr_str());
+    let stop_json = parse_stdout_json(&sio);
+    assert_eq!(stop_json["turn_id"], prompt_id_x);
+    assert_eq!(stop_json["cited"], true);
+    assert!(stop_json["event_id"].is_string());
+
+    let events = scope_events(&kernel, &scope);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, stop_text);
+    assert!(
+        kernel
+            .get_turn(&sid, Some(prompt_id_x))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    let final_trace = kernel.get_trace(&trace_x2).unwrap();
+    assert_eq!(final_trace.cited, Some(true));
+    assert!(final_trace.cited_ids.contains(&item_x.as_str().to_owned()));
+    assert_eq!(final_trace.model_id, "claude-stop-x");
+}

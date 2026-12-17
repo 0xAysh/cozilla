@@ -144,15 +144,22 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             let payload_turn_id = resolve_payload_turn_id(payload)?;
 
             // Recover any missed prior Stop BEFORE `run_gate` starts the new turn (`CLI-06c`).
-            // Catch-up failures must never block prompt submission.
-            let catchup_report =
-                match catch_up_missed_turn(kernel, launch, session_id, &scope_chain, None) {
-                    Ok(report) => Some(report),
-                    Err(error) => {
-                        let _ = writeln!(io.stderr, "mem hook warning: catch-up failed: {error}");
-                        None
-                    }
-                };
+            // Pass the incoming turn id so a harness retry of the same prompt never consumes its
+            // own in-flight turn. Catch-up failures must never block prompt submission.
+            let catchup_report = match catch_up_missed_turn(
+                kernel,
+                launch,
+                session_id,
+                &scope_chain,
+                payload_turn_id.as_deref(),
+                None,
+            ) {
+                Ok(report) => Some(report),
+                Err(error) => {
+                    let _ = writeln!(io.stderr, "mem hook warning: catch-up failed: {error}");
+                    None
+                }
+            };
 
             let mut turn_cursor = payload
                 .get("transcript_path")

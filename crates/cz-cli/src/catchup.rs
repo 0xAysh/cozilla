@@ -24,6 +24,8 @@ pub(crate) const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 pub(crate) enum CatchupStatus {
     /// No unfinalized prior turn existed for this session.
     NothingToRecover,
+    /// Active unfinalized turn belongs to the incoming prompt retry itself; skipped untouched.
+    CurrentTurn,
     /// Active turn's recorded cursor scope did not match the current primary scope.
     ScopeMismatch,
     /// Active turn had no recorded transcript path/offset cursor (never reads from byte 0).
@@ -46,6 +48,7 @@ impl CatchupStatus {
     pub(crate) const fn as_str(self) -> &'static str {
         match self {
             Self::NothingToRecover => "nothing_to_recover",
+            Self::CurrentTurn => "current_turn",
             Self::ScopeMismatch => "scope_mismatch",
             Self::NoTranscript => "no_transcript",
             Self::Tombstoned => "tombstoned",
@@ -90,6 +93,7 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
     launch: &LaunchConfig,
     session_id: &SessionId,
     scope_chain: &ScopeChainRequest,
+    current_turn_id: Option<&str>,
     transcript_override: Option<&str>,
 ) -> Result<CatchupReport, KernelError> {
     let Some(turn) = kernel.get_turn(session_id, None)? else {
@@ -104,6 +108,13 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
             session_id,
             None,
             CatchupStatus::NothingToRecover,
+        ));
+    }
+    if current_turn_id.is_some_and(|incoming| incoming == turn.turn_id) {
+        return Ok(CatchupReport::skipped(
+            session_id,
+            Some(turn.turn_id),
+            CatchupStatus::CurrentTurn,
         ));
     }
 
@@ -288,6 +299,7 @@ pub(crate) fn cmd_catchup<C: Clock, F: WorkspaceFs, E: Entropy>(
         launch,
         session_id,
         &binding.chain,
+        None,
         transcript_override,
     )?;
 
