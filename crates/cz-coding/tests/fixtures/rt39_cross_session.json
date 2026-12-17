@@ -155,7 +155,9 @@
     "gate_trace_count": 2,
     "ledger": [
       {
-        "cursor": null,
+        "cursor": {
+          "offset": 1
+        },
         "finalized": true,
         "session_id": "sess_a",
         "trace_ids": [],

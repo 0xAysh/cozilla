@@ -777,7 +777,7 @@ pub(crate) fn finalize_turn_in_tx(
 
     tx.execute(
         "UPDATE session_turns
-         SET finalized = 1, trace_ids_json = '[]', cursor_json = NULL, updated_at = ?3
+         SET finalized = 1, trace_ids_json = '[]', updated_at = ?3
          WHERE session_id = ?1 AND turn_id = ?2",
         params![req.session_id.as_str(), turn_id, now_ms.0],
     )?;

@@ -1141,15 +1141,66 @@ fn rt39_turn_ledger_semantics_match_v3_run_gate_exactly() {
         )]
     );
     assert_eq!(v3[1].1, 2);
-    assert_eq!(v3[2].0, vec![a("sess_a", "turn_restart", 0, None, true)]);
+    assert_eq!(
+        v3[2].0,
+        vec![a(
+            "sess_a",
+            "turn_restart",
+            0,
+            Some(json!({"offset": 11})),
+            true
+        )]
+    );
     assert_eq!(v3[3].0, vec![a("sess_a", "turn_restart", 1, None, false)]);
     assert_eq!(
         v3[4].0,
         vec![
-            a("sess_a", "shared_turn", 0, None, true),
+            a("sess_a", "shared_turn", 0, Some(json!({"a": 1})), true),
             a("sess_a", "turn_restart", 1, None, false),
             a("sess_b", "shared_turn", 1, Some(json!({"b": 1})), false),
         ]
     );
     assert_eq!(v3[4].1, 5);
+}
+
+#[test]
+fn finalized_turn_retains_cursor_via_get_turn() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open_at(dir.path(), 3_000);
+    seed(&kernel, 0);
+
+    let cursor = json!({
+        "scope": "repo:a",
+        "transcript_path": "/tmp/transcript.jsonl",
+        "transcript_offset": 128,
+    });
+    silent_commit(&kernel, "sess_a", "turn_keep_cursor", Some(cursor.clone()));
+
+    let sid = SessionId::parse("sess_a").unwrap();
+    let receipt = kernel
+        .finalize_turn(FinalizeTurnRequest {
+            session_id: sid.clone(),
+            turn_id: Some("turn_keep_cursor".to_owned()),
+            assistant_text: "finished".to_owned(),
+            observed_model: None,
+        })
+        .unwrap();
+    assert!(receipt.finalized);
+    assert_eq!(receipt.cursor, Some(cursor.clone()));
+
+    let by_id = kernel
+        .get_turn(&sid, Some("turn_keep_cursor"))
+        .unwrap()
+        .expect("finalized turn row must remain readable");
+    assert!(by_id.finalized);
+    assert!(by_id.trace_ids.is_empty());
+    assert_eq!(by_id.cursor, Some(cursor.clone()));
+
+    let latest = kernel
+        .get_turn(&sid, None)
+        .unwrap()
+        .expect("latest finalized turn must remain readable");
+    assert_eq!(latest.turn_id, "turn_keep_cursor");
+    assert!(latest.finalized);
+    assert_eq!(latest.cursor, Some(cursor));
 }

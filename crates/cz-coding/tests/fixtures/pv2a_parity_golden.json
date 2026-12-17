@@ -3928,7 +3928,9 @@
           "turn_id": "turn_01"
         },
         "session_turn_after_finalize": {
-          "cursor": null,
+          "cursor": {
+            "offset": 0
+          },
           "finalized": true,
           "session_id": "sess_main",
           "trace_ids": [],
@@ -12613,7 +12615,9 @@
         "turn_id": "shared"
       },
       "session_turn_after_finalize": {
-        "cursor": null,
+        "cursor": {
+          "offset": 2
+        },
         "finalized": true,
         "session_id": "sess_main",
         "trace_ids": [],
@@ -12838,7 +12842,9 @@
         "turn_id": "shared"
       },
       "session_turn_after_finalize": {
-        "cursor": null,
+        "cursor": {
+          "offset": 4
+        },
         "finalized": true,
         "session_id": "peer",
         "trace_ids": [],

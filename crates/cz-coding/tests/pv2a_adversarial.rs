@@ -304,12 +304,13 @@ fn rt39_cross_session_identical_turn_id_matches_v3_and_is_isolated() {
     );
     assert_eq!(ledger_trace_count(before, 1), 1, "sess_b untouched");
 
-    // v3 finalize (sessions.rs `finalize_turn_in_tx`) clears trace_ids and cursor on sess_a's row
-    // only; sess_b's identically named turn keeps its own state.
+    // Finalize (sessions.rs `finalize_turn_in_tx`) clears trace_ids while retaining cursor on
+    // sess_a's row only (so delayed Stops can still be scope-checked); sess_b's identically
+    // named turn keeps its own state.
     let last = core.last().unwrap();
     let (a, b) = (&last["ledger"][0], &last["ledger"][1]);
     assert_eq!(a["finalized"], true);
-    assert_eq!(a["cursor"], Value::Null);
+    assert_eq!(a["cursor"], json!({ "offset": 1 }));
     assert_eq!(ledger_trace_count(last, 0), 0);
     assert_eq!(b["finalized"], false);
     assert_eq!(b["cursor"], json!({ "offset": 2 }));
