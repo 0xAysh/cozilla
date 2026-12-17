@@ -298,8 +298,8 @@ fn evaluate_gate_policy_legacy_token_packing_and_pinned_filtering() {
 
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, ForgetMode, HumanApproval, ItemId, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TraceOpKind,
-    TraceRecord,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, TombstoneTarget,
+    TraceOpKind, TraceRecord,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -711,4 +711,167 @@ fn busy_without_race_renders_the_same_card_as_a_committed_turn() {
     assert_eq!(busy.injected_tokens, committed.injected_tokens);
     assert_eq!(busy.zone1, committed.zone1);
     assert_eq!((busy.trace_id, busy.turn_id), (None, None));
+}
+
+// ------------------------------------------------------------------------------------------
+// RT-36: a concurrent MCP read Trace between prepare and commit is not a conflict.
+// ------------------------------------------------------------------------------------------
+
+/// MCP-path read for `session`: appends a Search Trace to the Session's turn ledger.
+fn mcp_search(kernel: &SimKernel, session: &str) {
+    kernel
+        .search(SearchRequest {
+            ctx: ctx(session),
+            scope_chain: ScopeChainRequest::single(ScopeId::parse(SCOPE).unwrap()),
+            query: "fooTokenGuard".to_owned(),
+            kind: None,
+            limit: 5,
+            include_events: true,
+            include_items: true,
+            verify_anchors: false,
+            compact: true,
+        })
+        .unwrap();
+}
+
+fn search_trace_ids(kernel: &SimKernel) -> Vec<TraceId> {
+    kernel
+        .list_traces_filtered(1000, None, Some(TraceOpKind::Search))
+        .unwrap()
+        .into_iter()
+        .map(|t| t.trace_id)
+        .collect()
+}
+
+fn turn_traces(kernel: &SimKernel, session: &str, turn_id: &str) -> Vec<TraceId> {
+    kernel
+        .get_turn(&SessionId::parse(session).unwrap(), Some(turn_id))
+        .unwrap()
+        .expect("turn must exist")
+        .trace_ids
+}
+
+/// Run the Gate with a same-Session MCP search on attempt 0; assert no replan and a clean commit.
+fn gate_with_racing_search(
+    kernel: &SimKernel,
+    session: &str,
+    turn_id: Option<&str>,
+) -> GateResponse {
+    let mut req = gate_req(session, "unused");
+    req.turn_id = turn_id.map(str::to_owned);
+    let mut attempts = Vec::new();
+    let resp = run_gate_with_hooks(kernel, &GatePolicy::default(), &req, |attempt, staged| {
+        attempts.push(attempt);
+        if attempt == 0 {
+            assert!(!staged.emitted_ids.is_empty(), "the Gate must stage a card");
+            mcp_search(kernel, session);
+        }
+        None
+    })
+    .unwrap();
+    assert_eq!(
+        attempts,
+        vec![0],
+        "an MCP Trace is not a visibility change: no Conflict, no replan"
+    );
+    assert!(resp.gate_fired);
+    assert!(resp.trace_id.is_some());
+    resp
+}
+
+#[test]
+fn rt36_concurrent_mcp_trace_between_prepare_and_commit_causes_no_spurious_conflict() {
+    // (a) Explicit turn_id, no prior turn: the search starts its own `turn_<search>` row and the
+    // Gate's `start_session_turn` then adds a distinct `(session, turn_race)` row.
+    {
+        let (_dir, kernel) = open_kernel();
+        seed_candidates(&kernel);
+        let resp = gate_with_racing_search(&kernel, "sess_mcp", Some("turn_race"));
+        let gate_trace = resp.trace_id.unwrap();
+        assert_eq!(resp.turn_id.as_deref(), Some("turn_race"));
+
+        let searches = search_trace_ids(&kernel);
+        assert_eq!(searches.len(), 1);
+        let search_turn = format!("turn_{}", searches[0].as_str());
+        assert_eq!(
+            turn_traces(&kernel, "sess_mcp", &search_turn),
+            searches,
+            "the MCP read opened its own unfinalized turn"
+        );
+        assert_eq!(
+            turn_traces(&kernel, "sess_mcp", "turn_race"),
+            vec![gate_trace],
+            "the Gate turn holds only the Gate trace"
+        );
+        // The Gate turn is the Session's newest unfinalized turn.
+        let newest = kernel
+            .get_turn(&SessionId::parse("sess_mcp").unwrap(), None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(newest.turn_id, "turn_race");
+        assert!(!newest.finalized);
+        assert_eq!(gate_traces(&kernel).len(), 1);
+    }
+
+    // (b) No explicit turn_id: the Kernel names the turn `turn_<gate trace id>`.
+    {
+        let (_dir, kernel) = open_kernel();
+        seed_candidates(&kernel);
+        let resp = gate_with_racing_search(&kernel, "sess_mcp", None);
+        let gate_trace = resp.trace_id.unwrap();
+        assert_eq!(
+            resp.turn_id.as_deref(),
+            Some(format!("turn_{}", gate_trace.as_str()).as_str())
+        );
+        assert_eq!(
+            turn_traces(&kernel, "sess_mcp", resp.turn_id.as_deref().unwrap()),
+            vec![gate_trace]
+        );
+        assert_eq!(search_trace_ids(&kernel).len(), 1);
+    }
+
+    // (c) An earlier unfinalized turn exists: the racing read appends to it (deduped, in order);
+    // the new Gate turn is a separate row.
+    {
+        let (_dir, kernel) = open_kernel();
+        seed_candidates(&kernel);
+        let prev = run_gate(
+            &kernel,
+            &GatePolicy::default(),
+            &gate_req("sess_mcp", "turn_prev"),
+        )
+        .unwrap();
+        let prev_trace = prev.trace_id.unwrap();
+        let resp = gate_with_racing_search(&kernel, "sess_mcp", Some("turn_race"));
+        let searches = search_trace_ids(&kernel);
+        assert_eq!(searches.len(), 1);
+        assert_eq!(
+            turn_traces(&kernel, "sess_mcp", "turn_prev"),
+            vec![prev_trace, searches[0].clone()]
+        );
+        assert_eq!(
+            turn_traces(&kernel, "sess_mcp", "turn_race"),
+            vec![resp.trace_id.unwrap()]
+        );
+    }
+
+    // (d) Re-running the SAME (session, turn_id): v3 `start_session_turn` replaces the row's
+    // trace list, so the racing read's append is overwritten by the retried Gate's trace.
+    {
+        let (_dir, kernel) = open_kernel();
+        seed_candidates(&kernel);
+        run_gate(
+            &kernel,
+            &GatePolicy::default(),
+            &gate_req("sess_mcp", "turn_race"),
+        )
+        .unwrap();
+        let resp = gate_with_racing_search(&kernel, "sess_mcp", Some("turn_race"));
+        assert_eq!(
+            turn_traces(&kernel, "sess_mcp", "turn_race"),
+            vec![resp.trace_id.unwrap()]
+        );
+        assert_eq!(search_trace_ids(&kernel).len(), 1, "the Trace row survives");
+        assert_eq!(gate_traces(&kernel).len(), 2);
+    }
 }
