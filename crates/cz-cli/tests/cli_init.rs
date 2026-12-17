@@ -1249,3 +1249,143 @@ fn symlinked_harness_target_is_refused_in_write_mode_and_allowed_in_print_mode()
     assert!(!codex_dir.join("hooks.json").exists());
     assert!(!codex_dir.join("rules").exists());
 }
+
+#[test]
+fn codex_init_handles_subtable_inline_key_and_top_level_inline_mcp_servers_safely() {
+    let env = TestEnv::new(4060);
+    let bin = env.mem_bin.to_str().unwrap();
+
+    // Case (a): `[mcp_servers.mem.env]` subtable header -> unchanged + already-defined notice, no append.
+    let dir_a = env.scratch_dir.join("codex-case-a");
+    fs::create_dir_all(&dir_a).unwrap();
+    let toml_a = dir_a.join("config.toml");
+    let orig_a = "[mcp_servers.mem.env]\nMEM_AUTHOR = \"custom\"\n";
+    fs::write(&toml_a, orig_a).unwrap();
+    let launch_a = env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_a.to_str().unwrap())]);
+    let (code_a, io_a) = run_cli(
+        &env.dummy_kernel,
+        &launch_a,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_a, 0, "stderr={}", io_a.stderr_str());
+    let rep_a = parse_stdout_json(&io_a);
+    assert_eq!(rep_a["files"][0]["action"], "unchanged");
+    assert!(rep_a["files"][0].get("snippet").is_none());
+    assert_eq!(fs::read_to_string(&toml_a).unwrap(), orig_a);
+    let expected_notice_a = format!(
+        "mem MCP server already defined in {}; left untouched",
+        toml_a.display()
+    );
+    assert!(
+        rep_a["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|v| v.as_str() == Some(expected_notice_a.as_str())),
+        "missing case (a) notice in {}",
+        rep_a["notices"]
+    );
+
+    // Case (b): `[mcp_servers]` table with `mem = ...` (and `mem.command = ...`) -> unchanged + already-defined notice.
+    for (idx, orig_b) in [
+        "[mcp_servers]\nmem = { command = \"mem\", args = [\"mcp\"] }\n",
+        "[mcp_servers]\nmem.command = \"mem\"\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir_b = env.scratch_dir.join(format!("codex-case-b-{idx}"));
+        fs::create_dir_all(&dir_b).unwrap();
+        let toml_b = dir_b.join("config.toml");
+        fs::write(&toml_b, orig_b).unwrap();
+        let launch_b =
+            env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_b.to_str().unwrap())]);
+        let (code_b, io_b) = run_cli(
+            &env.dummy_kernel,
+            &launch_b,
+            &["mem", "--json", "init", "--harness", "codex"],
+        );
+        assert_eq!(code_b, 0, "stderr={}", io_b.stderr_str());
+        let rep_b = parse_stdout_json(&io_b);
+        assert_eq!(rep_b["files"][0]["action"], "unchanged");
+        assert!(rep_b["files"][0].get("snippet").is_none());
+        assert_eq!(fs::read_to_string(&toml_b).unwrap(), orig_b);
+        let expected_notice_b = format!(
+            "mem MCP server already defined in {}; left untouched",
+            toml_b.display()
+        );
+        assert!(
+            rep_b["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(expected_notice_b.as_str())),
+            "missing case (b-{idx}) notice in {}",
+            rep_b["notices"]
+        );
+    }
+
+    // Case (c): top-level inline/dotted `mcp_servers` -> unchanged + inline notice + snippet included, file untouched.
+    for (idx, orig_c) in [
+        "mcp_servers = { other = { command = \"other\" } }\n",
+        "mcp_servers.other.command = \"other\"\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir_c = env.scratch_dir.join(format!("codex-case-c-{idx}"));
+        fs::create_dir_all(&dir_c).unwrap();
+        let toml_c = dir_c.join("config.toml");
+        fs::write(&toml_c, orig_c).unwrap();
+        let launch_c =
+            env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_c.to_str().unwrap())]);
+        let (code_c, io_c) = run_cli(
+            &env.dummy_kernel,
+            &launch_c,
+            &["mem", "--json", "init", "--harness", "codex"],
+        );
+        assert_eq!(code_c, 0, "stderr={}", io_c.stderr_str());
+        let rep_c = parse_stdout_json(&io_c);
+        assert_eq!(rep_c["files"][0]["action"], "unchanged");
+        assert_eq!(fs::read_to_string(&toml_c).unwrap(), orig_c);
+        let snippet = rep_c["files"][0]["snippet"]
+            .as_str()
+            .expect("case (c) must include the TOML block as report snippet");
+        assert!(snippet.contains("[mcp_servers.mem]"));
+        assert!(snippet.contains(&format!("command = \"{bin}\"")));
+        let expected_notice_c = format!(
+            "cannot safely append [mcp_servers.mem] to {}: mcp_servers is defined inline; add the printed block manually",
+            toml_c.display()
+        );
+        assert!(
+            rep_c["notices"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v.as_str() == Some(expected_notice_c.as_str())),
+            "missing case (c-{idx}) notice in {}",
+            rep_c["notices"]
+        );
+    }
+
+    // Normal file with `[mcp_servers]` (defining only `other`) and `[[profiles]]` (defining `mem`)
+    // still appends exactly one `[mcp_servers.mem]` block.
+    let dir_n = env.scratch_dir.join("codex-case-normal");
+    fs::create_dir_all(&dir_n).unwrap();
+    let toml_n = dir_n.join("config.toml");
+    let orig_n =
+        "[mcp_servers]\nother = { command = \"other\" }\n\n[[profiles]]\nmem = \"unrelated\"\n";
+    fs::write(&toml_n, orig_n).unwrap();
+    let launch_n = env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_n.to_str().unwrap())]);
+    let (code_n, io_n) = run_cli(
+        &env.dummy_kernel,
+        &launch_n,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_n, 0, "stderr={}", io_n.stderr_str());
+    let rep_n = parse_stdout_json(&io_n);
+    assert_eq!(rep_n["files"][0]["action"], "updated");
+    let updated_n = fs::read_to_string(&toml_n).unwrap();
+    assert!(updated_n.starts_with(orig_n));
+    assert_eq!(updated_n.matches("\n[mcp_servers.mem]\n").count(), 1);
+}

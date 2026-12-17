@@ -860,12 +860,26 @@ fn escape_double_quoted_string(raw: &str) -> String {
     out
 }
 
-fn parse_toml_table_header_segments(line: &str) -> Option<Vec<String>> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CodexMcpTomlStatus {
+    /// Safe to append `[mcp_servers.mem]`.
+    Absent,
+    /// `mem` is already configured via `[mcp_servers.mem*]`, or `mem =`/`.` inside `[mcp_servers]`.
+    AlreadyDefined,
+    /// `mcp_servers` is defined inline or via dotted keys at top level before any table header.
+    InlineTopLevel,
+}
+
+fn parse_toml_table_header_segments(line: &str) -> Option<(bool, Vec<String>)> {
     let trimmed = line.trim_start();
-    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+    let (is_array, rest) = if let Some(after_double) = trimmed.strip_prefix("[[") {
+        (true, after_double)
+    } else if let Some(after_single) = trimmed.strip_prefix('[') {
+        (false, after_single)
+    } else {
         return None;
-    }
-    let rest = &trimmed[1..];
+    };
+
     let mut in_double = false;
     let mut in_single = false;
     let mut escaped = false;
@@ -896,7 +910,11 @@ fn parse_toml_table_header_segments(line: &str) -> Option<Vec<String>> {
         }
     }
     let idx = close_idx?;
-    let after = rest[idx + 1..].trim_start();
+    let after = if is_array {
+        rest[idx + 1..].strip_prefix(']')?.trim_start()
+    } else {
+        rest[idx + 1..].trim_start()
+    };
     if !after.is_empty() && !after.starts_with('#') {
         return None;
     }
@@ -944,14 +962,70 @@ fn parse_toml_table_header_segments(line: &str) -> Option<Vec<String>> {
         return None;
     }
     segments.push(current.trim().to_owned());
-    Some(segments)
+    Some((is_array, segments))
 }
 
-fn codex_has_mem_mcp_header(toml_text: &str) -> bool {
-    toml_text.lines().any(|line| {
-        parse_toml_table_header_segments(line)
-            .is_some_and(|segs| segs.len() == 2 && segs[0] == "mcp_servers" && segs[1] == "mem")
-    })
+fn line_starts_with_key_assign_or_dot(trimmed: &str, key: &str) -> bool {
+    let double_quoted = format!("\"{key}\"");
+    let single_quoted = format!("'{key}'");
+    let rest = trimmed
+        .strip_prefix(key)
+        .or_else(|| trimmed.strip_prefix(&double_quoted))
+        .or_else(|| trimmed.strip_prefix(&single_quoted));
+    let Some(after_key) = rest else {
+        return false;
+    };
+    let after_ws = after_key.trim_start_matches([' ', '\t']);
+    after_ws.starts_with('=') || after_ws.starts_with('.')
+}
+
+fn classify_codex_mcp_toml(toml_text: &str) -> CodexMcpTomlStatus {
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum Section {
+        TopLevel,
+        McpServers,
+        Other,
+    }
+
+    let mut section = Section::TopLevel;
+    let mut saw_inline_top_level = false;
+
+    for line in toml_text.lines() {
+        let trimmed = line.trim_start();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some((is_array, segs)) = parse_toml_table_header_segments(trimmed) {
+            if segs.len() >= 2 && segs[0] == "mcp_servers" && segs[1] == "mem" {
+                return CodexMcpTomlStatus::AlreadyDefined;
+            }
+            if !is_array && segs.len() == 1 && segs[0] == "mcp_servers" {
+                section = Section::McpServers;
+            } else {
+                section = Section::Other;
+            }
+            continue;
+        }
+        match section {
+            Section::McpServers => {
+                if line_starts_with_key_assign_or_dot(trimmed, "mem") {
+                    return CodexMcpTomlStatus::AlreadyDefined;
+                }
+            }
+            Section::TopLevel => {
+                if line_starts_with_key_assign_or_dot(trimmed, "mcp_servers") {
+                    saw_inline_top_level = true;
+                }
+            }
+            Section::Other => {}
+        }
+    }
+
+    if saw_inline_top_level {
+        CodexMcpTomlStatus::InlineTopLevel
+    } else {
+        CodexMcpTomlStatus::Absent
+    }
 }
 
 fn codex_mcp_toml_block(mem_binary: &str) -> String {
@@ -1009,6 +1083,7 @@ fn plan_codex_config_toml(
     path: PathBuf,
     mem_binary: &str,
     print: bool,
+    notices: &mut Vec<String>,
 ) -> Result<PlannedFile, KernelError> {
     let block = codex_mcp_toml_block(mem_binary);
     if print {
@@ -1040,14 +1115,34 @@ fn plan_codex_config_toml(
                     path.display()
                 ))
             })?;
-            if codex_has_mem_mcp_header(text) {
-                return Ok(PlannedFile {
-                    path,
-                    kind: "codex_mcp",
-                    action: FileAction::Unchanged,
-                    snippet: None,
-                    write_op: None,
-                });
+            match classify_codex_mcp_toml(text) {
+                CodexMcpTomlStatus::AlreadyDefined => {
+                    notices.push(format!(
+                        "mem MCP server already defined in {}; left untouched",
+                        path.display()
+                    ));
+                    return Ok(PlannedFile {
+                        path,
+                        kind: "codex_mcp",
+                        action: FileAction::Unchanged,
+                        snippet: None,
+                        write_op: None,
+                    });
+                }
+                CodexMcpTomlStatus::InlineTopLevel => {
+                    notices.push(format!(
+                        "cannot safely append [mcp_servers.mem] to {}: mcp_servers is defined inline; add the printed block manually",
+                        path.display()
+                    ));
+                    return Ok(PlannedFile {
+                        path,
+                        kind: "codex_mcp",
+                        action: FileAction::Unchanged,
+                        snippet: Some(block),
+                        write_op: None,
+                    });
+                }
+                CodexMcpTomlStatus::Absent => {}
             }
             let mut new_bytes = orig_bytes.clone();
             if !new_bytes.is_empty() {
@@ -1183,7 +1278,7 @@ fn codex_toml_has_mem_mcp(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    codex_has_mem_mcp_header(&text)
+    classify_codex_mcp_toml(&text) == CodexMcpTomlStatus::AlreadyDefined
 }
 
 fn plan_harness(
@@ -1202,7 +1297,7 @@ fn plan_harness(
             let codex_dir = codex_home_dir(launch)?;
             notices.push(CODEX_TRUST_NOTICE.to_owned());
             Ok(vec![
-                plan_codex_config_toml(codex_dir.join("config.toml"), mem_binary, print)?,
+                plan_codex_config_toml(codex_dir.join("config.toml"), mem_binary, print, notices)?,
                 plan_codex_hooks(codex_dir.join("hooks.json"), mem_binary, print)?,
                 plan_codex_rules(
                     codex_dir.join("rules").join("cozilla-mem.rules"),
@@ -1654,17 +1749,85 @@ mod tests {
     }
 
     #[test]
-    fn codex_toml_header_detection_matches_only_mcp_servers_mem() {
-        assert!(codex_has_mem_mcp_header(
-            "[mcp_servers.mem]\ncommand = \"x\""
-        ));
-        assert!(codex_has_mem_mcp_header(
-            "  [ mcp_servers . \"mem\" ] # comment\n"
-        ));
-        assert!(codex_has_mem_mcp_header("[mcp_servers.'mem']\n"));
-        assert!(!codex_has_mem_mcp_header("# [mcp_servers.mem]\n"));
-        assert!(!codex_has_mem_mcp_header("[mcp_servers.mem_other]\n"));
-        assert!(!codex_has_mem_mcp_header("[[mcp_servers.mem]]\n"));
-        assert!(!codex_has_mem_mcp_header("[mcp_servers.mem.env]\n"));
+    fn codex_toml_classifier_handles_subtables_inline_keys_top_level_inline_and_normal_files() {
+        // Case (a): `[mcp_servers.mem]` and `[mcp_servers.mem.<anything>]`.
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.mem]\ncommand = \"x\""),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("  [ mcp_servers . \"mem\" ] # comment\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.'mem']\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.mem.env]\nMEM_AUTHOR = \"codex:agent\"\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.mem.nested.opts]\nfoo = 1\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+
+        // Case (b): inside `[mcp_servers]`, `mem` followed by optional spaces and `=` or `.`.
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers]\nmem = { command = \"mem\" }\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers]\n  mem.command = \"mem\"\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers]\n\"mem\" = { command = \"mem\" }\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers]\n'mem' . command = \"mem\"\n"),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+
+        // Case (c): top-level `mcp_servers` followed by optional spaces and `=` or `.`.
+        assert_eq!(
+            classify_codex_mcp_toml("mcp_servers = { other = { command = \"x\" } }\n"),
+            CodexMcpTomlStatus::InlineTopLevel
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("mcp_servers.other.command = \"x\"\n"),
+            CodexMcpTomlStatus::InlineTopLevel
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("model = \"gpt-5\"\nmcp_servers . mem . command = \"x\"\n"),
+            CodexMcpTomlStatus::InlineTopLevel
+        );
+
+        // Normal files remain `Absent` (safe to append).
+        assert_eq!(
+            classify_codex_mcp_toml("# [mcp_servers.mem]\n"),
+            CodexMcpTomlStatus::Absent
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.mem_other]\ncommand = \"x\"\n"),
+            CodexMcpTomlStatus::Absent
+        );
+        assert_eq!(
+            classify_codex_mcp_toml(
+                "[mcp_servers]\nmem_other = { command = \"x\" }\n\n[other]\nmem = 1\n"
+            ),
+            CodexMcpTomlStatus::Absent
+        );
+        assert_eq!(
+            classify_codex_mcp_toml(
+                "[mcp_servers]\nother = { command = \"x\" }\n\n[[profiles]]\nmem = \"unrelated\"\n"
+            ),
+            CodexMcpTomlStatus::Absent
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("mcp_servers_extra = {}\nmodel = \"gpt-5\"\n"),
+            CodexMcpTomlStatus::Absent
+        );
     }
 }
