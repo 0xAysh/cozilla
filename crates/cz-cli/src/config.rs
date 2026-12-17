@@ -66,8 +66,10 @@ pub struct LaunchConfig {
     pub env_scope: Option<ScopeId>,
     /// Default extra root scopes from `MEM_EXTRA_ROOTS`, if set.
     pub env_extra_roots: Vec<ScopeId>,
-    /// Optional CoW parent scope from `MEM_PARENT_SCOPE`, if set.
+    /// Optional CoW parent scope from `MEM_PARENT_SCOPE`, if set and valid.
     pub parent_scope: Option<ScopeId>,
+    /// Deferred raw `MEM_PARENT_SCOPE` when non-empty and invalid, validated lazily on explicit binding.
+    invalid_parent_scope: Option<String>,
     /// Workspace root from `--workspace-root`, `MEM_WORKSPACE_ROOT`, or current directory.
     pub workspace_root: Option<WorkspaceRoot>,
     /// Raw process working directory captured at launch (`std::env::current_dir()` in production,
@@ -153,9 +155,12 @@ impl LaunchConfig {
             None => Vec::new(),
         };
 
-        let parent_scope = match non_empty(get_env("MEM_PARENT_SCOPE")) {
-            Some(raw) => Some(ScopeId::parse(raw)?),
-            None => None,
+        let (parent_scope, invalid_parent_scope) = match non_empty(get_env("MEM_PARENT_SCOPE")) {
+            Some(raw) => match ScopeId::parse(&raw) {
+                Ok(parsed) => (Some(parsed), None),
+                Err(_) => (None, Some(raw)),
+            },
+            None => (None, None),
         };
 
         let workspace_root = match non_empty(overrides.workspace_root.clone())
@@ -192,6 +197,7 @@ impl LaunchConfig {
             env_scope,
             env_extra_roots,
             parent_scope,
+            invalid_parent_scope,
             workspace_root,
             launch_cwd: cwd.map(Path::to_path_buf),
             model_id,
@@ -216,6 +222,7 @@ impl LaunchConfig {
             env_scope: None,
             env_extra_roots: Vec::new(),
             parent_scope: None,
+            invalid_parent_scope: None,
             workspace_root: None,
             launch_cwd: None,
             model_id: None,
@@ -379,12 +386,19 @@ impl LaunchConfig {
                     "scope conflicts with MEM_SCOPE or MEM_EXTRA_ROOTS".to_owned(),
                 ));
             }
+            let parent = if let Some(ref parsed) = self.parent_scope {
+                Some(parsed.clone())
+            } else if let Some(ref raw) = self.invalid_parent_scope {
+                Some(ScopeId::parse(raw)?)
+            } else {
+                None
+            };
             return Ok(LaunchBinding {
                 chain: ScopeChainRequest {
                     primary,
                     extra_roots,
                 },
-                parent: self.parent_scope.clone(),
+                parent,
                 ephemeral: false,
                 source: BindingSource::Explicit,
                 workspace_root: self

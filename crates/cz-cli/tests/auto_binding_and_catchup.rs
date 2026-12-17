@@ -4524,3 +4524,62 @@ fn hook_catchup_error_emits_structured_failed_report_and_continues_prompt() {
             .finalized
     );
 }
+
+#[test]
+fn malformed_mem_parent_scope_is_ignored_for_auto_binding_and_rejected_for_explicit_binding() {
+    let (dir, _base_launch, kernel) = open_sim_kernel(2311);
+    let non_git = dir.path().join("plain_dir");
+    fs::create_dir_all(&non_git).unwrap();
+    let non_git_canon = fs::canonicalize(&non_git).unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let launch = LaunchConfig::from_lookup(
+        &CliOverrides::default(),
+        Some(&non_git_canon),
+        None,
+        |key| match key {
+            "MEM_HOME" => Some(dir.path().join("mem_home").to_str().unwrap().to_owned()),
+            "MEM_DB_PATH" => Some(dir.path().join("store.db").to_str().unwrap().to_owned()),
+            "MEM_PARENT_SCOPE" => Some("bad scope".to_owned()),
+            _ => None,
+        },
+    )
+    .expect("from_lookup must defer MEM_PARENT_SCOPE validation until explicit binding");
+
+    // 1. Auto-binding (no explicit scope) ignores malformed MEM_PARENT_SCOPE and succeeds.
+    let (auto_code, auto_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "scope", "resolve"],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        auto_code,
+        0,
+        "stdout={} stderr={}",
+        auto_io.stdout_str(),
+        auto_io.stderr_str()
+    );
+    let auto_json = parse_stdout_json(&auto_io);
+    assert_eq!(auto_json["source"], "user_local");
+    assert_eq!(auto_json["primary"], "user:local");
+    assert_eq!(auto_json["parent_scope"], Value::Null);
+
+    // 2. Explicit `--scope` selects explicit binding and validates MEM_PARENT_SCOPE -> exit 2.
+    let (exp_code, exp_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "scope", "resolve", "--scope", "repo:explicit"],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        exp_code,
+        2,
+        "stdout={} stderr={}",
+        exp_io.stdout_str(),
+        exp_io.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&exp_io)["code"], "ERR_INVALID_INPUT");
+}
