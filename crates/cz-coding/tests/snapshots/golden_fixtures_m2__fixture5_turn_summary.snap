@@ -1,0 +1,179 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: summary_json
+---
+[
+  {
+    "turn": 0,
+    "kind": "routine",
+    "zone1_recompiled": true,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 1,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 2,
+    "kind": "high_signal",
+    "zone1_recompiled": false,
+    "gate_fired": true,
+    "emitted_ids": [
+      "<it:jwt_retry_rule>",
+      "<ev:webhook_outage>"
+    ],
+    "injected_tokens": 145
+  },
+  {
+    "turn": 3,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": true,
+    "emitted_ids": [
+      "<it:webhook_hmac_warning>"
+    ],
+    "injected_tokens": 80
+  },
+  {
+    "turn": 4,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 5,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 6,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 7,
+    "kind": "high_signal",
+    "zone1_recompiled": false,
+    "gate_fired": true,
+    "emitted_ids": [
+      "<it:webhook_hmac_warning>",
+      "<ev:pgbouncer_incident>"
+    ],
+    "injected_tokens": 145
+  },
+  {
+    "turn": 8,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 9,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 10,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 11,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 12,
+    "kind": "high_signal",
+    "zone1_recompiled": false,
+    "gate_fired": true,
+    "emitted_ids": [
+      "<it:migration_lock_fact>"
+    ],
+    "injected_tokens": 67
+  },
+  {
+    "turn": 13,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 14,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 15,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 16,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 17,
+    "kind": "high_signal",
+    "zone1_recompiled": false,
+    "gate_fired": true,
+    "emitted_ids": [
+      "<it:cache_stampede_rule>",
+      "<ev:webhook_outage>"
+    ],
+    "injected_tokens": 137
+  },
+  {
+    "turn": 18,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  },
+  {
+    "turn": 19,
+    "kind": "routine",
+    "zone1_recompiled": false,
+    "gate_fired": false,
+    "emitted_ids": [],
+    "injected_tokens": 0
+  }
+]

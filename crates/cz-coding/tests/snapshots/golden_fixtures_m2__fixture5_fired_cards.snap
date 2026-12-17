@@ -1,0 +1,26 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: fired_cards_text
+---
+=== turn 2 ===
+<mem-recall op="gate" scope="repo:fixture5">
+[RECALL · <it:jwt_retry_rule>] anti_pattern: Never add >2 auto-retries on JWT refresh in src/auth/session.ts (Auto-retry storms in refreshSessionToken exhaust PgBouncer transaction pool slots under burst traffic.; slice <ev:pgbouncer_incident>)
+[RECALL · <ev:webhook_outage>] outcome: Postmortem: JSON parser broke StripeWebhookSignature — Middleware re-serialized request JSON before src/billing/webhook.ts verified StripeWebhookSignature HMAC bytes. (slice <ev:webhook_outage>)
+</mem-recall>
+
+=== turn 7 ===
+<mem-recall op="gate" scope="repo:fixture5">
+[RECALL · <it:webhook_hmac_warning>] warning: Verify StripeWebhookSignature over raw body in src/billing/webhook.ts (Parsing JSON before HMAC verification alters formatting and breaks StripeWebhookSignature validation.; slice <ev:webhook_outage>)
+[RECALL · <ev:pgbouncer_incident>] outcome: Postmortem: JWT refresh retry storm saturated PgBouncer — Incident 418 traced PgBouncer transaction pool exhaustion to unbounded auto-retries in src/auth/session.ts. (slice <ev:pgbouncer_incident>)
+</mem-recall>
+
+=== turn 12 ===
+<mem-recall op="gate" scope="repo:fixture5">
+[RECALL · <it:migration_lock_fact>] fact: Use CREATE INDEX CONCURRENTLY in db/migrations/0042_orders_idx.sql (Non-concurrent index builds take ACCESS EXCLUSIVE locks on orders_ledger and stall checkout.)
+</mem-recall>
+
+=== turn 17 ===
+<mem-recall op="gate" scope="repo:fixture5">
+[RECALL · <it:cache_stampede_rule>] anti_pattern: Guard RedisCatalogCache misses with singleflight in src/catalog/cache.ts (Unbounded RedisCatalogCache stampedes on cold TTL expiry spike upstream inventory queries by 20x.)
+[RECALL · <ev:webhook_outage>] outcome: Postmortem: JSON parser broke StripeWebhookSignature — Middleware re-serialized request JSON before src/billing/webhook.ts verified StripeWebhookSignature HMAC bytes. (slice <ev:webhook_outage>)
+</mem-recall>
