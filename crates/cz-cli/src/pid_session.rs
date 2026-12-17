@@ -142,16 +142,17 @@ fn is_secure_dir_metadata(meta: &fs::Metadata, expected_uid: u32) -> bool {
     meta.is_dir()
         && !meta.file_type().is_symlink()
         && meta.uid() == expected_uid
-        && (meta.permissions().mode() & 0o777) == 0o700
+        && (meta.permissions().mode() & 0o7777) == 0o700
 }
 
 #[cfg(unix)]
 fn is_secure_file_metadata(meta: &fs::Metadata, expected_uid: u32) -> bool {
     use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    let mode = meta.permissions().mode() & 0o7777;
     meta.is_file()
         && !meta.file_type().is_symlink()
         && meta.uid() == expected_uid
-        && (meta.permissions().mode() & 0o077) == 0
+        && (mode & 0o7077) == 0
 }
 
 #[cfg(unix)]
@@ -238,8 +239,8 @@ fn ensure_sessions_dir_for_write(mem_home: &Path, expected_uid: u32) -> Result<F
             "sessions directory is not owned by the current UID".to_owned(),
         ));
     }
-    if (meta.permissions().mode() & 0o777) != 0o700 {
-        // Tighten own-UID directory via fchmod on the open dirfd (never follows symlinks).
+    if (meta.permissions().mode() & 0o7777) != 0o700 {
+        // Tighten own-UID directory and clear any special mode bits via fchmod on the open dirfd.
         dir_file
             .set_permissions(fs::Permissions::from_mode(0o700))
             .map_err(|e| {
@@ -761,5 +762,73 @@ mod tests {
             write_pid_session_file(dir.path(), dead_pid, &sid).is_err(),
             "dead pid write must fail even when a matching file exists"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_special_mode_bits_on_sessions_dir_and_file_and_clears_them_on_write() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let sid = SessionId::parse("sess_special_bits").unwrap();
+
+        write_pid_session_file(dir.path(), pid, &sid).unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let session_path = sessions_dir.join(format!("{pid}.session"));
+
+        // 1. Sticky bit on sessions dir (01700) must fail closed on read and be cleared on write.
+        fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o1700)).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&sessions_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o1700
+        );
+        assert_eq!(
+            read_pid_session_file(dir.path(), pid),
+            None,
+            "sessions dir mode 01700 must fail closed on read"
+        );
+        write_pid_session_file(dir.path(), pid, &sid).unwrap();
+        assert_eq!(
+            fs::symlink_metadata(&sessions_dir)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777,
+            0o700,
+            "writer must clear special mode bits on sessions dir to exact 0700"
+        );
+        assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid.clone()));
+
+        // 2. Special bit on session file (01600) must fail closed on read and be replaced on write.
+        if fs::set_permissions(&session_path, fs::Permissions::from_mode(0o1600)).is_ok()
+            && (fs::symlink_metadata(&session_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777)
+                == 0o1600
+        {
+            assert_eq!(
+                read_pid_session_file(dir.path(), pid),
+                None,
+                "session file mode 01600 must fail closed on read"
+            );
+            write_pid_session_file(dir.path(), pid, &sid).unwrap();
+            assert_eq!(
+                fs::symlink_metadata(&session_path)
+                    .unwrap()
+                    .permissions()
+                    .mode()
+                    & 0o7777,
+                0o600,
+                "writer must clear special mode bits on session file to exact 0600"
+            );
+            assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid));
+        }
     }
 }
