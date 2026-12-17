@@ -30,6 +30,13 @@ Compiles a worktree-specific Zone-2 `<mem-recall op="resume">` packet targeting 
     - memory_slice("ev_01J8...") — Added JWT refresh mutex in session.ts
   </mem-recall>
   ```
+  - **Label & Variant Details**:
+    - Checkpoint author renders `author: <author_id>` from `ItemRecord.meta["author_id"]` (falling back to `meta["author"]`), or `author: unknown` when absent. Relative age is computed from `kernel.clock().now_ms()`.
+    - Non-`Current` checkpoint anchors append ` · anchor: drifted`, ` · anchor: unknown`, or ` · anchor: missing` (with `Body: [withheld: checkpoint anchors are missing in this worktree]`).
+    - When no primary-Scope Checkpoint exists: emit `[CHECKPOINT] none (showing last recorded turn; unverified)` followed by `[LAST RECORDED TURN · <ev_id> · author: <author_id> · <age>]` (appending ` · prompt-only` when `prompt_only == true`), or `[CHECKPOINT] none (no checkpoint or recorded turns in primary scope)` if neither exists.
+    - Workspace header uses `[WORKSPACE (reported)]` for caller-supplied snapshots, `[WORKSPACE (live)]` when read via `kernel.fs().workspace_snapshot(root)`, or `[WORKSPACE] unknown (no workspace root bound)` when neither is available. Missing `branch`+`head_sha`, `status_lines`, or `last_test_summary` render as `branch: unknown`, `status: unknown`, and `tests: unknown` respectively.
+    - Non-`Current` anti-pattern anchors append ` · drifted` or ` · anchor: unknown` inside the `[it_...]` bracket; `Missing`-anchored anti-patterns are omitted. Prompt-only L2 pointers append ` [prompt-only]`.
+    - `[ACTIVE CLAIM]` is omitted in `M2` (`M4b` adds live Claims). Empty `[ANTI-PATTERNS]` or `[L2 POINTERS]` sections are omitted.
 - **`RES-04` (Mechanical vs. Semantic Updates)**: Post-turn hooks may refresh mechanical workspace/L2 pointers at `$0` LLM cost; semantic Goal / Ruled-Out / Next prose is written ONLY via explicit `memory_save(kind = "checkpoint")`.
 
 ---
