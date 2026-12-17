@@ -310,6 +310,7 @@ fn hook_identity_retries_previously_recorded_turns_even_after_purge() {
     payload["session_id"] = json!("another");
     let other = run_turn_hook(&kernel, &launch, "stop", payload.clone());
     assert_ne!(other["event_id"].as_str().unwrap(), legacy.as_str());
+    payload.as_object_mut().unwrap().remove("turn_id");
     payload["external_ref"] = json!("hook:stop:1");
     let collision = run_turn_hook(&kernel, &launch, "stop", payload);
     assert_eq!(collision["code"], "ERR_CONFLICT");
@@ -1472,4 +1473,120 @@ fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
             "quarantined"
         );
     }
+}
+
+#[test]
+fn stop_rejects_conflicting_external_ref_when_turn_id_resolves_and_honours_it_when_unkeyed() {
+    let (dir, launch, kernel) = open_sim_kernel("unknown", 1091);
+    let scope = ScopeId::parse("ws:turns").unwrap();
+    let transcript = dir.path().join("extref.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let sid = "sess_extref_guard";
+
+    // 1. Submit turn `b`, append assistant output, and recover it via next prompt `c`.
+    let sub_b = run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({
+            "session_id": sid,
+            "turn_id": "b",
+            "prompt": "First prompt",
+            "transcript_path": transcript.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(sub_b["turn_id"], "b");
+
+    {
+        let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(f, r#"{{"type":"assistant","content":"recovered reply"}}"#).unwrap();
+    }
+
+    let sub_c = run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({
+            "session_id": sid,
+            "turn_id": "c",
+            "prompt": "Next prompt triggers catchup",
+            "transcript_path": transcript.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(sub_c["catchup"]["status"], "recovered");
+    let ev_b = sub_c["catchup"]["event_id"].as_str().unwrap().to_owned();
+
+    // 2. Delayed Stop for `b` carrying a conflicting payload `external_ref` MUST fail with
+    //    ERR_INVALID_INPUT before ingest (zero duplicate Events).
+    let conflicting = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": sid,
+            "turn_id": "b",
+            "last_assistant_message": "recovered reply",
+            "external_ref": "unrelated",
+        }),
+    );
+    assert_eq!(conflicting["code"], "ERR_INVALID_INPUT");
+
+    // 3. Delayed Stop for `b` carrying the matching turn-derived `external_ref` deduplicates cleanly.
+    let expected_ref = format!("hook:stop-v2:{}:{sid}:b", sid.len());
+    let matching = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": sid,
+            "turn_id": "b",
+            "last_assistant_message": "recovered reply",
+            "external_ref": expected_ref,
+        }),
+    );
+    assert_eq!(matching["event_id"], ev_b);
+
+    // Confirm only 1 Event exists in `ws:turns`.
+    let ctx = RequestContext::new(
+        None,
+        AuthorId::parse("local:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let events = kernel
+        .list_events(cz_core::ListEventsRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            kinds: Vec::new(),
+            cursor: None,
+            limit: 50,
+        })
+        .unwrap()
+        .events;
+    assert_eq!(events.len(), 1);
+
+    // 4. Standalone Stop with NO turn_id and no open turn honours payload `external_ref`.
+    let standalone_1 = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": "sess_standalone_extref",
+            "last_assistant_message": "standalone reply",
+            "external_ref": "custom:standalone:1",
+        }),
+    );
+    let standalone_ev = standalone_1["event_id"].as_str().unwrap().to_owned();
+    let standalone_2 = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": "sess_standalone_extref",
+            "last_assistant_message": "standalone reply",
+            "external_ref": "custom:standalone:1",
+        }),
+    );
+    assert_eq!(standalone_2["event_id"], standalone_ev);
 }

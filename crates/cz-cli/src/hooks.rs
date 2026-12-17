@@ -418,14 +418,26 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             }
 
             // Preserve the deterministic dedup key across finalized-turn retries so an inline Stop
-            // replay never inserts a duplicate Event (`ING-05`).
+            // replay never inserts a duplicate Event (`ING-05`). When a turn id resolves, its
+            // derived `external_ref`/`previous_ref` are authoritative; a conflicting payload
+            // `external_ref` is rejected before ingest.
             let resolved_turn_id = payload_turn_id.or_else(|| turn.map(|turn| turn.turn_id));
             let (external_ref, previous_ref) = match (explicit_ref, &resolved_turn_id) {
-                (Some(key), _) => (Some(key.to_owned()), None),
+                (Some(key), Some(turn_id)) => {
+                    let (ext, prev) = turn_event_refs(session_id, turn_id);
+                    if key != ext {
+                        return Err(KernelError::InvalidInput(
+                            "hook external_ref conflicts with the resolved turn reference"
+                                .to_owned(),
+                        ));
+                    }
+                    (Some(ext), Some(prev))
+                }
                 (None, Some(turn_id)) => {
                     let (ext, prev) = turn_event_refs(session_id, turn_id);
                     (Some(ext), Some(prev))
                 }
+                (Some(key), None) => (Some(key.to_owned()), None),
                 (None, None) => (None, None),
             };
 
