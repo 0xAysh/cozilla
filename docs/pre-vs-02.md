@@ -66,7 +66,7 @@ flowchart TD
 | :--- | :--- | :--- |
 | **`cz-core` production size** | `~11,874 LOC` (kernel + coding vertical mixed) | **`5,500–6,500 LOC`** (pure universal kernel; alarm `> 7,000 LOC`) |
 | **`cz-core/src/types.rs`** | 1 monolithic file (`2,675 LOC`) | Split into `types/{mod,ids,context,records,ops}.rs` (no file `> 900 LOC`); coding types moved to `cz-coding/src/types.rs` |
-| **SQLite schema (`user_version`)** | `v3` — 10 tables (5 core + 5 coding sidecars) | **`v4` — 8 universal Core tables** (0 coding-only tables) |
+| **SQLite schema (`user_version`)** | `v3` — 11 base tables (5 core + 6 sidecars incl. `session_state`), plus 2 FTS5 virtual tables | **`v4` — 8 universal Core tables** (0 coding-only tables), plus 2 FTS5 virtual tables |
 | **Coding vertical (`Gate`, `Zone 1/2`, `Replay`, turns)** | Baked inside `cz-core` with raw SQL | Extracted intact to **`crates/cz-coding/`** (0 `rusqlite`, 100% over `cz-core` public SDK) |
 | **Non-Rust embedding** | MCP only (coding-agent tools) | **`mem rpc`** (JSON-line stdio) + zero-dep **`sdk/ts/`** + 2 runnable vertical recipes |
 | **Future `VS-02` & `VS-04` schema impact** | Required new SQLite tables & migrations | **Zero core schema edits** (`Anchors`, `anchor_cache`, `Claims`, `Watchlist` snap onto `links` + `state_slots` + `session_state.meta_json`) |

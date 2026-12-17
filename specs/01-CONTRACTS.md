@@ -1,6 +1,6 @@
 # 01 — Kernel and transport contracts
 
-**Availability:** v3 is implemented. The v4 DDL and new SDK surfaces below are blocked design targets, not migration instructions or a compatibility promise. See the [execution order](09-WORK-PACKETS.md#execution-order) and [PRE review](PRE-VS-02-REVIEW.md).
+**Availability:** v3 is implemented and `PV2-A` extraction interfaces in `CON-06` are ready. The v4 DDL, mutable storage primitives (`State Slots`, `Links`), and `PV2-B` external SDK/RPC surfaces below remain blocked design targets, not migration instructions or a compatibility promise. See the [execution order](09-WORK-PACKETS.md#execution-order) and [PRE review](PRE-VS-02-REVIEW.md).
 
 This file defines shared interfaces, limits and error codes for the behavioral specs. Treat the proposed interfaces for extraction, the v4 schema and the external SDK as separate decisions. The requirements below constrain any replacement packet.
 
@@ -297,8 +297,11 @@ pub struct TokenCount(u32);        // Deterministic ESTIMATE: ceil(utf8_bytes / 
                                    // every "token cap" in this kit caps this estimate, not a model tokenizer.
 pub struct Sha256Hex(String);      // Exactly 64 lowercase hex chars
 pub struct WorkspaceRoot(String);  // 1..=1024 canonical non-empty path without NUL (OPEN-03)
-// Coding-vertical types (`AnchorId`, `AnchorInput`, `AnchorStatus`, `GatePolicy`, `Zone1Packet`,
-// `ReplayReport`, `SessionTurn`, `Resume*`, `Claim*`) live in `crates/cz-coding/src/types.rs`.
+// Coding-vertical types (`GatePolicy`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`,
+// `GateRequest`/`GateResponse`, `ReplayRequest`/`ReplayReport`, plus VS-02 `Resume*`/`Verify*`
+// and VS-04 `Claim*`) live in `crates/cz-coding/src/types.rs`. On v3 storage (`PV2-A`),
+// `AnchorInput`, `AnchorStatus`, `SessionTurn`, `FinalizeTurn*`, and `GateCandidatesPayload`/
+// `TraceCandidateSummary`/`GateDecisionReason` stay in `cz-core`.
 
 /// Target of `forget`: an Event or an Item, never an arbitrary string.
 pub enum TombstoneTarget { Event(EventId), Item(ItemId) }
@@ -410,127 +413,152 @@ pub trait WorkspaceFs: Send + Sync {
 // ============================================================================
 // Layer 1: Universal Memory Kernel (`crates/cz-core`)
 // ============================================================================
-pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> { /* private SQLite WAL conn + config + adapters + hooks */ }
+pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> { /* private SQLite WAL conn + config + adapters */ }
 
-impl Kernel<OsClock, OsWorkspaceFs, OsEntropy> {
-    pub fn open_local(db_path: impl Into<PathBuf>) -> Result<Self, KernelError>;
-}
+// Blocked / post-PV2-A (`PV2-B`):
+// impl Kernel<OsClock, OsWorkspaceFs, OsEntropy> {
+//     pub fn open_local(db_path: impl Into<PathBuf>) -> Result<Self, KernelError>;
+// }
 
 impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn open(config: KernelConfig, clock: C, fs: F, entropy: E) -> Result<Self, KernelError>;
-    pub fn scope(&self, scope_id: impl AsRef<str>) -> Result<ScopeHandle<'_, C, F, E>, KernelError>;
-    pub fn on_event<H: Fn(&MemoryEvent) + Send + Sync + 'static>(&self, hook: H);
     pub fn config(&self) -> &KernelConfig;
     pub fn clock(&self) -> &C;
     pub fn fs(&self) -> &F;
     pub fn entropy(&self) -> &E;
+    // Blocked / post-PV2-A (`PV2-B`):
+    // pub fn scope(&self, scope_id: impl AsRef<str>) -> Result<ScopeHandle<'_, C, F, E>, KernelError>;
+    // pub fn on_event<H: Fn(&MemoryEvent) + Send + Sync + 'static>(&self, hook: H);
 
     // Scopes (`resolve_scope_chain` is private `pub(crate)` — callers pass `ScopeChainRequest`)
     pub fn ensure_scope(&self, req: EnsureScopeRequest) -> Result<ScopeRecord, KernelError>;
-    pub fn list_scopes(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeRecord>, KernelError>;
-    pub fn scope_stats(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeStats>, KernelError>;
+    pub fn scope_stats(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<ScopeStatsReport, KernelError>; // PV2-A
     pub fn gc_ephemeral_scopes(&self, older_than_ms: EpochMs) -> Result<GcReport, KernelError>;
+    // Blocked / post-PV2-A:
+    // pub fn list_scopes(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeRecord>, KernelError>;
 
-    // Lossless L2 Events & Durable Session Security/Metadata
+    // Lossless L2 Events & Durable Session Security / v3 Session Storage
     pub fn ingest(&self, reqs: Vec<IngestRequest>) -> Result<Vec<IngestReceipt>, KernelError>;
     pub fn ingest_session_event(&self, req: IngestRequest, previous_ref: Option<&str>) -> Result<IngestReceipt, KernelError>;
-    pub fn get_session_state(&self, session_id: &SessionId) -> Result<Option<SessionState>, KernelError>;
-    pub fn update_session_meta(&self, req: UpdateSessionMetaRequest) -> Result<SessionState, KernelError>;
     pub fn mark_session_tainted(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, reason: &str) -> Result<SessionState, KernelError>;
     pub fn clear_session_taint(&self, session_id: &SessionId, approval: HumanApproval) -> Result<SessionState, KernelError>;
     pub fn prune_sessions(&self, older_than_ms: EpochMs, include_tainted: bool, approval: HumanApproval) -> Result<PruneReport, KernelError>;
+    pub fn record_watched_resources(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, resources: &[ResourceKey]) -> Result<SessionState, KernelError>; // v3 storage op
+    pub fn get_turn(&self, session_id: &SessionId, turn_id: Option<&str>) -> Result<Option<SessionTurn>, KernelError>; // v3 storage op
+    pub fn finalize_turn(&self, req: FinalizeTurnRequest) -> Result<FinalizeTurnReceipt, KernelError>; // v3 storage op
+    // Blocked / post-PV2-A:
+    // pub fn get_session_state(&self, session_id: &SessionId) -> Result<Option<SessionState>, KernelError>;
+    // pub fn update_session_meta(&self, req: UpdateSessionMetaRequest) -> Result<SessionState, KernelError>;
 
-    // Curated Bi-Temporal L0/L1 Items, Governance & Erasure
+    // Curated L0/L1 Items, Governance & Erasure
     pub fn save_item(&self, req: SaveItemRequest) -> Result<SaveItemReceipt, KernelError>;
-    pub fn get_item(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, item_id: &ItemId) -> Result<Option<ItemRecord>, KernelError>;
-    pub fn list_items(&self, req: ListItemsRequest) -> Result<Vec<ItemRecord>, KernelError>;
+    pub fn list_items(&self, req: ListItemsRequest) -> Result<Vec<ItemRecord>, KernelError>; // PV2-A
     pub fn list_quarantined(&self, req: InboxRequest) -> Result<Vec<ItemRecord>, KernelError>;
     pub fn approve_item(&self, item_id: &ItemId, pin: bool, approval: HumanApproval) -> Result<ItemRecord, KernelError>;
     pub fn quarantine_item(&self, item_id: &ItemId, reason: &str) -> Result<QuarantineReport, KernelError>;
     pub fn inspect_forget_target(&self, target: &TombstoneTarget) -> Result<ForgetTargetPreview, KernelError>;
     pub fn forget(&self, target: TombstoneTarget, mode: ForgetMode, reason: &str, approval: HumanApproval) -> Result<TombstoneRecord, KernelError>;
+    // Blocked / post-PV2-A:
+    // pub fn get_item(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, item_id: &ItemId) -> Result<Option<ItemRecord>, KernelError>;
 
-    // Scoped Working State (`state_slots`: CoW + CAS + TTL + taint wall)
-    pub fn put_state(&self, req: PutStateRequest) -> Result<StateSlotRecord, KernelError>;
-    pub fn get_state(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, key: &StateKey) -> Result<Option<StateSlotRecord>, KernelError>;
-    pub fn list_state(&self, req: ListStateRequest) -> Result<Vec<StateSlotRecord>, KernelError>;
-    pub fn delete_state(&self, req: DeleteStateRequest) -> Result<bool, KernelError>;
+    // Scoped Working State (`state_slots`) & Typed Links (`links`) — Blocked / post-PV2-A:
+    // pub fn put_state(&self, req: PutStateRequest) -> Result<StateSlotRecord, KernelError>;
+    // pub fn get_state(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, key: &StateKey) -> Result<Option<StateSlotRecord>, KernelError>;
+    // pub fn list_state(&self, req: ListStateRequest) -> Result<Vec<StateSlotRecord>, KernelError>;
+    // pub fn delete_state(&self, req: DeleteStateRequest) -> Result<bool, KernelError>;
+    // pub fn add_link(&self, req: AddLinkRequest) -> Result<LinkRecord, KernelError>;
+    // pub fn remove_link(&self, ctx: &RequestContext, scope: &ScopeId, link_id: &LinkId) -> Result<bool, KernelError>;
+    // pub fn list_links(&self, req: ListLinksRequest) -> Result<Vec<LinkRecord>, KernelError>;
 
-    // Scoped Typed Links (`links`: CoW dedup + batch lookup + tombstone/taint wall)
-    pub fn add_link(&self, req: AddLinkRequest) -> Result<LinkRecord, KernelError>;
-    pub fn remove_link(&self, ctx: &RequestContext, scope: &ScopeId, link_id: &LinkId) -> Result<bool, KernelError>;
-    pub fn list_links(&self, req: ListLinksRequest) -> Result<Vec<LinkRecord>, KernelError>;
-
-    // Hybrid-Ready Retrieval & Causal Slice
+    // Scoped Retrieval, Bounded Event Reads & Recall Support
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError>;
-    pub fn search_with_reranker(&self, req: SearchRequest, reranker: Option<&dyn RecallReranker>) -> Result<SearchResponse, KernelError>;
     pub fn slice_events(&self, req: SliceRequest) -> Result<SliceResponse, KernelError>;
-    pub fn list_events(&self, req: ListEventsRequest) -> Result<EventPage, KernelError>;
-    pub fn get_events(&self, req: GetEventsRequest) -> Result<Vec<EventRecord>, KernelError>;
-    // Post-v1 deferred (VS-06, ADR-0004):
+    pub fn list_events(&self, req: ListEventsRequest) -> Result<EventPage, KernelError>; // PV2-A
+    pub fn get_events(&self, req: GetEventsRequest) -> Result<Vec<EventRecord>, KernelError>; // PV2-A
+    pub fn retrieve_recall_candidates(&self, req: RecallCandidatesRequest) -> Result<RecallCandidatesResponse, KernelError>; // PV2-A
+    pub fn inspect_zone1_state(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Zone1Status, KernelError>; // PV2-A
+    pub fn citation_counts_for_items(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, item_ids: &[ItemId], since_ms: EpochMs) -> Result<BTreeMap<ItemId, usize>, KernelError>; // PV2-A
+    // Blocked / post-PV2-A (`PV2-B`):
+    // pub fn search_with_reranker(&self, req: SearchRequest, reranker: Option<&dyn RecallReranker>) -> Result<SearchResponse, KernelError>;
+    // Post-v1 deferred (`VS-06`, ADR-0004):
     // pub fn query_sql(&self, req: QuerySqlRequest) -> Result<QuerySqlResponse, KernelError>;
 
-    // Generic Observability, Feedback & Diagnostics
-    pub fn commit_recall(&self, req: CommitRecallRequest) -> Result<CommitRecallReceipt, KernelError>;
-    pub fn record_trace(&self, req: RecordTraceRequest) -> Result<RecordTraceReceipt, KernelError>;
+    // Atomic Zone 1 / Recall Commit, Observability & Diagnostics
+    pub fn commit_zone1(&self, req: CommitZone1Request) -> Result<(), KernelError>; // PV2-A
+    pub fn commit_recall(&self, req: CommitRecallRequest) -> Result<CommitRecallReceipt, KernelError>; // PV2-A
     pub fn list_traces(&self, limit: usize, scope_id: Option<&ScopeId>) -> Result<Vec<TraceRecord>, KernelError>;
-    pub fn list_traces_filtered(&self, limit: usize, scope_id: Option<&ScopeId>, op_kind: Option<&str>) -> Result<Vec<TraceRecord>, KernelError>;
+    pub fn list_traces_filtered(&self, limit: usize, scope_id: Option<&ScopeId>, op_kind: Option<TraceOpKind>) -> Result<Vec<TraceRecord>, KernelError>;
     pub fn get_trace(&self, trace_id: &TraceId) -> Result<TraceRecord, KernelError>;
-    pub fn trace_stats(&self, last_n: usize, scope_id: Option<&ScopeId>, op_kind: Option<&str>) -> Result<TraceStats, KernelError>;
+    pub fn trace_stats(&self, last_n: usize, scope_id: Option<&ScopeId>, op_kind: Option<TraceOpKind>) -> Result<TraceStats, KernelError>;
     pub fn record_turn_outcome(&self, trace_id: &TraceId, assistant_text: &str) -> Result<TurnOutcomeReceipt, KernelError>;
     pub fn update_trace_model_if_unknown(&self, trace_id: &TraceId, model_id: &str) -> Result<bool, KernelError>;
     pub fn record_feedback(&self, trace_id: &TraceId, feedback: TraceFeedback) -> Result<FeedbackReceipt, KernelError>;
     pub fn diff(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, since_ms: EpochMs) -> Result<DiffReport, KernelError>;
     pub fn doctor(&self) -> Result<DoctorReport, KernelError>;
+    // Blocked / post-PV2-A:
+    // pub fn record_trace(&self, req: RecordTraceRequest) -> Result<RecordTraceReceipt, KernelError>;
 }
 
 // ============================================================================
 // Layer 3: Flagship Coding-Agent Vertical (`crates/cz-coding` — ZERO rusqlite!)
 // ============================================================================
-pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> { /* borrows &Kernel + GatePolicy */ }
+// Pure policy helpers exported by `cz-coding`:
+//   `coding_scoring_profile() -> ScoringProfile`
+//   `coding_echo_markers() -> Vec<EchoMarker>`
+//   `apply_coding_policy(config: KernelConfig) -> KernelConfig`
+//   `coding_kernel_config(db_path: impl Into<PathBuf>) -> KernelConfig`
+pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> { /* borrows &Kernel + validated GatePolicy */ }
 
 impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     pub fn new(kernel: &'a Kernel<C, F, E>, gate_policy: GatePolicy) -> Result<Self, KernelError>;
+    pub fn with_default_policy(kernel: &'a Kernel<C, F, E>) -> Result<Self, KernelError>;
 
-    // Pre-VS-02 (extracted intact from VS-01)
+    // PV2-A (extracted intact from VS-01; `cz-cli` calls v3 storage ops `get_turn`, `finalize_turn`,
+    // and `record_watched_resources` directly on `Kernel`)
     pub fn compile_zone1(&self, req: Zone1Request) -> Result<Zone1Packet, KernelError>;
     pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError>;
     pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError>;
-    pub fn get_turn(&self, session_id: &SessionId, turn_id: Option<&str>) -> Result<Option<SessionTurn>, KernelError>;
-    pub fn register_turn_trace(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, trace_id: TraceId) -> Result<(), KernelError>;
-    pub fn finalize_turn(&self, req: FinalizeTurnRequest) -> Result<FinalizeTurnReceipt, KernelError>;
+    // Blocked / post-PV2-A (`Kernel::search` and `Kernel::slice_events` auto-attribute mid-turn traces in v3):
+    // pub fn register_turn_trace(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, trace_id: TraceId) -> Result<(), KernelError>;
 
-    // VS-02 (built on cz-core links + state_slots + WorkspaceFs)
-    pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
-    pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
+    // VS-02 (blocked on PV2-A + multi-Anchor storage contract)
+    // pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
+    // pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
 
-    // VS-04 (built on cz-core state_slots + links + session_state.meta_json)
-    pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
-    pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
-    pub fn record_watched_resources(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, resources: &[ResourceKey]) -> Result<SessionState, KernelError>;
+    // VS-04 (blocked on VS-03)
+    // pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
+    // pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
 }
 ```
 
 **Ordering & Concurrency Contract**:
-- Every write method in `cz-core` runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`). Post-commit `EventHook` callbacks fire strictly AFTER `COMMIT` and AFTER releasing the writer mutex.
-- Every read method (`search`, `slice_events`, `list_events`, `get_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
-- **Scoped evidence (PV2-A, PRV-06).** `list_events` and `get_events` require a bound context and narrowed chain. Apply visibility and any primary-only or kind filters before limiting. List in descending `(lamport_ts, event_id)` order using an exclusive cursor. Return at most 100 records per call. By-ID reads accept at most 128 IDs, preserve first occurrence order and omit invisible or missing IDs identically. Never substitute unrestricted `diff` or a relevance query.
-- **Scope statistics (PV2-A).** Count visible Events and Items per Scope in resolved order. Match [v3](../crates/cz-core/src/zones.rs#L344) exactly. Tokenize all nonempty Item tags. Only if no eligible tokens remain, take the first 200 visible Events with nonempty entities by ascending ID and up to five tokens per Event. Lowercase, discard tokens shorter than two UTF-8 bytes, count, then take five by descending frequency and ascending lexical order. Bucketing and rendering stay with the coding policy.
-- **Atomic recall commit (PV2-A, PRV-04, RT-36).** `CommitRecallRequest` contains a bound `RequestContext`, the narrowed chain, expected Session revision, typed candidate summaries and ordered emitted IDs, Pin IDs, pending Session changes, Trace fields and optional turn ID and cursor. Validate existing limits before taking the writer. No raw SQL, caller-supplied authority or opaque preformatted response.
-- Under one `BEGIN IMMEDIATE`, revalidate the revision and visibility of every candidate and Pin, including Trust Tier, Quarantine, Supersession and Tombstones. If visibility or revision changed, roll back with `ERR_CONFLICT` and rebuild from scoped reads. Otherwise atomically persist the Zone 1 update, last use, Trace and turn ledger. A failed ledger insert rolls back the entire operation. The receipt returns committed IDs in order, the new revision, Trace ID and any turn ID. Only render a matching, validated result. Preserve the 25 ms total contention budget including retries and restore connection settings on all exits. On Busy preserve the v3 consistent-read fallback without Trace or turn IDs. Never reuse a snapshot rejected for a visibility conflict.
-- **Mutable writes (conditional, PRV-01, RT-31/32).** Validate the bound Session, Channel and requested Scope in the writer transaction before every State Slot or Link mutation, including delete. Reject unbound or tainted writers with `ERR_PRIVILEGE_VIOLATION` before lookup or mutation. No invisible replacement, inherited shadow, pending value or read-back exception. Append-only Events and versioned Items retain `ING-06` and `TNT-05`. This rule does not permit omitting tainted evidence from a compound Item save.
+- Every write method in `cz-core` runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`).
+- Every read method (`search`, `slice_events`, `list_events`, `get_events`, `list_items`, `scope_stats`, `inspect_zone1_state`, `citation_counts_for_items`, `retrieve_recall_candidates`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
+- **Policy configuration seams (`PV2-A`, `PRV-07`).** `KernelConfig` replaces `gate_policy` with `scoring_profile: ScoringProfile` (`item_base_bonus`, `item_kind_bonuses`, `event_base_bonus`, `event_kind_bonuses`, `mmr_lambda`; neutral zero bonuses and `mmr_lambda = 0.70` by default; `anchor_mult` stays a `1.00` constant in `cz-core`; float addition order `base + map.get(kind).unwrap_or(0.0)`) and `echo_markers: Vec<EchoMarker>` (`XmlTag`, `HtmlCommentBlock`, `HtmlCommentSingle`; empty by default; max 32 validated and compiled once in `Kernel::open`). `cz-coding` supplies the coding weights and the 6 v3 echo regexes byte-for-byte; enforcement stays in `cz-core`. Scoring changes remain governed by `cz-coding`'s `TRC-03` replay and `VER-05` golden-fixture non-regression law.
+- **Scoped reads (`PV2-A`, `PRV-06`, `RT-41`).** `list_events`, `get_events`, and `list_items` require a bound `RequestContext` and narrowed `ScopeChainRequest` and never substitute `diff` or relevance search.
+  - `list_events`: descending `(lamport_ts DESC, id DESC)` with exclusive `EventCursor`, optional `kinds` allowlist (no `primary_only`) applied before `LIMIT`, `limit` in `1..=100` (`0` or `> 100` returns `ERR_INVALID_INPUT`).
+  - `get_events`: accepts `<= 128` `EventId`s (`> 128` returns `ERR_INVALID_INPUT`), chunks SQL `IN (...)` queries under `SQLITE_LIMIT_VARIABLE_NUMBER = 64` (`<= 60` bind params per batch) on one `SandboxedReadHandle`, validates Scope narrowing (`open_read_handle`) even when `event_ids` is empty, preserves deduplicated first-occurrence order, and omits invisible and nonexistent IDs identically.
+  - `list_items`: optional `kind` and `pinned` filters before `LIMIT`, ordered `(scope_depth ASC, updated_at DESC, id ASC)`, `limit` in `1..=500` (`0` or `> 500` returns `ERR_INVALID_INPUT`).
+  - `retrieve_recall_candidates`: trace-free FTS5 + `ScoringProfile` + Origin-Root-deduplicated candidates (`limit` in `1..=50`), returning pre-compaction `word_set` and `citation_tokens` alongside `SearchHit` with optional `exclude_caller_session_events` (bound to `ctx.session_id()` only) and `exclude_pinned_items`.
+- **Scope statistics (`PV2-A`).** `scope_stats` returns `ScopeStatsReport` (`scopes` in resolved depth order plus deterministic `scope_chain_hash`). Count visible Events and Items per Scope matching [v3](../crates/cz-core/src/zones.rs#L344) exactly: tokenize all nonempty Item tags; only if no eligible tokens remain, take the first 200 visible Events with nonempty entities by `ORDER BY id ASC LIMIT 200` and up to five tokens per Event; lowercase, discard tokens `< 2` UTF-8 bytes, count, and take five by `(count DESC, token ASC)`. Bucketing and Markdown rendering stay in `cz-coding`.
+- **Atomic recall & Zone 1 commit (`PV2-A`, `PRV-04`, `RT-36`, `RT-39`, `RT-40`).** `CommitRecallRequest` carries a bound `RequestContext`, narrowed `ScopeChainRequest`, optional `Zone1CommitUpdate`, `rendered_pin_ids`, `zone1_hash`, typed `candidates_payload: GateCandidatesPayload` (retained in `cz-core/src/types/trace.rs` as v3 trace storage schema), ordered `emitted_ids`, `referenced_source_ids`, `exclude_caller_session_events`, `exclude_pinned_items`, `gate_fired`, `injected_tokens`, optional `turn_id` and `turn_cursor`, and `start_us`. There is no `SessionRevision` and no `RecallCandidateCheck`; before acquiring the writer lock, `cz-core` validates `emitted_ids ⊆ candidates_payload.candidates` IDs, `gate_fired == !emitted_ids.is_empty()`, and input bounds.
+- Under one `BEGIN IMMEDIATE`, `commit_recall` revalidates full visibility of every candidate in `candidates_payload.candidates`, every Pin in `rendered_pin_ids` (plus `pinned = 1`), and every referenced `source_id` using SQL generated from the **same source** as `SandboxedReadHandle`'s `_cz_ev_*` / `_cz_it_*` views (`sandbox.rs` — covering Scope chain, Trust Tier, Quarantine/status, Supersession/Correction shadowing, Tombstones, plus `exclude_pinned_items` / `exclude_caller_session_events`). On ANY invalid ID, roll back completely and return `ERR_CONFLICT`. Otherwise atomically persist optional `Zone1CommitUpdate`, `last_turn_at`, the Gate `traces` row, and `session_turns` using v3 `start_session_turn_in_tx` (`ON CONFLICT(session_id, turn_id)` replaces `trace_ids_json`/`cursor_json` and resets `finalized = 0`; `RT-39`). A failed ledger write rolls back the entire transaction. `CommitRecallReceipt` returns `{ trace_id, turn_id, emitted_ids }`. `commit_zone1` applies the same Pin visibility revalidation and atomic `Zone1CommitUpdate` persistence.
+- Each `commit_recall` / `commit_zone1` call sets `PRAGMA busy_timeout = min(25, config.busy_timeout_ms)` and restores `config.busy_timeout_ms` via RAII on every exit path. In `cz-coding`, `run_gate` (and `compile_zone1`) handles `Conflict` by dropping the rejected snapshot and re-running Phase A from fresh reads up to 3 retries (4 attempts; returning `Err(Conflict)` without rendering if exhausted). `<mem-recall>` XML is rendered ONLY from post-commit validated `emitted_ids` — or, on `Busy`, from the current attempt's unrejected snapshot with `trace_id: None, turn_id: None` (never a conflict-rejected snapshot). Any other error propagates without rendering.
+- **Mutable writes (blocked / conditional, `PRV-01`, `RT-31`/`RT-32`).** Validate the bound Session, Channel and requested Scope in the writer transaction before every State Slot or Link mutation, including delete. Reject unbound or tainted writers with `ERR_PRIVILEGE_VIOLATION` before lookup or mutation. No invisible replacement, inherited shadow, pending value or read-back exception. Append-only Events and versioned Items retain `ING-06` and `TNT-05`. This rule does not permit omitting tainted evidence from a compound Item save.
 
 ### Request / Response Types Partition (`CON-06a`)
 
-Starting in `Pre-VS-02`, `crates/cz-core/src/types/` is split cleanly into `ids.rs`, `context.rs`, `records.rs`, and `ops.rs` (`CLN-02`), while coding-vertical types live in `crates/cz-coding/src/types.rs`.
+`crates/cz-core/src/types/` is partitioned into `ids.rs`, `context.rs`, `config.rs`, `records.rs`, `ops.rs`, and `trace.rs`, while coding-vertical policy and harness types live in `crates/cz-coding/src/types.rs`.
 
 | Layer / Crate | Type Groups | Source |
 | :--- | :--- | :--- |
-| **`cz-core` (`types/ids.rs`)** | `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot` | `CON-04`, `STA-01`, `LNK-01` |
+| **`cz-core` (`types/ids.rs`)** | `ScopeId`, `EventId`, `ItemId`, `TraceId`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot`; *blocked/post-PV2-A*: `LinkId`, `StateKey` | `CON-04`, `PV2-A` |
 | **`cz-core` (`types/context.rs`)** | `RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy` | `CON-04`, `STO-06`, `STO-09` |
-| **`cz-core` (`types/records.rs`)** | `ScopeRecord`, `ScopeStats`, `EventRecord`, `ItemRecord` (incl. `valid_from`/`valid_to`), `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState` (incl. `meta`/`meta_version`), `TombstoneRecord`, `TraceRecord`, `TraceFeedback`, `TraceStats`, `LatencySummary`, `MemoryEvent`, `HitSource`, `SearchHit`, `SimilarItemHit` | `CON-04`, `STA-*`, `LNK-*`, `BTM-*`, `SDK-*` |
-| **`cz-core` (`types/ops.rs`)** | `KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel`, `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `ListItemsRequest`, `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `UpdateSessionMetaRequest`, `ListEventsRequest`/`EventPage`, `GetEventsRequest`, `CommitRecallRequest`/`CommitRecallReceipt`, `RecordTraceRequest`/`RecordTraceReceipt`, `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `ForgetTargetPreview`, `DiffReport`, `DoctorReport` | `CON-06`, `PRE-VS-02` |
-| **`cz-coding` (`types.rs`)** | `GatePolicy`, `GateRequest`/`GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`, `ReplayRequest`/`ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`/`FinalizeTurnReceipt`, plus `VS-02` (`AnchorId`, `AnchorInput`, `AnchorStatus`, `ResumeRequest`/`ResumeResponse`, `VerifyRequest`/`VerifyResponse`, `ItemVerificationResult`, `ItemSummary`, `EventPointer`) and `VS-04` (`ClaimRequest`/`ClaimResponse`, `ClaimRecord`, `HashConflict`) | `CON-08`, `GAT-*`, `ZON-*`, `RES-*`, `ANC-*`, `CLM-*` |
+| **`cz-core` (`types/config.rs`)** | `KernelConfig`, `ScoringProfile`, `EchoMarker`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel` | `CON-06`, `PRV-07`, `TNT-01`, `TNT-08` |
+| **`cz-core` (`types/records.rs`)** | `ScopeRecord`, `ScopeStats`, `ScopeStatsReport`, `EventRecord`, `ItemRecord`, `ItemStatus`, `SessionState` (v3 fields), `SessionTurn` (v3 storage), `AnchorStatus` (v3 storage), `TombstoneRecord`, `SimilarItemHit`, `ForgetTargetPreview`, `WarmZone1State`, `Zone1Status`; *blocked/post-PV2-A*: `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `MemoryEvent`, `ItemRecord.{valid_from,valid_to}`, `SessionState.{meta,meta_version}` | `CON-04`, `CON-06`, `PV2-A` |
+| **`cz-core` (`types/trace.rs`)** | `TraceRecord` (with `gate_payload()`), `TraceOpKind`, `TraceFeedback`, `TraceStats`, `LatencySummary`, `GateCandidatesPayload`, `TraceCandidateSummary`, `GateDecisionReason` (retained in `cz-core` as v3 trace storage schema for Purge scrubbing and `trace_stats`) | `CON-06`, `TRC-01`, `ADR-0007` |
+| **`cz-core` (`types/ops.rs`)** | `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `AnchorInput` (v3 storage), `HitSource`, `SearchHit` (`raw_bm25` and `pinned` already exist in v3, `PRV-27`), `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `EventCursor`, `ListEventsRequest`/`EventPage`, `GetEventsRequest`, `ListItemsRequest`, `RecallCandidate`, `RecallCandidatesRequest`/`RecallCandidatesResponse`, `Zone1CommitUpdate`, `CommitZone1Request`, `CommitRecallRequest`/`CommitRecallReceipt`, `FinalizeTurnRequest`/`FinalizeTurnReceipt` (v3 storage), `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `DiffReport`, `DoctorReport`; *blocked/post-PV2-A*: `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `UpdateSessionMetaRequest`, `RecordTraceRequest`/`RecordTraceReceipt` | `CON-06`, `PV2-A`, `PRV-04`, `PRV-06` |
+| **`cz-coding` (`types.rs`)** | `GatePolicy`, `GateRequest`/`GateResponse`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`, `ReplayRequest`/`ReplayReport`; *VS-02*: `ResumeRequest`/`ResumeResponse`, `VerifyRequest`/`VerifyResponse`, `ItemVerificationResult`, `ItemSummary`, `EventPointer`; *VS-04*: `ClaimRequest`/`ClaimResponse`, `ClaimRecord`, `HashConflict` | `CON-06`, `GAT-*`, `ZON-*`, `RES-*`, `CLM-*` |
 
 ---
 
@@ -723,7 +751,7 @@ Single source of truth for every number the behavioral specs enforce. If a numbe
 | Read value/row length | `1,048,576` bytes (`SQLITE_LIMIT_LENGTH`; must exceed the largest storable row) | `SBX-01` |
 | Ingest fields | `title <= 4 KiB`, `body <= 256 KiB`, `raw` accepted `<= 1 MiB`, stored `raw <= 65,536` bytes incl. marker | `ING-01`, `ING-03` |
 | Item provenance | `source_ids`: at most 128 Event IDs or external references, each at most 512 UTF-8 bytes, at most 64 KiB for the serialized JSON array | `TNT-03`, `P7` |
-| Proposed scoped Event reads | 100 records per recent page, 128 input IDs at most for by-ID reads | `CON-06`, `PRV-06` |
+| Scoped Event, Item & Recall reads (`PV2-A`) | `list_events`: `1..=100`; `get_events`: `<= 128` (chunked under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`); `list_items`: `1..=500`; `retrieve_recall_candidates`: `1..=50` | `CON-06`, `PRV-06` |
 | `memd` request *(if built in `VS-04`)* | body `<= 4 MiB`, NDJSON `<= 500` lines | `DAE-01` |
 | `memd` batcher *(conditional, `OPEN-05`)* | `25 ms` / `64` ops / queue `512` (only if embedded WAL fails `Fixture 6`) | `DAE-02` |
 | Scope hierarchy | depth `<= 16`; bound chain `<= 32` scopes | `STO-05`, `STO-06` |
@@ -735,4 +763,4 @@ Single source of truth for every number the behavioral specs enforce. If a numbe
 | Trace retention | `30` days (`KernelConfig.trace_retention_days`) | `TRC-04` |
 | Working State (`state_slots`) | `slot_key <= 256` chars; `value_json <= 256 KiB`; `list_state` default `100`, max `500` | `STA-01`, `STA-02` |
 | Typed Links (`links`) | `src_id`/`dst_id <= 256` chars; `rel <= 64` chars; `meta_json <= 64 KiB`; `list_links` `node_ids <= 256`, default limit `100`, max `500` | `LNK-01`, `LNK-02` |
-| `cz-core` production size budget | Target `5,500–6,500 LOC` (`crates/cz-core/src/**/*.rs`); review alarm `> 7,000 LOC` | `CLN-02` |
+| `cz-core` production size budget | `5,500–6,500 LOC` target / `> 7,000 LOC` alarm dropped for `PV2-A` (`PRV-19`; v3 extraction yields `~10.2–10.5k LOC`; module ownership enforced by `make check-boundary` and `ast-grep`) | `PV2-A`, `PRV-19` |

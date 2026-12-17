@@ -7,6 +7,8 @@
 
 **December 14 follow-up.** This review records the December 11 baseline. The v3 baseline landed in `46f9903` (`PRV-17`). [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) and [09](09-WORK-PACKETS.md) now separate coding continuity from SDK publication. Revised requirements in PRE, `CON-06` and `CON-08b` assign `RT-31` through `RT-36` to the four Critical findings. These are proposed safeguards. The replacement interfaces and remaining High findings still need review. The block remains in force.
 
+**December 16 follow-up (`PV2-A` ready).** `PV2-A` is scoped strictly to extracting `cz-coding` on v3 storage (`user_version = 3`; no v4 DDL, no `state_slots`/`links`, no `mem rpc`/`sdk/ts`). `PV2-A` resolves `PRV-04` (single `BEGIN IMMEDIATE` `commit_recall` with single-source visibility revalidation and render-only-allowed retry loop, without `SessionRevision`, preserving v3 turn-ledger semantics), `PRV-06` (`list_events`, `get_events`, `list_items`, exact `scope_stats`), `PRV-07` (`ScoringProfile` and `EchoMarker` seams on `KernelConfig`, PID helpers moved to launch adapters), `PRV-18` (`cargo tree --depth 1`), `PRV-19` (dropped `5.5–6.5k` LOC alarm for v3 extraction), `PRV-21` (retaining v3 `session_state` and separate `session_turns` eliminates single-blob `meta_json` contention), `PRV-23` (fixed in [docs/pre-vs-02.md](../docs/pre-vs-02.md)), and `PRV-27` (`SearchHit.{raw_bm25, pinned}` already exist). `PRV-08` is rejected per [09](09-WORK-PACKETS.md). `PRV-01`..`PRV-03`, `PRV-05`, `PRV-09`..`PRV-16`, `PRV-20`, `PRV-22`, and `PRV-24`..`PRV-26` remain deferred to `VS-02`, `VS-04`, or conditional `PV2-B` with `RT-31`..`RT-41` assigned in [08](08-VERIFICATION-AND-EVALS.md). [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), v4 DDL, and `PV2-B` remain blocked.
+
 Finding IDs use the prefix `PRV-` (Pre-VS-02 Review). Each carries a severity (`Critical` / `High` / `Medium` / `Low`) and a confidence level (`high` / `moderate` / `low`).
 
 ---
@@ -246,7 +248,7 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 ## 10. Completion Criteria for This Review
 
-- [ ] Every `Critical` finding (`PRV-01`..`PRV-04`) is resolved in [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) and [01-CONTRACTS.md](01-CONTRACTS.md), with a red-team test ID (`RT-*`) assigned in [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md).
-- [ ] Every `High` finding is resolved in the spec or explicitly deferred to `PV2-B` with a recorded reason.
-- [x] `PRV-00` is decided in an ADR (amend [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md) or add a new ADR).
-- [x] [09-WORK-PACKETS.md](09-WORK-PACKETS.md) reflects the `PV2-A` / `PV2-B` split if adopted.
+- [x] Every `Critical` finding (`PRV-01`..`PRV-04`) is resolved in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08b`) with a red-team test ID (`RT-31`..`RT-36`, `RT-39`..`RT-41`) assigned in [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md); `PV2-A` carries only `PRV-04` (`RT-36`, `RT-39`, `RT-40`), while `PRV-01`..`PRV-03` remain hard gates on storage primitives and `PV2-B`.
+- [x] Every `High` finding (`PRV-05`..`PRV-16`) is resolved for `PV2-A` (`PRV-06`, `PRV-07`), rejected by spec (`PRV-08`), or explicitly deferred to `VS-02`, `VS-04`, or `PV2-B` with a recorded reason and test gate (see [09-WORK-PACKETS.md](09-WORK-PACKETS.md)).
+- [x] `PRV-00` is decided in an ADR ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00)).
+- [x] [09-WORK-PACKETS.md](09-WORK-PACKETS.md) reflects the `PV2-A` / `PV2-B` split and specifies owned paths, verification commands, and completion criteria for `PV2-A` (while keeping [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), v4 DDL, and `PV2-B` blocked).
