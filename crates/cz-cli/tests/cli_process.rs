@@ -519,7 +519,10 @@ fn relative_transcript_path_canonicalizes_at_submit_and_recovers_from_nested_cwd
         String::from_utf8_lossy(&bad_override.stdout),
         String::from_utf8_lossy(&bad_override.stderr),
     );
-    assert_eq!(parse_stdout_json(&bad_override)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert_eq!(
+        parse_stdout_json(&bad_override)["code"],
+        "ERR_PRIVILEGE_VIOLATION"
+    );
 
     // 3. From `nested/`, passing `--transcript ../t` canonicalizes to `<repo>/t` and recovers
     //    "real answer" (never "other reply").

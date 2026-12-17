@@ -3957,7 +3957,13 @@ fn same_turn_id_retry_preserves_cursor_rejects_cross_scope_and_never_reopens_fin
         .to_string(),
         &mut tty,
     );
-    assert_eq!(cb, 1, "stdout={} stderr={}", io_b.stdout_str(), io_b.stderr_str());
+    assert_eq!(
+        cb,
+        1,
+        "stdout={} stderr={}",
+        io_b.stdout_str(),
+        io_b.stderr_str()
+    );
     assert_eq!(parse_stdout_json(&io_b)["code"], "ERR_PRIVILEGE_VIOLATION");
     assert_eq!(kernel.list_traces(50, None).unwrap().len(), traces_before_b);
     let turn_after_b = kernel.get_turn(&sid, Some("turn_x")).unwrap().unwrap();
@@ -4495,7 +4501,8 @@ fn hook_catchup_error_emits_structured_failed_report_and_continues_prompt() {
     );
     assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
     assert!(
-        io2.stderr_str().contains("mem hook warning: catch-up failed:"),
+        io2.stderr_str()
+            .contains("mem hook warning: catch-up failed:"),
         "expected catch-up warning on stderr, got: {}",
         io2.stderr_str()
     );
@@ -4570,7 +4577,14 @@ fn malformed_mem_parent_scope_is_ignored_for_auto_binding_and_rejected_for_expli
     let (exp_code, exp_io) = run_cli(
         &kernel,
         &launch,
-        &["mem", "--json", "scope", "resolve", "--scope", "repo:explicit"],
+        &[
+            "mem",
+            "--json",
+            "scope",
+            "resolve",
+            "--scope",
+            "repo:explicit",
+        ],
         "",
         &mut tty,
     );
