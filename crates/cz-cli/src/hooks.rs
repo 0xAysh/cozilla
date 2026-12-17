@@ -450,6 +450,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                     author,
                     session_id,
                     external_ref,
+                    keyed: resolved_turn_id.is_some(),
                     title: payload.get("title").and_then(Value::as_str),
                     body,
                     capture,

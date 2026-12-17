@@ -249,6 +249,7 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
                 author: launch.author_or_default()?,
                 session_id,
                 external_ref: Some(external_ref),
+                keyed: true,
                 title: None,
                 body: text.clone(),
                 capture: "assistant",
@@ -399,6 +400,10 @@ pub(crate) struct TurnEventInput<'a> {
     pub author: AuthorId,
     pub session_id: &'a SessionId,
     pub external_ref: Option<String>,
+    /// True when the turn Event is keyed by a resolved `turn_id` (`hook:stop-v2:...`).
+    /// Keyed turns always use the canonical `"agent turn"` title so catch-up and delayed `Stop`
+    /// deduplicate identically, moving any payload `title` into `meta.title` (`ING-05`).
+    pub keyed: bool,
     pub title: Option<&'a str>,
     pub body: String,
     pub capture: &'a str,
@@ -410,12 +415,22 @@ pub(crate) struct TurnEventInput<'a> {
 pub(crate) fn build_turn_ingest_request(
     input: TurnEventInput<'_>,
 ) -> Result<IngestRequest, KernelError> {
+    const CANONICAL_TURN_TITLE: &str = "agent turn";
+
     let mut meta = json!({ "capture": input.capture });
     if let Some(resources) = input.resources
         && resources.is_array()
     {
         meta["resources"] = resources.clone();
     }
+    let title = if input.keyed {
+        if let Some(payload_title) = input.title.filter(|t| !t.trim().is_empty()) {
+            meta["title"] = json!(payload_title);
+        }
+        CANONICAL_TURN_TITLE.to_owned()
+    } else {
+        input.title.unwrap_or(CANONICAL_TURN_TITLE).to_owned()
+    };
     Ok(IngestRequest {
         scope: input.scope,
         parent_scope: None,
@@ -427,7 +442,7 @@ pub(crate) fn build_turn_ingest_request(
         bound_session_id: Some(input.session_id.clone()),
         external_ref: input.external_ref,
         entities: String::new(),
-        title: input.title.unwrap_or("agent turn").to_owned(),
+        title,
         body: input.body,
         raw: String::new(),
         kind: "turn".to_owned(),

@@ -1590,3 +1590,103 @@ fn stop_rejects_conflicting_external_ref_when_turn_id_resolves_and_honours_it_wh
     );
     assert_eq!(standalone_2["event_id"], standalone_ev);
 }
+
+#[test]
+fn keyed_turn_events_use_canonical_title_and_store_payload_title_in_meta() {
+    let (dir, launch, kernel) = open_sim_kernel("unknown", 1092);
+    let scope = ScopeId::parse("ws:turns").unwrap();
+    let transcript = dir.path().join("title_dedup.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let sid = "sess_title_dedup";
+
+    // 1. Submit t1, append "same answer", recover via next prompt t2.
+    run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({
+            "session_id": sid,
+            "turn_id": "t1",
+            "prompt": "Prompt 1",
+            "transcript_path": transcript.to_str().unwrap(),
+        }),
+    );
+    {
+        let mut f = OpenOptions::new().append(true).open(&transcript).unwrap();
+        writeln!(f, r#"{{"type":"assistant","content":"same answer"}}"#).unwrap();
+    }
+    let sub2 = run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({
+            "session_id": sid,
+            "turn_id": "t2",
+            "prompt": "Prompt 2",
+            "transcript_path": transcript.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(sub2["catchup"]["status"], "recovered");
+    let ev1 = sub2["catchup"]["event_id"].as_str().unwrap().to_owned();
+
+    // 2. Delayed Stop for t1 with identical body and a payload `title` MUST deduplicate without conflict.
+    let stop1 = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": sid,
+            "turn_id": "t1",
+            "title": "turn title",
+            "last_assistant_message": "same answer",
+        }),
+    );
+    assert_eq!(stop1["event_id"], ev1);
+
+    // 3. Negative check: changed body still conflicts.
+    let conflict = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": sid,
+            "turn_id": "t1",
+            "title": "turn title",
+            "last_assistant_message": "different answer",
+        }),
+    );
+    assert_eq!(conflict["code"], "ERR_CONFLICT");
+
+    // 4. Keyed Stop for t2 with payload `title` stores canonical title "agent turn" and `meta.title`.
+    let stop2 = run_turn_hook(
+        &kernel,
+        &launch,
+        "stop",
+        json!({
+            "session_id": sid,
+            "turn_id": "t2",
+            "title": "display title for t2",
+            "last_assistant_message": "answer two",
+        }),
+    );
+    let ev2_id = cz_core::EventId::parse(stop2["event_id"].as_str().unwrap()).unwrap();
+    let ctx = RequestContext::new(
+        None,
+        AuthorId::parse("local:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let ev2 = kernel
+        .get_events(cz_core::GetEventsRequest {
+            ctx,
+            scope_chain: ScopeChainRequest::single(scope),
+            event_ids: vec![ev2_id],
+        })
+        .unwrap()
+        .into_iter()
+        .next()
+        .unwrap();
+    assert_eq!(ev2.title, "agent turn");
+    assert_eq!(ev2.meta["title"], "display title for t2");
+}
