@@ -13,9 +13,10 @@ use cz_core::{
 };
 
 use crate::catchup::{
-    CatchupTrigger, TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request,
-    canonicalize_transcript_path, catch_up_missed_turn, open_regular_file_nonblocking,
-    read_last_assistant_from_transcript_since, transcript_paths_match, turn_event_refs,
+    CatchupReport, CatchupTrigger, TranscriptReadOutcome, TurnEventInput,
+    build_turn_ingest_request, canonicalize_transcript_path, catch_up_missed_turn,
+    open_regular_file_nonblocking, read_last_assistant_from_transcript_since,
+    transcript_paths_match, turn_event_refs,
 };
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::{CliIo, write_stdout_line};
@@ -189,7 +190,8 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
 
             // Recover any missed prior Stop BEFORE `run_gate` starts the new turn (`CLI-06c`).
             // Pass the incoming turn id so a harness retry of the same prompt never consumes its
-            // own in-flight turn. Catch-up failures must never block prompt submission.
+            // own in-flight turn. Catch-up failures must never block prompt submission and always
+            // produce a structured `failed` report (never `null`).
             let catchup_report = match catch_up_missed_turn(
                 kernel,
                 launch,
@@ -199,10 +201,15 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 payload_turn_id.as_deref(),
                 None,
             ) {
-                Ok(report) => Some(report),
+                Ok(report) => {
+                    if let Some(ref error) = report.error {
+                        let _ = writeln!(io.stderr, "mem hook warning: catch-up failed: {error}");
+                    }
+                    report
+                }
                 Err(error) => {
                     let _ = writeln!(io.stderr, "mem hook warning: catch-up failed: {error}");
-                    None
+                    CatchupReport::failed(session_id, None, 0, error.to_string())
                 }
             };
 

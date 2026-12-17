@@ -4425,3 +4425,102 @@ fn codex_response_item_transcript_recovers_via_next_prompt_manual_catchup_and_st
     assert!(bodies.contains(&"Manual catchup part A.\nManual catchup part B.".to_owned()));
     assert!(bodies.contains(&"Stop transcript part 1.\nStop transcript part 2.".to_owned()));
 }
+
+#[test]
+fn hook_catchup_error_emits_structured_failed_report_and_continues_prompt() {
+    let (dir, launch, kernel) = open_sim_kernel(2310);
+    let scope = ScopeId::parse("repo:catchup_oversize_err").unwrap();
+    let transcript = dir.path().join("oversize_body.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid_str = "sess_oversize_body";
+    let sid = SessionId::parse(sid_str).unwrap();
+
+    // 1. Submit turn `over_1` with empty transcript.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "turn_id": "over_1",
+            "prompt": "First prompt",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+
+    // 2. Append an assistant line whose body is 262,145 ASCII bytes (> 256 KiB CON-13 body cap,
+    //    within the 2 MiB transcript scan cap).
+    let oversized_body = "x".repeat(262_145);
+    let line = json!({
+        "type": "assistant",
+        "content": oversized_body,
+    });
+    append_transcript_line(&transcript, &line);
+    let expected_bytes = fs::metadata(&transcript).unwrap().len();
+
+    // 3. Next prompt MUST continue (exit 0), warn on stderr, and emit a structured `failed` report
+    //    under `"catchup"` (never `null`) retaining `turn_id`, `bytes_read`, `finalized: false`,
+    //    and a non-empty `error` message.
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "turn_id": "over_2",
+            "prompt": "Second prompt continues despite catch-up failure",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    assert!(
+        io2.stderr_str().contains("mem hook warning: catch-up failed:"),
+        "expected catch-up warning on stderr, got: {}",
+        io2.stderr_str()
+    );
+    let resp2 = parse_stdout_json(&io2);
+    assert_eq!(resp2["turn_id"], "over_2");
+    let cu = &resp2["catchup"];
+    assert!(cu.is_object(), "catchup must never be null: {resp2}");
+    assert_eq!(cu["session_id"], sid_str);
+    assert_eq!(cu["turn_id"], "over_1");
+    assert_eq!(cu["status"], "failed");
+    assert_eq!(cu["event_id"], Value::Null);
+    assert_eq!(cu["bytes_read"], expected_bytes);
+    assert_eq!(cu["finalized"], false);
+    assert!(
+        cu["error"]
+            .as_str()
+            .is_some_and(|msg| msg.contains("262144")),
+        "expected error message mentioning body limit, got: {cu}"
+    );
+
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("over_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+}
