@@ -1,16 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use clap::Parser;
 use cz_cli::{
     BufferedCliIo, Cli, CliOverrides, LaunchConfig, ScriptedTtyApproval, TtyApproval,
-    run_cli_with_kernel,
+    generate_challenge, run_cli_with_kernel,
 };
-use cz_core::{AuthorId, Kernel, ScopeId};
+use cz_core::{
+    AuthorId, ChannelName, EpochMs, IngestRequest, Kernel, RequestContext, ScopeChainRequest,
+    ScopeId, SessionId, TraceId,
+};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -1223,4 +1227,1047 @@ fn mcp_without_mem_scope_auto_binds_and_rejects_widening_outside_chain() {
 
     // Sanity check: confirm ScopeId::parse accepts our resolved scopes.
     assert!(ScopeId::parse(&wt_a_scope).is_ok());
+}
+
+// ============================================================================
+// Missing-Stop Catch-Up Acceptance Tests (`CLI-06c`, `RT-42`, `CON-11`)
+// ============================================================================
+
+fn append_transcript_line(path: &Path, line: &Value) {
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .unwrap();
+    writeln!(file, "{line}").unwrap();
+    file.flush().unwrap();
+}
+
+fn scope_events(kernel: &SimKernel, scope: &ScopeId) -> Vec<cz_core::EventRecord> {
+    let ctx = RequestContext::new(
+        None,
+        AuthorId::parse("local:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    kernel
+        .diff(&ctx, &ScopeChainRequest::single(scope.clone()), EpochMs(0))
+        .unwrap()
+        .events
+}
+
+#[test]
+fn catchup_recovers_missed_stop_on_next_prompt_and_mem_catchup_is_idempotent() {
+    let (dir, launch, kernel) = open_sim_kernel(2201);
+    let scope = ScopeId::parse("repo:catchup_killed").unwrap();
+    let transcript = dir.path().join("session.jsonl");
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "prior-model",
+                "content": "Pre-offset message that must never be recovered"
+            }
+        }),
+    );
+
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Turn T1 submitted with transcript at offset N; assistant writes reply; Stop is missed.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_killed_1",
+            "turn_id": "turn_t1",
+            "prompt": "Investigate PgBouncer timeout",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    let ups1 = parse_stdout_json(&io1);
+    assert_eq!(ups1["turn_id"], "turn_t1");
+    assert_eq!(ups1["catchup"]["status"], "nothing_to_recover");
+
+    let sid = SessionId::parse("sess_killed_1").unwrap();
+    let t1_trace = TraceId::parse(ups1["trace_id"].as_str().unwrap()).unwrap();
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_t1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-opus-4",
+                "content": "Resolved PgBouncer timeout by capping retries to 2."
+            }
+        }),
+    );
+
+    // 2. Next user-prompt-submit (T2) catches up T1 before running Gate for T2.
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_killed_1",
+            "turn_id": "turn_t2",
+            "prompt": "Now check metrics",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    let ups2 = parse_stdout_json(&io2);
+    assert_eq!(ups2["turn_id"], "turn_t2");
+    assert_eq!(ups2["catchup"]["session_id"], "sess_killed_1");
+    assert_eq!(ups2["catchup"]["turn_id"], "turn_t1");
+    assert_eq!(ups2["catchup"]["status"], "recovered");
+    assert_eq!(ups2["catchup"]["finalized"], true);
+    assert!(ups2["catchup"]["bytes_read"].as_u64().unwrap() > 0);
+    let recovered_ev_id = ups2["catchup"]["event_id"]
+        .as_str()
+        .expect("recovered event_id")
+        .to_owned();
+
+    // T1 is finalized and its trace model was backfilled; T2 is active and unfinalized.
+    assert!(
+        kernel
+            .get_turn(&sid, Some("turn_t1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_t2"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert_eq!(
+        kernel.get_trace(&t1_trace).unwrap().model_id,
+        "claude-opus-4"
+    );
+
+    let events = scope_events(&kernel, &scope);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].id.as_str(), recovered_ev_id);
+    assert_eq!(
+        events[0].body,
+        "Resolved PgBouncer timeout by capping retries to 2."
+    );
+    assert_eq!(events[0].title, "agent turn");
+    assert_eq!(events[0].kind, "turn");
+    assert_eq!(events[0].channel.as_str(), "claude-code");
+    assert_eq!(events[0].meta["capture"], "assistant");
+
+    // Finalize T2 normally, then re-running `mem catchup` reports `nothing_to_recover` with still 1 Event.
+    let (s2, sio2) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": "sess_killed_1",
+            "turn_id": "turn_t2",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(s2, 0, "stderr={}", sio2.stderr_str());
+
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            "sess_killed_1",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu_code, 0, "stderr={}", cu_io.stderr_str());
+    let cu_report = parse_stdout_json(&cu_io);
+    assert_eq!(cu_report["session_id"], "sess_killed_1");
+    assert_eq!(cu_report["status"], "nothing_to_recover");
+    assert_eq!(cu_report["event_id"], Value::Null);
+    assert_eq!(cu_report["bytes_read"], 0);
+    assert_eq!(cu_report["finalized"], false);
+    assert_eq!(scope_events(&kernel, &scope).len(), 1);
+}
+
+#[test]
+fn delayed_stop_after_catchup_deduplicates_without_creating_second_event() {
+    let (dir, launch, kernel) = open_sim_kernel(2202);
+    let scope = ScopeId::parse("repo:catchup_delayed_stop").unwrap();
+    let transcript = dir.path().join("delayed.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let assistant_reply = "Fixed deadlock by releasing SQLite lock before hook I/O.";
+
+    // 1. Submit T1, append assistant reply, skip Stop.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_delayed_1",
+            "turn_id": "turn_d1",
+            "prompt": "Fix lock ordering",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4",
+                "content": assistant_reply
+            }
+        }),
+    );
+
+    // 2. Next prompt (T2) catches up T1.
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_delayed_1",
+            "turn_id": "turn_d2",
+            "prompt": "Add regression test",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    let ups2 = parse_stdout_json(&io2);
+    assert_eq!(ups2["catchup"]["status"], "recovered");
+    let caught_up_id = ups2["catchup"]["event_id"].as_str().unwrap().to_owned();
+
+    // 3a. Delayed Stop for T1 carrying inline `last_assistant_message` deduplicates to exact same event_id.
+    let (ds1, ds1_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": "sess_delayed_1",
+            "turn_id": "turn_d1",
+            "transcript_path": transcript.to_str().unwrap(),
+            "last_assistant_message": assistant_reply,
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ds1, 0, "stderr={}", ds1_io.stderr_str());
+    let ds1_json = parse_stdout_json(&ds1_io);
+    assert_eq!(ds1_json["event_id"], caught_up_id);
+    assert_eq!(ds1_json["updated_traces"], json!([]));
+    assert_eq!(scope_events(&kernel, &scope).len(), 1);
+
+    // 3b. Delayed Stop for T1 with only `transcript_path` (no inline message) also creates no second Event.
+    let (ds2, ds2_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": "sess_delayed_1",
+            "turn_id": "turn_d1",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ds2, 0, "stderr={}", ds2_io.stderr_str());
+    assert_eq!(parse_stdout_json(&ds2_io)["event_id"], Value::Null);
+    assert_eq!(scope_events(&kernel, &scope).len(), 1);
+}
+
+#[test]
+fn catchup_tombstoned_event_is_never_resurrected_by_delayed_stop_or_rerun() {
+    let (dir, launch, kernel) = open_sim_kernel(2203);
+    let db_path = dir.path().join("store.db");
+    let scope = ScopeId::parse("repo:catchup_tombstone").unwrap();
+    let transcript = dir.path().join("tombstone.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut unattended = ScriptedTtyApproval::Unattended;
+
+    let secret_body = "Sensitive turnover note canaryTombstone9941";
+
+    // 1. Submit T1, write reply, recover via `mem catchup`.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_tomb_1",
+            "turn_id": "turn_tomb_1",
+            "prompt": "Check secret",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut unattended,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "content": secret_body
+        }),
+    );
+
+    let (cu1, cu1_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            "sess_tomb_1",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(cu1, 0, "stderr={}", cu1_io.stderr_str());
+    let cu1_json = parse_stdout_json(&cu1_io);
+    assert_eq!(cu1_json["status"], "recovered");
+    let ev_id = cu1_json["event_id"].as_str().unwrap().to_owned();
+    assert_eq!(scope_events(&kernel, &scope).len(), 1);
+
+    // 2. Forget the recovered Event via `mem forget --yes` (Hide) with `ScriptedTtyApproval`.
+    drop(kernel);
+    const FORGET_SEED: u64 = 0x2203_F09E;
+    let challenge = generate_challenge(&SimEntropy::new(FORGET_SEED));
+    let kernel = Kernel::open(
+        launch.kernel_config(None),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(FORGET_SEED),
+    )
+    .unwrap();
+    let mut approve_tty = ScriptedTtyApproval::interactive(challenge);
+    let (fg_code, fg_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "forget",
+            &ev_id,
+            "--reason",
+            "erase sensitive turn",
+            "--yes",
+        ],
+        "",
+        &mut approve_tty,
+    );
+    assert_eq!(fg_code, 0, "stderr={}", fg_io.stderr_str());
+    assert_eq!(parse_stdout_json(&fg_io)["mode"], "hide");
+    assert!(
+        scope_events(&kernel, &scope).is_empty(),
+        "forgotten event must be hidden"
+    );
+
+    // 3. Delayed Stop for T1 MUST report `tombstoned` and keep the Event hidden.
+    let (ds_code, ds_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": "sess_tomb_1",
+            "turn_id": "turn_tomb_1",
+            "last_assistant_message": secret_body,
+        })
+        .to_string(),
+        &mut unattended,
+    );
+    assert_eq!(ds_code, 0, "stderr={}", ds_io.stderr_str());
+    let ds_json = parse_stdout_json(&ds_io);
+    assert_eq!(ds_json["capture"], "tombstoned");
+    assert_eq!(ds_json["event_id"], ev_id);
+    assert!(scope_events(&kernel, &scope).is_empty());
+
+    // 4. Re-running `mem catchup` reports `nothing_to_recover` and Event stays hidden.
+    let (cu2, cu2_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            "sess_tomb_1",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(cu2, 0, "stderr={}", cu2_io.stderr_str());
+    assert_eq!(parse_stdout_json(&cu2_io)["status"], "nothing_to_recover");
+    assert!(scope_events(&kernel, &scope).is_empty());
+
+    // 5. Direct catch-up against an unfinalized turn whose `external_ref` is ALREADY tombstoned:
+    //    must return status `tombstoned`, leave the turn unfinalized (mirroring Stop), and never resurrect.
+    let transcript2 = dir.path().join("tombstone_direct.jsonl");
+    fs::write(&transcript2, "").unwrap();
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_tomb_1",
+            "turn_id": "turn_tomb_1",
+            "prompt": "Re-submitted same turn id",
+            "transcript_path": transcript2.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut unattended,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    append_transcript_line(
+        &transcript2,
+        &json!({
+            "type": "assistant",
+            "content": secret_body
+        }),
+    );
+
+    let (cu3, cu3_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            "sess_tomb_1",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(cu3, 0, "stderr={}", cu3_io.stderr_str());
+    let cu3_json = parse_stdout_json(&cu3_io);
+    assert_eq!(cu3_json["status"], "tombstoned");
+    assert_eq!(cu3_json["event_id"], ev_id);
+    assert_eq!(cu3_json["finalized"], false);
+    assert!(
+        !kernel
+            .get_turn(
+                &SessionId::parse("sess_tomb_1").unwrap(),
+                Some("turn_tomb_1")
+            )
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert!(scope_events(&kernel, &scope).is_empty());
+    assert!(db_path.exists());
+}
+
+#[test]
+fn catchup_truncated_transcript_never_reads_before_offset_and_emits_no_event() {
+    let (dir, launch, kernel) = open_sim_kernel(2204);
+    let scope = ScopeId::parse("repo:catchup_trunc").unwrap();
+    let transcript = dir.path().join("truncated.jsonl");
+    fs::write(&transcript, "prior-history-bytes-".repeat(20)).unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_trunc_1",
+            "turn_id": "turn_trunc_1",
+            "prompt": "Check logs",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+
+    // Truncate the transcript below the recorded offset with a bogus assistant message at byte 0.
+    fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"content\":\"bogus truncated turn\"}\n",
+    )
+    .unwrap();
+
+    let (cu, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            "sess_trunc_1",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu, 0, "stderr={}", cu_io.stderr_str());
+    let report = parse_stdout_json(&cu_io);
+    assert_eq!(report["status"], "truncated");
+    assert_eq!(report["event_id"], Value::Null);
+    assert_eq!(report["bytes_read"], 0);
+    assert_eq!(report["finalized"], true);
+    assert!(scope_events(&kernel, &scope).is_empty());
+    assert!(
+        kernel
+            .get_turn(
+                &SessionId::parse("sess_trunc_1").unwrap(),
+                Some("turn_trunc_1")
+            )
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+}
+
+#[test]
+fn catchup_scope_mismatch_no_transcript_and_transcript_override_validation() {
+    let (dir, launch, kernel) = open_sim_kernel(2205);
+    let scope_a = ScopeId::parse("repo:catchup_scope_a").unwrap();
+    let scope_b = ScopeId::parse("repo:catchup_scope_b").unwrap();
+    let transcript = dir.path().join("scoped.jsonl");
+    let other_transcript = dir.path().join("other.jsonl");
+    fs::write(&transcript, "").unwrap();
+    fs::write(&other_transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Submit T1 in scope A, append reply.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_a.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_scope_mm",
+            "turn_id": "turn_mm_1",
+            "prompt": "Work in repo A",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "content": "Private scope A assistant answer"
+        }),
+    );
+
+    // 2. Running catch-up in scope B -> `scope_mismatch`, turn untouched, zero Events in either scope.
+    let (mm_code, mm_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope_b.as_str(),
+            "--session",
+            "sess_scope_mm",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(mm_code, 0, "stderr={}", mm_io.stderr_str());
+    let mm_report = parse_stdout_json(&mm_io);
+    assert_eq!(mm_report["status"], "scope_mismatch");
+    assert_eq!(mm_report["event_id"], Value::Null);
+    assert_eq!(mm_report["bytes_read"], 0);
+    assert_eq!(mm_report["finalized"], false);
+
+    let sid = SessionId::parse("sess_scope_mm").unwrap();
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_mm_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert!(scope_events(&kernel, &scope_a).is_empty());
+
+    // 3. Mismatched `--transcript` override fails closed with exit 3 / ERR_PRIVILEGE_VIOLATION.
+    let (bad_tr_code, bad_tr_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope_a.as_str(),
+            "--session",
+            "sess_scope_mm",
+            "--transcript",
+            other_transcript.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(bad_tr_code, 3, "stdout={}", bad_tr_io.stdout_str());
+    assert_eq!(
+        parse_stdout_json(&bad_tr_io)["code"],
+        "ERR_PRIVILEGE_VIOLATION"
+    );
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_mm_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 4. Matching `--transcript` override succeeds and recovers the Event into scope A.
+    let (ok_tr_code, ok_tr_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope_a.as_str(),
+            "--session",
+            "sess_scope_mm",
+            "--transcript",
+            transcript.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(ok_tr_code, 0, "stderr={}", ok_tr_io.stderr_str());
+    assert_eq!(parse_stdout_json(&ok_tr_io)["status"], "recovered");
+    assert_eq!(scope_events(&kernel, &scope_a).len(), 1);
+
+    // 5. Turn submitted WITHOUT `transcript_path` -> `no_transcript` (never reads byte 0, never finalizes).
+    let (nt_sub, nt_sub_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_a.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_no_tr",
+            "turn_id": "turn_no_tr",
+            "prompt": "No transcript cursor",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(nt_sub, 0, "stderr={}", nt_sub_io.stderr_str());
+    let (nt_cu, nt_cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope_a.as_str(),
+            "--session",
+            "sess_no_tr",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(nt_cu, 0, "stderr={}", nt_cu_io.stderr_str());
+    let nt_report = parse_stdout_json(&nt_cu_io);
+    assert_eq!(nt_report["status"], "no_transcript");
+    assert_eq!(nt_report["bytes_read"], 0);
+    assert_eq!(nt_report["finalized"], false);
+    assert!(
+        !kernel
+            .get_turn(&SessionId::parse("sess_no_tr").unwrap(), Some("turn_no_tr"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+}
+
+#[test]
+fn catchup_caps_read_at_2_mib_and_still_recovers_final_assistant_message() {
+    let (dir, launch, kernel) = open_sim_kernel(2206);
+    let scope = ScopeId::parse("repo:catchup_2mib").unwrap();
+    let transcript = dir.path().join("huge.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_huge_1",
+            "turn_id": "turn_huge_1",
+            "prompt": "Analyze giant log",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+
+    // Append > 2.5 MiB of tool/user filler lines, then a final assistant message.
+    {
+        let mut file = OpenOptions::new().append(true).open(&transcript).unwrap();
+        let filler = format!(
+            "{{\"type\":\"user\",\"content\":\"{}\"}}\n",
+            "a".repeat(4096)
+        );
+        let mut written = 0usize;
+        while written < 2_600_000 {
+            file.write_all(filler.as_bytes()).unwrap();
+            written += filler.len();
+        }
+        writeln!(
+            file,
+            "{}",
+            json!({
+                "type": "assistant",
+                "message": {
+                    "role": "assistant",
+                    "model": "claude-opus-4",
+                    "content": "Final assistant takeaway after 2.6 MiB of logs."
+                }
+            })
+        )
+        .unwrap();
+        file.flush().unwrap();
+    }
+
+    let (cu, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            "sess_huge_1",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu, 0, "stderr={}", cu_io.stderr_str());
+    let report = parse_stdout_json(&cu_io);
+    assert_eq!(report["status"], "recovered");
+    assert_eq!(report["finalized"], true);
+    let bytes_read = report["bytes_read"].as_u64().unwrap();
+    assert!(
+        bytes_read > 0 && bytes_read <= 2_097_152,
+        "bytes_read={bytes_read}"
+    );
+
+    let events = scope_events(&kernel, &scope);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].body,
+        "Final assistant takeaway after 2.6 MiB of logs."
+    );
+}
+
+#[test]
+fn mem_catchup_standalone_autobind_human_output_missing_session_and_conflict() {
+    let (dir, launch, kernel) = open_sim_kernel(2207);
+    let repo = init_git_repo(&dir.path().join("catchup-repo"));
+    let transcript = dir.path().join("standalone.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Missing session (`--session` and `MEM_SESSION_ID` both absent) -> exit 2 / ERR_INVALID_INPUT.
+    let (no_sess_code, no_sess_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo.to_str().unwrap(),
+            "catchup",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(no_sess_code, 2, "stdout={}", no_sess_io.stdout_str());
+    assert_eq!(parse_stdout_json(&no_sess_io)["code"], "ERR_INVALID_INPUT");
+
+    // 2. Submit turn using canonical auto-binding (no `--scope`), append reply, recover with `mem catchup --session`.
+    let (sub_code, sub_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo.to_str().unwrap(),
+            "hook",
+            "user-prompt-submit",
+        ],
+        &json!({
+            "session_id": "sess_standalone_1",
+            "turn_id": "turn_standalone_1",
+            "prompt": "Inspect auto-bound repo",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(sub_code, 0, "stderr={}", sub_io.stderr_str());
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "content": "Recovered without needing a new prompt."
+        }),
+    );
+
+    // Human-readable output exits 0 and reports recovered status + event id.
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--workspace-root",
+            repo.to_str().unwrap(),
+            "catchup",
+            "--session",
+            "sess_standalone_1",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu_code, 0, "stderr={}", cu_io.stderr_str());
+    let human = cu_io.stdout_str();
+    assert!(human.contains("status=recovered"), "stdout={human}");
+    assert!(human.contains("finalized=true"), "stdout={human}");
+    assert!(human.contains("turn=turn_standalone_1"), "stdout={human}");
+
+    // Confirm auto-bound scope received the recovered Event.
+    let (res_code, res_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "scope",
+            "resolve",
+            "--workspace-root",
+            repo.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(res_code, 0);
+    let repo_scope =
+        ScopeId::parse(parse_stdout_json(&res_io)["primary"].as_str().unwrap()).unwrap();
+    let events = scope_events(&kernel, &repo_scope);
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0].body, "Recovered without needing a new prompt.");
+
+    // 3. Content mismatch on existing `external_ref` -> `conflict` status (no error in hook path, turn unfinalized).
+    let conflict_scope = ScopeId::parse("repo:catchup_conflict").unwrap();
+    let sid_conflict = SessionId::parse("sess_conflict").unwrap();
+    let ext_ref = format!(
+        "hook:stop-v2:{}:{}:turn_cf_1",
+        sid_conflict.as_str().len(),
+        sid_conflict
+    );
+    kernel
+        .ingest(vec![IngestRequest {
+            scope: conflict_scope.clone(),
+            parent_scope: None,
+            auto_create_scope: true,
+            channel: ChannelName::parse("claude-code").unwrap(),
+            event_time: EpochMs(10),
+            author: AuthorId::parse("local:human").unwrap(),
+            session_id: Some(sid_conflict.clone()),
+            bound_session_id: Some(sid_conflict.clone()),
+            external_ref: Some(ext_ref),
+            entities: String::new(),
+            title: "agent turn".to_owned(),
+            body: "Original recorded answer".to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({"capture": "assistant"}),
+        }])
+        .unwrap();
+
+    let cf_transcript = dir.path().join("conflict.jsonl");
+    fs::write(&cf_transcript, "").unwrap();
+    let (cf_s1, cf_io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            conflict_scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_conflict.as_str(),
+            "turn_id": "turn_cf_1",
+            "prompt": "First prompt",
+            "transcript_path": cf_transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cf_s1, 0, "stderr={}", cf_io1.stderr_str());
+    append_transcript_line(
+        &cf_transcript,
+        &json!({
+            "type": "assistant",
+            "content": "Conflicting different answer"
+        }),
+    );
+
+    // Next prompt must NOT fail on conflict; reports `catchup.status == "conflict"` and keeps turn_cf_1 unfinalized.
+    let (cf_s2, cf_io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            conflict_scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_conflict.as_str(),
+            "turn_id": "turn_cf_2",
+            "prompt": "Second prompt must not be blocked",
+            "transcript_path": cf_transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cf_s2, 0, "stderr={}", cf_io2.stderr_str());
+    let cf_ups2 = parse_stdout_json(&cf_io2);
+    assert_eq!(cf_ups2["catchup"]["status"], "conflict");
+    assert_eq!(cf_ups2["catchup"]["finalized"], false);
+    assert!(
+        !kernel
+            .get_turn(&sid_conflict, Some("turn_cf_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
 }

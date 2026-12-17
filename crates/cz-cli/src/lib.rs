@@ -122,6 +122,15 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
     },
+    /// Recover an unfinalized prior turn after a missing Stop hook (`CON-11`, `CLI-06c`).
+    Catchup {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        extra_roots: Vec<String>,
+        #[arg(long)]
+        transcript: Option<String>,
+    },
     /// Run 4-slot weighted FTS5 + lexical MMR search.
     Search {
         query: String,
@@ -458,6 +467,27 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                 env.io,
             )?;
             Ok(0)
+        }
+        Commands::Catchup {
+            scope,
+            extra_roots,
+            transcript,
+        } => {
+            let session_id = effective_launch.session_id.as_ref().ok_or_else(|| {
+                KernelError::InvalidInput(
+                    "mem catchup requires --session or MEM_SESSION_ID".to_owned(),
+                )
+            })?;
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
+            catchup::cmd_catchup(
+                env.kernel,
+                env.launch,
+                session_id,
+                binding,
+                transcript.as_deref(),
+                env.as_json,
+                env.io,
+            )
         }
         Commands::Search {
             query,

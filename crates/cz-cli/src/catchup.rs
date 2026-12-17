@@ -4,12 +4,313 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 
+use serde::Serialize;
 use serde_json::{Value, json};
 
-use cz_core::{AuthorId, ChannelName, EpochMs, IngestRequest, KernelError, ScopeId, SessionId};
+use cz_core::{
+    AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, FinalizeTurnRequest, IngestRequest,
+    Kernel, KernelError, ScopeChainRequest, ScopeId, SessionId, WorkspaceFs,
+};
+
+use crate::config::{LaunchBinding, LaunchConfig};
+use crate::io::CliIo;
 
 /// Hard cap on transcript bytes scanned per Stop or catch-up call (`CON-13`, `CLI-06c`).
 pub(crate) const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
+
+/// Outcome status reported by missing-`Stop` catch-up (`CLI-06c`, `CON-11`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum CatchupStatus {
+    /// No unfinalized prior turn existed for this session.
+    NothingToRecover,
+    /// Active turn's recorded cursor scope did not match the current primary scope.
+    ScopeMismatch,
+    /// Active turn had no recorded transcript path/offset cursor (never reads from byte 0).
+    NoTranscript,
+    /// Matched an already-tombstoned Event; turn left unfinalized and never resurrected.
+    Tombstoned,
+    /// Matched an existing `external_ref` with conflicting content; turn left unfinalized.
+    Conflict,
+    /// Recovered missed assistant text, ingested the turn Event, and finalized the turn.
+    Recovered,
+    /// Matched an already-ingested identical turn Event and finalized the turn.
+    Deduplicated,
+    /// Transcript shrank below the recorded offset (`len < offset`); finalized with empty text.
+    Truncated,
+    /// Transcript had no new assistant text past the recorded offset; finalized with empty text.
+    NoText,
+}
+
+impl CatchupStatus {
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
+            Self::NothingToRecover => "nothing_to_recover",
+            Self::ScopeMismatch => "scope_mismatch",
+            Self::NoTranscript => "no_transcript",
+            Self::Tombstoned => "tombstoned",
+            Self::Conflict => "conflict",
+            Self::Recovered => "recovered",
+            Self::Deduplicated => "deduplicated",
+            Self::Truncated => "truncated",
+            Self::NoText => "no_text",
+        }
+    }
+}
+
+/// Structured report emitted by `mem catchup` and embedded under `"catchup"` in
+/// `mem hook user-prompt-submit --json` (`CLI-06c`, `CON-11`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub(crate) struct CatchupReport {
+    pub session_id: String,
+    pub turn_id: Option<String>,
+    pub status: CatchupStatus,
+    pub event_id: Option<EventId>,
+    pub bytes_read: u64,
+    pub finalized: bool,
+}
+
+impl CatchupReport {
+    fn skipped(session_id: &SessionId, turn_id: Option<String>, status: CatchupStatus) -> Self {
+        Self {
+            session_id: session_id.as_str().to_owned(),
+            turn_id,
+            status,
+            event_id: None,
+            bytes_read: 0,
+            finalized: false,
+        }
+    }
+}
+
+/// Recover an unfinalized prior turn for `session_id` if its persisted cursor matches
+/// `scope_chain.primary` (`CLI-06c`, `RT-42`).
+pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    launch: &LaunchConfig,
+    session_id: &SessionId,
+    scope_chain: &ScopeChainRequest,
+    transcript_override: Option<&str>,
+) -> Result<CatchupReport, KernelError> {
+    let Some(turn) = kernel.get_turn(session_id, None)? else {
+        return Ok(CatchupReport::skipped(
+            session_id,
+            None,
+            CatchupStatus::NothingToRecover,
+        ));
+    };
+    if turn.finalized {
+        return Ok(CatchupReport::skipped(
+            session_id,
+            None,
+            CatchupStatus::NothingToRecover,
+        ));
+    }
+
+    let cursor = turn.cursor.as_ref();
+    let cursor_scope = cursor
+        .and_then(|value| value.get("scope"))
+        .and_then(Value::as_str);
+    if cursor_scope.is_some_and(|scope| scope != scope_chain.primary.as_str()) {
+        return Ok(CatchupReport::skipped(
+            session_id,
+            Some(turn.turn_id),
+            CatchupStatus::ScopeMismatch,
+        ));
+    }
+
+    let Some((recorded_path, recorded_offset)) = cursor.and_then(|value| {
+        let path = value.get("transcript_path")?.as_str()?.trim();
+        if path.is_empty() {
+            return None;
+        }
+        let offset = value.get("transcript_offset")?.as_u64()?;
+        Some((path, offset))
+    }) else {
+        return Ok(CatchupReport::skipped(
+            session_id,
+            Some(turn.turn_id),
+            CatchupStatus::NoTranscript,
+        ));
+    };
+
+    if cursor_scope.is_none() {
+        return Ok(CatchupReport::skipped(
+            session_id,
+            Some(turn.turn_id),
+            CatchupStatus::ScopeMismatch,
+        ));
+    }
+
+    if let Some(override_path) = transcript_override {
+        let trimmed = override_path.trim();
+        if trimmed.is_empty() {
+            return Err(KernelError::InvalidInput(
+                "--transcript must not be empty".to_owned(),
+            ));
+        }
+        if trimmed != recorded_path {
+            return Err(KernelError::PrivilegeViolation(
+                "transcript override does not match the recorded turn transcript".to_owned(),
+            ));
+        }
+    }
+
+    match read_last_assistant_from_transcript_since(recorded_path, recorded_offset) {
+        TranscriptReadOutcome::Truncated => {
+            let fin = kernel.finalize_turn(FinalizeTurnRequest {
+                session_id: session_id.clone(),
+                turn_id: Some(turn.turn_id.clone()),
+                assistant_text: String::new(),
+                observed_model: None,
+            })?;
+            Ok(CatchupReport {
+                session_id: session_id.as_str().to_owned(),
+                turn_id: Some(turn.turn_id),
+                status: CatchupStatus::Truncated,
+                event_id: None,
+                bytes_read: 0,
+                finalized: fin.finalized,
+            })
+        }
+        TranscriptReadOutcome::Unchanged | TranscriptReadOutcome::Unreadable => {
+            let fin = kernel.finalize_turn(FinalizeTurnRequest {
+                session_id: session_id.clone(),
+                turn_id: Some(turn.turn_id.clone()),
+                assistant_text: String::new(),
+                observed_model: None,
+            })?;
+            Ok(CatchupReport {
+                session_id: session_id.as_str().to_owned(),
+                turn_id: Some(turn.turn_id),
+                status: CatchupStatus::NoText,
+                event_id: None,
+                bytes_read: 0,
+                finalized: fin.finalized,
+            })
+        }
+        TranscriptReadOutcome::Scanned {
+            assistant_text: None,
+            bytes_read,
+            ..
+        } => {
+            let fin = kernel.finalize_turn(FinalizeTurnRequest {
+                session_id: session_id.clone(),
+                turn_id: Some(turn.turn_id.clone()),
+                assistant_text: String::new(),
+                observed_model: None,
+            })?;
+            Ok(CatchupReport {
+                session_id: session_id.as_str().to_owned(),
+                turn_id: Some(turn.turn_id),
+                status: CatchupStatus::NoText,
+                event_id: None,
+                bytes_read,
+                finalized: fin.finalized,
+            })
+        }
+        TranscriptReadOutcome::Scanned {
+            assistant_text: Some(text),
+            observed_model,
+            bytes_read,
+        } => {
+            let (external_ref, previous_ref) = turn_event_refs(session_id, &turn.turn_id);
+            let request = build_turn_ingest_request(TurnEventInput {
+                scope: scope_chain.primary.clone(),
+                event_time: kernel.clock().now_ms(),
+                author: launch.author_or_default()?,
+                session_id,
+                external_ref: Some(external_ref),
+                title: None,
+                body: text.clone(),
+                capture: "assistant",
+                resources: None,
+            })?;
+            let receipt = kernel.ingest_session_event(request, Some(&previous_ref))?;
+            if receipt.tombstoned {
+                return Ok(CatchupReport {
+                    session_id: session_id.as_str().to_owned(),
+                    turn_id: Some(turn.turn_id),
+                    status: CatchupStatus::Tombstoned,
+                    event_id: receipt.event_id,
+                    bytes_read,
+                    finalized: false,
+                });
+            }
+            if receipt.content_mismatch {
+                return Ok(CatchupReport {
+                    session_id: session_id.as_str().to_owned(),
+                    turn_id: Some(turn.turn_id),
+                    status: CatchupStatus::Conflict,
+                    event_id: receipt.event_id,
+                    bytes_read,
+                    finalized: false,
+                });
+            }
+
+            let fin = kernel.finalize_turn(FinalizeTurnRequest {
+                session_id: session_id.clone(),
+                turn_id: Some(turn.turn_id.clone()),
+                assistant_text: text,
+                observed_model,
+            })?;
+            let status = if receipt.deduplicated {
+                CatchupStatus::Deduplicated
+            } else if receipt.event_id.is_none() {
+                CatchupStatus::NoText
+            } else {
+                CatchupStatus::Recovered
+            };
+            Ok(CatchupReport {
+                session_id: session_id.as_str().to_owned(),
+                turn_id: Some(turn.turn_id),
+                status,
+                event_id: receipt.event_id,
+                bytes_read,
+                finalized: fin.finalized,
+            })
+        }
+    }
+}
+
+/// Execute `mem catchup [--scope <id>] [--session <id>] [--transcript <path>]` (`CON-11`, `CLI-06c`).
+pub(crate) fn cmd_catchup<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    launch: &LaunchConfig,
+    session_id: &SessionId,
+    binding: LaunchBinding,
+    transcript_override: Option<&str>,
+    as_json: bool,
+    io: &mut CliIo<'_>,
+) -> Result<i32, KernelError> {
+    let report = catch_up_missed_turn(
+        kernel,
+        launch,
+        session_id,
+        &binding.chain,
+        transcript_override,
+    )?;
+
+    if as_json {
+        writeln!(io.stdout, "{}", serde_json::to_string(&report)?)
+            .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
+    } else {
+        let turn_label = report.turn_id.as_deref().unwrap_or("-");
+        let event_label = report.event_id.as_ref().map_or("-", EventId::as_str);
+        writeln!(
+            io.stdout,
+            "catchup session={} turn={} status={} event={} bytes_read={} finalized={}",
+            report.session_id,
+            turn_label,
+            report.status.as_str(),
+            event_label,
+            report.bytes_read,
+            report.finalized,
+        )
+        .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
+    }
+    Ok(0)
+}
 
 /// Result of scanning a transcript tail from a persisted byte offset (`CLI-06c`, `CON-13`).
 #[derive(Clone, Debug, PartialEq, Eq)]

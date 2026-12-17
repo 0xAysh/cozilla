@@ -12,7 +12,7 @@ use cz_core::{
 };
 
 use crate::catchup::{
-    TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request,
+    TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request, catch_up_missed_turn,
     read_last_assistant_from_transcript_since, turn_event_refs,
 };
 use crate::config::{LaunchBinding, LaunchConfig};
@@ -124,6 +124,17 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     match event {
         HookEvent::UserPromptSubmit => {
+            // Recover any missed prior Stop BEFORE `run_gate` starts the new turn (`CLI-06c`).
+            // Catch-up failures must never block prompt submission.
+            let catchup_report =
+                match catch_up_missed_turn(kernel, launch, session_id, &scope_chain, None) {
+                    Ok(report) => Some(report),
+                    Err(error) => {
+                        let _ = writeln!(io.stderr, "mem hook warning: catch-up failed: {error}");
+                        None
+                    }
+                };
+
             let mut turn_cursor = payload
                 .get("transcript_path")
                 .and_then(Value::as_str)
@@ -182,7 +193,11 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             }
 
             if as_json {
-                write_stdout(io.stdout, &serde_json::to_string(&resp)?)?;
+                let mut out = serde_json::to_value(&resp)?;
+                if let Some(obj) = out.as_object_mut() {
+                    obj.insert("catchup".to_owned(), serde_json::to_value(&catchup_report)?);
+                }
+                write_stdout(io.stdout, &serde_json::to_string(&out)?)?;
             } else {
                 if let Some(ref z1) = resp.zone1 {
                     write_stdout(io.stdout, &z1.toc_markdown)?;
