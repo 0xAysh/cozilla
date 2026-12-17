@@ -68,21 +68,24 @@ fn hook_identifier<'a>(payload: &'a Value, field: &str) -> Result<Option<&'a str
     }
 }
 
-/// Resolve the harness per-turn identifier: `turn_id` (Codex) else `prompt_id` (Claude Code),
-/// validating both with identical rules (`CLI-05`, `CLI-06c`).
-fn resolve_payload_turn_id(payload: &Value) -> Result<Option<String>, KernelError> {
-    let turn_id = hook_identifier(payload, "turn_id")?;
-    let prompt_id = hook_identifier(payload, "prompt_id")?;
-    let Some(raw) = turn_id.or(prompt_id) else {
+fn validate_turn_identifier(payload: &Value, field: &str) -> Result<Option<String>, KernelError> {
+    let Some(raw) = hook_identifier(payload, field)? else {
         return Ok(None);
     };
-    let trimmed = raw.trim();
-    if trimmed.len() > 128 || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
-        return Err(KernelError::InvalidInput(
-            "turn_id must be 1..=128 non-control bytes".to_owned(),
-        ));
+    if raw.len() > 128 || raw.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(KernelError::InvalidInput(format!(
+            "{field} must be 1..=128 non-control bytes"
+        )));
     }
-    Ok(Some(trimmed.to_owned()))
+    Ok(Some(raw.trim().to_owned()))
+}
+
+/// Resolve the harness per-turn identifier: `turn_id` (Codex) else `prompt_id` (Claude Code),
+/// validating both with identical rules before choosing (`CLI-05`, `CLI-06c`).
+fn resolve_payload_turn_id(payload: &Value) -> Result<Option<String>, KernelError> {
+    let turn_id = validate_turn_identifier(payload, "turn_id")?;
+    let prompt_id = validate_turn_identifier(payload, "prompt_id")?;
+    Ok(turn_id.or(prompt_id))
 }
 
 /// Extract the optional validated harness `session_id` from a hook payload for scratch auto-binding.
@@ -460,4 +463,68 @@ fn transcript_cursor(path: &str) -> Option<Value> {
             "transcript_offset": file.len(),
         })
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_payload_turn_id_validates_both_fields_and_rejects_control_chars_before_trim() {
+        // Valid precedence: turn_id wins over prompt_id when both are valid.
+        assert_eq!(
+            resolve_payload_turn_id(&json!({
+                "turn_id": "turn_1",
+                "prompt_id": "prompt_1"
+            }))
+            .unwrap(),
+            Some("turn_1".to_owned())
+        );
+        assert_eq!(
+            resolve_payload_turn_id(&json!({
+                "turn_id": null,
+                "prompt_id": "prompt_1"
+            }))
+            .unwrap(),
+            Some("prompt_1".to_owned())
+        );
+        assert_eq!(resolve_payload_turn_id(&json!({})).unwrap(), None);
+
+        // Invalid `prompt_id` MUST be rejected even when `turn_id` is valid.
+        for bad_prompt in [
+            json!("x".repeat(129)),
+            json!("bad\0prompt"),
+            json!("\nbad_prompt\r"),
+            json!("\tprompt"),
+            json!("   "),
+        ] {
+            assert!(
+                matches!(
+                    resolve_payload_turn_id(&json!({
+                        "turn_id": "turn_valid",
+                        "prompt_id": bad_prompt,
+                    })),
+                    Err(KernelError::InvalidInput(_))
+                ),
+                "expected InvalidInput when prompt_id={bad_prompt} alongside valid turn_id"
+            );
+        }
+
+        // Control characters at leading/trailing edges must NOT be trimmed away before validation.
+        for bad_turn in [
+            json!("\nturn_1\r"),
+            json!("\tturn_1"),
+            json!("turn_1\0"),
+            json!("x".repeat(129)),
+        ] {
+            assert!(
+                matches!(
+                    resolve_payload_turn_id(&json!({ "turn_id": bad_turn })),
+                    Err(KernelError::InvalidInput(_))
+                ),
+                "expected InvalidInput for turn_id={bad_turn}"
+            );
+        }
+    }
 }
