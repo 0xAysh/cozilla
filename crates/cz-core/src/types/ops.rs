@@ -2,8 +2,8 @@
 
 use super::context::{HumanApproval, RequestContext, ScopeChainRequest, TrustTier};
 use super::ids::{
-    AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ScopeId, SessionId, Sha256Hex,
-    TraceId,
+    AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ScopeId, SessionId,
+    Sha256Hex, TraceId, WorkspaceRoot,
 };
 use super::records::{AnchorStatus, EventRecord, ItemRecord, SimilarItemHit, TombstoneRecord};
 use super::trace::{TraceFeedback, TraceOpKind};
@@ -113,6 +113,25 @@ pub struct AnchorInput {
     pub ref_json: Value,
     /// Optional precomputed SHA-256 hex digest.
     pub fingerprint: Option<Sha256Hex>,
+}
+
+/// Write entry for `Kernel::upsert_anchor_cache` (`CON-06`, `ANC-04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorCacheWrite {
+    /// Anchor identifier (silently skipped if purged concurrently).
+    pub anchor_id: AnchorId,
+    /// Canonical worktree root this cache entry applies to.
+    pub workspace_root: WorkspaceRoot,
+    /// Verified freshness status.
+    pub status: AnchorStatus,
+    /// File modification time observed at verification, if any.
+    pub cached_mtime_ms: Option<EpochMs>,
+    /// File size in bytes observed at verification, if any.
+    pub cached_size: Option<u64>,
+    /// Relocated verifier reference JSON object when line-shift relocation succeeded.
+    pub shifted_ref_json: Option<Value>,
+    /// Timestamp when verification completed.
+    pub checked_at: EpochMs,
 }
 
 /// Request to save a curated L0/L1 `Item` (`TNT-03`..`TNT-06`).

@@ -262,6 +262,14 @@ impl SandboxedReadHandle {
         Ok(Self { conn })
     }
 
+    /// Open a fresh per-request read-only handle without TEMP scope views (for non-scoped table reads
+    /// such as `anchor_cache` keyed by already-authorized IDs).
+    pub(crate) fn open_readonly(db_path: &Path, busy_timeout_ms: u32) -> Result<Self, KernelError> {
+        let conn = Self::open_base(db_path, busy_timeout_ms)?;
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        Ok(Self { conn })
+    }
+
     /// Open a fresh per-request read-only handle for a pre-resolved scope list (`SBX-01`).
     pub(crate) fn open(
         db_path: &Path,

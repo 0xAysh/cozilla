@@ -18,13 +18,13 @@ pub use context::{
     ForgetMode, HumanApproval, RequestContext, ScopeChainRequest, TombstoneTarget, TrustTier,
     UnboundSessionPolicy,
 };
-pub(crate) use ids::{AnchorId, validate_kind};
+pub(crate) use ids::validate_kind;
 pub use ids::{
-    AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ResourceKey, ScopeId, SessionId,
-    Sha256Hex, TokenCount, TraceId, WorkspaceRoot,
+    AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ResourceKey, ScopeId,
+    SessionId, Sha256Hex, TokenCount, TraceId, WorkspaceRoot,
 };
 pub use ops::{
-    AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, FeedbackReceipt,
+    AnchorCacheWrite, AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, FeedbackReceipt,
     FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest, IngestReceipt,
     IngestRequest, PruneReport, QuarantineReport, SaveItemReceipt, SaveItemRequest, SearchHit,
     SearchRequest, SearchResponse, SliceRequest, SliceResponse, TurnOutcomeReceipt,
@@ -39,8 +39,8 @@ pub use recall::{
     Zone1Status,
 };
 pub use records::{
-    AnchorStatus, EventRecord, ForgetTargetPreview, ItemRecord, ItemStatus, ScopeRecord,
-    SessionState, SessionTurn, SimilarItemHit, TombstoneRecord,
+    AnchorCacheEntry, AnchorRecord, AnchorStatus, EventRecord, ForgetTargetPreview, ItemRecord,
+    ItemStatus, ScopeRecord, SessionState, SessionTurn, SimilarItemHit, TombstoneRecord,
 };
 pub use trace::{
     GateCandidatesPayload, GateDecisionReason, LatencySummary, TraceCandidateSummary,

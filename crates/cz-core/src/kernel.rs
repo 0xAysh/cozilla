@@ -1,9 +1,11 @@
 //! Deep `Kernel<C, F, E>` implementation (`CON-06`, `STO-01`).
 
+use std::collections::BTreeMap;
 use std::sync::Mutex;
 
 use rusqlite::{Connection, OpenFlags};
 
+use crate::anchors;
 use crate::diff;
 use crate::doctor;
 use crate::error::KernelError;
@@ -21,14 +23,15 @@ use crate::tokenizer::extract_citation_tokens;
 use crate::tombstones;
 use crate::traces::{self, CommitReadTraceParams, ReadTracePayload};
 use crate::types::{
-    AuthorId, DiffReport, DoctorReport, EnsureScopeRequest, EpochMs, FeedbackReceipt,
-    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview, GcReport,
-    HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId, ItemRecord, KernelConfig,
-    PruneReport, QuarantineReport, RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest,
-    ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest, SearchResponse, SearchTraceCandidate,
-    SessionId, SessionState, SessionTurn, SliceRequest, SliceResponse, TombstoneRecord,
-    TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind, TraceRecord,
-    TraceStats, TurnOutcomeReceipt,
+    AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorRecord, AuthorId, DiffReport, DoctorReport,
+    EnsureScopeRequest, EpochMs, FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest,
+    ForgetMode, ForgetTargetPreview, GcReport, HumanApproval, InboxRequest, IngestReceipt,
+    IngestRequest, ItemId, ItemRecord, KernelConfig, PruneReport, QuarantineReport, RequestContext,
+    ResourceKey, SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord,
+    SearchRequest, SearchResponse, SearchTraceCandidate, SessionId, SessionState, SessionTurn,
+    SliceRequest, SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry,
+    TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
+    WorkspaceRoot,
 };
 use crate::verify_invariant;
 
@@ -592,6 +595,53 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             events,
             trace_id,
         })
+    }
+
+    // ------------------------------------------------------------------------
+    // Anchors Storage Ops (CON-06, ANC-01..04, RT-37)
+    // ------------------------------------------------------------------------
+
+    /// List persisted `Anchor` records for the visible subset of `item_ids` (`CON-06`, `RT-37`).
+    ///
+    /// Validates `scope_chain` narrowing against `ctx.binding()` even when `item_ids` is empty.
+    /// Invisible, quarantined, tombstoned, shadowed, out-of-scope, or nonexistent IDs are omitted
+    /// identically. Anchors for each visible Item are ordered by `(created_at ASC, id ASC)`.
+    pub fn list_anchors_for_items(
+        &self,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+        item_ids: &[ItemId],
+    ) -> Result<BTreeMap<ItemId, Vec<AnchorRecord>>, KernelError> {
+        anchors::validate_list_anchors_count(item_ids.len())?;
+        let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
+        anchors::list_anchors_for_items(&handle, item_ids)
+    }
+
+    /// Read per-worktree `anchor_cache` entries for `anchor_ids` at `root` (`CON-06`, `OPEN-03`).
+    pub fn read_anchor_cache(
+        &self,
+        anchor_ids: &[AnchorId],
+        root: &WorkspaceRoot,
+    ) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError> {
+        anchors::validate_cache_read_count(anchor_ids.len())?;
+        if anchor_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let handle =
+            SandboxedReadHandle::open_readonly(&self.config.db_path, self.config.busy_timeout_ms)?;
+        anchors::read_anchor_cache(&handle, anchor_ids, root)
+    }
+
+    /// Atomically upsert per-worktree `anchor_cache` entries (`CON-06`, `ANC-04`).
+    ///
+    /// Entries whose `anchor_id` no longer exists (e.g. purged concurrently) are silently skipped.
+    pub fn upsert_anchor_cache(&self, entries: &[AnchorCacheWrite]) -> Result<(), KernelError> {
+        let validated = anchors::upsert_anchor_cache_validate(entries)?;
+        if validated.is_empty() {
+            return Ok(());
+        }
+        let mut conn = self.lock_writer()?;
+        anchors::upsert_anchor_cache_in_conn(&mut conn, &validated)
     }
 
     // ------------------------------------------------------------------------

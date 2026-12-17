@@ -6,6 +6,7 @@ use std::path::Path;
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
+use crate::anchors::validate_anchor_inputs;
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
@@ -127,6 +128,7 @@ pub(crate) fn save_item(
     }
     // Reject only what serde_json could not read back (`CON-13`); runs before any recursive pass.
     ensure_meta_depth(&req.meta, "item meta")?;
+    let validated_anchors = validate_anchor_inputs(&req.anchors)?;
 
     // Validate target scope is inside caller's Scope Binding (CON-08 / RT-25).
     let bound_chain = validate_scope_in_binding(writer, &req.scope, req.ctx.binding())?;
@@ -332,20 +334,9 @@ pub(crate) fn save_item(
         ],
     )?;
 
-    // Optional initial anchors persisted atomically.
-    for anchor in &req.anchors {
-        if anchor.verifier.is_empty() || anchor.verifier.len() > 64 {
-            return Err(KernelError::InvalidInput(
-                "anchor verifier must be 1..=64 characters".to_owned(),
-            ));
-        }
+    // Optional initial anchors persisted atomically in the same BEGIN IMMEDIATE transaction (`RT-37`).
+    for anchor in &validated_anchors {
         let anchor_id = AnchorId::generate(clock, entropy);
-        let ref_json = serde_json::to_string(&anchor.ref_json)?;
-        let fp = anchor
-            .fingerprint
-            .as_ref()
-            .map(crate::types::Sha256Hex::as_str)
-            .unwrap_or("");
         tx.execute(
             "INSERT INTO anchors(id, item_id, verifier, ref_json, fingerprint, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
@@ -353,8 +344,8 @@ pub(crate) fn save_item(
                 anchor_id.as_str(),
                 item_id.as_str(),
                 anchor.verifier,
-                ref_json,
-                fp,
+                anchor.ref_json,
+                anchor.fingerprint,
                 now_ms.0
             ],
         )?;

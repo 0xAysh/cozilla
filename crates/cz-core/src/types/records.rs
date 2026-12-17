@@ -5,8 +5,8 @@ use serde_json::Value;
 
 use super::context::{ForgetMode, TombstoneTarget, TrustTier};
 use super::ids::{
-    AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ResourceKey, ScopeId, SessionId,
-    Sha256Hex, TraceId,
+    AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ResourceKey, ScopeId,
+    SessionId, Sha256Hex, TraceId, WorkspaceRoot,
 };
 use crate::error::KernelError;
 
@@ -57,6 +57,67 @@ pub enum AnchorStatus {
     Missing,
     /// Could not verify (secret path, oversized, invalid path, unknown verifier, or no workspace root).
     Unknown,
+}
+
+impl AnchorStatus {
+    /// SQLite text representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Current => "current",
+            Self::Drifted => "drifted",
+            Self::Missing => "missing",
+            Self::Unknown => "unknown",
+        }
+    }
+
+    /// Parse from SQLite text representation.
+    pub fn parse_db(s: &str) -> Result<Self, KernelError> {
+        match s {
+            "current" => Ok(Self::Current),
+            "drifted" => Ok(Self::Drifted),
+            "missing" => Ok(Self::Missing),
+            "unknown" => Ok(Self::Unknown),
+            other => Err(KernelError::Storage(format!(
+                "unknown anchor status: {other}"
+            ))),
+        }
+    }
+}
+
+/// Persisted ground-truth `Anchor` record (`CON-02`, `ANC-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorRecord {
+    /// Anchor identifier (`an_<ULID>`).
+    pub id: AnchorId,
+    /// Owning Item identifier.
+    pub item_id: ItemId,
+    /// Verifier name (`1..=64` ASCII `[a-z0-9_]`).
+    pub verifier: String,
+    /// Verifier reference JSON object (`<= 4 KiB` serialized).
+    pub ref_json: Value,
+    /// Optional 64-char lowercase SHA-256 hex digest (`None` when unhashed, e.g. `file_exists`).
+    pub fingerprint: Option<Sha256Hex>,
+    /// Creation timestamp in epoch ms.
+    pub created_at: EpochMs,
+}
+
+/// Persisted per-worktree `Anchor` freshness cache entry (`CON-02`, `ANC-03`, `OPEN-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorCacheEntry {
+    /// Cached Anchor identifier.
+    pub anchor_id: AnchorId,
+    /// Canonical worktree root this cache entry applies to.
+    pub workspace_root: WorkspaceRoot,
+    /// Last verified freshness status.
+    pub status: AnchorStatus,
+    /// File modification time observed at verification (`None` if missing or unstatable).
+    pub cached_mtime_ms: Option<EpochMs>,
+    /// File size in bytes observed at verification (`None` if missing or unstatable).
+    pub cached_size: Option<u64>,
+    /// Relocated verifier reference JSON object when line-shift relocation succeeded.
+    pub shifted_ref_json: Option<Value>,
+    /// Timestamp when verification completed.
+    pub checked_at: EpochMs,
 }
 
 /// Persisted Scope metadata.

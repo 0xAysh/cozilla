@@ -1,5 +1,6 @@
 //! Cozilla core (`cz-core`) — deep embedded Rust + SQLite WAL memory kernel.
 
+mod anchors;
 mod brand;
 mod diff;
 mod doctor;
@@ -43,17 +44,18 @@ pub use seams::{
 };
 pub use tokenizer::tokenize_identifiers;
 pub use types::{
-    AnchorInput, AnchorStatus, AuthorId, ChannelName, ChannelTrustPolicy, DiffReport, DoctorReport,
-    EchoMarker, EnsureScopeRequest, EpochMs, EventId, EventRecord, FeedbackReceipt,
-    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview,
-    GateCandidatesPayload, GateDecisionReason, GcReport, HitSource, HumanApproval, InboxRequest,
-    IngestReceipt, IngestRequest, ItemId, ItemRecord, ItemStatus, KernelConfig, KernelFeatures,
-    LamportTs, LatencySummary, PruneReport, QuarantineReport, RequestContext, ResourceKey,
-    SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, ScoringProfile,
-    SearchHit, SearchRequest, SearchResponse, SessionId, SessionState, SessionTurn, Sha256Hex,
-    SimilarItemHit, SliceRequest, SliceResponse, SynchronousLevel, TokenCount, TombstoneRecord,
-    TombstoneTarget, ToolTaintPolicy, TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind,
-    TraceRecord, TraceStats, TrustTier, TurnOutcomeReceipt, UnboundSessionPolicy, WorkspaceRoot,
+    AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorInput, AnchorRecord, AnchorStatus,
+    AuthorId, ChannelName, ChannelTrustPolicy, DiffReport, DoctorReport, EchoMarker,
+    EnsureScopeRequest, EpochMs, EventId, EventRecord, FeedbackReceipt, FinalizeTurnReceipt,
+    FinalizeTurnRequest, ForgetMode, ForgetTargetPreview, GateCandidatesPayload,
+    GateDecisionReason, GcReport, HitSource, HumanApproval, InboxRequest, IngestReceipt,
+    IngestRequest, ItemId, ItemRecord, ItemStatus, KernelConfig, KernelFeatures, LamportTs,
+    LatencySummary, PruneReport, QuarantineReport, RequestContext, ResourceKey, SaveItemReceipt,
+    SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, ScoringProfile, SearchHit,
+    SearchRequest, SearchResponse, SessionId, SessionState, SessionTurn, Sha256Hex, SimilarItemHit,
+    SliceRequest, SliceResponse, SynchronousLevel, TokenCount, TombstoneRecord, TombstoneTarget,
+    ToolTaintPolicy, TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind, TraceRecord,
+    TraceStats, TrustTier, TurnOutcomeReceipt, UnboundSessionPolicy, WorkspaceRoot,
 };
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
 pub use types::{
