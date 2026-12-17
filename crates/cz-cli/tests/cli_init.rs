@@ -2315,3 +2315,49 @@ fn duplicate_planned_targets_are_rejected_including_parent_symlink_aliases() {
         assert!(!launch_alias.mem_home.exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn non_utf8_mem_binary_path_is_rejected_before_writing() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new(4081);
+    let non_utf8_name = OsString::from_vec(b"mem-\xff".to_vec());
+    let non_utf8_bin = env.scratch_dir.join(non_utf8_name);
+    let created_on_fs = if fs::write(&non_utf8_bin, "#!/bin/sh\nexit 0\n").is_ok() {
+        fs::set_permissions(&non_utf8_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        true
+    } else {
+        // Filesystems such as macOS APFS disallow non-UTF-8 filenames on disk; the CLI still
+        // fails closed with `ERR_INVALID_INPUT` before writing anything.
+        false
+    };
+
+    let mut launch = env.launch_with_env(&env.repo_dir, &[]);
+    launch.mem_binary = Some(non_utf8_bin);
+    let (code, io) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code,
+        2,
+        "stdout={} stderr={}",
+        io.stdout_str(),
+        io.stderr_str()
+    );
+    let err = parse_stdout_json(&io);
+    assert_eq!(err["code"], "ERR_INVALID_INPUT");
+    if created_on_fs {
+        assert!(
+            err["message"].as_str().unwrap().contains("UTF-8"),
+            "error must explain UTF-8 requirement: {err}"
+        );
+    }
+    assert!(!launch.mem_home.exists());
+    assert!(!env.home_dir.join(".claude").exists());
+    assert!(!env.home_dir.join(".claude.json").exists());
+}

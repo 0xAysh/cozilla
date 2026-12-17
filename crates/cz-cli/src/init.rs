@@ -114,7 +114,7 @@ struct PreflightContext {
     binding: LaunchBinding,
     mem_home: PathBuf,
     db_path: PathBuf,
-    mem_binary: PathBuf,
+    mem_binary: String,
 }
 
 #[cfg(unix)]
@@ -305,9 +305,23 @@ fn ensure_mem_home_for_uid(mem_home: &Path, expected_uid: u32) -> Result<(), Ker
     Ok(())
 }
 
-/// Verify `mem_binary` resolves to an existing, regular, executable file (`CLI-06a`).
+/// Require a canonical executable path to be valid UTF-8 so harness JSON/TOML/shell rendering
+/// never installs a lossy `U+FFFD` replacement path (`CLI-06a`).
+fn require_utf8_binary_path(canonical: &Path) -> Result<String, KernelError> {
+    canonical
+        .to_str()
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            KernelError::InvalidInput(format!(
+                "mem binary path '{}' is not valid UTF-8 and cannot be installed into harness configuration",
+                canonical.display()
+            ))
+        })
+}
+
+/// Verify `mem_binary` resolves to an existing, regular, executable file with a valid UTF-8 path (`CLI-06a`).
 #[allow(clippy::disallowed_methods)]
-fn verify_mem_binary(mem_binary: Option<&Path>) -> Result<PathBuf, KernelError> {
+fn verify_mem_binary(mem_binary: Option<&Path>) -> Result<String, KernelError> {
     let raw = mem_binary.ok_or_else(|| {
         KernelError::InvalidInput(
             "cannot determine path to the running `mem` binary for `mem init`".to_owned(),
@@ -341,7 +355,7 @@ fn verify_mem_binary(mem_binary: Option<&Path>) -> Result<PathBuf, KernelError> 
             )));
         }
     }
-    Ok(canonical)
+    require_utf8_binary_path(&canonical)
 }
 
 #[cfg(unix)]
@@ -2170,7 +2184,7 @@ pub(crate) fn plan_init(
     print: bool,
 ) -> Result<InitPlan, KernelError> {
     let preflight = preflight_init(launch, harness, print)?;
-    let mem_binary = preflight.mem_binary.to_string_lossy().into_owned();
+    let mem_binary = preflight.mem_binary;
     let mut notices = Vec::new();
     let planned_files = match harness {
         Some(h) => plan_harness(launch, h, &mem_binary, print, &mut notices)?,
@@ -2302,6 +2316,25 @@ mod tests {
             "'/usr/local/bin/mem'"
         );
         assert_eq!(posix_single_quote("/tmp/a'b/mem"), "'/tmp/a'\\''b/mem'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn require_utf8_binary_path_rejects_invalid_utf8_bytes() {
+        use std::os::unix::ffi::OsStringExt;
+
+        let valid = Path::new("/usr/local/bin/mem");
+        assert_eq!(
+            require_utf8_binary_path(valid).unwrap(),
+            "/usr/local/bin/mem"
+        );
+
+        let non_utf8 = PathBuf::from(OsString::from_vec(b"/usr/local/bin/mem-\xff".to_vec()));
+        let err = require_utf8_binary_path(&non_utf8).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidInput(ref msg) if msg.contains("UTF-8")),
+            "expected InvalidInput mentioning UTF-8, got {err:?}"
+        );
     }
 
     #[test]
