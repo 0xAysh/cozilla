@@ -448,11 +448,12 @@ fn hook_user_prompt_submit_writes_pid_session_runs_gate_and_sets_cursor() {
         .expect("turn must be populated atomically by user-prompt-submit");
     assert!(!turn.finalized);
     assert_eq!(turn.trace_ids, vec![gate_tid]);
+    let canonical_transcript_path = fs::canonicalize(&transcript_path).unwrap();
     assert_eq!(
         turn.cursor,
         Some(json!({
             "scope": "repo:hook_ups",
-            "transcript_path": transcript_path.to_str().unwrap(),
+            "transcript_path": canonical_transcript_path.to_str().unwrap(),
             "transcript_offset": prior_len,
         }))
     );
