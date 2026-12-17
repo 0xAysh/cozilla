@@ -17,11 +17,18 @@ use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use cz_core::{Entropy, KernelError, OsEntropy};
+use cz_core::KernelError;
 
 use crate::commands::binding_to_json;
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::{CliIo, write_stdout_line};
+use crate::local_files::{
+    create_dir_all_0700, normalize_trailing_slashes_and_dots, temp_sibling_name,
+};
+#[cfg(unix)]
+use crate::local_files::{current_uid, open_private_dir, replace_at};
+#[cfg(not(unix))]
+use crate::local_files::{ensure_private_dir_non_unix, replace_path_non_unix};
 
 const AUTHOR_CLAUDE: &str = "claude-code:agent";
 const AUTHOR_CODEX: &str = "codex:agent";
@@ -117,46 +124,6 @@ struct PreflightContext {
     mem_binary: String,
 }
 
-#[cfg(unix)]
-fn current_uid() -> u32 {
-    rustix::process::getuid().as_raw()
-}
-
-/// Strip trailing path separators and terminal `.` components so leaf symlink inspection
-/// inspects the real leaf entry rather than letting the OS traverse a symlinked directory prefix.
-/// Preserves meaningful `..` parent traversal and the root directory `/`.
-fn normalize_trailing_slashes_and_dots(path: &Path) -> PathBuf {
-    #[cfg(unix)]
-    {
-        use std::os::unix::ffi::{OsStrExt, OsStringExt};
-
-        let mut bytes = path.as_os_str().as_bytes();
-        loop {
-            while bytes.len() > 1 && bytes.ends_with(b"/") {
-                bytes = &bytes[..bytes.len() - 1];
-            }
-            if bytes.len() > 2 && bytes.ends_with(b"/.") {
-                bytes = &bytes[..bytes.len() - 2];
-                continue;
-            }
-            if bytes == b"/." {
-                bytes = b"/";
-                break;
-            }
-            break;
-        }
-        PathBuf::from(OsString::from_vec(bytes.to_vec()))
-    }
-    #[cfg(not(unix))]
-    {
-        let mut out = PathBuf::new();
-        for comp in path.components() {
-            out.push(comp.as_os_str());
-        }
-        out
-    }
-}
-
 /// Ensure `$MEM_HOME` exists as a real `0700` directory owned by the current UID (`CLI-06a`).
 ///
 /// Tightens looser permissions on an owned directory to `0700` without following symlinks.
@@ -165,144 +132,12 @@ fn normalize_trailing_slashes_and_dots(path: &Path) -> PathBuf {
 pub(crate) fn ensure_mem_home(mem_home: &Path) -> Result<(), KernelError> {
     #[cfg(unix)]
     {
-        ensure_mem_home_for_uid(mem_home, current_uid())
+        open_private_dir(mem_home, current_uid(), "MEM_HOME").map(|_| ())
     }
     #[cfg(not(unix))]
     {
-        let normalized = normalize_trailing_slashes_and_dots(mem_home);
-        match fs::symlink_metadata(&normalized) {
-            Ok(meta) => {
-                if meta.file_type().is_symlink() || !meta.is_dir() {
-                    return Err(KernelError::PrivilegeViolation(format!(
-                        "MEM_HOME '{}' must be a real directory, not a symlink",
-                        mem_home.display()
-                    )));
-                }
-                Ok(())
-            }
-            Err(err) if err.kind() == ErrorKind::NotFound => fs::create_dir_all(&normalized)
-                .map_err(|e| {
-                    KernelError::Storage(format!(
-                        "failed creating MEM_HOME '{}': {e}",
-                        mem_home.display()
-                    ))
-                }),
-            Err(err) => Err(KernelError::Storage(format!(
-                "failed inspecting MEM_HOME '{}': {err}",
-                mem_home.display()
-            ))),
-        }
+        ensure_private_dir_non_unix(mem_home, "MEM_HOME")
     }
-}
-
-#[cfg(unix)]
-fn ensure_mem_home_for_uid(mem_home: &Path, expected_uid: u32) -> Result<(), KernelError> {
-    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
-
-    use rustix::fs::{Mode, OFlags};
-
-    let normalized = normalize_trailing_slashes_and_dots(mem_home);
-
-    match fs::symlink_metadata(&normalized) {
-        Ok(meta) => {
-            if meta.file_type().is_symlink() || !meta.is_dir() {
-                return Err(KernelError::PrivilegeViolation(format!(
-                    "MEM_HOME '{}' must be a real directory, not a symlink",
-                    mem_home.display()
-                )));
-            }
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(parent) = normalized.parent()
-                && !parent.as_os_str().is_empty()
-            {
-                fs::create_dir_all(parent).map_err(|e| {
-                    KernelError::Storage(format!(
-                        "failed creating parent directory for MEM_HOME '{}': {e}",
-                        parent.display()
-                    ))
-                })?;
-            }
-            let mut builder = fs::DirBuilder::new();
-            builder.mode(0o700);
-            if let Err(err) = builder.create(&normalized)
-                && err.kind() != ErrorKind::AlreadyExists
-            {
-                return Err(KernelError::Storage(format!(
-                    "failed creating MEM_HOME '{}': {err}",
-                    mem_home.display()
-                )));
-            }
-        }
-        Err(err) => {
-            return Err(KernelError::Storage(format!(
-                "failed inspecting MEM_HOME '{}': {err}",
-                mem_home.display()
-            )));
-        }
-    }
-
-    let open_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    let fd = match (normalized.parent(), normalized.file_name()) {
-        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
-            let parent_fd = rustix::fs::open(
-                parent,
-                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|e| {
-                KernelError::PrivilegeViolation(format!(
-                    "failed opening parent directory of MEM_HOME '{}': {e}",
-                    mem_home.display()
-                ))
-            })?;
-            let parent_file = File::from(parent_fd);
-            rustix::fs::openat(&parent_file, leaf, open_flags, Mode::empty())
-        }
-        _ => rustix::fs::open(&normalized, open_flags, Mode::empty()),
-    }
-    .map_err(|e| {
-        KernelError::PrivilegeViolation(format!(
-            "failed opening MEM_HOME '{}' securely without following symlinks: {e}",
-            mem_home.display()
-        ))
-    })?;
-    let dir_file = File::from(fd);
-    let meta = dir_file
-        .metadata()
-        .map_err(|e| KernelError::Storage(format!("failed fstat on MEM_HOME: {e}")))?;
-    if !meta.is_dir() {
-        return Err(KernelError::PrivilegeViolation(format!(
-            "MEM_HOME '{}' is not a directory",
-            mem_home.display()
-        )));
-    }
-    if meta.uid() != expected_uid {
-        return Err(KernelError::PrivilegeViolation(format!(
-            "MEM_HOME '{}' is not owned by the current UID",
-            mem_home.display()
-        )));
-    }
-    if (meta.permissions().mode() & 0o777) != 0o700 {
-        dir_file
-            .set_permissions(fs::Permissions::from_mode(0o700))
-            .map_err(|e| {
-                KernelError::Storage(format!(
-                    "failed tightening MEM_HOME '{}' permissions to 0700: {e}",
-                    mem_home.display()
-                ))
-            })?;
-        let tightened = dir_file
-            .metadata()
-            .map_err(|e| KernelError::Storage(format!("failed re-stating MEM_HOME: {e}")))?;
-        if (tightened.permissions().mode() & 0o777) != 0o700 || tightened.uid() != expected_uid {
-            return Err(KernelError::PrivilegeViolation(format!(
-                "MEM_HOME '{}' permissions could not be tightened to 0700",
-                mem_home.display()
-            )));
-        }
-    }
-    Ok(())
 }
 
 /// Require a canonical executable path to be valid UTF-8 so harness JSON/TOML/shell rendering
@@ -1499,51 +1334,6 @@ fn plan_harness(
     }
 }
 
-#[allow(clippy::disallowed_methods)]
-fn create_dir_all_0700(dir: &Path) -> Result<(), KernelError> {
-    if dir.as_os_str().is_empty() {
-        return Ok(());
-    }
-    match fs::symlink_metadata(dir) {
-        Ok(meta) => {
-            if meta.is_dir() {
-                return Ok(());
-            }
-            if meta.file_type().is_symlink() && fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
-                return Ok(());
-            }
-            Err(KernelError::InvalidInput(format!(
-                "path '{}' exists and is not a directory",
-                dir.display()
-            )))
-        }
-        Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(parent) = dir.parent() {
-                create_dir_all_0700(parent)?;
-            }
-            let mut builder = fs::DirBuilder::new();
-            #[cfg(unix)]
-            {
-                use std::os::unix::fs::DirBuilderExt;
-                builder.mode(0o700);
-            }
-            if let Err(err) = builder.create(dir)
-                && err.kind() != ErrorKind::AlreadyExists
-            {
-                return Err(KernelError::Storage(format!(
-                    "failed creating directory '{}': {err}",
-                    dir.display()
-                )));
-            }
-            Ok(())
-        }
-        Err(err) => Err(KernelError::Storage(format!(
-            "failed inspecting directory '{}': {err}",
-            dir.display()
-        ))),
-    }
-}
-
 fn backup_path_for(path: &Path) -> PathBuf {
     let mut os = path.as_os_str().to_os_string();
     os.push(".mem-init.bak");
@@ -1603,14 +1393,7 @@ fn write_backup_no_replace(bak_path: &Path, bytes: &[u8], mode: u32) -> Result<(
     })?;
     create_dir_all_0700(parent)?;
 
-    let mut rand_bytes = [0u8; 8];
-    OsEntropy::new().fill(&mut rand_bytes);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        hex_lower(&rand_bytes)
-    );
+    let tmp_name = temp_sibling_name(file_name);
 
     #[cfg(unix)]
     {
@@ -1755,13 +1538,6 @@ fn write_backup_no_replace(bak_path: &Path, bytes: &[u8], mode: u32) -> Result<(
     }
 }
 
-fn hex_lower(bytes: &[u8]) -> String {
-    bytes.iter().fold(String::new(), |mut out, b| {
-        let _ = write!(out, "{b:02x}");
-        out
-    })
-}
-
 #[cfg(unix)]
 fn verify_target_in_dir(
     dir_file: &File,
@@ -1827,67 +1603,6 @@ fn verify_target_in_dir(
     }
 }
 
-#[cfg(unix)]
-fn atomic_write_in_dir(
-    dir_file: &File,
-    file_name: &OsStr,
-    display_path: &Path,
-    bytes: &[u8],
-    mode: u32,
-) -> Result<(), KernelError> {
-    use std::os::unix::fs::PermissionsExt;
-
-    use rustix::fs::{AtFlags, Mode, OFlags};
-
-    let mut rand_bytes = [0u8; 8];
-    OsEntropy::new().fill(&mut rand_bytes);
-    let tmp_name = format!(
-        ".{}.tmp.{}.{}",
-        file_name.to_string_lossy(),
-        std::process::id(),
-        hex_lower(&rand_bytes)
-    );
-
-    let create_mode = Mode::from_raw_mode((mode & 0o777) as _);
-    let fd = rustix::fs::openat(
-        dir_file,
-        &tmp_name,
-        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        create_mode,
-    )
-    .map_err(|e| {
-        KernelError::Storage(format!(
-            "failed creating temp file for '{}': {e}",
-            display_path.display()
-        ))
-    })?;
-    let mut file = File::from(fd);
-
-    let write_result = file
-        .set_permissions(fs::Permissions::from_mode(mode & 0o777))
-        .and_then(|()| file.write_all(bytes))
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_data());
-    if let Err(e) = write_result {
-        drop(file);
-        let _ = rustix::fs::unlinkat(dir_file, &tmp_name, AtFlags::empty());
-        return Err(KernelError::Storage(format!(
-            "failed writing temp file for '{}': {e}",
-            display_path.display()
-        )));
-    }
-    drop(file);
-
-    if let Err(e) = rustix::fs::renameat(dir_file, &tmp_name, dir_file, file_name) {
-        let _ = rustix::fs::unlinkat(dir_file, &tmp_name, AtFlags::empty());
-        return Err(KernelError::Storage(format!(
-            "failed committing '{}': {e}",
-            display_path.display()
-        )));
-    }
-    Ok(())
-}
-
 fn commit_one_planned_file(path: &Path, write_op: &PendingWrite) -> Result<(), KernelError> {
     let parent = path.parent().ok_or_else(|| {
         KernelError::InvalidInput(format!(
@@ -1938,7 +1653,7 @@ fn commit_one_planned_file(path: &Path, write_op: &PendingWrite) -> Result<(), K
             let bak_path = backup_path_for(path);
             write_backup_no_replace(&bak_path, &backup.bytes, backup.mode)?;
         }
-        atomic_write_in_dir(
+        replace_at(
             &dir_file,
             file_name,
             path,
@@ -1963,48 +1678,7 @@ fn commit_one_planned_file(path: &Path, write_op: &PendingWrite) -> Result<(), K
             let bak_path = backup_path_for(path);
             write_backup_no_replace(&bak_path, &backup.bytes, backup.mode)?;
         }
-
-        let mut rand_bytes = [0u8; 8];
-        OsEntropy::new().fill(&mut rand_bytes);
-        let tmp_name = format!(
-            ".{}.tmp.{}.{}",
-            file_name.to_string_lossy(),
-            std::process::id(),
-            hex_lower(&rand_bytes)
-        );
-        let tmp_path = parent.join(&tmp_name);
-        #[allow(clippy::disallowed_methods)]
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&tmp_path)
-            .map_err(|e| {
-                KernelError::Storage(format!(
-                    "failed creating temp file for '{}': {e}",
-                    path.display()
-                ))
-            })?;
-        let write_result = file
-            .write_all(&write_op.new_bytes)
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_data());
-        if let Err(e) = write_result {
-            drop(file);
-            let _ = fs::remove_file(&tmp_path);
-            return Err(KernelError::Storage(format!(
-                "failed writing temp file for '{}': {e}",
-                path.display()
-            )));
-        }
-        drop(file);
-        if let Err(e) = fs::rename(&tmp_path, path) {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(KernelError::Storage(format!(
-                "failed committing '{}': {e}",
-                path.display()
-            )));
-        }
-        Ok(())
+        replace_path_non_unix(parent, file_name, path, &write_op.new_bytes)
     }
 }
 
@@ -2304,7 +1978,7 @@ mod tests {
         ensure_mem_home(&mem_home).unwrap();
         let foreign_uid = current_uid().wrapping_add(1);
         assert!(matches!(
-            ensure_mem_home_for_uid(&mem_home, foreign_uid),
+            open_private_dir(&mem_home, foreign_uid, "MEM_HOME"),
             Err(KernelError::PrivilegeViolation(_))
         ));
     }
@@ -2473,43 +2147,6 @@ mod tests {
             "expected Conflict error when existing file disappeared, got {err3:?}"
         );
         assert!(!settings3.exists());
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn normalize_trailing_slashes_and_dots_strips_terminal_only() {
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/")),
-            Path::new("/tmp/link")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/.")),
-            Path::new("/tmp/link")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/././")),
-            Path::new("/tmp/link")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/tmp/a/../link/.")),
-            Path::new("/tmp/a/../link")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/..")),
-            Path::new("/tmp/link/..")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/.hidden")),
-            Path::new("/tmp/link/.hidden")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/")),
-            Path::new("/")
-        );
-        assert_eq!(
-            normalize_trailing_slashes_and_dots(Path::new("/.")),
-            Path::new("/")
-        );
     }
 
     #[test]

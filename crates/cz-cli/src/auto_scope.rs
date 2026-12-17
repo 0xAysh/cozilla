@@ -4,7 +4,6 @@
 //! `user:local`) directly from disk with zero `git` subprocesses.
 
 use std::borrow::Cow;
-use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
@@ -13,6 +12,8 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use cz_core::{KernelError, ScopeId};
+
+use crate::local_files::hex_lower;
 
 /// Hard cap on Git pointer/commondir metadata files read during auto-binding (`CLI-06b`).
 const MAX_GIT_METADATA_BYTES: u64 = 64 * 1024;
@@ -61,11 +62,7 @@ pub(crate) struct AutoScopeResolution {
 /// Compute the first 12 lowercase hex characters of `SHA-256(bytes)`.
 pub(crate) fn hash_prefix_12(bytes: &[u8]) -> String {
     let digest = Sha256::digest(bytes);
-    let mut out = String::with_capacity(12);
-    for byte in &digest[..6] {
-        let _ = write!(out, "{byte:02x}");
-    }
-    out
+    hex_lower(&digest[..6])
 }
 
 fn path_bytes(path: &Path) -> Cow<'_, [u8]> {

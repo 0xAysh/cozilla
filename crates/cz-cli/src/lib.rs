@@ -7,6 +7,7 @@ mod config;
 mod hooks;
 mod init;
 mod io;
+mod local_files;
 mod mcp;
 mod pid_session;
 
