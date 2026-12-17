@@ -1748,17 +1748,82 @@ fn hex_lower(bytes: &[u8]) -> String {
     })
 }
 
-fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelError> {
-    let parent = path.parent().ok_or_else(|| {
-        KernelError::InvalidInput(format!(
-            "target path '{}' has no parent directory",
-            path.display()
+#[cfg(unix)]
+fn verify_target_in_dir(
+    dir_file: &File,
+    file_name: &OsStr,
+    display_path: &Path,
+    expected_orig: Option<&[u8]>,
+) -> Result<(), KernelError> {
+    use std::io::Read;
+
+    use rustix::fs::{Mode, OFlags};
+    use rustix::io::Errno;
+
+    let conflict = || {
+        KernelError::Conflict(format!(
+            "{} changed during mem init; re-run",
+            display_path.display()
         ))
-    })?;
-    let file_name = path.file_name().ok_or_else(|| {
-        KernelError::InvalidInput(format!("target path '{}' has no file name", path.display()))
-    })?;
-    create_dir_all_0700(parent)?;
+    };
+
+    match rustix::fs::openat(
+        dir_file,
+        file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    ) {
+        Err(Errno::NOENT) => {
+            if expected_orig.is_some() {
+                return Err(conflict());
+            }
+            Ok(())
+        }
+        Err(Errno::LOOP) => Err(conflict()),
+        Err(err) => Err(KernelError::Storage(format!(
+            "failed re-reading '{}' before commit: {err}",
+            display_path.display()
+        ))),
+        Ok(fd) => {
+            let mut file = File::from(fd);
+            let meta = file.metadata().map_err(|e| {
+                KernelError::Storage(format!(
+                    "failed inspecting '{}' before commit: {e}",
+                    display_path.display()
+                ))
+            })?;
+            if !meta.is_file() {
+                return Err(conflict());
+            }
+            let Some(expected) = expected_orig else {
+                return Err(conflict());
+            };
+            let mut current = Vec::new();
+            file.read_to_end(&mut current).map_err(|e| {
+                KernelError::Storage(format!(
+                    "failed reading '{}' before commit: {e}",
+                    display_path.display()
+                ))
+            })?;
+            if current.as_slice() != expected {
+                return Err(conflict());
+            }
+            Ok(())
+        }
+    }
+}
+
+#[cfg(unix)]
+fn atomic_write_in_dir(
+    dir_file: &File,
+    file_name: &OsStr,
+    display_path: &Path,
+    bytes: &[u8],
+    mode: u32,
+) -> Result<(), KernelError> {
+    use std::os::unix::fs::PermissionsExt;
+
+    use rustix::fs::{AtFlags, Mode, OFlags};
 
     let mut rand_bytes = [0u8; 8];
     OsEntropy::new().fill(&mut rand_bytes);
@@ -1769,68 +1834,130 @@ fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelE
         hex_lower(&rand_bytes)
     );
 
+    let create_mode = Mode::from_raw_mode((mode & 0o777) as _);
+    let fd = rustix::fs::openat(
+        dir_file,
+        &tmp_name,
+        OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        create_mode,
+    )
+    .map_err(|e| {
+        KernelError::Storage(format!(
+            "failed creating temp file for '{}': {e}",
+            display_path.display()
+        ))
+    })?;
+    let mut file = File::from(fd);
+
+    let write_result = file
+        .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+        .and_then(|()| file.write_all(bytes))
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_data());
+    if let Err(e) = write_result {
+        drop(file);
+        let _ = rustix::fs::unlinkat(dir_file, &tmp_name, AtFlags::empty());
+        return Err(KernelError::Storage(format!(
+            "failed writing temp file for '{}': {e}",
+            display_path.display()
+        )));
+    }
+    drop(file);
+
+    if let Err(e) = rustix::fs::renameat(dir_file, &tmp_name, dir_file, file_name) {
+        let _ = rustix::fs::unlinkat(dir_file, &tmp_name, AtFlags::empty());
+        return Err(KernelError::Storage(format!(
+            "failed committing '{}': {e}",
+            display_path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn commit_one_planned_file(path: &Path, write_op: &PendingWrite) -> Result<(), KernelError> {
+    let parent = path.parent().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "target path '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        KernelError::InvalidInput(format!("target path '{}' has no file name", path.display()))
+    })?;
+    let expected_orig = write_op
+        .existing_backup
+        .as_ref()
+        .map(|b| b.bytes.as_slice());
+
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
+        use rustix::fs::{Mode, OFlags};
+        use rustix::io::Errno;
 
-        use rustix::fs::{AtFlags, Mode, OFlags};
-
-        let dir_fd = rustix::fs::open(
+        if expected_orig.is_none() {
+            create_dir_all_0700(parent)?;
+        }
+        let dir_fd = match rustix::fs::open(
             parent,
             OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
             Mode::empty(),
-        )
-        .map_err(|e| {
-            KernelError::Storage(format!(
-                "failed opening target directory '{}': {e}",
-                parent.display()
-            ))
-        })?;
+        ) {
+            Ok(fd) => fd,
+            Err(Errno::NOENT) if expected_orig.is_some() => {
+                return Err(KernelError::Conflict(format!(
+                    "{} changed during mem init; re-run",
+                    path.display()
+                )));
+            }
+            Err(e) => {
+                return Err(KernelError::Storage(format!(
+                    "failed opening target directory '{}': {e}",
+                    parent.display()
+                )));
+            }
+        };
         let dir_file = File::from(dir_fd);
 
-        let create_mode = Mode::from_raw_mode((mode & 0o777) as _);
-        let fd = rustix::fs::openat(
+        verify_target_in_dir(&dir_file, file_name, path, expected_orig)?;
+
+        if let Some(ref backup) = write_op.existing_backup {
+            let bak_path = backup_path_for(path);
+            write_backup_no_replace(&bak_path, &backup.bytes, backup.mode)?;
+        }
+        atomic_write_in_dir(
             &dir_file,
-            &tmp_name,
-            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            create_mode,
+            file_name,
+            path,
+            &write_op.new_bytes,
+            write_op.mode,
         )
-        .map_err(|e| {
-            KernelError::Storage(format!(
-                "failed creating temp file for '{}': {e}",
-                path.display()
-            ))
-        })?;
-        let mut file = File::from(fd);
-
-        let write_result = file
-            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
-            .and_then(|()| file.write_all(bytes))
-            .and_then(|()| file.flush())
-            .and_then(|()| file.sync_data());
-        if let Err(e) = write_result {
-            drop(file);
-            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
-            return Err(KernelError::Storage(format!(
-                "failed writing temp file for '{}': {e}",
-                path.display()
-            )));
-        }
-        drop(file);
-
-        if let Err(e) = rustix::fs::renameat(&dir_file, &tmp_name, &dir_file, file_name) {
-            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
-            return Err(KernelError::Storage(format!(
-                "failed committing '{}': {e}",
-                path.display()
-            )));
-        }
-        Ok(())
     }
 
     #[cfg(not(unix))]
     {
-        let _ = mode;
+        if expected_orig.is_none() {
+            create_dir_all_0700(parent)?;
+        }
+        let current = read_existing_file(path)?;
+        if current.as_ref().map(|(b, _)| b.as_slice()) != expected_orig {
+            return Err(KernelError::Conflict(format!(
+                "{} changed during mem init; re-run",
+                path.display()
+            )));
+        }
+        if let Some(ref backup) = write_op.existing_backup {
+            let bak_path = backup_path_for(path);
+            write_backup_no_replace(&bak_path, &backup.bytes, backup.mode)?;
+        }
+
+        let mut rand_bytes = [0u8; 8];
+        OsEntropy::new().fill(&mut rand_bytes);
+        let tmp_name = format!(
+            ".{}.tmp.{}.{}",
+            file_name.to_string_lossy(),
+            std::process::id(),
+            hex_lower(&rand_bytes)
+        );
         let tmp_path = parent.join(&tmp_name);
         #[allow(clippy::disallowed_methods)]
         let mut file = fs::OpenOptions::new()
@@ -1844,7 +1971,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelE
                 ))
             })?;
         let write_result = file
-            .write_all(bytes)
+            .write_all(&write_op.new_bytes)
             .and_then(|()| file.flush())
             .and_then(|()| file.sync_data());
         if let Err(e) = write_result {
@@ -1870,12 +1997,8 @@ fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelE
 fn commit_planned_files(planned: Vec<PlannedFile>) -> Result<Vec<InitFileReport>, KernelError> {
     let mut reports = Vec::with_capacity(planned.len());
     for file in planned {
-        if let Some(write_op) = file.write_op {
-            if let Some(backup) = write_op.existing_backup {
-                let bak_path = backup_path_for(&file.path);
-                write_backup_no_replace(&bak_path, &backup.bytes, backup.mode)?;
-            }
-            atomic_write_file(&file.path, &write_op.new_bytes, write_op.mode)?;
+        if let Some(ref write_op) = file.write_op {
+            commit_one_planned_file(&file.path, write_op)?;
         }
         reports.push(InitFileReport {
             path: file.path.to_string_lossy().into_owned(),
@@ -2210,6 +2333,113 @@ mod tests {
                 Err(KernelError::PrivilegeViolation(_))
             ));
         }
+    }
+
+    #[test]
+    fn commit_aborts_with_conflict_when_target_changes_or_appears_after_planning() {
+        use crate::config::CliOverrides;
+        use crate::io::BufferedCliIo;
+
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let home = root.join("home");
+        let scratch = root.join("scratch");
+        let bin_dir = root.join("bin");
+        fs::create_dir_all(&home).unwrap();
+        fs::create_dir_all(&scratch).unwrap();
+        fs::create_dir_all(&bin_dir).unwrap();
+        let fake_bin = bin_dir.join("mem");
+        fs::write(&fake_bin, "#!/bin/sh\nexit 0\n").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&fake_bin, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let make_launch = |home_dir: &Path| {
+            let mut launch =
+                LaunchConfig::from_lookup(&CliOverrides::default(), Some(&scratch), None, |key| {
+                    match key {
+                        "HOME" => Some(home_dir.to_string_lossy().into_owned()),
+                        _ => None,
+                    }
+                })
+                .unwrap();
+            launch.mem_binary = Some(fake_bin.clone());
+            launch
+        };
+
+        // Case 1: Existing `settings.json` modified between `plan_init` and `commit_and_report_init`.
+        let home1 = home.join("case1");
+        let claude_dir1 = home1.join(".claude");
+        fs::create_dir_all(&claude_dir1).unwrap();
+        let settings1 = claude_dir1.join("settings.json");
+        fs::write(&settings1, "{\"theme\":\"before\"}\n").unwrap();
+        let launch1 = make_launch(&home1);
+
+        let plan1 = plan_init(&launch1, Some(Harness::Claude), false).unwrap();
+        let concurrent_edit = "{\"theme\":\"before\",\"concurrent\":\"keep-me\"}\n";
+        fs::write(&settings1, concurrent_edit).unwrap();
+
+        let mut io1 = BufferedCliIo::with_stdin("");
+        let err1 =
+            commit_and_report_init(plan1, Some(Harness::Claude), false, true, &mut io1.as_io())
+                .unwrap_err();
+        assert!(
+            matches!(err1, KernelError::Conflict(ref msg) if msg.contains("changed during mem init; re-run")),
+            "expected Conflict error on concurrent edit, got {err1:?}"
+        );
+        assert_eq!(
+            fs::read_to_string(&settings1).unwrap(),
+            concurrent_edit,
+            "concurrent edit must not be overwritten"
+        );
+        assert!(
+            !claude_dir1.join("settings.json.mem-init.bak").exists(),
+            "backup must not be written when commit aborts on conflict"
+        );
+
+        // Case 2: Absent `settings.json` created between `plan_init` and `commit_and_report_init`.
+        let home2 = home.join("case2");
+        let claude_dir2 = home2.join(".claude");
+        fs::create_dir_all(&claude_dir2).unwrap();
+        let settings2 = claude_dir2.join("settings.json");
+        let launch2 = make_launch(&home2);
+
+        let plan2 = plan_init(&launch2, Some(Harness::Claude), false).unwrap();
+        let newly_created = "{\"created\":\"concurrently\"}\n";
+        fs::write(&settings2, newly_created).unwrap();
+
+        let mut io2 = BufferedCliIo::with_stdin("");
+        let err2 =
+            commit_and_report_init(plan2, Some(Harness::Claude), false, true, &mut io2.as_io())
+                .unwrap_err();
+        assert!(
+            matches!(err2, KernelError::Conflict(ref msg) if msg.contains("changed during mem init; re-run")),
+            "expected Conflict error when absent file appeared, got {err2:?}"
+        );
+        assert_eq!(fs::read_to_string(&settings2).unwrap(), newly_created);
+
+        // Case 3: Existing `settings.json` deleted between `plan_init` and `commit_and_report_init`.
+        let home3 = home.join("case3");
+        let claude_dir3 = home3.join(".claude");
+        fs::create_dir_all(&claude_dir3).unwrap();
+        let settings3 = claude_dir3.join("settings.json");
+        fs::write(&settings3, "{\"theme\":\"before\"}\n").unwrap();
+        let launch3 = make_launch(&home3);
+
+        let plan3 = plan_init(&launch3, Some(Harness::Claude), false).unwrap();
+        fs::remove_file(&settings3).unwrap();
+
+        let mut io3 = BufferedCliIo::with_stdin("");
+        let err3 =
+            commit_and_report_init(plan3, Some(Harness::Claude), false, true, &mut io3.as_io())
+                .unwrap_err();
+        assert!(
+            matches!(err3, KernelError::Conflict(ref msg) if msg.contains("changed during mem init; re-run")),
+            "expected Conflict error when existing file disappeared, got {err3:?}"
+        );
+        assert!(!settings3.exists());
     }
 
     #[cfg(unix)]
