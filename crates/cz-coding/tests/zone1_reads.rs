@@ -466,8 +466,8 @@ fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
     assert_eq!(g2.zone1.unwrap().pinned_ids, vec![pin_a]);
 }
 
-/// A pin whose `meta` sits exactly at the 64-level ingress bound renders in Zone 1; one level more
-/// is rejected at `save_item`, so no stored row can make a scope's Zone 1 uncompilable. (The
+/// A pin whose `meta` sits exactly at serde_json's 127-level round-trip limit renders in Zone 1; one
+/// level more is rejected at `save_item`, so no stored row can make a scope's Zone 1 uncompilable. (The
 /// undecodable-stored-row side lives in `cz-core`'s `rt41_list_items_tolerates_*`: `cz-coding` has
 /// no SQLite access to forge such a row.)
 #[test]
@@ -495,9 +495,9 @@ fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
             approval: Some(approval()),
         })
     };
-    let pin = save(nested(64)).unwrap().item.id;
+    let pin = save(nested(127)).unwrap().item.id;
     assert!(matches!(
-        save(nested(65)).unwrap_err(),
+        save(nested(128)).unwrap_err(),
         cz_core::KernelError::InvalidInput(_)
     ));
 

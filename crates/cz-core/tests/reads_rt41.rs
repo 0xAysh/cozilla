@@ -1000,21 +1000,147 @@ fn save_with_meta(
     })
 }
 
-/// `save_item` bounds `meta` nesting at 64 levels (`CON-13`) so a stored row can always be decoded.
+/// Deepest container nesting `serde_json` can write and read back (default settings): a 128th open
+/// array/object aborts the decoder. Proven against serde_json itself in `sanitize` unit tests.
+const MAX_META_DEPTH: usize = 127;
+
+/// `save_item` rejects exactly the `meta` that `serde_json` could not read back (`CON-13`): depth
+/// `MAX_META_DEPTH` (far deeper than the old 64) is stored and decoded, one more is refused.
 #[test]
-fn rt41_save_item_rejects_meta_nested_deeper_than_64_levels() {
+fn rt41_save_item_accepts_meta_up_to_the_serde_json_round_trip_limit() {
     let (_dir, _db, kernel) = open_kernel();
     ensure(&kernel, "ws:a", None);
 
-    save_with_meta(&kernel, nested_meta(64)).expect("depth 64 is the inclusive limit");
-    let err = save_with_meta(&kernel, nested_meta(65)).unwrap_err();
+    let at_limit = save_with_meta(&kernel, nested_meta(MAX_META_DEPTH))
+        .expect("the serde_json round-trip limit is inclusive")
+        .item
+        .id;
+    save_with_meta(&kernel, nested_meta(65)).expect("v3 accepted depth 65");
+    let page = kernel
+        .list_items(ListItemsRequest {
+            ctx: ctx_for("ws:a", None),
+            scope_chain: chain("ws:a"),
+            kind: None,
+            pinned: Some(true),
+            cursor: None,
+            limit: 10,
+        })
+        .unwrap();
+    let stored = page.items.iter().find(|i| i.id == at_limit).unwrap();
+    assert_eq!(
+        stored.meta,
+        nested_meta(MAX_META_DEPTH),
+        "decoded, not null"
+    );
+
+    let err = save_with_meta(&kernel, nested_meta(MAX_META_DEPTH + 1)).unwrap_err();
     assert!(
         matches!(err, KernelError::InvalidInput(_)),
-        "depth 65 must be ERR_INVALID_INPUT: {err:?}"
+        "depth {} must be ERR_INVALID_INPUT: {err:?}",
+        MAX_META_DEPTH + 1
     );
-    // Beyond serde_json's own 128-level limit must still be rejected cleanly.
     let err = save_with_meta(&kernel, nested_meta(200)).unwrap_err();
     assert!(matches!(err, KernelError::InvalidInput(_)), "{err:?}");
+}
+
+fn ingest_with_meta(kernel: &SimKernel, meta: serde_json::Value) -> Result<EventId, KernelError> {
+    kernel.clock().advance_ms(1);
+    kernel
+        .ingest(vec![IngestRequest {
+            scope: scope("ws:a"),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("cli").unwrap(),
+            event_time: EpochMs(NOW_MS),
+            author: AuthorId::parse("alice:human").unwrap(),
+            session_id: None,
+            bound_session_id: None,
+            external_ref: None,
+            entities: String::new(),
+            title: "Deep meta event".to_owned(),
+            body: "deep meta event body".to_owned(),
+            raw: String::new(),
+            kind: "note".to_owned(),
+            root_id: None,
+            meta,
+        }])
+        .map(|mut r| r.remove(0).event_id.unwrap())
+}
+
+/// Event `meta` is bounded at ingest before the recursive echo-strip / redaction passes (`CON-13`).
+#[test]
+fn rt41_ingest_bounds_event_meta_at_the_serde_json_round_trip_limit() {
+    let (_dir, _db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+
+    let id = ingest_with_meta(&kernel, nested_meta(MAX_META_DEPTH)).expect("inclusive limit");
+    let stored = kernel
+        .get_events(GetEventsRequest {
+            ctx: ctx_for("ws:a", None),
+            scope_chain: chain("ws:a"),
+            event_ids: vec![id],
+        })
+        .unwrap();
+    assert_eq!(
+        stored[0].meta,
+        nested_meta(MAX_META_DEPTH),
+        "decoded, not null"
+    );
+
+    for depth in [MAX_META_DEPTH + 1, 200] {
+        let err = ingest_with_meta(&kernel, nested_meta(depth)).unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidInput(_)),
+            "depth {depth} must be ERR_INVALID_INPUT: {err:?}"
+        );
+    }
+}
+
+/// An `events` row whose `meta_json` cannot be decoded reads back as `null` through `list_events`,
+/// `get_events` and `diff` instead of failing the whole scoped read.
+#[test]
+fn rt41_event_reads_tolerate_stored_meta_that_cannot_be_decoded() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    let good = ingest_with_meta(&kernel, json!({"ok": true})).unwrap();
+    let deep = ingest_with_meta(&kernel, json!({})).unwrap();
+    let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE events SET meta_json = ?1 WHERE id = ?2",
+        params![too_deep, deep.as_str()],
+    )
+    .unwrap();
+    drop(conn);
+
+    let check = |events: &[EventRecord], what: &str| {
+        let by_id: BTreeMap<_, _> = events.iter().map(|e| (e.id.clone(), e)).collect();
+        assert_eq!(by_id.len(), 2, "{what}");
+        assert_eq!(by_id[&deep].meta, serde_json::Value::Null, "{what}");
+        assert_eq!(by_id[&good].meta, json!({"ok": true}), "{what}");
+    };
+    let page = kernel
+        .list_events(ListEventsRequest {
+            ctx: ctx_for("ws:a", None),
+            scope_chain: chain("ws:a"),
+            kinds: Vec::new(),
+            cursor: None,
+            limit: 10,
+        })
+        .expect("list_events must tolerate one undecodable meta");
+    check(&page.events, "list_events");
+    let got = kernel
+        .get_events(GetEventsRequest {
+            ctx: ctx_for("ws:a", None),
+            scope_chain: chain("ws:a"),
+            event_ids: vec![good.clone(), deep.clone()],
+        })
+        .expect("get_events must tolerate one undecodable meta");
+    check(&got, "get_events");
+    let report = kernel
+        .diff(&ctx_for("ws:a", None), &chain("ws:a"), EpochMs(0))
+        .expect("diff must tolerate one undecodable meta");
+    check(&report.events, "diff");
 }
 
 /// A stored row whose `meta_json` the decoder cannot parse (older store or foreign writer) degrades

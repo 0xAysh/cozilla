@@ -130,7 +130,8 @@ pub(crate) fn row_to_event_record(
     let ingested_at: i64 = row.get(16)?;
 
     Ok((|| {
-        let meta: Value = serde_json::from_str(&meta_raw)?;
+        // Undecodable stored meta degrades to `null` rather than failing the whole read (`CON-13`).
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
         let lamport = LamportTs::new_event(u64::try_from(lamport_i).unwrap_or(0))?;
         Ok(EventRecord {
             id: EventId::parse(id_raw)?,

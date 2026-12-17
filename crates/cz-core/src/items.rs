@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
-use crate::sanitize::{EchoStripper, redact_secrets_json, redact_secrets_str};
+use crate::sanitize::{EchoStripper, ensure_meta_depth, redact_secrets_json, redact_secrets_str};
 use crate::scopes::validate_scope_in_binding;
 use crate::seams::{Clock, Entropy};
 use crate::sessions::is_session_tainted_in_tx;
@@ -27,9 +27,6 @@ const ITEM_TITLE_MAX_BYTES: usize = 4 * 1024;
 const ITEM_BODY_MAX_BYTES: usize = 256 * 1024;
 const ITEM_TAGS_MAX_BYTES: usize = 8 * 1024;
 const ITEM_META_MAX_BYTES: usize = 64 * 1024;
-/// Maximum JSON nesting of `meta` (root object = level 1). Well under serde_json's 128-level decode
-/// limit, so every row `save_item` accepts is decodable by `row_to_item_record` (`CON-13`).
-const ITEM_META_MAX_DEPTH: usize = 64;
 const ITEM_ROOT_ID_MAX_BYTES: usize = 512;
 const ITEM_MAX_SOURCE_IDS: usize = 128;
 const SOURCE_ID_MAX_BYTES: usize = 512;
@@ -128,11 +125,8 @@ pub(crate) fn save_item(
             "item meta must be a JSON object".to_owned(),
         ));
     }
-    if json_depth_exceeds(&req.meta, ITEM_META_MAX_DEPTH) {
-        return Err(KernelError::InvalidInput(format!(
-            "item meta nesting exceeds {ITEM_META_MAX_DEPTH} levels"
-        )));
-    }
+    // Reject only what serde_json could not read back (`CON-13`); runs before any recursive pass.
+    ensure_meta_depth(&req.meta, "item meta")?;
 
     // Validate target scope is inside caller's Scope Binding (CON-08 / RT-25).
     let bound_chain = validate_scope_in_binding(writer, &req.scope, req.ctx.binding())?;
@@ -913,23 +907,6 @@ pub(crate) fn quarantine_item(
         quarantined_dependents,
         flagged_for_review,
     })
-}
-
-/// True when `value` nests deeper than `limit` levels (scalars are level 1). Iterative, so hostile
-/// depth cannot overflow the stack before it is rejected.
-fn json_depth_exceeds(value: &Value, limit: usize) -> bool {
-    let mut stack = vec![(value, 1usize)];
-    while let Some((v, depth)) = stack.pop() {
-        if depth > limit {
-            return true;
-        }
-        match v {
-            Value::Array(items) => stack.extend(items.iter().map(|c| (c, depth + 1))),
-            Value::Object(map) => stack.extend(map.values().map(|c| (c, depth + 1))),
-            _ => {}
-        }
-    }
-    false
 }
 
 /// Decode one `items` row. Undecodable `meta_json` (e.g. deeper than serde_json's recursion limit,

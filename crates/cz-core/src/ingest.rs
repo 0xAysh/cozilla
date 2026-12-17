@@ -4,7 +4,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
 use crate::error::KernelError;
-use crate::sanitize::{EchoStripper, redact_secrets_json, redact_secrets_str, truncate_raw};
+use crate::sanitize::{
+    EchoStripper, ensure_meta_depth, redact_secrets_json, redact_secrets_str, truncate_raw,
+};
 use crate::scopes::ensure_scope_in_tx;
 use crate::seams::{Clock, Entropy};
 use crate::sessions::{is_session_tainted_in_tx, mark_session_tainted_in_tx};
@@ -142,6 +144,8 @@ impl IngestPipeline {
                 "meta must be a JSON object".to_owned(),
             ));
         }
+        // Before the recursive echo-strip / redaction passes (`CON-13`).
+        ensure_meta_depth(&req.meta, "event meta")?;
 
         let derived_trust_tier = config.channel_trust.classify(&req.channel, &req.author);
 

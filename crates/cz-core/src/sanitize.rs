@@ -8,6 +8,12 @@ use serde_json::Value;
 use crate::error::KernelError;
 use crate::types::{EchoMarker, MAX_ECHO_MARKERS};
 
+/// Deepest container nesting `serde_json` (default settings, no `unbounded_depth`) can both write
+/// and read back as a [`Value`]: its decoder aborts with `RecursionLimitExceeded` once a 128th
+/// array/object is open. Scalars do not count, so `{"k":{"k":1}}` is depth 2. Proven by
+/// `meta_depth_bound_is_the_exact_serde_json_round_trip_limit`.
+pub(crate) const META_MAX_DEPTH: usize = 127;
+
 const RAW_MAX_STORED_BYTES: usize = 65_536;
 const RAW_TRUNC_MARKER: &str = "\n[...truncated by kernel...]\n"; // 29 bytes
 const RAW_HALF_BYTES: usize = 32_752; // 32_752 + 29 + 32_752 = 65_533 <= 65_536
@@ -149,6 +155,26 @@ impl EchoStripper {
     }
 }
 
+/// Reject `meta` that `serde_json` could not read back from storage (`CON-13`): more than
+/// [`META_MAX_DEPTH`] nested arrays/objects. Iterative, so hostile depth cannot overflow the stack;
+/// it MUST run before any recursive pass over the value (echo strip, redaction, serialization).
+pub(crate) fn ensure_meta_depth(meta: &Value, what: &str) -> Result<(), KernelError> {
+    let mut stack = vec![(meta, 1usize)];
+    while let Some((v, depth)) = stack.pop() {
+        if matches!(v, Value::Array(_) | Value::Object(_)) && depth > META_MAX_DEPTH {
+            return Err(KernelError::InvalidInput(format!(
+                "{what} nesting exceeds {META_MAX_DEPTH} levels"
+            )));
+        }
+        match v {
+            Value::Array(items) => stack.extend(items.iter().map(|c| (c, depth + 1))),
+            Value::Object(map) => stack.extend(map.values().map(|c| (c, depth + 1))),
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
 /// Apply narrow deterministic secret redaction to `input`, returning `(redacted, count)` (`ING-03`).
 pub(crate) fn redact_secrets_str(input: &str) -> Result<(String, usize), KernelError> {
     let compiled = patterns()?;
@@ -222,6 +248,53 @@ pub(crate) fn truncate_raw(raw: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
+
+    /// `{"k":{"k":…{}}}` with exactly `depth` nested objects.
+    fn nested(depth: usize) -> Value {
+        (1..depth).fold(
+            serde_json::json!({}),
+            |inner, _| serde_json::json!({ "k": inner }),
+        )
+    }
+
+    fn round_trips(v: &Value) -> bool {
+        let wire = serde_json::to_string(v).unwrap();
+        serde_json::from_str::<Value>(&wire).is_ok()
+    }
+
+    #[test]
+    fn meta_depth_bound_is_the_exact_serde_json_round_trip_limit() {
+        let max = (1..=300)
+            .take_while(|&d| round_trips(&nested(d)))
+            .last()
+            .unwrap();
+        assert_eq!(
+            META_MAX_DEPTH, max,
+            "META_MAX_DEPTH must equal the measured limit"
+        );
+        assert!(round_trips(&nested(META_MAX_DEPTH)));
+        assert!(!round_trips(&nested(META_MAX_DEPTH + 1)));
+        // Arrays and mixed nesting count the same; scalar leaves add no level.
+        let arrays =
+            (1..META_MAX_DEPTH).fold(Value::Array(Vec::new()), |v, _| Value::Array(vec![v]));
+        assert!(round_trips(&arrays));
+        assert!(!round_trips(&Value::Array(vec![arrays])));
+        assert!(round_trips(
+            &serde_json::json!({ "a": nested(META_MAX_DEPTH - 1), "b": 1 })
+        ));
+    }
+
+    #[test]
+    fn ensure_meta_depth_accepts_the_limit_and_rejects_one_more() {
+        assert!(ensure_meta_depth(&nested(META_MAX_DEPTH), "meta").is_ok());
+        let err = ensure_meta_depth(&nested(META_MAX_DEPTH + 1), "meta").unwrap_err();
+        assert!(matches!(err, KernelError::InvalidInput(_)), "{err:?}");
+        // Far beyond any recursion limit must still be rejected without recursing.
+        let hostile = (1..100_000).fold(Value::Array(Vec::new()), |v, _| Value::Array(vec![v]));
+        assert!(ensure_meta_depth(&hostile, "meta").is_err());
+        // Avoid a recursive drop of the 100k-deep value.
+        std::mem::forget(hostile);
+    }
 
     #[test]
     fn marker_variants_compile_to_the_expected_regexes() {
