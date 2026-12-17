@@ -2138,3 +2138,113 @@ fn invalid_backup_destination_is_rejected_during_planning_without_mutating_targe
         assert!(!launch.mem_home.exists());
     }
 }
+
+#[test]
+fn restricted_hook_matcher_does_not_suppress_all_tools_coverage_for_claude_and_codex() {
+    let env = TestEnv::new(4079);
+    let launch = env.launch_with_env(&env.repo_dir, &[]);
+
+    // 1. Claude: run init, then restrict `PostToolUse[0].matcher` to `"Edit"`, and re-run init.
+    let (code_c1, io_c1) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(code_c1, 0, "stderr={}", io_c1.stderr_str());
+    let claude_settings_path = env.home_dir.join(".claude/settings.json");
+    let mut claude_settings: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
+    claude_settings["hooks"]["PostToolUse"][0]["matcher"] = Value::String("Edit".to_owned());
+    fs::write(
+        &claude_settings_path,
+        serde_json::to_string_pretty(&claude_settings).unwrap(),
+    )
+    .unwrap();
+
+    let (code_c2, io_c2) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(code_c2, 0, "stderr={}", io_c2.stderr_str());
+    let rep_c2 = parse_stdout_json(&io_c2);
+    assert_eq!(rep_c2["files"][0]["action"], "updated");
+    assert!(
+        rep_c2["notices"].as_array().unwrap().iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("PostToolUse") && s.contains("restricted matcher"))),
+        "expected overlap notice for Claude restricted matcher, got {}",
+        rep_c2["notices"]
+    );
+    let updated_claude: Value =
+        serde_json::from_str(&fs::read_to_string(&claude_settings_path).unwrap()).unwrap();
+    let claude_ptu = updated_claude["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(
+        claude_ptu.len(),
+        2,
+        "must preserve custom group and append all-tools group"
+    );
+    assert_eq!(claude_ptu[0]["matcher"], "Edit");
+    assert_eq!(claude_ptu[1]["matcher"], "*");
+
+    // Re-running Claude init is now idempotent (`unchanged`).
+    let (code_c3, io_c3) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(code_c3, 0, "stderr={}", io_c3.stderr_str());
+    assert_eq!(parse_stdout_json(&io_c3)["files"][0]["action"], "unchanged");
+
+    // 2. Codex: run init, restrict `PostToolUse[0].matcher` to `"Bash"`, and re-run init.
+    let (code_x1, io_x1) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_x1, 0, "stderr={}", io_x1.stderr_str());
+    let codex_hooks_path = env.home_dir.join(".codex/hooks.json");
+    let mut codex_hooks: Value =
+        serde_json::from_str(&fs::read_to_string(&codex_hooks_path).unwrap()).unwrap();
+    codex_hooks["hooks"]["PostToolUse"][0]["matcher"] = Value::String("Bash".to_owned());
+    fs::write(
+        &codex_hooks_path,
+        serde_json::to_string_pretty(&codex_hooks).unwrap(),
+    )
+    .unwrap();
+
+    let (code_x2, io_x2) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_x2, 0, "stderr={}", io_x2.stderr_str());
+    let rep_x2 = parse_stdout_json(&io_x2);
+    assert_eq!(rep_x2["files"][1]["action"], "updated");
+    assert!(
+        rep_x2["notices"].as_array().unwrap().iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("PostToolUse") && s.contains("restricted matcher"))),
+        "expected overlap notice for Codex restricted matcher, got {}",
+        rep_x2["notices"]
+    );
+    let updated_codex: Value =
+        serde_json::from_str(&fs::read_to_string(&codex_hooks_path).unwrap()).unwrap();
+    let codex_ptu = updated_codex["hooks"]["PostToolUse"].as_array().unwrap();
+    assert_eq!(
+        codex_ptu.len(),
+        2,
+        "must preserve custom group and append all-tools group"
+    );
+    assert_eq!(codex_ptu[0]["matcher"], "Bash");
+    assert_eq!(codex_ptu[1]["matcher"], "*");
+
+    // Re-running Codex init is now idempotent (`unchanged`).
+    let (code_x3, io_x3) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_x3, 0, "stderr={}", io_x3.stderr_str());
+    assert_eq!(parse_stdout_json(&io_x3)["files"][1]["action"], "unchanged");
+}

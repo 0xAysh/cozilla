@@ -796,11 +796,31 @@ fn pretty_json_with_newline(value: &Value) -> Result<String, KernelError> {
     Ok(out)
 }
 
+fn group_matcher_covers_all(group: &Value) -> bool {
+    match group.get("matcher") {
+        None | Some(Value::Null) => true,
+        Some(Value::String(s)) => s.is_empty() || s == "*",
+        Some(_) => false,
+    }
+}
+
+fn group_has_command(group: &Value, expected_cmd: &str) -> bool {
+    group
+        .get("hooks")
+        .and_then(Value::as_array)
+        .is_some_and(|handlers| {
+            handlers
+                .iter()
+                .any(|handler| handler.get("command").and_then(Value::as_str) == Some(expected_cmd))
+        })
+}
+
 fn merge_hooks_into_object(
     root: &mut Map<String, Value>,
     path: &Path,
     author: &str,
     mem_binary: &str,
+    notices: &mut Vec<String>,
 ) -> Result<bool, KernelError> {
     let hooks_entry = root
         .entry("hooks".to_owned())
@@ -823,20 +843,23 @@ fn merge_hooks_into_object(
                 path.display()
             ))
         })?;
-        let already_present = groups.iter().any(|existing_group| {
-            existing_group
-                .get("hooks")
-                .and_then(Value::as_array)
-                .is_some_and(|handlers| {
-                    handlers.iter().any(|handler| {
-                        handler.get("command").and_then(Value::as_str)
-                            == Some(expected_cmd.as_str())
-                    })
-                })
+        let already_covers_all = groups.iter().any(|existing_group| {
+            group_matcher_covers_all(existing_group)
+                && group_has_command(existing_group, &expected_cmd)
         });
-        if !already_present {
+        if !already_covers_all {
+            let has_restricted_overlap = groups.iter().any(|existing_group| {
+                !group_matcher_covers_all(existing_group)
+                    && group_has_command(existing_group, &expected_cmd)
+            });
             groups.push(group);
             changed = true;
+            if has_restricted_overlap {
+                notices.push(format!(
+                    "Existing hooks.{event_name} group in '{}' runs mem with a restricted matcher; appended an all-tools group too (remove the custom restricted group to avoid duplicate hook execution).",
+                    path.display()
+                ));
+            }
         }
     }
     Ok(changed)
@@ -1022,9 +1045,10 @@ fn plan_claude_settings(
     path: PathBuf,
     mem_binary: &str,
     print: bool,
+    notices: &mut Vec<String>,
 ) -> Result<PlannedFile, KernelError> {
     plan_json_merge(path, "claude_settings", print, |root, p| {
-        let hooks_changed = merge_hooks_into_object(root, p, AUTHOR_CLAUDE, mem_binary)?;
+        let hooks_changed = merge_hooks_into_object(root, p, AUTHOR_CLAUDE, mem_binary, notices)?;
         let deny_changed = merge_deny_rules_into_object(root, p, mem_binary)?;
         Ok(hooks_changed || deny_changed)
     })
@@ -1271,9 +1295,10 @@ fn plan_codex_hooks(
     path: PathBuf,
     mem_binary: &str,
     print: bool,
+    notices: &mut Vec<String>,
 ) -> Result<PlannedFile, KernelError> {
     plan_json_merge(path, "codex_hooks", print, |root, p| {
-        merge_hooks_into_object(root, p, AUTHOR_CODEX, mem_binary)
+        merge_hooks_into_object(root, p, AUTHOR_CODEX, mem_binary, notices)
     })
 }
 
@@ -1387,7 +1412,7 @@ fn plan_harness(
 ) -> Result<Vec<PlannedFile>, KernelError> {
     match harness {
         Harness::Claude => Ok(vec![
-            plan_claude_settings(claude_settings_path(launch)?, mem_binary, print)?,
+            plan_claude_settings(claude_settings_path(launch)?, mem_binary, print, notices)?,
             plan_claude_mcp(claude_json_path(launch)?, mem_binary, print, notices)?,
         ]),
         Harness::Codex => {
@@ -1395,7 +1420,7 @@ fn plan_harness(
             notices.push(CODEX_TRUST_NOTICE.to_owned());
             Ok(vec![
                 plan_codex_config_toml(codex_dir.join("config.toml"), mem_binary, print, notices)?,
-                plan_codex_hooks(codex_dir.join("hooks.json"), mem_binary, print)?,
+                plan_codex_hooks(codex_dir.join("hooks.json"), mem_binary, print, notices)?,
                 plan_codex_rules(
                     codex_dir.join("rules").join("cozilla-mem.rules"),
                     mem_binary,
@@ -1418,6 +1443,7 @@ fn plan_harness(
                     cdir.join("settings.json"),
                     mem_binary,
                     print,
+                    notices,
                 )?);
             }
             if let Ok(cjson) = claude_json_path(launch)
@@ -1435,6 +1461,7 @@ fn plan_harness(
                         xdir.join("hooks.json"),
                         mem_binary,
                         print,
+                        notices,
                     )?);
                     planned.push(plan_codex_rules(
                         xdir.join("rules").join("cozilla-mem.rules"),
