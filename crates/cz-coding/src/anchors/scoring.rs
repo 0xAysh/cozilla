@@ -2,6 +2,7 @@
 //! and `CodingHarness::search` (`SRC-03`, `GAT-02`, `ZON-01`, `ZON-02`, `ANC-01`).
 
 use std::cmp::Ordering;
+use std::collections::BTreeMap;
 
 use cz_core::{
     AnchorStatus, Clock, Entropy, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
@@ -86,4 +87,27 @@ pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
     *candidates = kept;
     Ok(())
+}
+
+/// Verify live per-worktree anchor freshness for the first `<= 12` pinned Item IDs in render
+/// order (`ZON-01`, `ZON-02`, `ANC-01`).
+///
+/// Returns only anchored pins with their worst-wins `AnchorStatus`. Unanchored pins are absent
+/// and incur zero filesystem calls.
+pub(crate) fn verify_pin_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    pin_ids: &[ItemId],
+) -> Result<BTreeMap<ItemId, AnchorStatus>, KernelError> {
+    let capped = &pin_ids[..pin_ids.len().min(MAX_CANDIDATE_ANCHOR_VERIFY)];
+    if capped.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let listed = kernel.list_anchors_for_items(ctx, scope_chain, capped)?;
+    let freshness = verify_freshness(kernel, ctx, listed)?;
+    Ok(freshness
+        .into_iter()
+        .map(|(id, item)| (id, item.status))
+        .collect())
 }

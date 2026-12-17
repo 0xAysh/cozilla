@@ -4,7 +4,9 @@
 
 use std::path::Path;
 
-use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest, coding_kernel_config};
+use cz_coding::{
+    CodingHarness, GatePolicy, GateRequest, ReplayRequest, Zone1Request, coding_kernel_config,
+};
 use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval,
     IngestRequest, ItemId, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
@@ -628,4 +630,352 @@ fn gate_replay_reproduces_anchored_traces_offline_without_fs_access() {
     assert_eq!(report.token_delta_total, 0);
     assert!(report.newly_fired_ids.is_empty());
     assert!(report.newly_silenced_ids.is_empty());
+}
+
+// ============================================================================
+// Zone 1 live anchor integration (ZON-01, ZON-02, ANC-01)
+// ============================================================================
+
+fn compile_zone1(
+    harness: &CodingHarness<'_, SimClock, SimWorkspaceFs, SimEntropy>,
+    ctx: RequestContext,
+    scope: &str,
+    force_cold_refresh: bool,
+) -> cz_coding::Zone1Packet {
+    harness
+        .compile_zone1(Zone1Request {
+            ctx,
+            scope_chain: chain(scope),
+            force_cold_refresh,
+        })
+        .unwrap()
+}
+
+#[test]
+fn zone1_deleted_anchored_pin_forces_warm_recompile_and_next_turn_is_stable() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 201);
+    ensure_scope(&kernel, "ws:z1");
+
+    let root = WorkspaceRoot::parse("/work/repo-z1").unwrap();
+    let sc = chain("ws:z1");
+    let ctx = ctx_with_root(Some("sess_z1"), sc, Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    kernel.fs().write_file(
+        &root,
+        "src/pin_a.rs",
+        b"pub const PIN_A: u32 = 1;\n",
+        START_MS,
+    );
+
+    let pin_a = save_item(
+        &kernel,
+        &ctx,
+        "ws:z1",
+        "rule",
+        "Anchored pin alpha",
+        "Must keep PIN_A invariant.",
+        "alpha",
+        true,
+        vec![file_exists_anchor("src/pin_a.rs")],
+    );
+    let pin_b = save_item(
+        &kernel,
+        &ctx,
+        "ws:z1",
+        "rule",
+        "Unanchored pin beta",
+        "Always validate inputs.",
+        "beta",
+        true,
+        Vec::new(),
+    );
+
+    // Turn 1 (cold): both pins compiled into Hard Invariants.
+    let z1 = compile_zone1(&harness, ctx.clone(), "ws:z1", false);
+    assert!(z1.recompiled);
+    assert!(!z1.critical_invalidation);
+    assert!(z1.pinned_ids.contains(&pin_a));
+    assert!(z1.pinned_ids.contains(&pin_b));
+    assert!(!z1.toc_markdown.contains("[INVALIDATED PIN]"));
+    let hash_1 = z1.zone1_hash.clone();
+
+    // Turn 2 (warm, file still exists): stays warm with identical hash.
+    kernel.clock().advance_ms(3_000);
+    let z2 = compile_zone1(&harness, ctx.clone(), "ws:z1", false);
+    assert!(!z2.recompiled);
+    assert!(!z2.critical_invalidation);
+    assert_eq!(z2.zone1_hash, hash_1);
+
+    // Delete anchored file -> Turn 3 forces warm recompile with critical_invalidation + [INVALIDATED PIN].
+    kernel.fs().remove_file(&root, "src/pin_a.rs");
+    kernel.clock().advance_ms(3_000);
+    let z3 = compile_zone1(&harness, ctx.clone(), "ws:z1", false);
+    assert!(
+        z3.recompiled,
+        "deleted anchored pin must force warm recompile"
+    );
+    assert!(z3.critical_invalidation);
+    assert_ne!(z3.zone1_hash, hash_1);
+    assert_eq!(z3.pinned_ids, vec![pin_b.clone()]);
+    assert!(z3.token_count.0 <= 800);
+    assert!(
+        !z3.toc_markdown.contains("Anchored pin alpha"),
+        "missing pin must be excluded from Hard Invariants:\n{}",
+        z3.toc_markdown
+    );
+    assert!(z3.toc_markdown.contains("Unanchored pin beta"));
+    let invalidated_lines: Vec<&str> = z3
+        .toc_markdown
+        .lines()
+        .filter(|l| l.starts_with("[INVALIDATED PIN]"))
+        .collect();
+    assert_eq!(
+        invalidated_lines,
+        vec![format!(
+            "[INVALIDATED PIN] {} — anchored evidence missing; re-verify before relying on it",
+            pin_a.as_str()
+        )]
+    );
+    let hash_3 = z3.zone1_hash.clone();
+
+    // Turn 4 (warm, file still deleted): pin_a is no longer in rendered pins -> stable again with 0 FS calls!
+    kernel.clock().advance_ms(3_000);
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let z4 = compile_zone1(&harness, ctx, "ws:z1", false);
+    assert!(!z4.recompiled, "next turn must remain warm and stable");
+    assert!(!z4.critical_invalidation);
+    assert_eq!(z4.zone1_hash, hash_3);
+    assert_eq!(kernel.fs().stat_calls(), stats_before);
+    assert_eq!(kernel.fs().read_calls(), reads_before);
+
+    // Also verify run_gate records zone1_recompiled + zone1_critical_invalidation on warm pin deletion.
+    kernel.fs().write_file(
+        &root,
+        "src/pin_a.rs",
+        b"pub const PIN_A: u32 = 1;\n",
+        START_MS + 20_000,
+    );
+    let gate_ctx = ctx_with_root(Some("sess_z1_gate"), chain("ws:z1"), Some(&root));
+    let g1 = run_gate(
+        &harness,
+        gate_ctx.clone(),
+        "ws:z1",
+        "routine unrelated prompt",
+    );
+    let g1_z1 = g1.zone1.as_ref().expect("turn 1 compiles Zone 1");
+    assert!(g1_z1.pinned_ids.contains(&pin_a));
+
+    kernel.fs().remove_file(&root, "src/pin_a.rs");
+    kernel.clock().advance_ms(3_000);
+    let g2 = run_gate(
+        &harness,
+        gate_ctx.clone(),
+        "ws:z1",
+        "routine unrelated prompt",
+    );
+    let g2_z1 = g2
+        .zone1
+        .as_ref()
+        .expect("deleted pin must recompile Zone 1 in Gate");
+    assert!(g2_z1.recompiled && g2_z1.critical_invalidation);
+    assert_ne!(g2_z1.zone1_hash, g1_z1.zone1_hash);
+    assert_eq!(g2_z1.pinned_ids, vec![pin_b]);
+    let g2_trace = kernel.get_trace(g2.trace_id.as_ref().unwrap()).unwrap();
+    let g2_payload = g2_trace.gate_payload().unwrap();
+    assert_eq!(g2_payload.zone1_recompiled, Some(true));
+    assert_eq!(g2_payload.zone1_critical_invalidation, Some(true));
+
+    kernel.clock().advance_ms(3_000);
+    let g3 = run_gate(&harness, gate_ctx, "ws:z1", "routine unrelated prompt");
+    assert!(g3.zone1.is_none(), "next Gate turn must keep Zone 1 warm");
+}
+
+#[test]
+fn zone1_cold_compile_excludes_multiple_missing_pins_with_single_invalidated_line() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 202);
+    ensure_scope(&kernel, "ws:z1multi");
+
+    let root = WorkspaceRoot::parse("/work/repo-z1multi").unwrap();
+    let sc = chain("ws:z1multi");
+    let ctx = ctx_with_root(Some("sess_z1multi"), sc, Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    // Two pins with missing files + one valid unanchored pin.
+    let miss_older = save_item(
+        &kernel,
+        &ctx,
+        "ws:z1multi",
+        "rule",
+        "Missing older pin",
+        "Old body",
+        "old",
+        true,
+        vec![file_exists_anchor("src/gone_1.rs")],
+    );
+    let miss_newer = save_item(
+        &kernel,
+        &ctx,
+        "ws:z1multi",
+        "rule",
+        "Missing newer pin",
+        "New body",
+        "new",
+        true,
+        vec![file_exists_anchor("src/gone_2.rs")],
+    );
+    let valid_pin = save_item(
+        &kernel,
+        &ctx,
+        "ws:z1multi",
+        "rule",
+        "Valid unanchored pin",
+        "Still active",
+        "ok",
+        true,
+        Vec::new(),
+    );
+
+    let z1 = compile_zone1(&harness, ctx, "ws:z1multi", false);
+    assert!(z1.recompiled);
+    assert!(z1.critical_invalidation);
+    assert_eq!(z1.pinned_ids, vec![valid_pin]);
+    assert!(z1.token_count.0 <= 800);
+    assert!(!z1.toc_markdown.contains("Missing older pin"));
+    assert!(!z1.toc_markdown.contains("Missing newer pin"));
+    assert!(z1.toc_markdown.contains("Valid unanchored pin"));
+
+    // Render order is updated_at DESC: miss_newer comes before miss_older.
+    let invalidated_lines: Vec<&str> = z1
+        .toc_markdown
+        .lines()
+        .filter(|l| l.starts_with("[INVALIDATED PIN]"))
+        .collect();
+    assert_eq!(
+        invalidated_lines,
+        vec![format!(
+            "[INVALIDATED PIN] {}, {} — anchored evidence missing; re-verify before relying on it",
+            miss_newer.as_str(),
+            miss_older.as_str()
+        )]
+    );
+}
+
+#[test]
+fn zone1_unanchored_pins_incur_zero_fs_calls_and_drifted_pin_stays_warm() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 203);
+    ensure_scope(&kernel, "ws:z1unanch");
+    ensure_scope(&kernel, "ws:z1drift");
+
+    let root = WorkspaceRoot::parse("/work/repo-z1u").unwrap();
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    // (a) Unanchored pins: 0 FS calls on both cold compile and warm reuse.
+    let sc_u = chain("ws:z1unanch");
+    let ctx_u = ctx_with_root(Some("sess_z1u"), sc_u, Some(&root));
+    save_item(
+        &kernel,
+        &ctx_u,
+        "ws:z1unanch",
+        "rule",
+        "Unanchored invariant",
+        "No files attached.",
+        "plain",
+        true,
+        Vec::new(),
+    );
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let p1 = compile_zone1(&harness, ctx_u.clone(), "ws:z1unanch", false);
+    assert!(p1.recompiled);
+    let p2 = compile_zone1(&harness, ctx_u, "ws:z1unanch", false);
+    assert!(!p2.recompiled);
+    assert_eq!(kernel.fs().stat_calls(), stats_before);
+    assert_eq!(kernel.fs().read_calls(), reads_before);
+
+    // (b) Drifted code_span pin does NOT trigger critical_invalidation or warm recompile.
+    let sc_d = chain("ws:z1drift");
+    let ctx_d = ctx_with_root(Some("sess_z1d"), sc_d, Some(&root));
+    kernel
+        .fs()
+        .write_file(&root, "src/drifted_pin.rs", b"fn v1() {}\n", START_MS);
+    let anchors = harness
+        .fingerprint_anchors(&ctx_d, vec![code_span_anchor("src/drifted_pin.rs", 1, 1)])
+        .unwrap();
+    let pin_id = save_item(
+        &kernel,
+        &ctx_d,
+        "ws:z1drift",
+        "rule",
+        "Drifted pin stays included",
+        "Only Missing triggers critical invalidation.",
+        "drift",
+        true,
+        anchors,
+    );
+    let d1 = compile_zone1(&harness, ctx_d.clone(), "ws:z1drift", false);
+    assert!(d1.recompiled);
+    assert_eq!(d1.pinned_ids, vec![pin_id.clone()]);
+
+    kernel.clock().advance_ms(3_000);
+    kernel.fs().write_file(
+        &root,
+        "src/drifted_pin.rs",
+        b"fn v2_changed() {}\n",
+        START_MS + 3_000,
+    );
+    let d2 = compile_zone1(&harness, ctx_d.clone(), "ws:z1drift", false);
+    assert!(!d2.recompiled, "Drifted pin must not bust warm KV cache");
+    assert!(!d2.critical_invalidation);
+
+    let d3 = compile_zone1(&harness, ctx_d, "ws:z1drift", true);
+    assert!(d3.recompiled);
+    assert!(!d3.critical_invalidation);
+    assert_eq!(d3.pinned_ids, vec![pin_id]);
+    assert!(!d3.toc_markdown.contains("[INVALIDATED PIN]"));
+}
+
+#[test]
+fn zone1_caps_pin_anchor_verification_at_12_in_render_order() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 204);
+    ensure_scope(&kernel, "ws:z1cap12");
+
+    let root = WorkspaceRoot::parse("/work/repo-z1cap12").unwrap();
+    let sc = chain("ws:z1cap12");
+    let ctx = ctx_with_root(Some("sess_z1cap12"), sc, Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    for i in 1..=14 {
+        let rel = format!("src/pin_{i:02}.rs");
+        kernel
+            .fs()
+            .write_file(&root, &rel, format!("// pin {i}\n").as_bytes(), START_MS);
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:z1cap12",
+            "rule",
+            &format!("Pin {i:02}"),
+            "Short.",
+            "cap",
+            true,
+            vec![file_exists_anchor(&rel)],
+        );
+    }
+
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let z1 = compile_zone1(&harness, ctx, "ws:z1cap12", false);
+    assert!(z1.recompiled);
+    assert_eq!(
+        kernel.fs().stat_calls() - stats_before,
+        12,
+        "Zone 1 must cap anchor verification at 12 pins in render order"
+    );
+    assert_eq!(kernel.fs().read_calls() - reads_before, 0);
 }
