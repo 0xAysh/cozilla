@@ -121,3 +121,47 @@ fn scope_resolve_process_does_not_create_mem_home_or_store_db() {
         "mem scope resolve must not create store.db"
     );
 }
+
+#[test]
+fn init_process_invalid_harness_json_creates_neither_mem_home_nor_store_db() {
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    let claude_dir = home_dir.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let repo_dir = init_git_repo(&root_canon.join("repo"), &home_dir);
+
+    let settings_path = claude_dir.join("settings.json");
+    let bad_json = "{ not valid json";
+    fs::write(&settings_path, bad_json).unwrap();
+
+    let out = run_mem_process(
+        &repo_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let err = parse_stdout_json(&out);
+    assert_eq!(err["code"], "ERR_INVALID_INPUT");
+
+    assert!(
+        !mem_home.exists(),
+        "invalid harness JSON must fail before creating $MEM_HOME"
+    );
+    assert!(
+        !mem_home.join("store.db").exists(),
+        "invalid harness JSON must fail before creating store.db"
+    );
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), bad_json);
+    assert!(!home_dir.join(".claude.json").exists());
+    assert!(!claude_dir.join("settings.json.mem-init.bak").exists());
+}

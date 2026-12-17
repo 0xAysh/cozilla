@@ -367,7 +367,15 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
         }
 
         if let Commands::Init { harness, print } = cli.command {
-            init::preflight_and_prepare_mem_home(&launch, harness, print)?;
+            let plan = init::plan_init(&launch, harness, print)?;
+            init::ensure_mem_home(&launch.mem_home)?;
+            let _kernel = Kernel::open(
+                launch.kernel_config(None),
+                OsClock::new(),
+                OsWorkspaceFs::new(),
+                OsEntropy::new(),
+            )?;
+            return init::commit_and_report_init(&launch, plan, harness, print, as_json, io);
         }
 
         if is_mcp {

@@ -20,6 +20,7 @@ use cz_core::{
 
 use crate::commands::{CommandEnv, binding_to_json};
 use crate::config::{LaunchBinding, LaunchConfig};
+use crate::io::CliIo;
 
 const AUTHOR_CLAUDE: &str = "claude-code:agent";
 const AUTHOR_CODEX: &str = "codex:agent";
@@ -1758,16 +1759,34 @@ fn preflight_init(
     })
 }
 
-/// Process-entry preflight for `mem init`: validates binding, `mem_binary`, `INV-03`, and
-/// symlinked targets (in write mode), then creates/tightens `$MEM_HOME` (`0700`) strictly
-/// BEFORE `Kernel::open` (`CLI-06a`).
-pub(crate) fn preflight_and_prepare_mem_home(
+/// Validated, side-effect-free `mem init` execution plan (`CLI-06a`, `INV-03`).
+pub(crate) struct InitPlan {
+    binding: LaunchBinding,
+    mem_binary: String,
+    planned_files: Vec<PlannedFile>,
+    notices: Vec<String>,
+}
+
+/// Validate binding, executable `mem` binary, `INV-03`, symlink guards, and all harness target
+/// configs strictly BEFORE mutating `$MEM_HOME`, `store.db`, or any harness file (`CLI-06a`).
+pub(crate) fn plan_init(
     launch: &LaunchConfig,
     harness: Option<Harness>,
     print: bool,
-) -> Result<(), KernelError> {
-    let _ = preflight_init(launch, harness, print)?;
-    ensure_mem_home(&launch.mem_home)
+) -> Result<InitPlan, KernelError> {
+    let preflight = preflight_init(launch, harness, print)?;
+    let mem_binary = preflight.mem_binary.to_string_lossy().into_owned();
+    let mut notices = Vec::new();
+    let planned_files = match harness {
+        Some(h) => plan_harness(launch, h, &mem_binary, print, &mut notices)?,
+        None => Vec::new(),
+    };
+    Ok(InitPlan {
+        binding: preflight.binding,
+        mem_binary,
+        planned_files,
+        notices,
+    })
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -1794,80 +1813,80 @@ fn write_line(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
     writeln!(out, "{line}").map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))
 }
 
+/// Commit a previously validated [`InitPlan`] and render the JSON or human report (`CLI-06a`).
+pub(crate) fn commit_and_report_init(
+    launch: &LaunchConfig,
+    plan: InitPlan,
+    harness: Option<Harness>,
+    print: bool,
+    as_json: bool,
+    io: &mut CliIo<'_>,
+) -> Result<i32, KernelError> {
+    let files = commit_planned_files(plan.planned_files)?;
+
+    let report = InitReport {
+        mem_home: launch.mem_home.to_string_lossy().into_owned(),
+        db_path: launch.db_path.to_string_lossy().into_owned(),
+        mem_binary: plan.mem_binary,
+        harness: harness.map(Harness::as_str),
+        mode: if print { "print" } else { "write" },
+        binding: binding_to_json(&plan.binding),
+        files,
+        notices: plan.notices,
+    };
+
+    if as_json {
+        write_line(io.stdout, &serde_json::to_string(&report)?)?;
+    } else {
+        write_line(io.stdout, &format!("mem_home: {}", report.mem_home))?;
+        write_line(io.stdout, &format!("db_path: {}", report.db_path))?;
+        write_line(io.stdout, &format!("mem_binary: {}", report.mem_binary))?;
+        let mut scope_line = format!(
+            "scope: {} ({})",
+            plan.binding.chain.primary,
+            plan.binding.source.as_str()
+        );
+        if let Some(ref parent) = plan.binding.parent {
+            scope_line.push_str(&format!(", parent={parent}"));
+        }
+        if plan.binding.ephemeral {
+            scope_line.push_str(", ephemeral");
+        }
+        write_line(io.stdout, &scope_line)?;
+
+        for file in &report.files {
+            if let Some(ref snippet) = file.snippet {
+                write_line(io.stdout, &format!("target: {} ({})", file.path, file.kind))?;
+                write!(io.stdout, "{snippet}")
+                    .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
+                if !snippet.ends_with('\n') {
+                    write_line(io.stdout, "")?;
+                }
+            } else {
+                write_line(
+                    io.stdout,
+                    &format!("{}: {} ({})", file.action.as_str(), file.path, file.kind),
+                )?;
+            }
+        }
+        for notice in &report.notices {
+            write_line(io.stdout, &format!("notice: {notice}"))?;
+        }
+    }
+
+    Ok(0)
+}
+
 /// Execute `mem init [--harness claude|codex|t3] [--print]` (`CLI-06a`, `CNN-01`, `INV-03`).
 pub(crate) fn cmd_init<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     harness: Option<Harness>,
     print: bool,
 ) -> Result<i32, KernelError> {
-    let preflight = preflight_init(env.launch, harness, print)?;
-    let mem_bin_str = preflight.mem_binary.to_string_lossy().into_owned();
-
-    // Plan all harness file edits before mutating disk so invalid existing files fail cleanly.
-    let mut notices = Vec::new();
-    let planned_files = match harness {
-        Some(h) => plan_harness(env.launch, h, &mem_bin_str, print, &mut notices)?,
-        None => Vec::new(),
-    };
-
+    let plan = plan_init(env.launch, harness, print)?;
     ensure_mem_home(&env.launch.mem_home)?;
     ensure_store_db_exists(env.kernel, env.launch)?;
-    let files = commit_planned_files(planned_files)?;
-
-    let report = InitReport {
-        mem_home: env.launch.mem_home.to_string_lossy().into_owned(),
-        db_path: env.launch.db_path.to_string_lossy().into_owned(),
-        mem_binary: mem_bin_str,
-        harness: harness.map(Harness::as_str),
-        mode: if print { "print" } else { "write" },
-        binding: binding_to_json(&preflight.binding),
-        files,
-        notices,
-    };
-
-    if env.as_json {
-        write_line(env.io.stdout, &serde_json::to_string(&report)?)?;
-    } else {
-        write_line(env.io.stdout, &format!("mem_home: {}", report.mem_home))?;
-        write_line(env.io.stdout, &format!("db_path: {}", report.db_path))?;
-        write_line(env.io.stdout, &format!("mem_binary: {}", report.mem_binary))?;
-        let mut scope_line = format!(
-            "scope: {} ({})",
-            preflight.binding.chain.primary,
-            preflight.binding.source.as_str()
-        );
-        if let Some(ref parent) = preflight.binding.parent {
-            scope_line.push_str(&format!(", parent={parent}"));
-        }
-        if preflight.binding.ephemeral {
-            scope_line.push_str(", ephemeral");
-        }
-        write_line(env.io.stdout, &scope_line)?;
-
-        for file in &report.files {
-            if let Some(ref snippet) = file.snippet {
-                write_line(
-                    env.io.stdout,
-                    &format!("target: {} ({})", file.path, file.kind),
-                )?;
-                write!(env.io.stdout, "{snippet}")
-                    .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
-                if !snippet.ends_with('\n') {
-                    write_line(env.io.stdout, "")?;
-                }
-            } else {
-                write_line(
-                    env.io.stdout,
-                    &format!("{}: {} ({})", file.action.as_str(), file.path, file.kind),
-                )?;
-            }
-        }
-        for notice in &report.notices {
-            write_line(env.io.stdout, &format!("notice: {notice}"))?;
-        }
-    }
-
-    Ok(0)
+    commit_and_report_init(env.launch, plan, harness, print, env.as_json, env.io)
 }
 
 #[cfg(test)]
