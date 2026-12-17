@@ -15,7 +15,7 @@
 #   - `subject` -> `title` (when `title` is absent/empty)
 #   - remaining non-CON-07 keys -> `meta` (never stripping `trust_tier`, which `mem ingest` rejects)
 #
-# Uses `jq` (+ sha256sum/shasum/openssl) when available; falls back to `python3` stdlib.
+# Requires `python3` (stdlib only) for JSON rewriting.
 #
 # Usage:
 #   jsonl-import.sh [--mem <bin>] [--db <path>] [--scope <id>] [--channel <ch>] \
@@ -177,99 +177,6 @@ fi
 
 DEFAULT_REF_CHANNEL="${CHANNEL:-jsonl}"
 
-# Select shell sha256 command for the `jq` fast path.
-SHA_CMD=""
-if command -v sha256sum >/dev/null 2>&1; then
-  SHA_CMD="sha256sum"
-elif command -v shasum >/dev/null 2>&1; then
-  SHA_CMD="shasum"
-elif command -v openssl >/dev/null 2>&1; then
-  SHA_CMD="openssl"
-fi
-
-hash_line_16() {
-  local out
-  case "$SHA_CMD" in
-    sha256sum)
-      out="$(printf '%s' "$1" | sha256sum)"
-      ;;
-    shasum)
-      out="$(printf '%s' "$1" | shasum -a 256)"
-      ;;
-    openssl)
-      out="$(printf '%s' "$1" | openssl dgst -sha256 -r)"
-      ;;
-  esac
-  printf '%s' "${out:0:16}"
-}
-
-stream_with_jq() {
-  local line trimmed sha
-  local jq_filter
-  jq_filter='
-    ["scope","parent_scope","channel","event_time","author","body","external_ref",
-     "entities","title","raw","kind","root_id","session_id","meta"] as $allowed |
-    (index("\t")) as $tab |
-    .[:$tab] as $sha |
-    .[($tab + 1):] as $raw |
-    (try ($raw | fromjson) catch null) as $parsed |
-    if ($parsed | type) != "object" then
-      $raw
-    else
-      $parsed
-      | (if ((.channel | type) == "string") and ((.channel | gsub("^\\s+|\\s+$"; "")) != "")
-         then .channel else $default_ch end) as $ch
-      | (if ((has("external_ref") | not)
-             or (.external_ref == null)
-             or ((.external_ref | type) == "string" and ((.external_ref | gsub("^\\s+|\\s+$"; "")) == "")))
-         then .external_ref = ($ch + ":" + $file_id + ":" + $sha)
-         else . end)
-      | ([keys[] | select((. as $k | $allowed | index($k)) == null and . != "trust_tier")]) as $extras
-      | if ($extras | length) == 0 then
-          .
-        else
-          . as $obj
-          | (((($obj.body // "") | type) == "string" and (($obj.body // "") | gsub("^\\s+|\\s+$"; "")) != "")
-             or ((($obj.title // "") | type) == "string" and (($obj.title // "") | gsub("^\\s+|\\s+$"; "")) != "")
-             or ((($obj.raw // "") | type) == "string" and (($obj.raw // "") | gsub("^\\s+|\\s+$"; "")) != "")) as $has_content
-          | (if $has_content then null
-             else (["text","content","message"]
-                   | map(select(($obj[.] | type) == "string" and (($obj[.] | gsub("^\\s+|\\s+$"; "")) != "")))
-                   | .[0])
-             end) as $body_alias
-          | (if ((($obj.title // "") | type) == "string" and (($obj.title // "") | gsub("^\\s+|\\s+$"; "")) != "") then null
-             elif (($obj.subject | type) == "string" and (($obj.subject | gsub("^\\s+|\\s+$"; "")) != "")) then "subject"
-             else null end) as $title_alias
-          | (if $body_alias != null then .body = $obj[$body_alias] else . end)
-          | (if $title_alias != null then .title = $obj[$title_alias] else . end)
-          | (if ($has_content | not) and ($body_alias == null) and ($title_alias == null) then .raw = $raw else . end)
-          | (if ((has("meta") | not) or (.meta == null)) then .meta = {} else . end)
-          | if (.meta | type) == "object" then
-              reduce ($extras[] | select(. != $body_alias and . != $title_alias)) as $k (
-                .;
-                (if (.meta | has($k) | not) then .meta[$k] = .[$k] else . end) | del(.[$k])
-              )
-            else
-              .
-            end
-          | (if $body_alias != null then del(.[$body_alias]) else . end)
-          | (if $title_alias != null then del(.[$title_alias]) else . end)
-        end
-      | tojson
-    end
-  '
-
-  while IFS= read -r line || [ -n "$line" ]; do
-    line="${line%$'\r'}"
-    trimmed="${line#"${line%%[![:space:]]*}"}"
-    if [ -z "$trimmed" ]; then
-      continue
-    fi
-    sha="$(hash_line_16 "$line")"
-    printf '%s\t%s\n' "$sha" "$line"
-  done | jq -R -r -c --arg default_ch "$DEFAULT_REF_CHANNEL" --arg file_id "$FILE_ID" "$jq_filter"
-}
-
 stream_with_python() {
   local py_code
   py_code='
@@ -348,14 +255,11 @@ for raw_in in sys.stdin:
 }
 
 run_stream() {
-  if command -v jq >/dev/null 2>&1 && [ -n "$SHA_CMD" ]; then
-    stream_with_jq
-  elif command -v python3 >/dev/null 2>&1; then
-    stream_with_python
-  else
-    echo "error: jsonl-import.sh requires either 'jq' (+ sha256sum/shasum/openssl) or 'python3'" >&2
+  if ! command -v python3 >/dev/null 2>&1; then
+    echo "error: jsonl-import.sh requires python3" >&2
     exit 1
   fi
+  stream_with_python
 }
 
 if [ "$INPUT_FILE" = "-" ]; then

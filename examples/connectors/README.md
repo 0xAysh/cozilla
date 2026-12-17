@@ -4,7 +4,7 @@ Thin external connectors that pipe `CON-07` JSONL envelopes into `mem ingest` (n
 
 ## `jsonl-import.sh` (`CNN-02`)
 
-Imports a JSONL file of `CON-07` envelopes or loose JSON objects idempotently using `jq` (or `python3` fallback). Records without `external_ref` receive `<channel>:<basename>:<sha256(raw_line)[:16]>`; re-running the same file ingests `0` new Events.
+Imports a JSONL file of `CON-07` envelopes or loose JSON objects idempotently using `python3` (stdlib only). Records without `external_ref` receive `<channel>:<basename>:<sha256(raw_line)[:16]>`; re-running the same file ingests `0` new Events.
 
 ```bash
 ./examples/connectors/jsonl-import.sh --db /path/to/store.db --scope repo:demo --channel notes records.jsonl

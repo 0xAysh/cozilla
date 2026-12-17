@@ -26,18 +26,6 @@ fn tool_available(name: &str) -> bool {
         .is_ok_and(|s| s.success())
 }
 
-#[cfg(unix)]
-fn find_in_path(name: &str) -> Option<PathBuf> {
-    let path_var = std::env::var_os("PATH")?;
-    for dir in std::env::split_paths(&path_var) {
-        let candidate = dir.join(name);
-        if candidate.is_file() {
-            return Some(candidate);
-        }
-    }
-    None
-}
-
 fn run_mem_json(home_dir: &Path, mem_home: &Path, db_path: &Path, args: &[&str]) -> Value {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mem"));
     cmd.env_clear();
@@ -83,12 +71,8 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
         eprintln!("skipping jsonl_import_smoke_idempotent_and_loose_records: bash unavailable");
         return;
     }
-    let has_jq = tool_available("jq");
-    let has_py = tool_available("python3");
-    if !has_jq && !has_py {
-        eprintln!(
-            "skipping jsonl_import_smoke_idempotent_and_loose_records: neither jq nor python3 available"
-        );
+    if !tool_available("python3") {
+        eprintln!("skipping jsonl_import_smoke_idempotent_and_loose_records: python3 unavailable");
         return;
     }
 
@@ -207,31 +191,6 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
         &["diff", "--scope", scope, "--since", "0"],
     );
     assert_eq!(diff2["events"].as_array().unwrap().len(), 3);
-
-    // If both jq and python3 are installed on Unix, also verify python3 fallback
-    // produces the exact same external_ref hashes (0 new events).
-    #[cfg(unix)]
-    if has_jq && has_py {
-        let no_jq_bin = root.join("no_jq_bin");
-        fs::create_dir_all(&no_jq_bin).unwrap();
-        for tool in ["bash", "basename", "python3"] {
-            if let Some(target) = find_in_path(tool) {
-                std::os::unix::fs::symlink(target, no_jq_bin.join(tool)).unwrap();
-            }
-        }
-        let out_py = run_script(Some(no_jq_bin.as_os_str()));
-        assert_eq!(
-            out_py.status.code(),
-            Some(0),
-            "python3 fallback failed:\nstdout: {}\nstderr: {}",
-            String::from_utf8_lossy(&out_py.stdout),
-            String::from_utf8_lossy(&out_py.stderr),
-        );
-        let summary_py = parse_stdout_json(&out_py);
-        assert_eq!(summary_py["ingested"], 0);
-        assert_eq!(summary_py["deduplicated"], 3);
-        assert_eq!(summary_py["errors"], json!([]));
-    }
 }
 
 #[test]
