@@ -1,16 +1,20 @@
 //! Harness hook handlers (`mem hook <user-prompt-submit|post-tool-use|stop>`, `CLI-05`, `OPEN-06`).
 
-use std::fs::{self, File};
-use std::io::{BufRead, Read, Seek, SeekFrom, Write};
+use std::fs;
+use std::io::{BufRead, Write};
 
 use serde_json::{Value, json};
 
 use cz_coding::{CodingHarness, GateRequest};
 use cz_core::{
-    ChannelName, Clock, Entropy, FinalizeTurnRequest, IngestRequest, Kernel, KernelError,
-    ResourceKey, SessionId, WorkspaceFs,
+    ChannelName, Clock, Entropy, FinalizeTurnRequest, Kernel, KernelError, ResourceKey, SessionId,
+    WorkspaceFs,
 };
 
+use crate::catchup::{
+    TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request,
+    read_last_assistant_from_transcript_since, turn_event_refs,
+};
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::CliIo;
 use crate::pid_session::write_pid_session_file;
@@ -282,7 +286,18 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                         .is_none_or(|given| given == path)
                         .then_some((path, offset))
                 })
-                .map(|(path, offset)| extract_last_assistant_from_transcript_since(path, offset))
+                .map(|(path, offset)| {
+                    match read_last_assistant_from_transcript_since(path, offset) {
+                        TranscriptReadOutcome::Scanned {
+                            assistant_text,
+                            observed_model,
+                            ..
+                        } => (assistant_text, observed_model),
+                        TranscriptReadOutcome::Unreadable
+                        | TranscriptReadOutcome::Truncated
+                        | TranscriptReadOutcome::Unchanged => (None, None),
+                    }
+                })
                 .unwrap_or((None, None));
 
             if observed_model.is_none() {
@@ -311,48 +326,27 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             let resolved_turn_id = payload_turn_id.or_else(|| turn.map(|turn| turn.turn_id));
             let (external_ref, previous_ref) = match (explicit_ref, &resolved_turn_id) {
                 (Some(key), _) => (Some(key.to_owned()), None),
-                (None, Some(turn_id)) => (
-                    Some(format!(
-                        "hook:stop-v2:{}:{session_id}:{turn_id}",
-                        session_id.as_str().len()
-                    )),
-                    Some(format!("hook:stop:{turn_id}")),
-                ),
+                (None, Some(turn_id)) => {
+                    let (ext, prev) = turn_event_refs(session_id, turn_id);
+                    (Some(ext), Some(prev))
+                }
                 (None, None) => (None, None),
             };
 
             let mut ingested_id = None;
             let mut tombstoned = false;
             if !body.is_empty() {
-                let now_ms = kernel.clock().now_ms();
-                let mut meta = json!({ "capture": capture });
-                if let Some(resources) = payload.get("resources")
-                    && resources.is_array()
-                {
-                    meta["resources"] = resources.clone();
-                }
-                let request = IngestRequest {
+                let request = build_turn_ingest_request(TurnEventInput {
                     scope: scope_chain.primary,
-                    parent_scope: None,
-                    auto_create_scope: true,
-                    channel: ChannelName::parse("claude-code")?,
-                    event_time: now_ms,
+                    event_time: kernel.clock().now_ms(),
                     author,
-                    session_id: Some(session_id.clone()),
-                    bound_session_id: Some(session_id.clone()),
+                    session_id,
                     external_ref,
-                    entities: String::new(),
-                    title: payload
-                        .get("title")
-                        .and_then(Value::as_str)
-                        .unwrap_or("agent turn")
-                        .to_owned(),
+                    title: payload.get("title").and_then(Value::as_str),
                     body,
-                    raw: String::new(),
-                    kind: "turn".to_owned(),
-                    root_id: None,
-                    meta,
-                };
+                    capture,
+                    resources: payload.get("resources"),
+                })?;
                 let receipt = kernel.ingest_session_event(request, previous_ref.as_deref())?;
                 tombstoned = receipt.tombstoned;
                 if tombstoned {
@@ -424,70 +418,4 @@ fn transcript_cursor(path: &str) -> Option<Value> {
             "transcript_offset": file.len(),
         })
     })
-}
-
-#[allow(clippy::disallowed_methods)]
-fn extract_last_assistant_from_transcript_since(
-    path: &str,
-    offset: u64,
-) -> (Option<String>, Option<String>) {
-    let Ok(mut file) = File::open(path) else {
-        return (None, None);
-    };
-    if file.seek(SeekFrom::Start(offset)).is_err() {
-        return (None, None);
-    }
-    let mut content = String::new();
-    if file.read_to_string(&mut content).is_err() {
-        return (None, None);
-    }
-
-    for line in content.lines().rev() {
-        let trimmed = line.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
-            continue;
-        };
-        let is_assistant = val.get("type").and_then(Value::as_str) == Some("assistant")
-            || val.get("role").and_then(Value::as_str) == Some("assistant")
-            || val
-                .get("message")
-                .and_then(|m| m.get("role"))
-                .and_then(Value::as_str)
-                == Some("assistant");
-        if !is_assistant {
-            continue;
-        }
-        let model = val
-            .get("message")
-            .and_then(|m| m.get("model"))
-            .or_else(|| val.get("model"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-            .map(str::to_owned);
-
-        let content_val = val
-            .get("message")
-            .and_then(|m| m.get("content"))
-            .or_else(|| val.get("content"));
-        if let Some(s) = content_val.and_then(Value::as_str)
-            && !s.trim().is_empty()
-        {
-            return (Some(s.to_owned()), model);
-        }
-        if let Some(arr) = content_val.and_then(Value::as_array) {
-            let texts: Vec<&str> = arr
-                .iter()
-                .filter_map(|part| part.get("text").and_then(Value::as_str))
-                .collect();
-            let joined = texts.join("\n");
-            if !joined.trim().is_empty() {
-                return (Some(joined), model);
-            }
-        }
-    }
-    (None, None)
 }

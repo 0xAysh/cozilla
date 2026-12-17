@@ -1,6 +1,7 @@
 //! `cz-cli` — generic, testable `mem` CLI edge adapter (`CON-11`, `CLI-01`..`CLI-06`).
 
 mod auto_scope;
+mod catchup;
 mod commands;
 mod config;
 mod hooks;
