@@ -26,8 +26,9 @@ pub use ids::{
 pub use ops::{
     AnchorCacheWrite, AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, FeedbackReceipt,
     FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest, IngestReceipt,
-    IngestRequest, PruneReport, QuarantineReport, SaveItemReceipt, SaveItemRequest, SearchHit,
-    SearchRequest, SearchResponse, SliceRequest, SliceResponse, TurnOutcomeReceipt,
+    IngestRequest, PruneReport, QuarantineReport, RecordOpTraceRequest, SaveItemReceipt,
+    SaveItemRequest, SearchHit, SearchRequest, SearchResponse, SliceRequest, SliceResponse,
+    TurnOutcomeReceipt,
 };
 pub use reads::{
     EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,
@@ -43,8 +44,8 @@ pub use records::{
     ItemStatus, ScopeRecord, SessionState, SessionTurn, SimilarItemHit, TombstoneRecord,
 };
 pub use trace::{
-    GateCandidatesPayload, GateDecisionReason, LatencySummary, TraceCandidateSummary,
-    TraceFeedback, TraceOpKind, TraceRecord, TraceStats,
+    GateCandidatesPayload, GateDecisionReason, LatencySummary, OpTracePayload, ResumeTracePayload,
+    TraceCandidateSummary, TraceFeedback, TraceOpKind, TraceRecord, TraceStats, VerifyTracePayload,
 };
 pub(crate) use trace::{
     SaveKindClass, SaveTracePayload, SearchTraceCandidate, SearchTracePayload, SliceTracePayload,

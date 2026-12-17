@@ -7,16 +7,21 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::KernelError;
+use crate::scopes::validate_scope_in_binding;
 use crate::seams::{Clock, Entropy};
 use crate::sessions::append_session_turn_trace_in_tx;
 use crate::tombstones::filter_tombstoned_ids_in_tx;
 use crate::types::{
-    ChannelName, EpochMs, FeedbackReceipt, LatencySummary, ScopeId, SearchTraceCandidate,
-    SearchTracePayload, SessionId, SliceTracePayload, TraceCitationEntry, TraceFeedback, TraceId,
-    TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
+    ChannelName, EpochMs, FeedbackReceipt, LatencySummary, OpTracePayload, RecordOpTraceRequest,
+    ScopeId, SearchTraceCandidate, SearchTracePayload, SessionId, SliceTracePayload,
+    TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats,
+    TurnOutcomeReceipt,
 };
 
 const MS_PER_DAY: i64 = 86_400_000;
+const MAX_RESUME_EMITTED_IDS: usize = 64;
+const MAX_VERIFY_TRACE_ITEMS: usize = 50;
+const MAX_OP_TRACE_ID_BYTES: usize = 128;
 
 pub(crate) struct NewTrace<'a> {
     pub scope_id: &'a ScopeId,
@@ -137,6 +142,151 @@ pub(crate) fn commit_read_trace(
 
     tx.commit()?;
     Ok((trace_id, tombstoned))
+}
+
+/// Record a vertical operation trace for `TraceOpKind::Resume` or `TraceOpKind::Verify` (`CON-06`, `TRC-01`).
+///
+/// Rejects all other `TraceOpKind` variants, validates scope narrowing against `ctx.binding()`,
+/// strips any concurrently tombstoned IDs inside `BEGIN IMMEDIATE` so purged records are never
+/// resurrected in telemetry, and registers the trace on the active `session_turns` row when bound.
+pub(crate) fn record_op_trace(
+    conn: &mut Connection,
+    req: RecordOpTraceRequest,
+    default_model_id: &str,
+    retention_days: u32,
+    clock: &dyn Clock,
+    entropy: &dyn Entropy,
+) -> Result<TraceId, KernelError> {
+    match (req.op_kind, &req.payload) {
+        (TraceOpKind::Resume, OpTracePayload::Resume(_))
+        | (TraceOpKind::Verify, OpTracePayload::Verify(_)) => {}
+        (TraceOpKind::Resume | TraceOpKind::Verify, _) => {
+            return Err(KernelError::InvalidInput(
+                "record_op_trace payload does not match op_kind".to_owned(),
+            ));
+        }
+        (other, _) => {
+            return Err(KernelError::InvalidInput(format!(
+                "record_op_trace only supports 'resume' or 'verify', got '{other}'"
+            )));
+        }
+    }
+
+    if !req.latency_ms.is_finite() || req.latency_ms < 0.0 {
+        return Err(KernelError::InvalidInput(
+            "record_op_trace latency_ms must be finite and >= 0.0".to_owned(),
+        ));
+    }
+
+    let model_id: String = match req.model_id {
+        Some(m) => {
+            let trimmed = m.trim();
+            if trimmed.is_empty() || trimmed.len() > 128 || trimmed.chars().any(char::is_control) {
+                return Err(KernelError::InvalidInput(
+                    "record_op_trace model_id must be 1..=128 non-control characters".to_owned(),
+                ));
+            }
+            trimmed.to_owned()
+        }
+        None => default_model_id.to_owned(),
+    };
+
+    match &req.payload {
+        OpTracePayload::Resume(p) => {
+            if p.emitted_ids.len() > MAX_RESUME_EMITTED_IDS {
+                return Err(KernelError::InvalidInput(format!(
+                    "resume trace accepts at most {MAX_RESUME_EMITTED_IDS} emitted_ids"
+                )));
+            }
+            if p.emitted_ids.iter().any(|id| {
+                id.is_empty()
+                    || id.len() > MAX_OP_TRACE_ID_BYTES
+                    || id.chars().any(char::is_control)
+            }) {
+                return Err(KernelError::InvalidInput(
+                    "resume trace emitted_ids must be 1..=128 non-control characters".to_owned(),
+                ));
+            }
+        }
+        OpTracePayload::Verify(p) => {
+            if p.item_ids.len() > MAX_VERIFY_TRACE_ITEMS
+                || p.statuses.len() > MAX_VERIFY_TRACE_ITEMS
+            {
+                return Err(KernelError::InvalidInput(format!(
+                    "verify trace accepts at most {MAX_VERIFY_TRACE_ITEMS} items"
+                )));
+            }
+        }
+    }
+
+    validate_scope_in_binding(conn, &req.scope_id, req.ctx.binding())?;
+
+    let now_ms = clock.now_ms();
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+
+    let check_ids: Vec<String> = match &req.payload {
+        OpTracePayload::Resume(p) => {
+            let mut ids = p.emitted_ids.clone();
+            if let Some(cp) = &p.checkpoint_id {
+                ids.push(cp.as_str().to_owned());
+            }
+            ids
+        }
+        OpTracePayload::Verify(p) => {
+            let mut ids: Vec<String> = p.item_ids.iter().map(|id| id.as_str().to_owned()).collect();
+            ids.extend(p.statuses.keys().map(|id| id.as_str().to_owned()));
+            ids
+        }
+    };
+    let tombstoned = filter_tombstoned_ids_in_tx(&tx, &check_ids)?;
+
+    let (emitted_ids, injected_tokens, candidates_json) = match req.payload {
+        OpTracePayload::Resume(mut p) => {
+            if p.checkpoint_id
+                .as_ref()
+                .is_some_and(|id| tombstoned.contains(id.as_str()))
+            {
+                p.checkpoint_id = None;
+            }
+            p.emitted_ids.retain(|id| !tombstoned.contains(id));
+            let emitted = p.emitted_ids.clone();
+            let tokens = p.token_count;
+            let json = serde_json::to_string(&p)?;
+            (emitted, tokens, json)
+        }
+        OpTracePayload::Verify(mut p) => {
+            p.item_ids.retain(|id| !tombstoned.contains(id.as_str()));
+            p.statuses.retain(|id, _| !tombstoned.contains(id.as_str()));
+            let json = serde_json::to_string(&p)?;
+            (Vec::new(), 0, json)
+        }
+    };
+
+    let trace_id = insert_trace(
+        &tx,
+        NewTrace {
+            scope_id: &req.scope_id,
+            channel: req.ctx.channel(),
+            model_id: &model_id,
+            op_kind: req.op_kind,
+            latency_ms: req.latency_ms,
+            zone1_hash: None,
+            gate_fired: false,
+            injected_tokens,
+            emitted_ids: &emitted_ids,
+            candidates_json: Some(candidates_json),
+        },
+        clock,
+        entropy,
+    )?;
+
+    if let Some(sid) = req.ctx.session_id() {
+        append_session_turn_trace_in_tx(&tx, sid, &trace_id, now_ms)?;
+    }
+
+    tx.commit()?;
+    purge_expired_traces(conn, retention_days, now_ms)?;
+    Ok(trace_id)
 }
 
 /// Persist a Trace row inside the caller's active transaction (`TRC-01`).

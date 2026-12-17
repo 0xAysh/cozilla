@@ -6,7 +6,7 @@ use super::ids::{
     Sha256Hex, TraceId, WorkspaceRoot,
 };
 use super::records::{AnchorStatus, EventRecord, ItemRecord, SimilarItemHit, TombstoneRecord};
-use super::trace::{TraceFeedback, TraceOpKind};
+use super::trace::{OpTracePayload, TraceFeedback, TraceOpKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -425,4 +425,24 @@ pub struct FinalizeTurnReceipt {
     pub cited: Option<bool>,
     /// Per-trace citation outcome receipts.
     pub outcomes: Vec<TurnOutcomeReceipt>,
+}
+
+/// Request for `Kernel::record_op_trace` (`CON-06`, `TRC-01`).
+///
+/// Accepts only `TraceOpKind::Resume` and `TraceOpKind::Verify`; all other `TraceOpKind`
+/// variants or mismatched `op_kind`/`payload` pairs return `ERR_INVALID_INPUT`.
+#[derive(Clone, Debug)]
+pub struct RecordOpTraceRequest {
+    /// Transport-bound caller identity.
+    pub ctx: RequestContext,
+    /// Primary scope of the operation (must lie within `ctx.binding()`).
+    pub scope_id: ScopeId,
+    /// Operation kind (`TraceOpKind::Resume` or `TraceOpKind::Verify` only).
+    pub op_kind: TraceOpKind,
+    /// Measured operation latency in milliseconds (must be finite and `>= 0.0`).
+    pub latency_ms: f64,
+    /// Optional model ID override (defaults to `KernelConfig::default_model_id` when `None`).
+    pub model_id: Option<String>,
+    /// Typed operation payload matching `op_kind`.
+    pub payload: OpTracePayload,
 }

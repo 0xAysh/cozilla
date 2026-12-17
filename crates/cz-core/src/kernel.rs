@@ -26,12 +26,12 @@ use crate::types::{
     AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorRecord, AuthorId, DiffReport, DoctorReport,
     EnsureScopeRequest, EpochMs, FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest,
     ForgetMode, ForgetTargetPreview, GcReport, HumanApproval, InboxRequest, IngestReceipt,
-    IngestRequest, ItemId, ItemRecord, KernelConfig, PruneReport, QuarantineReport, RequestContext,
-    ResourceKey, SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord,
-    SearchRequest, SearchResponse, SearchTraceCandidate, SessionId, SessionState, SessionTurn,
-    SliceRequest, SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry,
-    TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
-    WorkspaceRoot,
+    IngestRequest, ItemId, ItemRecord, KernelConfig, PruneReport, QuarantineReport,
+    RecordOpTraceRequest, RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest,
+    ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest, SearchResponse, SearchTraceCandidate,
+    SessionId, SessionState, SessionTurn, SliceRequest, SliceResponse, TombstoneRecord,
+    TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind, TraceRecord,
+    TraceStats, TurnOutcomeReceipt, WorkspaceRoot,
 };
 use crate::verify_invariant;
 
@@ -647,6 +647,19 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     // ------------------------------------------------------------------------
     // Observability & Diagnostics (TRC-01..04, STO-04, CON-06)
     // ------------------------------------------------------------------------
+
+    /// Record a vertical operation trace for `TraceOpKind::Resume` or `TraceOpKind::Verify` (`CON-06`, `TRC-01`).
+    pub fn record_op_trace(&self, req: RecordOpTraceRequest) -> Result<TraceId, KernelError> {
+        let mut conn = self.lock_writer()?;
+        traces::record_op_trace(
+            &mut conn,
+            req,
+            &self.config.default_model_id,
+            self.config.trace_retention_days,
+            &self.clock,
+            &self.entropy,
+        )
+    }
 
     /// List recent `traces` (`CON-06`, `CON-11`).
     pub fn list_traces(

@@ -4,7 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use super::context::TrustTier;
-use super::ids::{ChannelName, EpochMs, ScopeId, TraceId};
+use super::ids::{ChannelName, EpochMs, ItemId, ScopeId, TraceId};
 use super::ops::HitSource;
 use super::records::{AnchorStatus, ItemStatus};
 use crate::error::KernelError;
@@ -367,6 +367,38 @@ pub(crate) struct SaveTracePayload {
     pub similar_active_count: usize,
 }
 
+/// Stored `candidates_json` payload for a `resume` trace (`TRC-01`, `RES-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResumeTracePayload {
+    /// Checkpoint Item ID included in the Resume Packet, if any.
+    pub checkpoint_id: Option<ItemId>,
+    /// Emitted Item and Event IDs surfaced in the Resume Packet.
+    pub emitted_ids: Vec<String>,
+    /// Estimated token count of the compiled Resume Packet.
+    pub token_count: u32,
+    /// True when a workspace snapshot (reported or live) was included.
+    pub has_workspace_snapshot: bool,
+}
+
+/// Stored `candidates_json` payload for a `verify` trace (`TRC-01`, `ANC-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyTracePayload {
+    /// Verified Item IDs in request order.
+    pub item_ids: Vec<ItemId>,
+    /// Worst-wins aggregated freshness status per verified Item ID.
+    pub statuses: BTreeMap<ItemId, AnchorStatus>,
+}
+
+/// Typed operation payload for `Kernel::record_op_trace` (`CON-06`, `TRC-01`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum OpTracePayload {
+    /// Telemetry payload for a `resume` operation (`RES-01`).
+    Resume(ResumeTracePayload),
+    /// Telemetry payload for a `verify` operation (`ANC-01`).
+    Verify(VerifyTracePayload),
+}
+
 /// Stored `candidates_json` payload for a `gate` trace (`TRC-01`, `US-24`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GateCandidatesPayload {
@@ -646,6 +678,26 @@ impl TraceRecord {
         self.candidates_json
             .as_ref()
             .and_then(|v| serde_json::from_value::<GateCandidatesPayload>(v.clone()).ok())
+    }
+
+    /// Deserialize `candidates_json` as a `ResumeTracePayload` when `op_kind == TraceOpKind::Resume`.
+    pub fn resume_payload(&self) -> Option<ResumeTracePayload> {
+        if self.op_kind != TraceOpKind::Resume {
+            return None;
+        }
+        self.candidates_json
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<ResumeTracePayload>(v.clone()).ok())
+    }
+
+    /// Deserialize `candidates_json` as a `VerifyTracePayload` when `op_kind == TraceOpKind::Verify`.
+    pub fn verify_payload(&self) -> Option<VerifyTracePayload> {
+        if self.op_kind != TraceOpKind::Verify {
+            return None;
+        }
+        self.candidates_json
+            .as_ref()
+            .and_then(|v| serde_json::from_value::<VerifyTracePayload>(v.clone()).ok())
     }
 }
 

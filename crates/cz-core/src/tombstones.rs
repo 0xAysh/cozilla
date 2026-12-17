@@ -9,9 +9,9 @@ use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sanitize::redact_secrets_str;
 use crate::seams::{Clock, Entropy};
 use crate::types::{
-    ForgetMode, ForgetTargetPreview, GateCandidatesPayload, HumanApproval, ItemStatus, ScopeId,
-    SearchTracePayload, SliceTracePayload, TombstoneRecord, TombstoneTarget, TraceOpKind,
-    TrustTier,
+    ForgetMode, ForgetTargetPreview, GateCandidatesPayload, HumanApproval, ItemStatus,
+    ResumeTracePayload, ScopeId, SearchTracePayload, SliceTracePayload, TombstoneRecord,
+    TombstoneTarget, TraceOpKind, TrustTier, VerifyTracePayload,
 };
 
 /// Inspect an erasure target before Human Approval without revealing hidden content (`CLI-02`).
@@ -494,6 +494,40 @@ fn scrub_candidates_json(
                 payload
                     .candidates
                     .retain(|c| c.id != target_id && c.root_id != target_id);
+                let out = serde_json::to_string(&payload)?;
+                if out.contains(target_id) {
+                    Ok(None)
+                } else {
+                    Ok(Some(out))
+                }
+            } else {
+                scrub_legacy_candidates_json(raw, target_id)
+            }
+        }
+        Some(TraceOpKind::Resume) => {
+            if let Ok(mut payload) = serde_json::from_str::<ResumeTracePayload>(raw) {
+                if payload
+                    .checkpoint_id
+                    .as_ref()
+                    .is_some_and(|id| id.as_str() == target_id)
+                {
+                    payload.checkpoint_id = None;
+                }
+                payload.emitted_ids.retain(|id| id != target_id);
+                let out = serde_json::to_string(&payload)?;
+                if out.contains(target_id) {
+                    Ok(None)
+                } else {
+                    Ok(Some(out))
+                }
+            } else {
+                scrub_legacy_candidates_json(raw, target_id)
+            }
+        }
+        Some(TraceOpKind::Verify) => {
+            if let Ok(mut payload) = serde_json::from_str::<VerifyTracePayload>(raw) {
+                payload.item_ids.retain(|id| id.as_str() != target_id);
+                payload.statuses.retain(|id, _| id.as_str() != target_id);
                 let out = serde_json::to_string(&payload)?;
                 if out.contains(target_id) {
                     Ok(None)

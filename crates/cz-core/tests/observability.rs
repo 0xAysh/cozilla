@@ -1,9 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+use std::collections::BTreeMap;
+
 use cz_core::{
-    AuthorId, ChannelName, Clock, EnsureScopeRequest, ForgetMode, HumanApproval, Kernel,
-    KernelConfig, OsClock, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SearchRequest, SessionId, TombstoneTarget, TraceOpKind,
+    AnchorStatus, AuthorId, ChannelName, Clock, EnsureScopeRequest, ForgetMode, HumanApproval,
+    Kernel, KernelConfig, KernelError, OpTracePayload, OsClock, RecordOpTraceRequest,
+    RequestContext, ResumeTracePayload, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
+    SessionId, TombstoneTarget, TraceOpKind, VerifyTracePayload,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -193,4 +196,266 @@ fn os_clock_provides_sub_millisecond_microsecond_resolution() {
     let u1 = clk.monotonic_us();
     let u2 = clk.monotonic_us();
     assert!(u2 >= u1);
+}
+
+#[test]
+fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge() {
+    let (_dir, kernel) = open_test_kernel("claude-sonnet-4");
+    let scope = ensure_scope(&kernel, "ws:op-trace");
+    let other_scope = ensure_scope(&kernel, "ws:other-scope");
+    let ctx = ctx_for("ws:op-trace", "sess_op", "mcp-tool");
+
+    let save_simple = |title: &str| {
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: ctx.clone(),
+                scope: scope.clone(),
+                kind: "checkpoint".to_owned(),
+                title: title.to_owned(),
+                body: format!("Body for {title}"),
+                tags: String::new(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({}),
+                approval: Some(approval()),
+            })
+            .unwrap()
+            .item
+            .id
+    };
+    let item_purge = save_simple("Purge target checkpoint");
+    let item_keep = save_simple("Kept anti-pattern");
+
+    // 1. Disallowed op_kinds rejected with InvalidInput.
+    for disallowed in [
+        TraceOpKind::Gate,
+        TraceOpKind::Search,
+        TraceOpKind::Query,
+        TraceOpKind::Slice,
+        TraceOpKind::Save,
+        TraceOpKind::Claim,
+    ] {
+        let err = kernel
+            .record_op_trace(RecordOpTraceRequest {
+                ctx: ctx.clone(),
+                scope_id: scope.clone(),
+                op_kind: disallowed,
+                latency_ms: 2.5,
+                model_id: None,
+                payload: OpTracePayload::Resume(ResumeTracePayload {
+                    checkpoint_id: None,
+                    emitted_ids: Vec::new(),
+                    token_count: 10,
+                    has_workspace_snapshot: false,
+                }),
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err, KernelError::InvalidInput(_)),
+            "op_kind {disallowed} should fail with InvalidInput, got {err:?}"
+        );
+    }
+
+    // 2. Mismatched op_kind / payload rejected with InvalidInput.
+    let mismatch = kernel
+        .record_op_trace(RecordOpTraceRequest {
+            ctx: ctx.clone(),
+            scope_id: scope.clone(),
+            op_kind: TraceOpKind::Resume,
+            latency_ms: 1.0,
+            model_id: None,
+            payload: OpTracePayload::Verify(VerifyTracePayload {
+                item_ids: vec![item_keep.clone()],
+                statuses: BTreeMap::from([(item_keep.clone(), AnchorStatus::Current)]),
+            }),
+        })
+        .unwrap_err();
+    assert!(matches!(mismatch, KernelError::InvalidInput(_)));
+
+    // 3. Non-finite or negative latency rejected with InvalidInput.
+    for bad_latency in [-0.1, f64::NAN, f64::INFINITY] {
+        let err = kernel
+            .record_op_trace(RecordOpTraceRequest {
+                ctx: ctx.clone(),
+                scope_id: scope.clone(),
+                op_kind: TraceOpKind::Verify,
+                latency_ms: bad_latency,
+                model_id: None,
+                payload: OpTracePayload::Verify(VerifyTracePayload {
+                    item_ids: Vec::new(),
+                    statuses: BTreeMap::new(),
+                }),
+            })
+            .unwrap_err();
+        assert!(matches!(err, KernelError::InvalidInput(_)));
+    }
+
+    // 4. Out-of-binding scope_id rejected with PrivilegeViolation.
+    let widened = kernel
+        .record_op_trace(RecordOpTraceRequest {
+            ctx: ctx.clone(),
+            scope_id: other_scope,
+            op_kind: TraceOpKind::Resume,
+            latency_ms: 1.0,
+            model_id: None,
+            payload: OpTracePayload::Resume(ResumeTracePayload {
+                checkpoint_id: None,
+                emitted_ids: Vec::new(),
+                token_count: 0,
+                has_workspace_snapshot: false,
+            }),
+        })
+        .unwrap_err();
+    assert!(matches!(widened, KernelError::PrivilegeViolation(_)));
+
+    // 5. Record valid Resume trace and Verify trace referencing both items.
+    let resume_tid = kernel
+        .record_op_trace(RecordOpTraceRequest {
+            ctx: ctx.clone(),
+            scope_id: scope.clone(),
+            op_kind: TraceOpKind::Resume,
+            latency_ms: 8.5,
+            model_id: None,
+            payload: OpTracePayload::Resume(ResumeTracePayload {
+                checkpoint_id: Some(item_purge.clone()),
+                emitted_ids: vec![
+                    item_purge.as_str().to_owned(),
+                    item_keep.as_str().to_owned(),
+                ],
+                token_count: 420,
+                has_workspace_snapshot: true,
+            }),
+        })
+        .unwrap();
+
+    let verify_tid = kernel
+        .record_op_trace(RecordOpTraceRequest {
+            ctx: ctx.clone(),
+            scope_id: scope.clone(),
+            op_kind: TraceOpKind::Verify,
+            latency_ms: 3.25,
+            model_id: Some("custom-model".to_owned()),
+            payload: OpTracePayload::Verify(VerifyTracePayload {
+                item_ids: vec![item_purge.clone(), item_keep.clone()],
+                statuses: BTreeMap::from([
+                    (item_purge.clone(), AnchorStatus::Missing),
+                    (item_keep.clone(), AnchorStatus::Current),
+                ]),
+            }),
+        })
+        .unwrap();
+
+    // Verify stored trace fields before purge.
+    let resume_before = kernel.get_trace(&resume_tid).unwrap();
+    assert_eq!(resume_before.op_kind, TraceOpKind::Resume);
+    assert_eq!(resume_before.injected_tokens, 420);
+    assert_eq!(resume_before.model_id, "claude-sonnet-4");
+    assert_eq!(resume_before.emitted_ids.len(), 2);
+    let r_payload = resume_before
+        .resume_payload()
+        .expect("valid resume payload");
+    assert_eq!(r_payload.checkpoint_id.as_ref(), Some(&item_purge));
+    assert!(r_payload.has_workspace_snapshot);
+
+    let verify_before = kernel.get_trace(&verify_tid).unwrap();
+    assert_eq!(verify_before.op_kind, TraceOpKind::Verify);
+    assert_eq!(verify_before.model_id, "custom-model");
+    assert!(verify_before.emitted_ids.is_empty());
+    let v_payload = verify_before
+        .verify_payload()
+        .expect("valid verify payload");
+    assert_eq!(
+        v_payload.item_ids,
+        vec![item_purge.clone(), item_keep.clone()]
+    );
+    assert_eq!(
+        v_payload.statuses.get(&item_purge),
+        Some(&AnchorStatus::Missing)
+    );
+
+    // Also mark citation on the resume trace to prove cited_ids is scrubbed too.
+    kernel
+        .record_turn_outcome(
+            &resume_tid,
+            &format!("Using {} and {}", item_purge.as_str(), item_keep.as_str()),
+        )
+        .unwrap();
+
+    // 6. Purge item_purge -> MUST be scrubbed from both Resume and Verify traces, keeping item_keep intact!
+    kernel
+        .forget(
+            TombstoneTarget::Item(item_purge.clone()),
+            ForgetMode::Purge,
+            "purge from resume and verify traces",
+            approval(),
+        )
+        .unwrap();
+
+    let resume_after = kernel.get_trace(&resume_tid).unwrap();
+    assert_eq!(
+        resume_after.emitted_ids,
+        vec![item_keep.as_str().to_owned()]
+    );
+    assert_eq!(resume_after.cited_ids, vec![item_keep.as_str().to_owned()]);
+    let r_after_payload = resume_after
+        .resume_payload()
+        .expect("resume payload still valid");
+    assert_eq!(r_after_payload.checkpoint_id, None);
+    assert_eq!(
+        r_after_payload.emitted_ids,
+        vec![item_keep.as_str().to_owned()]
+    );
+    assert!(
+        !resume_after
+            .candidates_json
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains(item_purge.as_str())
+    );
+
+    let verify_after = kernel.get_trace(&verify_tid).unwrap();
+    let v_after_payload = verify_after
+        .verify_payload()
+        .expect("verify payload still valid");
+    assert_eq!(v_after_payload.item_ids, vec![item_keep.clone()]);
+    assert_eq!(
+        v_after_payload.statuses,
+        BTreeMap::from([(item_keep.clone(), AnchorStatus::Current)])
+    );
+    assert!(
+        !verify_after
+            .candidates_json
+            .as_ref()
+            .unwrap()
+            .to_string()
+            .contains(item_purge.as_str())
+    );
+
+    // 7. Recording a new trace that mentions the already-purged item filters it out before persisting.
+    let late_tid = kernel
+        .record_op_trace(RecordOpTraceRequest {
+            ctx,
+            scope_id: scope.clone(),
+            op_kind: TraceOpKind::Verify,
+            latency_ms: 1.5,
+            model_id: None,
+            payload: OpTracePayload::Verify(VerifyTracePayload {
+                item_ids: vec![item_purge.clone(), item_keep.clone()],
+                statuses: BTreeMap::from([
+                    (item_purge.clone(), AnchorStatus::Missing),
+                    (item_keep.clone(), AnchorStatus::Current),
+                ]),
+            }),
+        })
+        .unwrap();
+    let late_trace = kernel.get_trace(&late_tid).unwrap();
+    let late_payload = late_trace.verify_payload().unwrap();
+    assert_eq!(late_payload.item_ids, vec![item_keep.clone()]);
+    assert!(!late_payload.statuses.contains_key(&item_purge));
 }
