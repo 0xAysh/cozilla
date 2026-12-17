@@ -1,23 +1,28 @@
-//! Live per-worktree `Anchor` freshness engine (`ANC-01`..`ANC-04`, `RT-19`, `OPEN-03`).
+//! Live per-worktree `Anchor` freshness orchestration and save-time fingerprinting
+//! (`ANC-01`..`ANC-04`, `RT-19`, `OPEN-03`).
 //!
 //! Built strictly on `cz-core`'s public `Kernel` interface and `kernel.fs()` / `kernel.clock()`.
 //! Never mutates `items.status`; persists per-worktree `anchor_cache` deltas only when
 //! `ctx.workspace_root()` is bound.
 
+mod verifiers;
+
 use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
-    AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorRecord, AnchorStatus, Clock, Entropy,
-    EpochMs, FileMeta, ItemId, Kernel, KernelError, ListItemsRequest, OpTracePayload,
-    RecordOpTraceRequest, RequestContext, ScopeChainRequest, VerifyTracePayload, WorkspaceFs,
-    WorkspaceRoot, is_safe_relative_path, is_secret_path,
+    AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorInput, AnchorStatus, Clock, Entropy,
+    EpochMs, ItemId, Kernel, KernelError, ListItemsRequest, OpTracePayload, RecordOpTraceRequest,
+    RequestContext, ScopeChainRequest, VerifyTracePayload, WorkspaceFs,
 };
-use serde_json::Value;
 
 use crate::types::{AnchorVerification, ItemVerificationResult, VerifyRequest, VerifyResponse};
 
+use self::verifiers::{
+    AnchorOutcome, FsSession, fingerprint_code_span, fingerprint_markdown_section, is_racy_clean,
+    verify_one_anchor,
+};
+
 const MAX_VERIFY_ITEMS: usize = 50;
-const MAX_ANCHOR_FILE_BYTES_U64: u64 = 1_048_576;
 const ANCHOR_CACHE_BATCH: usize = 1_000;
 const LIST_ITEMS_PAGE_LIMIT: usize = 500;
 
@@ -44,127 +49,34 @@ fn worst_status(a: AnchorStatus, b: AnchorStatus) -> AnchorStatus {
     if severity(b) > severity(a) { b } else { a }
 }
 
-enum CachedStat {
-    Meta(FileMeta),
-    Error,
-}
-
-/// Per-call workspace FS cache so multiple anchors on one file avoid duplicate `stat` calls.
-struct FsSession<'a, F: WorkspaceFs> {
-    fs: &'a F,
-    root: &'a WorkspaceRoot,
-    stats: BTreeMap<String, CachedStat>,
-}
-
-impl<'a, F: WorkspaceFs> FsSession<'a, F> {
-    fn new(fs: &'a F, root: &'a WorkspaceRoot) -> Self {
-        Self {
-            fs,
-            root,
-            stats: BTreeMap::new(),
-        }
-    }
-
-    fn stat(&mut self, rel_path: &str) -> Option<&FileMeta> {
-        let key = rel_path.replace('\\', "/");
-        if !self.stats.contains_key(&key) {
-            let entry = match self.fs.stat(self.root, &key) {
-                Ok(meta) => CachedStat::Meta(meta),
-                Err(_) => CachedStat::Error,
-            };
-            self.stats.insert(key.clone(), entry);
-        }
-        match self.stats.get(&key) {
-            Some(CachedStat::Meta(meta)) => Some(meta),
-            _ => None,
-        }
-    }
-}
-
-struct AnchorOutcome {
-    status: AnchorStatus,
-    shifted_to: Option<Value>,
-    cached_mtime_ms: Option<EpochMs>,
-    cached_size: Option<u64>,
-    fast_path_hit: bool,
-}
-
-impl AnchorOutcome {
-    fn unknown() -> Self {
-        Self {
-            status: AnchorStatus::Unknown,
-            shifted_to: None,
-            cached_mtime_ms: None,
-            cached_size: None,
-            fast_path_hit: false,
-        }
-    }
-
-    fn missing() -> Self {
-        Self {
-            status: AnchorStatus::Missing,
-            shifted_to: None,
-            cached_mtime_ms: None,
-            cached_size: None,
-            fast_path_hit: false,
-        }
-    }
-}
-
-fn extract_safe_non_secret_path(ref_json: &Value) -> Option<&str> {
-    let path = ref_json.as_object()?.get("path")?.as_str()?;
-    if !is_safe_relative_path(path) || is_secret_path(path) {
-        return None;
-    }
-    Some(path)
-}
-
-fn verify_one_anchor<F: WorkspaceFs>(
-    anchor: &AnchorRecord,
-    fs: &mut FsSession<'_, F>,
-) -> AnchorOutcome {
-    match anchor.verifier.as_str() {
-        "file_exists" => verify_file_exists(anchor, fs),
-        _ => AnchorOutcome::unknown(),
-    }
-}
-
-fn verify_file_exists<F: WorkspaceFs>(
-    anchor: &AnchorRecord,
-    fs: &mut FsSession<'_, F>,
-) -> AnchorOutcome {
-    let Some(path) = extract_safe_non_secret_path(&anchor.ref_json) else {
-        return AnchorOutcome::unknown();
-    };
-    let Some(meta) = fs.stat(path) else {
-        return AnchorOutcome::unknown();
-    };
-    if meta.is_secret_path || meta.size_bytes > MAX_ANCHOR_FILE_BYTES_U64 {
-        return AnchorOutcome::unknown();
-    }
-    if !meta.exists {
-        return AnchorOutcome::missing();
-    }
-    AnchorOutcome {
-        status: AnchorStatus::Current,
-        shifted_to: None,
-        cached_mtime_ms: Some(meta.mtime_ms),
-        cached_size: Some(meta.size_bytes),
-        fast_path_hit: false,
-    }
-}
-
-fn needs_cache_write(prior: Option<&AnchorCacheEntry>, outcome: &AnchorOutcome) -> bool {
+fn needs_cache_write(
+    prior: Option<&AnchorCacheEntry>,
+    outcome: &AnchorOutcome,
+    now_ms: EpochMs,
+) -> bool {
     if outcome.fast_path_hit {
         return false;
     }
     let Some(prev) = prior else {
         return true;
     };
-    prev.status != outcome.status
+    if prev.status != outcome.status
         || prev.cached_mtime_ms != outcome.cached_mtime_ms
         || prev.cached_size != outcome.cached_size
         || prev.shifted_ref_json != outcome.shifted_to
+    {
+        return true;
+    }
+    // If a Current entry was previously recorded inside the 2 s racy-clean window, update
+    // `checked_at` on re-read so subsequent checks once >= 2 s has elapsed can take the fast path.
+    if outcome.status == AnchorStatus::Current
+        && let Some(mtime) = outcome.cached_mtime_ms
+        && !is_racy_clean(prev.checked_at, mtime)
+        && now_ms.0 > prev.checked_at.0
+    {
+        return true;
+    }
+    false
 }
 
 /// Verify live per-worktree freshness for the visible anchored subset of `item_ids` (`ANC-01`..`ANC-04`).
@@ -184,7 +96,6 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 
     let Some(root) = ctx.workspace_root() else {
-        // Without a bound workspace_root, every anchored item resolves to Unknown with 0 FS calls.
         let mut results = BTreeMap::new();
         for (item_id, records) in anchors_by_item {
             let anchors: Vec<AnchorVerification> = records
@@ -228,10 +139,10 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
 
         for anchor in records {
             let prior = cache_map.get(&anchor.id);
-            let outcome = verify_one_anchor(&anchor, &mut fs_session);
+            let outcome = verify_one_anchor(&anchor, prior, &mut fs_session);
             worst = worst_status(worst, outcome.status);
 
-            if needs_cache_write(prior, &outcome) {
+            if needs_cache_write(prior, &outcome, now_ms) {
                 cache_writes.push(AnchorCacheWrite {
                     anchor_id: anchor.id.clone(),
                     workspace_root: root.clone(),
@@ -267,6 +178,43 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 
     Ok(results)
+}
+
+/// Populate `fingerprint` (and `"rolling"` for `code_span`) on save-time `AnchorInput`s lacking
+/// a fingerprint (`CON-06`, `ANC-02`, `ANC-03`).
+///
+/// Caller-supplied fingerprints are preserved untouched; without a bound `ctx.workspace_root()` or
+/// when an input fails guardrails/parsing/reading, the input is returned unchanged.
+pub(crate) fn fingerprint_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    anchors: Vec<AnchorInput>,
+) -> Result<Vec<AnchorInput>, KernelError> {
+    let Some(root) = ctx.workspace_root() else {
+        return Ok(anchors);
+    };
+
+    let mut fs_session = FsSession::new(kernel.fs(), root);
+    let mut out = Vec::with_capacity(anchors.len());
+
+    for mut anchor in anchors {
+        if anchor.fingerprint.is_some() {
+            out.push(anchor);
+            continue;
+        }
+        match anchor.verifier.as_str() {
+            "code_span" => {
+                fingerprint_code_span(&mut anchor, &mut fs_session);
+            }
+            "markdown_section" => {
+                fingerprint_markdown_section(&mut anchor, &mut fs_session);
+            }
+            _ => {}
+        }
+        out.push(anchor);
+    }
+
+    Ok(out)
 }
 
 /// Determine which candidate IDs (not returned by `list_anchors_for_items`) are visible unanchored Items.

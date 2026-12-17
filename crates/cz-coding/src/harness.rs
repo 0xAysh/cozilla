@@ -1,6 +1,6 @@
 //! `CodingHarness`: the coding vertical's deep entry module over one `Kernel` (`CON-06`, ADR-0009).
 
-use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
+use cz_core::{AnchorInput, Clock, Entropy, Kernel, KernelError, RequestContext, WorkspaceFs};
 
 use crate::types::{
     GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, VerifyRequest,
@@ -52,6 +52,20 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// Run offline non-regression replay over logged `gate` traces (`TRC-03`, `RT-30`).
     pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError> {
         replay::replay_traces(self.kernel, &req)
+    }
+
+    /// Populate save-time `fingerprint` (and `"rolling"` for `code_span`) on `AnchorInput`s lacking
+    /// one (`CON-06`, `ANC-02`, `ANC-03`).
+    ///
+    /// Caller-supplied fingerprints are preserved; inputs that cannot be fingerprinted (no bound
+    /// `workspace_root`, guardrail rejection, missing file/span/heading, or unknown verifier) are
+    /// returned unchanged and will verify as `Unknown`.
+    pub fn fingerprint_anchors(
+        &self,
+        ctx: &RequestContext,
+        anchors: Vec<AnchorInput>,
+    ) -> Result<Vec<AnchorInput>, KernelError> {
+        anchors::fingerprint_anchors(self.kernel, ctx, anchors)
     }
 
     /// Verify live per-worktree `Anchor` freshness for `1..=50` Item IDs (`CON-06`, `ANC-01`..`ANC-04`, `RT-19`).
