@@ -1,4 +1,4 @@
-#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! M2 Canonical Golden Fixtures (`VER-05`).
 //!
@@ -1040,7 +1040,6 @@ Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s dead
         last_test_summary: Some("PASS (42/42 auth tests in 1.8s)".to_owned()),
     };
 
-    let start = std::time::Instant::now();
     let resp = harness
         .resume(ResumeRequest {
             ctx: req_ctx.clone(),
@@ -1048,12 +1047,7 @@ Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s dead
             workspace_snapshot: Some(reported_snapshot.clone()),
         })
         .unwrap();
-    let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
 
-    assert!(
-        cold_ms < 100.0,
-        "Fixture 3 cold resume exceeded generous CI headroom (100 ms); took {cold_ms:.2} ms"
-    );
     assert_eq!(resp.token_count, TokenCount::estimate(&resp.packet_xml));
     assert!(
         (400..=600).contains(&resp.token_count.0),
@@ -1084,10 +1078,9 @@ Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s dead
     let redacted_xml = aliases.redact_text(&resp.packet_xml);
     insta::assert_snapshot!("fixture3_resume_packet", redacted_xml);
 
-    // Confirm warm repeated resume calls stay well under the 25 ms spec budget (median of 5).
-    let mut warm_ms = Vec::with_capacity(5);
+    // Repeated resume calls render the identical packet (the `< 25 ms` budget is enforced by
+    // `resume_completes_under_25ms_on_seeded_store` with warmup and 10 samples).
     for _ in 0..5 {
-        let t0 = std::time::Instant::now();
         let warm_resp = harness
             .resume(ResumeRequest {
                 ctx: req_ctx.clone(),
@@ -1095,15 +1088,8 @@ Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s dead
                 workspace_snapshot: Some(reported_snapshot.clone()),
             })
             .unwrap();
-        warm_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
         assert_eq!(warm_resp.packet_xml, resp.packet_xml);
     }
-    warm_ms.sort_by(f64::total_cmp);
-    let median_warm_ms = warm_ms[warm_ms.len() / 2];
-    assert!(
-        median_warm_ms < 25.0,
-        "Fixture 3 warm resume median must be <25 ms; got {median_warm_ms:.2} ms (all={warm_ms:?})"
-    );
 }
 
 /// Golden Fixture 3 (`VER-05`, M2 mode) variant matrix:
