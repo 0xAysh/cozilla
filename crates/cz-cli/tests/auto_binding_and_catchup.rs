@@ -3656,3 +3656,191 @@ fn catchup_missing_cursor_scope_returns_scope_mismatch_before_no_transcript() {
     assert_eq!(report["status"], "scope_mismatch");
     assert_eq!(report["finalized"], false);
 }
+
+#[test]
+fn next_prompt_scope_mismatch_finalizes_prior_turn_without_reading_shared_transcript() {
+    let (dir, launch, kernel) = open_sim_kernel(2305);
+    let repo_a = init_git_repo(&dir.path().join("repo_a"));
+    let repo_b = init_git_repo(&dir.path().join("repo_b"));
+    let transcript = dir.path().join("shared_aba.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid_str = "sess_aba_isolation";
+    let sid = SessionId::parse(sid_str).unwrap();
+
+    // Resolve canonical scopes for repo A and repo B.
+    let (ra_code, ra_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "scope",
+            "resolve",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(ra_code, 0, "stderr={}", ra_io.stderr_str());
+    let scope_a = ScopeId::parse(parse_stdout_json(&ra_io)["primary"].as_str().unwrap()).unwrap();
+
+    let (rb_code, rb_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "scope",
+            "resolve",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(rb_code, 0, "stderr={}", rb_io.stderr_str());
+    let scope_b = ScopeId::parse(parse_stdout_json(&rb_io)["primary"].as_str().unwrap()).unwrap();
+    assert_ne!(scope_a, scope_b);
+
+    // 1. Submit turn `a` in repo A with shared transcript.
+    let (ca, io_a) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "hook",
+            "user-prompt-submit",
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_a",
+            "prompt": "Start in repo A",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ca, 0, "stderr={}", io_a.stderr_str());
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_a"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 2. Submit turn `b` in repo B -> catch-up sees scope_mismatch and MUST finalize `turn_a`
+    //    empty WITHOUT reading the transcript so `turn_a` can never recover later turns' text.
+    let (cb, io_b) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "hook",
+            "user-prompt-submit",
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_b",
+            "prompt": "Switch to repo B",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cb, 0, "stderr={}", io_b.stderr_str());
+    let resp_b = parse_stdout_json(&io_b);
+    assert_eq!(resp_b["catchup"]["status"], "scope_mismatch");
+    assert_eq!(resp_b["catchup"]["turn_id"], "turn_a");
+    assert_eq!(resp_b["catchup"]["event_id"], Value::Null);
+    assert_eq!(resp_b["catchup"]["bytes_read"], 0);
+    assert_eq!(resp_b["catchup"]["finalized"], true);
+    assert!(
+        kernel
+            .get_turn(&sid, Some("turn_a"))
+            .unwrap()
+            .unwrap()
+            .finalized,
+        "turn_a must be finalized at turn_b's submit"
+    );
+
+    // 3. Append "B only" assistant output to shared transcript and Stop `turn_b` in repo B.
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "content": "B only"
+        }),
+    );
+    let (sb_code, sb_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "hook",
+            "stop",
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_b",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(sb_code, 0, "stderr={}", sb_io.stderr_str());
+    let sb_json = parse_stdout_json(&sb_io);
+    assert_eq!(sb_json["capture"], "assistant");
+    assert!(sb_json["event_id"].is_string());
+
+    // 4. Submit turn `c` back in repo A -> catch-up MUST report nothing_to_recover, and zero
+    //    Events containing "B only" may exist in repo A's Scope.
+    let (cc, io_c) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "hook",
+            "user-prompt-submit",
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_c",
+            "prompt": "Return to repo A",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cc, 0, "stderr={}", io_c.stderr_str());
+    let resp_c = parse_stdout_json(&io_c);
+    assert_eq!(resp_c["catchup"]["status"], "nothing_to_recover");
+    assert_eq!(resp_c["catchup"]["event_id"], Value::Null);
+    assert_eq!(resp_c["catchup"]["bytes_read"], 0);
+
+    let events_a = scope_events(&kernel, &scope_a);
+    assert!(
+        events_a.iter().all(|ev| !ev.body.contains("B only")),
+        "repo A must never receive repo B's assistant text: {events_a:?}"
+    );
+    assert!(events_a.is_empty());
+
+    let events_b = scope_events(&kernel, &scope_b);
+    assert_eq!(events_b.len(), 1);
+    assert_eq!(events_b[0].body, "B only");
+}

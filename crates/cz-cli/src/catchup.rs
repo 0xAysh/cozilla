@@ -133,16 +133,36 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
         ));
     }
 
+    let settle_empty = |turn_id: &str| -> Result<bool, KernelError> {
+        if trigger == CatchupTrigger::NextPrompt {
+            let fin = kernel.finalize_turn(FinalizeTurnRequest {
+                session_id: session_id.clone(),
+                turn_id: Some(turn_id.to_owned()),
+                assistant_text: String::new(),
+                observed_model: None,
+            })?;
+            Ok(fin.finalized)
+        } else {
+            Ok(false)
+        }
+    };
+
     let cursor = turn.cursor.as_ref();
     let cursor_scope = cursor
         .and_then(|value| value.get("scope"))
         .and_then(Value::as_str);
     if cursor_scope != Some(scope_chain.primary.as_str()) {
-        return Ok(CatchupReport::skipped(
-            session_id,
-            Some(turn.turn_id),
-            CatchupStatus::ScopeMismatch,
-        ));
+        // NextPrompt proves the prior turn ended: finalize it empty WITHOUT reading its transcript
+        // so a later return to the prior Scope cannot recover text written by another Scope (`RT-42`).
+        let finalized = settle_empty(&turn.turn_id)?;
+        return Ok(CatchupReport {
+            session_id: session_id.as_str().to_owned(),
+            turn_id: Some(turn.turn_id),
+            status: CatchupStatus::ScopeMismatch,
+            event_id: None,
+            bytes_read: 0,
+            finalized,
+        });
     }
 
     let Some((recorded_path, recorded_offset)) = cursor.and_then(|value| {
@@ -173,20 +193,6 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
             ));
         }
     }
-
-    let settle_empty = |turn_id: &str| -> Result<bool, KernelError> {
-        if trigger == CatchupTrigger::NextPrompt {
-            let fin = kernel.finalize_turn(FinalizeTurnRequest {
-                session_id: session_id.clone(),
-                turn_id: Some(turn_id.to_owned()),
-                assistant_text: String::new(),
-                observed_model: None,
-            })?;
-            Ok(fin.finalized)
-        } else {
-            Ok(false)
-        }
-    };
 
     match read_last_assistant_from_transcript_since(recorded_path, recorded_offset) {
         TranscriptReadOutcome::Truncated => {
