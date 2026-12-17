@@ -6,7 +6,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::KernelError;
@@ -203,46 +203,33 @@ impl WorkspaceFs for OsWorkspaceFs {
         &self,
         root: &WorkspaceRoot,
     ) -> Result<Option<WorkspaceSnapshot>, KernelError> {
-        let git_path = Path::new(root.as_str()).join(".git");
-        let git_dir = if git_path.is_dir() {
-            git_path
-        } else if git_path.is_file() {
-            let content = fs::read_to_string(&git_path).unwrap_or_default();
-            let Some(rel) = content.trim().strip_prefix("gitdir:") else {
-                return Ok(None);
-            };
-            let trimmed = rel.trim();
-            let candidate = Path::new(trimmed);
-            if candidate.is_absolute() {
-                candidate.to_path_buf()
-            } else {
-                Path::new(root.as_str()).join(candidate)
-            }
-        } else {
+        let Some(git_dir) = resolve_git_dir(Path::new(root.as_str())) else {
             return Ok(None);
         };
+        let common_dir = resolve_common_dir(&git_dir);
 
-        let head_content = match fs::read_to_string(git_dir.join("HEAD")) {
-            Ok(s) => s,
-            Err(_) => return Ok(None),
+        let Some(head_content) = read_small_utf8(&git_dir.join("HEAD"), MAX_GIT_META_BYTES) else {
+            return Ok(None);
         };
         let trimmed = head_content.trim();
-        let (branch, head_sha) = if let Some(ref_path) = trimmed.strip_prefix("ref: ") {
-            let branch_name = ref_path
-                .strip_prefix("refs/heads/")
-                .unwrap_or(ref_path)
-                .to_owned();
-            // Guard against path traversal in untrusted `.git/HEAD` ref targets.
-            let sha = if is_safe_relative_path(ref_path) && ref_path.starts_with("refs/") {
-                fs::read_to_string(git_dir.join(ref_path))
-                    .ok()
-                    .map(|s| s.trim().to_owned())
-                    .filter(|s| !s.is_empty())
+        let (branch, head_sha) = if let Some(raw_ref) = trimmed.strip_prefix("ref:") {
+            let ref_path = raw_ref.trim();
+            // Reject path traversal, absolute paths, non-refs targets, and whitespace in untrusted HEAD.
+            if is_safe_relative_path(ref_path)
+                && ref_path.starts_with("refs/")
+                && !ref_path.chars().any(char::is_whitespace)
+            {
+                let branch_name = ref_path
+                    .strip_prefix("refs/heads/")
+                    .unwrap_or(ref_path)
+                    .to_owned();
+                let sha = resolve_loose_ref(&common_dir, ref_path)
+                    .or_else(|| lookup_packed_ref(&common_dir, ref_path));
+                (Some(branch_name), sha)
             } else {
-                None
-            };
-            (Some(branch_name), sha)
-        } else if !trimmed.is_empty() {
+                (None, None)
+            }
+        } else if is_valid_git_oid(trimmed) {
             (None, Some(trimmed.to_owned()))
         } else {
             (None, None)
@@ -255,6 +242,109 @@ impl WorkspaceFs for OsWorkspaceFs {
             last_test_summary: None,
         }))
     }
+}
+
+const MAX_GIT_META_BYTES: u64 = 64 * 1024;
+const MAX_PACKED_REFS_BYTES: u64 = 8 * 1024 * 1024;
+
+#[allow(clippy::disallowed_methods)]
+fn read_small_utf8(path: &Path, max_bytes: u64) -> Option<String> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() > max_bytes {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    let mut buf = Vec::with_capacity(usize::try_from(meta.len()).unwrap_or(0));
+    Read::by_ref(&mut file)
+        .take(max_bytes.saturating_add(1))
+        .read_to_end(&mut buf)
+        .ok()?;
+    if u64::try_from(buf.len()).unwrap_or(u64::MAX) > max_bytes {
+        return None;
+    }
+    String::from_utf8(buf).ok()
+}
+
+/// Extract a single non-empty path line from a Git pointer file (`gitdir:` / `commondir`).
+fn parse_single_line(content: &str) -> Option<&str> {
+    let mut lines = content.lines();
+    let first = lines.next()?.trim_end_matches('\r');
+    if first.is_empty() || first.contains('\0') {
+        return None;
+    }
+    if lines.any(|extra| !extra.trim_end_matches('\r').is_empty()) {
+        return None;
+    }
+    Some(first)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
+    let git_path = root.join(".git");
+    if git_path.is_dir() {
+        return Some(git_path);
+    }
+    if git_path.is_file() {
+        let content = read_small_utf8(&git_path, MAX_GIT_META_BYTES)?;
+        let line = parse_single_line(&content)?;
+        let rel = line.strip_prefix("gitdir:")?.trim();
+        if rel.is_empty() {
+            return None;
+        }
+        let candidate = Path::new(rel);
+        return Some(if candidate.is_absolute() {
+            candidate.to_path_buf()
+        } else {
+            root.join(candidate)
+        });
+    }
+    None
+}
+
+fn resolve_common_dir(git_dir: &Path) -> PathBuf {
+    let Some(content) = read_small_utf8(&git_dir.join("commondir"), MAX_GIT_META_BYTES) else {
+        return git_dir.to_path_buf();
+    };
+    let Some(line) = parse_single_line(&content) else {
+        return git_dir.to_path_buf();
+    };
+    let rel = line.trim();
+    if rel.is_empty() {
+        return git_dir.to_path_buf();
+    }
+    let candidate = Path::new(rel);
+    if candidate.is_absolute() {
+        candidate.to_path_buf()
+    } else {
+        git_dir.join(candidate)
+    }
+}
+
+fn is_valid_git_oid(s: &str) -> bool {
+    matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+fn resolve_loose_ref(common_dir: &Path, ref_path: &str) -> Option<String> {
+    let content = read_small_utf8(&common_dir.join(ref_path), MAX_GIT_META_BYTES)?;
+    let trimmed = content.trim();
+    is_valid_git_oid(trimmed).then(|| trimmed.to_owned())
+}
+
+fn lookup_packed_ref(common_dir: &Path, ref_path: &str) -> Option<String> {
+    let content = read_small_utf8(&common_dir.join("packed-refs"), MAX_PACKED_REFS_BYTES)?;
+    for raw_line in content.lines() {
+        let line = raw_line.trim_end_matches('\r');
+        if line.is_empty() || line.starts_with('#') || line.starts_with('^') {
+            continue;
+        }
+        if let Some((oid, name)) = line.split_once(' ')
+            && name == ref_path
+            && is_valid_git_oid(oid)
+        {
+            return Some(oid.to_owned());
+        }
+    }
+    None
 }
 
 /// Ensure parent directory of `db_path` exists, setting `0700` on newly created directories (`STO-01`).
@@ -276,4 +366,189 @@ pub(crate) fn ensure_db_parent_dir(db_path: &Path) -> Result<(), KernelError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+    use std::fs;
+    use tempfile::TempDir;
+
+    use super::*;
+
+    const SHA_A: &str = "0123456789abcdef0123456789abcdef01234567";
+    const SHA_B: &str = "fedcba9876543210fedcba9876543210fedcba98";
+    const SHA_C: &str = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn ws_root(path: &Path) -> WorkspaceRoot {
+        WorkspaceRoot::parse(path.to_str().unwrap()).unwrap()
+    }
+
+    #[test]
+    fn workspace_snapshot_standard_repo_resolves_branch_and_loose_head_sha() {
+        let dir = TempDir::new().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(git_dir.join("refs/heads/feat")).unwrap();
+        fs::write(git_dir.join("HEAD"), "ref: refs/heads/feat/anchors\n").unwrap();
+        fs::write(
+            git_dir.join("refs/heads/feat/anchors"),
+            format!("{SHA_A}\n"),
+        )
+        .unwrap();
+
+        let snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(dir.path()))
+            .unwrap()
+            .expect("standard repo should produce snapshot");
+        assert_eq!(snap.branch.as_deref(), Some("feat/anchors"));
+        assert_eq!(snap.head_sha.as_deref(), Some(SHA_A));
+        assert!(snap.status_lines.is_empty());
+        assert_eq!(snap.last_test_summary, None);
+    }
+
+    #[test]
+    fn workspace_snapshot_linked_worktree_resolves_loose_ref_from_commondir() {
+        let dir = TempDir::new().unwrap();
+        let main_git = dir.path().join("main-repo/.git");
+        let wt_gitdir = main_git.join("worktrees/wt-1");
+        let wt_checkout = dir.path().join("worktree-checkout");
+
+        fs::create_dir_all(main_git.join("refs/heads")).unwrap();
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::create_dir_all(&wt_checkout).unwrap();
+
+        // Linked worktree .git pointer file -> <main>/.git/worktrees/wt-1
+        fs::write(
+            wt_checkout.join(".git"),
+            format!("gitdir: {}\n", wt_gitdir.display()),
+        )
+        .unwrap();
+        // Worktree HEAD lives in <gitdir>/HEAD, commondir points relative to <main>/.git,
+        // and the loose branch ref lives ONLY in the common dir (not in <gitdir>/refs).
+        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/worktree-branch\n").unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+        fs::write(
+            main_git.join("refs/heads/worktree-branch"),
+            format!("{SHA_B}\n"),
+        )
+        .unwrap();
+
+        let snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(&wt_checkout))
+            .unwrap()
+            .expect("linked worktree should produce snapshot");
+        assert_eq!(snap.branch.as_deref(), Some("worktree-branch"));
+        assert_eq!(snap.head_sha.as_deref(), Some(SHA_B));
+    }
+
+    #[test]
+    fn workspace_snapshot_detached_head_returns_sha_without_branch() {
+        let dir = TempDir::new().unwrap();
+        let git_dir = dir.path().join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        fs::write(git_dir.join("HEAD"), format!("{SHA_C}\n")).unwrap();
+
+        let snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(dir.path()))
+            .unwrap()
+            .expect("detached HEAD should produce snapshot");
+        assert_eq!(snap.branch, None);
+        assert_eq!(snap.head_sha.as_deref(), Some(SHA_C));
+    }
+
+    #[test]
+    fn workspace_snapshot_packed_refs_only_branch_in_standard_and_linked_worktree() {
+        let dir = TempDir::new().unwrap();
+        let main_repo = dir.path().join("main");
+        let main_git = main_repo.join(".git");
+        let wt_gitdir = main_git.join("worktrees/wt-packed");
+        let wt_checkout = dir.path().join("wt-packed");
+
+        fs::create_dir_all(&main_git).unwrap();
+        fs::create_dir_all(&wt_gitdir).unwrap();
+        fs::create_dir_all(&wt_checkout).unwrap();
+
+        let packed = format!(
+            "# pack-refs with: peeled fully-peeled sorted\n\
+             {SHA_A} refs/heads/main-old\n\
+             ^{SHA_C}\n\
+             {SHA_B} refs/heads/main\n\
+             {SHA_C} refs/heads/wt-only\n"
+        );
+        fs::write(main_git.join("packed-refs"), packed).unwrap();
+
+        // Standard repo pointing at packed-refs-only `refs/heads/main`.
+        fs::write(main_git.join("HEAD"), "ref: refs/heads/main\n").unwrap();
+        let main_snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(&main_repo))
+            .unwrap()
+            .expect("standard packed-refs repo should produce snapshot");
+        assert_eq!(main_snap.branch.as_deref(), Some("main"));
+        assert_eq!(main_snap.head_sha.as_deref(), Some(SHA_B));
+
+        // Linked worktree pointing at packed-refs-only `refs/heads/wt-only` via relative commondir.
+        fs::write(
+            wt_checkout.join(".git"),
+            "gitdir: ../main/.git/worktrees/wt-packed\n",
+        )
+        .unwrap();
+        fs::write(wt_gitdir.join("HEAD"), "ref: refs/heads/wt-only\n").unwrap();
+        fs::write(wt_gitdir.join("commondir"), "../..\n").unwrap();
+
+        let wt_snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(&wt_checkout))
+            .unwrap()
+            .expect("linked worktree with packed-refs should produce snapshot");
+        assert_eq!(wt_snap.branch.as_deref(), Some("wt-only"));
+        assert_eq!(wt_snap.head_sha.as_deref(), Some(SHA_C));
+
+        // Loose ref in common_dir takes precedence over stale packed-refs entry.
+        fs::create_dir_all(main_git.join("refs/heads")).unwrap();
+        fs::write(main_git.join("refs/heads/wt-only"), format!("{SHA_A}\n")).unwrap();
+        let updated_snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(&wt_checkout))
+            .unwrap()
+            .expect("loose ref should override packed-refs");
+        assert_eq!(updated_snap.head_sha.as_deref(), Some(SHA_A));
+    }
+
+    #[test]
+    fn workspace_snapshot_missing_dot_git_returns_none() {
+        let dir = TempDir::new().unwrap();
+        let snap = OsWorkspaceFs::new()
+            .workspace_snapshot(&ws_root(dir.path()))
+            .unwrap();
+        assert_eq!(snap, None);
+    }
+
+    #[test]
+    fn workspace_snapshot_rejects_unsafe_ref_paths() {
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        let git_dir = repo.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        // Place a valid-looking SHA outside .git that traversal would reach if unchecked.
+        fs::write(dir.path().join("outside-secret"), format!("{SHA_A}\n")).unwrap();
+
+        for bad_head in [
+            "ref: ../../outside-secret\n",
+            "ref: refs/heads/../../../outside-secret\n",
+            "ref: /etc/passwd\n",
+        ] {
+            fs::write(git_dir.join("HEAD"), bad_head).unwrap();
+            let snap = OsWorkspaceFs::new()
+                .workspace_snapshot(&ws_root(&repo))
+                .unwrap()
+                .expect("repo with .git/HEAD returns snapshot with rejected ref");
+            assert_eq!(
+                snap.branch, None,
+                "unsafe HEAD '{bad_head}' must not leak branch"
+            );
+            assert_eq!(
+                snap.head_sha, None,
+                "unsafe HEAD '{bad_head}' must never resolve head_sha"
+            );
+        }
+    }
 }
