@@ -4114,3 +4114,101 @@ fn same_turn_id_retry_preserves_cursor_rejects_cross_scope_and_never_reopens_fin
             .finalized
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn fifo_transcript_replacement_returns_promptly_as_unreadable_without_hanging_prompt() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let (dir, launch, kernel) = open_sim_kernel(2307);
+    let scope = ScopeId::parse("repo:fifo_prompt_guard").unwrap();
+    let transcript = dir.path().join("fifo_replaced.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Submit turn 1 with a regular transcript file.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_fifo_prompt",
+            "turn_id": "turn_fifo_1",
+            "prompt": "First prompt",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+
+    // 2. Replace the transcript with a FIFO (no writer).
+    fs::remove_file(&transcript).unwrap();
+    let mkfifo_ok = Command::new("mkfifo")
+        .arg(&transcript)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !mkfifo_ok {
+        eprintln!("skipping FIFO test: mkfifo unavailable");
+        return;
+    }
+
+    // 3. Submit next prompt on a bounded thread -> must return promptly with catchup `unreadable`.
+    let db_path = launch.db_path.clone();
+    let mem_home = launch.mem_home.clone();
+    let scope_str = scope.as_str().to_owned();
+    let tr_str = transcript.to_str().unwrap().to_owned();
+    let (tx, rx) = mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        let launch_t = LaunchConfig::for_test(mem_home, db_path);
+        let kernel_t = Kernel::open(
+            launch_t.kernel_config(None),
+            SimClock::default(),
+            SimWorkspaceFs::new(),
+            SimEntropy::new(2308),
+        )
+        .unwrap();
+        let mut tty_t = ScriptedTtyApproval::Unattended;
+        let (code, io) = run_cli(
+            &kernel_t,
+            &launch_t,
+            &[
+                "mem",
+                "--json",
+                "hook",
+                "user-prompt-submit",
+                "--scope",
+                &scope_str,
+            ],
+            &json!({
+                "session_id": "sess_fifo_prompt",
+                "turn_id": "turn_fifo_2",
+                "prompt": "Next prompt must not hang on FIFO transcript",
+                "transcript_path": tr_str,
+            })
+            .to_string(),
+            &mut tty_t,
+        );
+        let _ = tx.send((code, io.stdout_str().to_owned(), io.stderr_str().to_owned()));
+    });
+
+    let received = rx.recv_timeout(Duration::from_secs(3));
+    if received.is_err() {
+        let _ = OpenOptions::new().write(true).open(&transcript);
+    }
+    let (code, stdout, stderr) = received.expect("user-prompt-submit hung on FIFO transcript");
+    handle.join().unwrap();
+    assert_eq!(code, 0, "stdout={stdout} stderr={stderr}");
+    let out: Value = serde_json::from_str(stdout.trim()).unwrap();
+    assert_eq!(out["catchup"]["status"], "unreadable");
+    assert_eq!(out["catchup"]["finalized"], false);
+    assert_eq!(out["turn_id"], "turn_fifo_2");
+}

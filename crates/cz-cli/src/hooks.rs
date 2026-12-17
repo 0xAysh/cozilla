@@ -2,6 +2,7 @@
 
 use std::fs;
 use std::io::BufRead;
+use std::path::Path;
 
 use serde_json::{Value, json};
 
@@ -13,7 +14,8 @@ use cz_core::{
 
 use crate::catchup::{
     CatchupTrigger, TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request,
-    catch_up_missed_turn, read_last_assistant_from_transcript_since, turn_event_refs,
+    catch_up_missed_turn, open_regular_file_nonblocking, read_last_assistant_from_transcript_since,
+    turn_event_refs,
 };
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::{CliIo, write_stdout_line};
@@ -514,15 +516,12 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 }
 
-#[allow(clippy::disallowed_methods)]
 fn transcript_cursor(path: &str) -> Option<Value> {
-    let file = fs::metadata(path).ok()?;
-    file.is_file().then(|| {
-        json!({
-            "transcript_path": path,
-            "transcript_offset": file.len(),
-        })
-    })
+    let (_file, meta) = open_regular_file_nonblocking(Path::new(path))?;
+    Some(json!({
+        "transcript_path": path,
+        "transcript_offset": meta.len(),
+    }))
 }
 
 #[cfg(test)]

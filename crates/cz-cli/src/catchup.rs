@@ -1,8 +1,9 @@
 //! Missing-`Stop` transcript catch-up and shared bounded transcript/Event helpers
 //! (`CLI-05`, `CLI-06c`, `CON-11`, `CON-13`, `RT-42`).
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
+use std::path::Path;
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -451,6 +452,34 @@ pub(crate) fn build_turn_ingest_request(
     })
 }
 
+/// Open `path` nonblocking on Unix and verify the opened handle is a regular file before reading
+/// (`CLI-05`, `CLI-06c`). Prevents hangs on FIFOs or special device files.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn open_regular_file_nonblocking(path: &Path) -> Option<(File, Metadata)> {
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .ok()?;
+            File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            File::open(path).ok()?
+        }
+    };
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    Some((file, meta))
+}
+
 /// Read at most [`MAX_TRANSCRIPT_SCAN_BYTES`] from `[max(offset, len - 2 MiB), len)` and extract
 /// the last assistant message and model (`CLI-05`, `CLI-06c`, `CON-13`, `RT-42`).
 ///
@@ -460,15 +489,9 @@ pub(crate) fn read_last_assistant_from_transcript_since(
     path: &str,
     offset: u64,
 ) -> TranscriptReadOutcome {
-    let Ok(mut file) = File::open(path) else {
+    let Some((mut file, meta)) = open_regular_file_nonblocking(Path::new(path)) else {
         return TranscriptReadOutcome::Unreadable;
     };
-    let Ok(meta) = file.metadata() else {
-        return TranscriptReadOutcome::Unreadable;
-    };
-    if !meta.is_file() {
-        return TranscriptReadOutcome::Unreadable;
-    }
 
     let file_len = meta.len();
     if file_len < offset {
@@ -644,5 +667,36 @@ mod tests {
                 bytes_read: MAX_TRANSCRIPT_SCAN_BYTES,
             }
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn bounded_reader_rejects_fifo_promptly_as_unreadable() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = TempDir::new().unwrap();
+        let fifo_path = dir.path().join("transcript.fifo");
+        let mkfifo_ok = std::process::Command::new("mkfifo")
+            .arg(&fifo_path)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !mkfifo_ok {
+            eprintln!("skipping FIFO test: mkfifo unavailable");
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let path_str = fifo_path.to_str().unwrap().to_owned();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(read_last_assistant_from_transcript_since(&path_str, 0));
+        });
+        let received = rx.recv_timeout(Duration::from_secs(2));
+        if received.is_err() {
+            let _ = OpenOptions::new().write(true).open(&fifo_path);
+        }
+        let outcome = received.expect("read_last_assistant_from_transcript_since hung on FIFO");
+        handle.join().unwrap();
+        assert_eq!(outcome, TranscriptReadOutcome::Unreadable);
     }
 }

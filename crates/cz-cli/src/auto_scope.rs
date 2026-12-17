@@ -5,14 +5,17 @@
 
 use std::borrow::Cow;
 use std::fmt::Write as _;
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use sha2::{Digest, Sha256};
 
 use cz_core::{KernelError, ScopeId};
+
+/// Hard cap on Git pointer/commondir metadata files read during auto-binding (`CLI-06b`).
+const MAX_GIT_METADATA_BYTES: u64 = 64 * 1024;
 
 /// Origin of a resolved launch `Scope Binding` (`CLI-06b`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -314,18 +317,74 @@ fn parse_commondir_bytes(bytes: &[u8], commondir_path: &Path) -> Result<PathBuf,
     )
 }
 
+/// Open a Git metadata file nonblocking, verify the opened handle is a regular file, and read at
+/// most [`MAX_GIT_METADATA_BYTES`] (`CLI-06b`, `RT-42`).
+#[allow(clippy::disallowed_methods)]
+fn read_git_metadata_bounded(path: &Path, label: &str) -> Result<Vec<u8>, KernelError> {
+    let file = {
+        #[cfg(unix)]
+        {
+            use rustix::fs::{Mode, OFlags};
+            let fd = rustix::fs::open(
+                path,
+                OFlags::RDONLY | OFlags::NONBLOCK | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|err| {
+                KernelError::InvalidInput(format!(
+                    "cannot open {label} '{}': {err}",
+                    path.display()
+                ))
+            })?;
+            File::from(fd)
+        }
+        #[cfg(not(unix))]
+        {
+            File::open(path).map_err(|err| {
+                KernelError::InvalidInput(format!(
+                    "cannot open {label} '{}': {err}",
+                    path.display()
+                ))
+            })?
+        }
+    };
+    let meta = file.metadata().map_err(|err| {
+        KernelError::InvalidInput(format!("cannot stat {label} '{}': {err}", path.display()))
+    })?;
+    if !meta.is_file() {
+        return Err(KernelError::InvalidInput(format!(
+            "malformed {label} '{}': expected a regular file",
+            path.display()
+        )));
+    }
+    if meta.len() > MAX_GIT_METADATA_BYTES {
+        return Err(KernelError::InvalidInput(format!(
+            "{label} '{}' exceeds {MAX_GIT_METADATA_BYTES} bytes",
+            path.display()
+        )));
+    }
+    let mut buf = Vec::new();
+    file.take(MAX_GIT_METADATA_BYTES + 1)
+        .read_to_end(&mut buf)
+        .map_err(|err| {
+            KernelError::InvalidInput(format!("cannot read {label} '{}': {err}", path.display()))
+        })?;
+    if buf.len() as u64 > MAX_GIT_METADATA_BYTES {
+        return Err(KernelError::InvalidInput(format!(
+            "{label} '{}' exceeds {MAX_GIT_METADATA_BYTES} bytes",
+            path.display()
+        )));
+    }
+    Ok(buf)
+}
+
 #[allow(clippy::disallowed_methods)]
 fn resolve_git_file(
     canonical_workspace: &Path,
     checkout_root: &Path,
     dot_git: &Path,
 ) -> Result<AutoScopeResolution, KernelError> {
-    let bytes = fs::read(dot_git).map_err(|err| {
-        KernelError::InvalidInput(format!(
-            "cannot read .git file '{}': {err}",
-            dot_git.display()
-        ))
-    })?;
+    let bytes = read_git_metadata_bounded(dot_git, ".git file")?;
     let raw_gitdir = parse_gitdir_pointer_bytes(&bytes, dot_git)?;
 
     let joined_gitdir = checkout_root.join(&raw_gitdir);
@@ -387,12 +446,7 @@ fn read_commondir(git_dir: &Path) -> Result<Option<PathBuf>, KernelError> {
             commondir_path.display()
         ))),
         Ok(_) => {
-            let bytes = fs::read(&commondir_path).map_err(|err| {
-                KernelError::InvalidInput(format!(
-                    "cannot read git commondir '{}': {err}",
-                    commondir_path.display()
-                ))
-            })?;
+            let bytes = read_git_metadata_bounded(&commondir_path, "git commondir")?;
             let rel_common = parse_commondir_bytes(&bytes, &commondir_path)?;
             let joined = git_dir.join(&rel_common);
             let canonical = fs::canonicalize(&joined).map_err(|err| {
@@ -554,5 +608,70 @@ mod tests {
             parse_commondir_bytes(b"\n", c),
             Err(KernelError::InvalidInput(_))
         ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn git_metadata_fifo_and_oversize_fail_promptly_with_invalid_input() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+
+        // 1. Oversized `.git` pointer (> 64 KiB) -> InvalidInput.
+        let big_checkout = root.join("big_dot_git");
+        fs::create_dir_all(&big_checkout).unwrap();
+        let big_payload = format!("gitdir: {}\n", "a".repeat(65 * 1024));
+        fs::write(big_checkout.join(".git"), big_payload).unwrap();
+        assert!(matches!(
+            resolve_workspace_scope(&big_checkout, None),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // 2. Oversized `commondir` (> 64 KiB) -> InvalidInput.
+        let big_common = root.join("big_common");
+        fs::create_dir_all(big_common.join(".git")).unwrap();
+        fs::write(
+            big_common.join(".git").join("commondir"),
+            format!("{}\n", "b".repeat(65 * 1024)),
+        )
+        .unwrap();
+        assert!(matches!(
+            resolve_workspace_scope(&big_common, None),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // 3. FIFO at `gitdir/commondir` must NEVER hang and must fail closed with InvalidInput.
+        let fifo_checkout = root.join("fifo_common");
+        let git_dir = fifo_checkout.join(".git");
+        fs::create_dir_all(&git_dir).unwrap();
+        let commondir_fifo = git_dir.join("commondir");
+        let mkfifo_ok = std::process::Command::new("mkfifo")
+            .arg(&commondir_fifo)
+            .status()
+            .is_ok_and(|s| s.success());
+        if !mkfifo_ok {
+            eprintln!("skipping FIFO test: mkfifo unavailable");
+            return;
+        }
+
+        let (tx, rx) = mpsc::channel();
+        let target = fifo_checkout.clone();
+        let handle = std::thread::spawn(move || {
+            let _ = tx.send(resolve_workspace_scope(&target, None));
+        });
+        let received = rx.recv_timeout(Duration::from_secs(2));
+        if received.is_err() {
+            // Unblock the stalled reader so the test process can exit cleanly.
+            let _ = fs::OpenOptions::new().write(true).open(&commondir_fifo);
+        }
+        let res = received.expect("resolve_workspace_scope hung on FIFO commondir");
+        handle.join().unwrap();
+        assert!(
+            matches!(res, Err(KernelError::InvalidInput(_))),
+            "expected InvalidInput for FIFO commondir, got {res:?}"
+        );
     }
 }
