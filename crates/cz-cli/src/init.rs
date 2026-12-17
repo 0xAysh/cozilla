@@ -1411,7 +1411,12 @@ fn codex_toml_has_mem_mcp(path: &Path) -> bool {
     let Ok(text) = fs::read_to_string(path) else {
         return false;
     };
-    classify_codex_mcp_toml(&text) == CodexMcpTomlStatus::AlreadyDefined
+    matches!(
+        classify_codex_mcp_toml(&text),
+        CodexMcpTomlStatus::AlreadyDefined
+            | CodexMcpTomlStatus::InlineTopLevel
+            | CodexMcpTomlStatus::AmbiguousKey
+    )
 }
 
 fn plan_harness(
@@ -2044,6 +2049,38 @@ mod tests {
                 "model = \"gpt-\\u0035\"\n[profiles.\"a\\u0062\"]\nx = \"1\\n2\"\n"
             ),
             CodexMcpTomlStatus::Absent
+        );
+    }
+
+    #[test]
+    fn codex_toml_has_mem_mcp_treats_inline_dotted_and_escaped_forms_as_defined() {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join("config.toml");
+
+        for (label, content) in [
+            ("table", "[mcp_servers.mem]\ncommand = \"mem\"\n"),
+            ("dotted", "mcp_servers.mem.command = \"mem\"\n"),
+            ("inline", "mcp_servers = { mem = { command = \"mem\" } }\n"),
+            (
+                "escaped",
+                "[mcp_servers.\"m\\u0065m\"]\ncommand = \"mem\"\n",
+            ),
+        ] {
+            fs::write(&path, content).unwrap();
+            assert!(
+                codex_toml_has_mem_mcp(&path),
+                "expected {label} form to trigger T3 duplicate-MCP warning"
+            );
+        }
+
+        fs::write(
+            &path,
+            "model = \"gpt-5\"\n[mcp_servers.other]\ncommand = \"x\"\n",
+        )
+        .unwrap();
+        assert!(
+            !codex_toml_has_mem_mcp(&path),
+            "unrelated Codex config must not trigger duplicate-MCP warning"
         );
     }
 }
