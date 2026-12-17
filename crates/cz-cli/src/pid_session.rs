@@ -78,16 +78,40 @@ pub(crate) fn resolve_harness_pid_from(env_pid: Option<&str>) -> Option<u32> {
     current_parent_pid()
 }
 
-/// Parse field 22 (`starttime`, index 19 after the last `)`) from Linux `/proc/<pid>/stat` (`CLI-05`).
+/// Parse field 22 (`starttime`, index 19 after the last `)`) from Linux `/proc/<pid>/stat`,
+/// rejecting zombie (`Z`) and dead (`X`/`x`) process states at index 0 (`CLI-05`).
 #[cfg(any(target_os = "linux", test))]
 fn parse_linux_proc_stat_starttime(stat: &str) -> Option<ProcessStartToken> {
     let close_paren = stat.rfind(')')?;
     let after_comm = &stat[close_paren + 1..];
-    let starttime = after_comm.split_whitespace().nth(19)?;
+    let mut fields = after_comm.split_whitespace();
+    let state = fields.next()?;
+    if state.starts_with('Z') || state.starts_with('X') || state.starts_with('x') {
+        return None;
+    }
+    let starttime = fields.nth(18)?;
     if starttime.is_empty() || !starttime.bytes().all(|b| b.is_ascii_digit()) {
         return None;
     }
     Some(ProcessStartToken(starttime.to_owned()))
+}
+
+/// Parse single-line `ps -o stat=,lstart= -p <pid>` output, rejecting zombie/dead states (`CLI-05`).
+#[cfg(any(all(unix, not(target_os = "linux")), test))]
+fn parse_ps_stat_and_lstart(stdout: &str) -> Option<ProcessStartToken> {
+    let trimmed = stdout.trim();
+    if trimmed.is_empty() || trimmed.contains('\n') {
+        return None;
+    }
+    let (stat, rest) = trimmed.split_once(char::is_whitespace)?;
+    if stat.starts_with('Z') || stat.starts_with('X') {
+        return None;
+    }
+    let lstart = rest.trim();
+    if lstart.is_empty() {
+        return None;
+    }
+    Some(ProcessStartToken(lstart.to_owned()))
 }
 
 /// Probe the live OS process start token for `pid`, returning `None` if dead or unknown (`CLI-05`).
@@ -109,7 +133,7 @@ pub(crate) fn process_start_token(pid: u32) -> Option<ProcessStartToken> {
         return None;
     }
     let output = std::process::Command::new("ps")
-        .args(["-o", "lstart=", "-p", &pid.to_string()])
+        .args(["-o", "stat=,lstart=", "-p", &pid.to_string()])
         .env("LC_ALL", "C")
         .env("TZ", "UTC")
         .output()
@@ -118,11 +142,7 @@ pub(crate) fn process_start_token(pid: u32) -> Option<ProcessStartToken> {
         return None;
     }
     let stdout = String::from_utf8(output.stdout).ok()?;
-    let trimmed = stdout.trim();
-    if trimmed.is_empty() || trimmed.contains('\n') {
-        return None;
-    }
-    Some(ProcessStartToken(trimmed.to_owned()))
+    parse_ps_stat_and_lstart(&stdout)
 }
 
 /// Probe the live OS process start token for `pid`, returning `None` on unsupported targets (`CLI-05`).
@@ -582,6 +602,29 @@ mod tests {
         let non_numeric =
             "1234 (mem) S 1 1234 1234 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 not_a_tick 1000";
         assert_eq!(parse_linux_proc_stat_starttime(non_numeric), None);
+
+        // Zombie ('Z') and dead ('X') processes must be rejected even with a valid starttime.
+        let zombie =
+            "1234 (mem) Z 1 1234 1234 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 987654321 1000 50";
+        assert_eq!(parse_linux_proc_stat_starttime(zombie), None);
+        let dead =
+            "1234 (mem) X 1 1234 1234 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 987654321 1000 50";
+        assert_eq!(parse_linux_proc_stat_starttime(dead), None);
+
+        // macOS/BSD `ps -o stat=,lstart=` parser rejects zombie/dead states and keeps only `lstart`.
+        assert_eq!(
+            parse_ps_stat_and_lstart("Rs+  Thu Dec 17 13:22:25 2026\n"),
+            Some(ProcessStartToken("Thu Dec 17 13:22:25 2026".to_owned()))
+        );
+        assert_eq!(
+            parse_ps_stat_and_lstart("Z+   Thu Dec 17 13:22:25 2026\n"),
+            None
+        );
+        assert_eq!(
+            parse_ps_stat_and_lstart("Z    Thu Dec 17 13:22:25 2026\n"),
+            None
+        );
+        assert_eq!(parse_ps_stat_and_lstart("S+  \n"), None);
     }
 
     #[cfg(unix)]
@@ -830,5 +873,57 @@ mod tests {
             );
             assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid));
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_unreaped_zombie_child_process_in_start_token_probe() {
+        use std::process::Command;
+        use std::time::{Duration, Instant};
+
+        let dir = TempDir::new().unwrap();
+        let sid = SessionId::parse("sess_zombie_guard").unwrap();
+
+        let mut child = Command::new("true")
+            .spawn()
+            .expect("`true` binary must spawn for zombie test");
+        let child_pid = child.id();
+
+        // Wait until the exited child enters zombie state (`Z`) WITHOUT reaping it via `try_wait`.
+        let deadline = Instant::now() + Duration::from_secs(2);
+        let mut saw_zombie = false;
+        while Instant::now() < deadline {
+            if let Ok(out) = Command::new("ps")
+                .args(["-o", "stat=", "-p", &child_pid.to_string()])
+                .env("LC_ALL", "C")
+                .output()
+                && out.status.success()
+                && String::from_utf8_lossy(&out.stdout).trim().starts_with('Z')
+            {
+                saw_zombie = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            saw_zombie,
+            "exited unreaped child pid {child_pid} did not enter zombie state within 2s"
+        );
+
+        let token = process_start_token(child_pid);
+        let write_res = write_pid_session_file(dir.path(), child_pid, &sid);
+        let _ = child.wait();
+
+        assert_eq!(token, None, "zombie child must not produce a start token");
+        assert!(
+            write_res.is_err(),
+            "writer must reject zombie child PID without creating a session map"
+        );
+        assert!(
+            !dir.path()
+                .join("sessions")
+                .join(format!("{child_pid}.session"))
+                .exists()
+        );
     }
 }
