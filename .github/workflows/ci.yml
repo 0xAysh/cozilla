@@ -36,4 +36,5 @@ jobs:
         run: make check-boundary
 
       - name: Structural AST lint rules (ast-grep)
-        run: npx --yes @ast-grep/cli scan --error
+        # @ast-grep/cli ships two binaries (ast-grep, sg), so npx needs the executable named explicitly.
+        run: npx --yes --package @ast-grep/cli@0.51.4 ast-grep scan --error
