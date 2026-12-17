@@ -4,6 +4,7 @@
 //! reports the canonical Scope Binding, and optionally installs user-level harness hooks, MCP
 //! server entries, and shell deny rules without ever touching Git-tracked repository files.
 
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
@@ -2010,6 +2011,34 @@ impl InitPlan {
     }
 }
 
+fn check_no_duplicate_planned_targets(planned_files: &[PlannedFile]) -> Result<(), KernelError> {
+    let mut seen: BTreeMap<(PathBuf, OsString), (&'static str, &Path)> = BTreeMap::new();
+    for file in planned_files {
+        let canon_parent = resolve_canonical_parent(&file.path, None)?;
+        let leaf = file
+            .path
+            .file_name()
+            .ok_or_else(|| {
+                KernelError::InvalidInput(format!(
+                    "target path '{}' has no file name",
+                    file.path.display()
+                ))
+            })?
+            .to_os_string();
+        if let Some((prev_kind, prev_path)) =
+            seen.insert((canon_parent, leaf), (file.kind, &file.path))
+        {
+            return Err(KernelError::InvalidInput(format!(
+                "duplicate mem init target: '{}' ({prev_kind}) and '{}' ({}) resolve to the same file",
+                prev_path.display(),
+                file.path.display(),
+                file.kind
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Validate binding, executable `mem` binary, `INV-03`, symlink guards, and all harness target
 /// configs strictly BEFORE mutating `$MEM_HOME`, `store.db`, or any harness file (`CLI-06a`).
 pub(crate) fn plan_init(
@@ -2024,6 +2053,7 @@ pub(crate) fn plan_init(
         Some(h) => plan_harness(launch, h, &mem_binary, print, &mut notices)?,
         None => Vec::new(),
     };
+    check_no_duplicate_planned_targets(&planned_files)?;
     for planned in &planned_files {
         if planned
             .write_op

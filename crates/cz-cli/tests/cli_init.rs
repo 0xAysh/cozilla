@@ -2248,3 +2248,70 @@ fn restricted_hook_matcher_does_not_suppress_all_tools_coverage_for_claude_and_c
     assert_eq!(code_x3, 0, "stderr={}", io_x3.stderr_str());
     assert_eq!(parse_stdout_json(&io_x3)["files"][1]["action"], "unchanged");
 }
+
+#[test]
+fn duplicate_planned_targets_are_rejected_including_parent_symlink_aliases() {
+    let env = TestEnv::new(4080);
+    let t3_userdata = env.home_dir.join(".t3/userdata");
+    fs::create_dir_all(&t3_userdata).unwrap();
+
+    // Case 1: Direct collision — `CLAUDE_CONFIG_DIR` points to `$HOME/.t3/userdata` under `--harness t3`.
+    let launch_direct = env.launch_with_env(
+        &env.repo_dir,
+        &[("CLAUDE_CONFIG_DIR", t3_userdata.to_str().unwrap())],
+    );
+    let (code_1, io_1) = run_cli(
+        &env.dummy_kernel,
+        &launch_direct,
+        &["mem", "--json", "init", "--harness", "t3"],
+    );
+    assert_eq!(
+        code_1,
+        2,
+        "stdout={} stderr={}",
+        io_1.stdout_str(),
+        io_1.stderr_str()
+    );
+    let err_1 = parse_stdout_json(&io_1);
+    assert_eq!(err_1["code"], "ERR_INVALID_INPUT");
+    let msg_1 = err_1["message"].as_str().unwrap();
+    assert!(
+        msg_1.contains("t3_settings") && msg_1.contains("claude_settings"),
+        "error message must name both roles: {msg_1}"
+    );
+    assert!(!t3_userdata.join("settings.json").exists());
+    assert!(!launch_direct.mem_home.exists());
+
+    // Case 2 (Unix): Parent symlink alias — `claude-alias -> $HOME/.t3/userdata`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let alias_dir = env.scratch_dir.join("claude-userdata-alias");
+        symlink(&t3_userdata, &alias_dir).unwrap();
+        let launch_alias = env.launch_with_env(
+            &env.repo_dir,
+            &[("CLAUDE_CONFIG_DIR", alias_dir.to_str().unwrap())],
+        );
+        let (code_2, io_2) = run_cli(
+            &env.dummy_kernel,
+            &launch_alias,
+            &["mem", "--json", "init", "--harness", "t3"],
+        );
+        assert_eq!(
+            code_2,
+            2,
+            "stdout={} stderr={}",
+            io_2.stdout_str(),
+            io_2.stderr_str()
+        );
+        let err_2 = parse_stdout_json(&io_2);
+        assert_eq!(err_2["code"], "ERR_INVALID_INPUT");
+        let msg_2 = err_2["message"].as_str().unwrap();
+        assert!(
+            msg_2.contains("t3_settings") && msg_2.contains("claude_settings"),
+            "error message must name both roles for symlink alias: {msg_2}"
+        );
+        assert!(!t3_userdata.join("settings.json").exists());
+        assert!(!launch_alias.mem_home.exists());
+    }
+}
