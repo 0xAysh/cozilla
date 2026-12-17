@@ -962,3 +962,120 @@ fn rt41_reads_decode_stored_identities_with_surrounding_whitespace() {
     assert!(SessionId::parse(" sess ").is_err());
     assert!(serde_json::from_str::<AuthorId>("\" alice \"").is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Item meta: bounded depth at ingress, tolerant decoding of stored rows
+// ---------------------------------------------------------------------------
+
+/// `{"k":{"k":…}}` nested `depth` object levels deep (the root object counts as level 1).
+fn nested_meta(depth: usize) -> serde_json::Value {
+    let mut v = json!({});
+    for _ in 1..depth {
+        v = json!({ "k": v });
+    }
+    v
+}
+
+fn save_with_meta(
+    kernel: &SimKernel,
+    meta: serde_json::Value,
+) -> Result<cz_core::SaveItemReceipt, KernelError> {
+    kernel.clock().advance_ms(1);
+    kernel.save_item(SaveItemRequest {
+        ctx: ctx_for("ws:a", None),
+        scope: scope("ws:a"),
+        kind: "fact".to_owned(),
+        title: "Deep meta pin".to_owned(),
+        body: "deep meta pin body".to_owned(),
+        tags: "deep".to_owned(),
+        pinned: true,
+        supersedes_id: None,
+        corrects_id: None,
+        source_ids: Vec::new(),
+        relies_on: Vec::new(),
+        root_id: None,
+        anchors: Vec::new(),
+        meta,
+        approval: Some(approval()),
+    })
+}
+
+/// `save_item` bounds `meta` nesting at 64 levels (`CON-13`) so a stored row can always be decoded.
+#[test]
+fn rt41_save_item_rejects_meta_nested_deeper_than_64_levels() {
+    let (_dir, _db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+
+    save_with_meta(&kernel, nested_meta(64)).expect("depth 64 is the inclusive limit");
+    let err = save_with_meta(&kernel, nested_meta(65)).unwrap_err();
+    assert!(
+        matches!(err, KernelError::InvalidInput(_)),
+        "depth 65 must be ERR_INVALID_INPUT: {err:?}"
+    );
+    // Beyond serde_json's own 128-level limit must still be rejected cleanly.
+    let err = save_with_meta(&kernel, nested_meta(200)).unwrap_err();
+    assert!(matches!(err, KernelError::InvalidInput(_)), "{err:?}");
+}
+
+/// A stored row whose `meta_json` the decoder cannot parse (older store or foreign writer) degrades
+/// to `Value::Null` instead of failing the whole scoped read (Zone 1 availability, `ZON-01`).
+#[test]
+fn rt41_list_items_tolerates_stored_meta_that_cannot_be_decoded() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    let good = save_item(&kernel, "ws:a", "fact", "Healthy pin", "ok", true);
+    let deep = save_item(&kernel, "ws:a", "fact", "Deep meta pin", "deep", true);
+
+    // 200 levels exceeds serde_json's 128-level recursion limit when decoding.
+    let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE items SET meta_json = ?1 WHERE id = ?2",
+            params![too_deep, deep.as_str()],
+        )
+        .unwrap();
+
+    let page = kernel
+        .list_items(ListItemsRequest {
+            ctx: ctx_for("ws:a", None),
+            scope_chain: chain("ws:a"),
+            kind: None,
+            pinned: Some(true),
+            cursor: None,
+            limit: 10,
+        })
+        .expect("one undecodable meta must not fail the scoped read");
+    let by_id: BTreeMap<_, _> = page.items.iter().map(|i| (i.id.clone(), i)).collect();
+    assert_eq!(by_id.len(), 2);
+    assert_eq!(by_id[&deep].meta, serde_json::Value::Null);
+    assert!(by_id[&good].meta.is_object());
+}
+
+/// `approve_item` rewrites `meta`; a stored row that decoded to the `Null` sentinel is normalized to
+/// an empty object instead of persisting the literal `null`.
+#[test]
+fn rt41_approve_item_normalizes_undecodable_stored_meta_to_an_object() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    let id = save_item(&kernel, "ws:a", "fact", "Needs review", "review", false);
+    kernel.quarantine_item(&id, "test").unwrap();
+    let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let conn = Connection::open(&db).unwrap();
+    conn.execute(
+        "UPDATE items SET meta_json = ?1 WHERE id = ?2",
+        params![too_deep, id.as_str()],
+    )
+    .unwrap();
+
+    let approved = kernel.approve_item(&id, false, approval()).unwrap();
+    assert_eq!(approved.meta, json!({}));
+    let stored: String = conn
+        .query_row(
+            "SELECT meta_json FROM items WHERE id = ?1",
+            params![id.as_str()],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stored, "{}");
+}

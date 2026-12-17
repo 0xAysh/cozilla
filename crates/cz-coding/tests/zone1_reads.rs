@@ -465,3 +465,50 @@ fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
     );
     assert_eq!(g2.zone1.unwrap().pinned_ids, vec![pin_a]);
 }
+
+/// A pin whose `meta` sits exactly at the 64-level ingress bound renders in Zone 1; one level more
+/// is rejected at `save_item`, so no stored row can make a scope's Zone 1 uncompilable. (The
+/// undecodable-stored-row side lives in `cz-core`'s `rt41_list_items_tolerates_*`: `cz-coding` has
+/// no SQLite access to forge such a row.)
+#[test]
+fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
+    let (_dir, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    let nested = |levels: usize| (1..levels).fold(json!({}), |inner, _| json!({ "k": inner }));
+    let save = |meta: serde_json::Value| {
+        kernel.clock().advance_ms(1);
+        kernel.save_item(SaveItemRequest {
+            ctx: ctx_for("ws:a", None),
+            scope: scope("ws:a"),
+            kind: "fact".to_owned(),
+            title: "Deeply annotated pin".to_owned(),
+            body: "pin with nested meta".to_owned(),
+            tags: "deep".to_owned(),
+            pinned: true,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta,
+            approval: Some(approval()),
+        })
+    };
+    let pin = save(nested(64)).unwrap().item.id;
+    assert!(matches!(
+        save(nested(65)).unwrap_err(),
+        cz_core::KernelError::InvalidInput(_)
+    ));
+
+    let zone1 = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
+        .compile_zone1(Zone1Request {
+            ctx: ctx_for("ws:a", Some("sess_deep")),
+            scope_chain: chain("ws:a"),
+            force_cold_refresh: true,
+        })
+        .unwrap();
+    assert_eq!(zone1.pinned_ids, vec![pin]);
+    assert!(zone1.toc_markdown.contains("Deeply annotated pin"));
+}
