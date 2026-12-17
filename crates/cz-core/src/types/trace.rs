@@ -373,7 +373,7 @@ pub struct GateCandidatesPayload {
 
 impl GateCandidatesPayload {
     /// Expected number of upper-triangular pairs (`n * (n - 1) / 2`) for `n` candidates.
-    pub(crate) const fn expected_pair_count(n: usize) -> usize {
+    pub const fn expected_pair_count(n: usize) -> usize {
         n.saturating_mul(n.saturating_sub(1)) / 2
     }
 
@@ -384,7 +384,7 @@ impl GateCandidatesPayload {
 
     /// Look up pairwise Jaccard similarity between candidate indices `i` and `j`.
     /// Returns `1.0` on the diagonal, symmetric `(a, b)` for off-diagonal, and `0.0` out of bounds.
-    pub(crate) fn pairwise_jaccard_at(&self, i: usize, j: usize) -> f64 {
+    pub fn pairwise_jaccard_at(&self, i: usize, j: usize) -> f64 {
         if i == j {
             return 1.0;
         }

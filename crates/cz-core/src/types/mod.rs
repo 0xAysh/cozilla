@@ -6,6 +6,7 @@ mod context;
 mod ids;
 mod ops;
 mod reads;
+mod recall;
 mod records;
 mod trace;
 
@@ -36,6 +37,11 @@ pub use ops::{
 pub use reads::{
     EventCursor, EventPage, GetEventsRequest, ListEventsRequest, ListItemsRequest, ScopeStats,
     ScopeStatsReport,
+};
+pub use recall::{
+    CommitRecallReceipt, CommitRecallRequest, CommitZone1Request, RecallCandidate,
+    RecallCandidatesRequest, RecallCandidatesResponse, WarmZone1State, Zone1CommitUpdate,
+    Zone1Status,
 };
 pub use records::{
     AnchorStatus, EventRecord, ForgetTargetPreview, ItemRecord, ItemStatus, ScopeRecord,

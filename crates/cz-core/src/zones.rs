@@ -1,10 +1,10 @@
 //! Two-Zone KV-cache Zone 1 `L0 TOC` compiler with pull-verified Pin invalidation (`ZON-01`, `ZON-02`, `CON-10`).
 
-use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::error::KernelError;
 use crate::reads::collect_scope_stats;
+use crate::recall::any_rendered_pin_missing;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::scopes::scope_chain_hash;
 use crate::seams::Clock;
@@ -262,29 +262,6 @@ pub(crate) fn prepare_zone1(
         },
         staged_update,
     ))
-}
-
-/// Pull-verify ONLY the previously rendered `zone1_pinned_ids_json` IDs (`ZON-02`, `RT-29`).
-fn any_rendered_pin_missing(
-    handle: &SandboxedReadHandle,
-    rendered_pins: &[ItemId],
-) -> Result<bool, KernelError> {
-    if rendered_pins.is_empty() {
-        return Ok(false);
-    }
-    let mut stmt = handle.prepare_trusted(TrustedSql(
-        "SELECT 1 FROM scoped_items WHERE id = ?1 AND pinned = 1",
-    ))?;
-    for pid in rendered_pins {
-        let present: bool = stmt
-            .query_row(params![pid.as_str()], |_| Ok(true))
-            .optional()?
-            .unwrap_or(false);
-        if !present {
-            return Ok(true);
-        }
-    }
-    Ok(false)
 }
 
 fn format_bounded_scope_label(resolved_scopes: &[(ScopeId, usize)]) -> String {

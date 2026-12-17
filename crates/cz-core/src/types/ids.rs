@@ -426,7 +426,7 @@ impl Sha256Hex {
     }
 
     /// Construct a guaranteed-valid `Sha256Hex` directly from a 32-byte SHA-256 digest.
-    pub(crate) fn from_digest(digest: [u8; 32]) -> Self {
+    pub fn from_digest(digest: [u8; 32]) -> Self {
         Self(crate::sandbox::hex_lower(&digest))
     }
 

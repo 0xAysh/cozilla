@@ -25,6 +25,16 @@ mod traces;
 mod types;
 mod zones;
 
+// PV2-A typed recall seams + pure lexical/digest helpers for the coding vertical (`CON-06`, `PRV-04`).
+mod recall;
+pub use search::{MmrKey, compact_snippet, select_mmr_indices};
+pub use tokenizer::jaccard_similarity as lexical_jaccard;
+pub use types::{
+    CommitRecallReceipt, CommitRecallRequest, CommitZone1Request, RecallCandidate,
+    RecallCandidatesRequest, RecallCandidatesResponse, WarmZone1State, Zone1CommitUpdate,
+    Zone1Status,
+};
+
 pub use brand::BrandConfig;
 pub use error::KernelError;
 pub use ingest::{IngestEnvelopeDefaults, parse_ingest_envelope_json};

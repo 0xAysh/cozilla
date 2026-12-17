@@ -320,7 +320,7 @@ pub(crate) fn lexical_word_set(title: &str, body: &str) -> BTreeSet<String> {
 }
 
 /// Compute Jaccard similarity between two lowercase word sets (`SRC-04`).
-pub(crate) fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
+pub fn jaccard_similarity(a: &BTreeSet<String>, b: &BTreeSet<String>) -> f64 {
     if a.is_empty() && b.is_empty() {
         return 0.0;
     }

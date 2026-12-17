@@ -24,15 +24,18 @@ const MIN_ROWS_FOR_DF_DROP: i64 = 8;
 
 /// Ranking and tie-breaking key shared by live search MMR and Gate/replay MMR.
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct MmrKey<'a> {
+pub struct MmrKey<'a> {
+    /// Positive-is-better relevance score.
     pub score: f64,
+    /// Scope depth (`0` = primary); lower wins ties.
     pub scope_depth: usize,
+    /// Record ID; lexicographically lower wins remaining ties.
     pub id: &'a str,
 }
 
 impl MmrKey<'_> {
     /// Deterministic ranking comparator: `score DESC`, `scope_depth ASC`, `id ASC`.
-    pub(crate) fn cmp_rank(&self, other: &Self) -> Ordering {
+    pub fn cmp_rank(&self, other: &Self) -> Ordering {
         other
             .score
             .total_cmp(&self.score)
@@ -281,7 +284,7 @@ pub(crate) fn retrieve_scored_candidates(
 }
 
 /// Apply greedy lexical MMR diversification over index space (`SRC-04` step 2).
-pub(crate) fn select_mmr_indices<'a, K, S>(
+pub fn select_mmr_indices<'a, K, S>(
     count: usize,
     limit: usize,
     lambda: f64,
@@ -686,7 +689,8 @@ fn cmp_score_desc(a: &ScoredCandidate, b: &ScoredCandidate) -> Ordering {
     key_a.cmp_rank(&key_b)
 }
 
-pub(crate) fn compact_snippet(text: &str, max_bytes: usize) -> String {
+/// Collapse whitespace to single spaces and cut to `<= max_bytes` UTF-8 bytes with a `...` suffix.
+pub fn compact_snippet(text: &str, max_bytes: usize) -> String {
     let single_line = text.split_whitespace().collect::<Vec<_>>().join(" ");
     if single_line.len() <= max_bytes {
         return single_line;
