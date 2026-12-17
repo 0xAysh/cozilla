@@ -2715,3 +2715,141 @@ fn catchup_skips_current_turn_on_same_prompt_id_retry_and_preserves_stop_attribu
     assert!(final_trace.cited_ids.contains(&item_x.as_str().to_owned()));
     assert_eq!(final_trace.model_id, "claude-stop-x");
 }
+
+#[test]
+fn catchup_unreadable_transcript_reports_unreadable_without_finalizing_turn() {
+    let (dir, launch, kernel) = open_sim_kernel(2210);
+    let scope = ScopeId::parse("repo:catchup_unreadable").unwrap();
+    let transcript = dir.path().join("transient.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid = SessionId::parse("sess_unreadable_1").unwrap();
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "turn_id": "turn_unreadable_1",
+            "prompt": "Check transient transcript",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+
+    // 1. Removed transcript file -> status `unreadable`, 0 bytes read, turn remains unfinalized.
+    fs::remove_file(&transcript).unwrap();
+    let (cu1, cu1_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            sid.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu1, 0, "stderr={}", cu1_io.stderr_str());
+    let r1 = parse_stdout_json(&cu1_io);
+    assert_eq!(r1["status"], "unreadable");
+    assert_eq!(r1["turn_id"], "turn_unreadable_1");
+    assert_eq!(r1["event_id"], Value::Null);
+    assert_eq!(r1["bytes_read"], 0);
+    assert_eq!(r1["finalized"], false);
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_unreadable_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert!(scope_events(&kernel, &scope).is_empty());
+
+    // 2. Transcript path replaced by a directory -> also `unreadable`, turn still unfinalized.
+    fs::create_dir(&transcript).unwrap();
+    let (cu2, cu2_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            sid.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu2, 0, "stderr={}", cu2_io.stderr_str());
+    let r2 = parse_stdout_json(&cu2_io);
+    assert_eq!(r2["status"], "unreadable");
+    assert_eq!(r2["bytes_read"], 0);
+    assert_eq!(r2["finalized"], false);
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("turn_unreadable_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 3. Once the transcript file becomes readable again, catch-up recovers and finalizes the turn.
+    fs::remove_dir(&transcript).unwrap();
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "content": "Recovered after transient read failure cleared."
+        }),
+    );
+    let (cu3, cu3_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+            "--session",
+            sid.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu3, 0, "stderr={}", cu3_io.stderr_str());
+    let r3 = parse_stdout_json(&cu3_io);
+    assert_eq!(r3["status"], "recovered");
+    assert_eq!(r3["finalized"], true);
+    assert!(r3["event_id"].is_string());
+    assert!(
+        kernel
+            .get_turn(&sid, Some("turn_unreadable_1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    let events = scope_events(&kernel, &scope);
+    assert_eq!(events.len(), 1);
+    assert_eq!(
+        events[0].body,
+        "Recovered after transient read failure cleared."
+    );
+}

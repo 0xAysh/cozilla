@@ -30,6 +30,8 @@ pub(crate) enum CatchupStatus {
     ScopeMismatch,
     /// Active turn had no recorded transcript path/offset cursor (never reads from byte 0).
     NoTranscript,
+    /// Recorded transcript could not be opened, stated, seeked, or read; turn left unfinalized.
+    Unreadable,
     /// Matched an already-tombstoned Event; turn left unfinalized and never resurrected.
     Tombstoned,
     /// Matched an existing `external_ref` with conflicting content; turn left unfinalized.
@@ -51,6 +53,7 @@ impl CatchupStatus {
             Self::CurrentTurn => "current_turn",
             Self::ScopeMismatch => "scope_mismatch",
             Self::NoTranscript => "no_transcript",
+            Self::Unreadable => "unreadable",
             Self::Tombstoned => "tombstoned",
             Self::Conflict => "conflict",
             Self::Recovered => "recovered",
@@ -184,7 +187,12 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
                 finalized: fin.finalized,
             })
         }
-        TranscriptReadOutcome::Unchanged | TranscriptReadOutcome::Unreadable => {
+        TranscriptReadOutcome::Unreadable => Ok(CatchupReport::skipped(
+            session_id,
+            Some(turn.turn_id),
+            CatchupStatus::Unreadable,
+        )),
+        TranscriptReadOutcome::Unchanged => {
             let fin = kernel.finalize_turn(FinalizeTurnRequest {
                 session_id: session_id.clone(),
                 turn_id: Some(turn.turn_id.clone()),
