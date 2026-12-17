@@ -1,6 +1,6 @@
 # Cozilla
 
-A lean, embedded, local-first **Memory Kernel SDK** (`cz-core` + `mem rpc` + thin SDKs) and flagship **Coding-Agent Vertical** (`cz-coding` + `mem mcp` + `mem` CLI) built on SQLite WAL, FTS5, CoW scopes, scoped working state, typed links, bi-temporal items, kernel taint isolation, and deterministic verification.
+Cozilla helps developers resume interrupted coding work across agents and worktrees. The embedded Memory Kernel is the foundation. This glossary covers both the current v3 implementation and the proposed architecture in [ADR-0009](docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md). See the [roadmap](specs/09-WORK-PACKETS.md) for availability.
 
 ## Language
 
@@ -97,7 +97,7 @@ The identifier linking repeated copies or restatements of the same assertion bac
 _Avoid_: Source ID, dedup key, parent event
 
 **Session Taint**:
-A monotonic security watermark on an active `Session` that flips once untrusted external content enters it and forces every later write from that `Session` (`Events`, `Items`, `State Slots`, `Links`) into tainted/quarantined status until explicit `Human Approval`.
+A durable watermark on a Session after it receives untrusted content. Subsequent Events are tainted and Items enter Quarantine until explicit Human Approval clears the watermark. Mutable State Slot and Link operations must refuse tainted writers. Clearing the watermark never promotes earlier records.
 _Avoid_: Dirty flag, injection flag, warning state
 
 **Human Approval**:
@@ -151,7 +151,7 @@ A compact, live-verified working-state handoff compiled by `cz-coding` for a `Sc
 _Avoid_: Bootstrap dump, session summary, transcript replay
 
 **Anchor**:
-An opt-in binding (stored by `cz-coding` as a typed `Link` with `rel = "anchored_to"`) between an `Item` and an external ground-truth reference (such as a file path, code span, or Markdown section) whose content fingerprint is verified on read and cached per worktree in a `State Slot`.
+An opt-in binding between an Item and a specific external reference, such as a code span or Markdown section. Each Anchor has an independent identity, even when several reference one file. Freshness is checked and cached per worktree.
 _Avoid_: Citation, file link, mtime check
 
 **Freshness**:
@@ -159,11 +159,11 @@ The verified per-worktree agreement between an `Anchor` and its ground truth: `c
 _Avoid_: Staleness score, validity, age
 
 **Claim**:
-A short-lived, expiring advisory lease (stored by `cz-coding` in a `State Slot` on the nearest non-ephemeral ancestor `Scope`) declaring that an `Author` is actively modifying a named resource (such as a file, symbol, task, or port).
+A short-lived advisory lease on the nearest permitted non-ephemeral Scope declaring that an Author is actively modifying a named resource, such as a file, symbol, task or port.
 _Avoid_: Lock, mutex, reservation, assertion (a `Claim` is never a factual statement)
 
 **Watchlist**:
-The per-session set of resources a session has read or edited (stored in `session_state.meta_json` and queried against `Link`s with `rel = "touches"`), paired with a causal cursor used to surface peer changes and detect edit ping-pong.
+The resources a Session has read or edited, paired with a causal cursor used to surface peer changes and detect repeated conflicting edits.
 _Avoid_: Subscription, file watcher, feed
 
 **Conflict Escalation**:

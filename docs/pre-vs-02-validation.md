@@ -2,6 +2,8 @@
 
 **Decision review · December 11, 2026 · non-normative.** Reviewed `main` at `448f5c0` **plus** the local v3 changes and proposed v4 documents. This does not amend [ADR-0009](adr/0009-layered-memory-kernel-sdk-and-verticals.md), close [PRV-00–27](../specs/PRE-VS-02-REVIEW.md), or authorize implementation.
 
+**December 14 follow-up.** The [ADR-0009 amendment](adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) records the product decision. The v3 baseline landed in `46f9903`. The observations below describe the earlier build. The updated [CLI probes](#reproduce-the-cli-observations) found two distinct searchable Events for turn `1` across two Sessions. Both same-name clones emitted nothing without a binding. Only explicitly bound A returned its marker. Two invisible Items still changed the score from `0.5100` to `0.6087` and caused the Gate to fire. Missing turns and Freshness still limit what a handoff can claim.
+
 ## Decision
 
 **Do not make the universal SDK a prerequisite for VS-02 (high confidence).** The best alternative is not starting with an empty database. A developer can resume a native session, keep a worktree-local note, or use [the earlier Debrief](https://github.com/0xAysh/debrief/blob/c31977d9eeaefcd55708054987e95320d95b5b75/README.md), which already offers local, cited, worktree-scoped recall, code fingerprints and interrupted-session recovery. A Rust rewrite with a cleaner interface is not by itself a reason to switch.
@@ -23,7 +25,7 @@ The initial spec (`git show 722ffbe:specs/00-INVARIANTS-AND-NON-GOALS.md`, `US-0
 
 The new bet is **a different customer**, not the first appearance of non-coding data. [US-25–28](../specs/00-INVARIANTS-AND-NON-GOALS.md#L75) ask workflow, personal-assistant, retrieval and language-adapter builders to depend on Cozilla. [ADR-0009](adr/0009-layered-memory-kernel-sdk-and-verticals.md) accepts the architecture. [PRE](../specs/PRE-VS-02-CORE-SDK-AND-CLEANUP.md#L10) couples a useful extraction to new storage semantics and a public wire contract. The [execution order](../specs/09-WORK-PACKETS.md#L17) postpones Anchors and Resume until after all three, and the comparative evaluation until VS-05. That is the expensive assumption to reverse. [Pi's package layout](https://github.com/badlogic/pi-mono) demonstrates separability, not demand for Cozilla's particular abstractions.
 
-The [README opening](../README.md#L3) reads like the destination; use the [roadmap](../README.md#L84) for availability. The [workspace](../Cargo.toml#L1) has four crates, not the proposed `cz-coding`, `mem rpc` or `sdk/ts`. `HEAD` is schema v2; the [working Kernel](../crates/cz-core/src/kernel.rs#L39) is v3; [01](../specs/01-CONTRACTS.md#L22) freezes **proposed** v4. The issue-by-issue record used here is [PRE-VS-02-REVIEW](../specs/PRE-VS-02-REVIEW.md#L3), not the earlier Debrief project's tracker.
+At review time the README described the destination. See the [current availability and roadmap](../README.md#cozilla). The [workspace](../Cargo.toml#L1) has four crates. At `448f5c0` the committed schema was v2, the [working Kernel](../crates/cz-core/src/kernel.rs#L39) was v3, and [01](../specs/01-CONTRACTS.md) described **proposed** v4. The issue-by-issue record used here is [PRE-VS-02-REVIEW](../specs/PRE-VS-02-REVIEW.md#L3).
 
 ## What the evidence actually supports
 
@@ -276,16 +278,23 @@ with TemporaryDirectory() as directory:
     events = [turn(root, session, '1', f'fact from {session} session', 'repo:test') for session in ('one', 'two')]
     hits = call(root, '--session', 'read', 'search', '--scope', 'repo:test', 'fact', scope='repo:test')['hits']
     print('distinct Event IDs', len(set(events)), 'searchable', [hit['body'] for hit in hits])
+    assert len(set(events)) == 2 and {hit['id'] for hit in hits} == set(events)
 
 with TemporaryDirectory() as directory:
     root = Path(directory)
     for name in ('a', 'b'):
         subprocess.run(['git', 'init', '-q', str(root / name / 'project')], check=True)
     save(root, 'warning', 'verifySession', 'PROJECT-A marker', 'repo:project')
-    for name, scope in [('a', None), ('b', None), ('b', 'repo:other')]:
+    for name, scope in [('a', None), ('b', None), ('a', 'repo:project'), ('b', 'repo:other')]:
         cwd = root / name / 'project'
         payload = dict(session_id=f'read-{name}-{bool(scope)}', cwd=str(cwd), prompt='verifySession')
-        output = subprocess.check_output(['bash', hook, 'user-prompt-submit'], cwd=cwd, text=True,
-                                         input=json.dumps(payload), env=environment(root, scope))
-        print(name, scope, 'marker present', 'PROJECT-A marker' in output)
+        result = subprocess.run(['bash', hook, 'user-prompt-submit'], cwd=cwd, text=True,
+                                input=json.dumps(payload), env=environment(root, scope), capture_output=True)
+        if scope is None:
+            assert result.returncode == 1 and not result.stdout and 'MEM_SCOPE' in result.stderr
+        else:
+            result.check_returncode()
+        present = 'PROJECT-A marker' in result.stdout
+        print(name, scope, 'exit', result.returncode, 'marker present', present)
+        assert present == (scope == 'repo:project')
 ```

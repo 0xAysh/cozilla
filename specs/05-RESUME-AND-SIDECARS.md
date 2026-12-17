@@ -1,26 +1,26 @@
 # 05 — Cross-Model Resume, Coding Vertical Sidecars (`Anchors`, `Claims`), Traces/Replay, and Extension Seams
 
-Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-05`, `CON-06`, `CON-08`, `CON-10`) and [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Sections 1–3 (`RES-*`, `ANC-*`, `CLM-*`) live in **Layer 3 (`cz-coding`)**, built strictly on `cz-core`'s universal `links`, `state_slots`, `list_items`, `list_scopes`, and `WorkspaceFs` primitives with **zero** coding-specific SQLite tables. Section 4 splits cleanly between `cz-core`'s generic `traces` / citation / feedback primitives (`TRC-01`, `TRC-02`, `TRC-04`) and `cz-coding`'s offline `mem replay` (`TRC-03`).
+See [01](01-CONTRACTS.md) for shared contracts and [09](09-WORK-PACKETS.md) for sequencing. Sections 1–3 describe proposed behavior. The storage mapping is blocked. Preserve the existing Trace and replay requirements during extraction.
 
 ---
 
 ## 1. Cross-Model `memory_resume(scope)` (`RES-*`, `cz-coding`, `VS-02`)
 
-`CodingHarness::resume(req)` compiles a crisp, live-verified `Zone 2` `Resume Packet` in `<25 ms` so a user can stop work in one model/harness and type `"continue <project>"` in another with zero raw-transcript replay.
+On explicit request, `CodingHarness::resume(req)` compiles a worktree-specific Zone 2 Resume Packet. The target is `<25 ms` with a supplied workspace snapshot.
 
 ### Compilation Algorithm (`RES-01`)
 
-1. **Nearest-Scope Checkpoint**: Call `kernel.list_items(ListItemsRequest { kind: Some("checkpoint"), limit: 1, ... })` (returns depth-ordered `scoped_items`; verify its `Anchors` if any and tag `[DRIFTED]` or `[MISSING]` if stale).
+1. **Worktree Checkpoint**: Select the latest visible Checkpoint in the requested primary Scope. Never substitute an ancestor's or sibling's unfinished task. Shared repository guidance is separate from task state. Verify Anchors; withhold instructions based on missing evidence and label drift or uncertainty. If there is no Checkpoint, return `checkpoint: null` and label the latest eligible local Event as **last recorded turn**, not a verified outcome. If neither exists, say so on explicit resume. Do not infer a goal, a passed test or a replacement file.
 2. **Live Workspace Reality (App-Blind via `kernel.fs()`)**:
-   - Use `req.workspace_snapshot` if caller supplied one (the expected path: the harness hook already ran `git status`). Otherwise, if `req.ctx.workspace_root` is `Some(root)`, invoke `kernel.fs().workspace_snapshot(root)`: `OsWorkspaceFs` reads `<root>/.git/HEAD` for `branch`/`head_sha` and returns empty `status_lines`, because spawning `git` from core/coding violates `INV-05` and `git status` on a large repository alone exceeds the `25 ms` budget. `SimWorkspaceFs` returns deterministic sim state per root; when `workspace_root` is `None` (non-code personal scopes), returns `None` at `0 ms`.
+   - Use the snapshot reported for the bound worktree, or `kernel.fs().workspace_snapshot(root)` if a root is bound. The OS adapter must handle both a Git directory and a linked worktree's `.git` file without spawning Git. Missing status, an empty fallback and absent test results mean **unknown**, never clean or passed. Without a root, skip filesystem access.
    - Label caller-supplied status `[WORKSPACE (reported)]`, not `[LIVE WORKSPACE]`: the kernel did not observe it.
 3. **Recent Dead-Ends / Anti-Patterns**:
    - Fetch up to `3` active items with `kind IN ('anti_pattern', 'warning')` via `kernel.list_items` (excluding any `missing`-anchored items and any already listed verbatim inside the checkpoint body).
-4. **Active Peer Claims**:
+4. **Active Peer Claims** (`VS-04` onward; return `active_claims: []` and omit the section in `VS-02`):
    - Fetch non-expired `Claims` via `kernel.list_state(prefix = Some("coding:claim:"))` across `scope_chain` (up to `5`, prioritizing `author_id != ctx.author_id`).
 5. **L2 Drill-Down Pointers**:
-   - Collect `source_ids` from the checkpoint plus up to `3` most recent `kind IN ('diff', 'file_change', 'outcome', 'turn')` events via `kernel.diff` / `kernel.search` (depth 0 preferred), returning `(event_id, title, author_id, event_time)` so the receiving model can call `memory_slice(event_id)` on demand.
-7. **Token Budget (`RES-02`)**:
+   - Recheck the Checkpoint's source Event IDs through scoped reads. Add up to `3` recent primary-Scope Events of kind `diff`, `file_change`, `outcome` or `turn` in descending Lamport order. Return `(event_id, title, author_id, event_time)` for on-demand `memory_slice`. Do not materialize unbounded history. Use the proposed bounded reads in `CON-06`. Label prompt-only evidence as such.
+6. **Token Budget (`RES-02`)**:
    - Target `400–600` tokens; hard cap `<= 650` tokens (always-on runtime assertion).
    - Packing priority (never drop earlier tiers for later ones):
      1. `[CHECKPOINT]` (truncate body with `"...[cut by kernel]"` only if > 320 tokens)
@@ -28,13 +28,13 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-0
      3. `[ACTIVE CLAIMS]`
      4. `[RULED OUT / ANTI-PATTERNS]`
      5. `[L2 POINTERS]`
-8. **Canonical Packet Format (`RES-03`)**:
+7. **Canonical Packet Format (`RES-03`, example with reported status and a `VS-04` Claim)**:
    ```xml
    <mem-recall op="resume" scope="ws:feat-jwt">
    [CHECKPOINT · it_01J8... · author: alice:sol · 4m ago]
      Title: Fix JWT refresh mutex
      Body: ...
-   [LIVE WORKSPACE] branch: feat-jwt | M src/auth/session.ts (+38/-11) | tests: PASS
+   [WORKSPACE (reported)] branch: feat-jwt | M src/auth/session.ts (+38/-11) | tests: PASS
    [ACTIVE CLAIM] alice:codex editing file:src/auth/middleware.ts (4m left — "rate limit")
    [ANTI-PATTERNS]
      - [it_01J7...] Never add >2 auto-retries on JWT refresh (ev_01J6...)
@@ -42,23 +42,21 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-0
      - memory_slice("ev_01J8...") — Added JWT refresh mutex in session.ts
    </mem-recall>
    ```
-9. **Mechanical vs. Semantic Checkpoint Updates (`RES-04`)**:
+8. **Mechanical vs. Semantic Checkpoint Updates (`RES-04`)**:
    - Post-turn hooks MAY refresh mechanical pointers (live workspace status + latest L2 `event_id`s) at `$0` LLM cost, while semantic Goal / Ruled-Out / Next prose is written ONLY when the active agent or user calls `memory_save(kind = "checkpoint")`.
 
 ---
 
 ## 2. Opt-In Per-Worktree Ground-Truth `Anchors` (`ANC-*`, `cz-coding`, `VS-02`)
 
-`Anchors` eliminate stale-memory regressions (`MemDev-Bench`) while keeping `0 ms` disk overhead for personal notes and non-anchored items — implemented in `cz-coding` strictly on top of `cz-core`'s `links` and `state_slots` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
+Each Anchor must identify a specific reference independently of its file path. Two spans or headings in the same file must survive save, approval and restart. Commit the Item and its complete Anchor set together. Keep a pending set in Quarantine until Human Approval covers the entire reviewed set. Any attachment or approval failure must roll back together (`RT-37`).
 
-**Storage mapping over `cz-core` (`OPEN-03` preserved)**:
-- **Anchor definition**: stored as a scoped typed `Link` (`LNK-01`): `src_id = item_id`, `dst_id = "file:<normalized_path>"`, `rel = "anchored_to"`, `meta = { "verifier": "<verifier>", "ref": <ref_json>, "fingerprint": "<sha256_or_empty>" }`. Because `scoped_links` filters tombstoned `src_id` and `ForgetMode::Purge` deletes touching links automatically, anchor cleanup is free — AND `list_links(node_ids = ["file:<path>"], Incoming, rel = "anchored_to")` provides free O(1) reverse file-to-memory lookup!
-- **Per-worktree freshness cache (`anchor_cache`)**: stored as a `State Slot` (`STA-01`) under key `"coding:acache:<sha256(workspace_root)[:16]>:<link_id>"` (`ttl_ms = 7 days`) holding `{ status, cached_mtime_ms, cached_size, shifted_ref, checked_at }`. `Freshness` is NEVER written to `items.status`, so two agents on different Git branches never thrash shared item state. When `req.ctx.workspace_root` is `None`, anchored items resolve to `AnchorStatus::Unknown` with zero filesystem calls.
+Cache Freshness separately by Anchor and worktree, including fingerprint revision. Never write it to `items.status`. With no workspace root, return Unknown without filesystem access. On Hide, prevent reuse. On Purge, erase dependent cache entries. A Link keyed only by Item, path and relation loses multiple references and cannot implement this contract.
 
 ### Zero-Cost Opt-In Rule (`ANC-01`)
 
-- An `Item` with zero outgoing `rel = "anchored_to"` `Link`s MUST incur **zero** `WorkspaceFs` calls (`0 ms` no-op) during `verify_items`, `search`, `run_gate`, and `resume`, and is treated as `unanchored` (`anchor_mult = 1.0`).
-- Verification MUST run ONLY on explicit `verify_items(item_ids)` or on the top `<= 12` ranked candidates inside `cz-coding` (`search` via `RecallReranker` / `run_gate` / `resume` / `compile_zone1`), using `req.ctx.workspace_root` and batch `kernel.list_links(node_ids = top_item_ids, Outgoing, rel = Some("anchored_to"))`.
+- An Item with no declared Anchors incurs zero filesystem calls. An incomplete or inaccessible evidence set is never treated as unanchored.
+- Verify only on explicit requests or for the top `<= 12` candidates during search, Gate, resume or Zone 1 compilation. Batch the scoped evidence lookup and use only the bound workspace root.
 
 ### Secret & Size Guardrails (`ANC-02`)
 
@@ -91,28 +89,18 @@ Before reading any file via `WorkspaceFs`:
 
 ## 3. Advisory `Claims` & Optimistic Concurrency (`CLM-*`, `cz-coding`, `VS-04`)
 
-Implemented in `cz-coding` strictly on top of `cz-core`'s `state_slots` (native CoW + TTL + CAS) and `list_scopes` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
+Storage selection is blocked until `RT-38` passes. These are advisory observations. The Kernel cannot lock the worktree.
 
-- **`CLM-01` (Open-String Resources, Storage Key & TTL)**:
-  - `ResourceKey` MUST follow `<prefix>:<value>` (recommended prefixes: `file:`, `sym:`, `task:`, `port:`, `env:`; any lowercase ASCII prefix `[a-z0-9_-]{1,16}:.+` is accepted).
-  - Default `ttl_sec = 300` (5 min), clamped/validated to `30..=3600`. Stored in `state_slots` with `ttl_ms = Some(ttl_sec * 1000)` under key `"coding:claim:<resource>:<author_id>"` and JSON value `{ "resource", "author_id", "intent" }`.
-  - Expired rows (`expires_at <= clock.now_ms()`) are automatically filtered by `cz-core`'s `get_state`/`list_state` (`STA-01`).
-  - **Where a claim lives**: `claim_resource` calls `kernel.list_scopes(ctx, scope_chain)` and picks the first (nearest) ancestor scope with `ephemeral == false`. Subagents run in private ephemeral scopes (`US-15`); storing the `State Slot` in the nearest non-ephemeral ancestor ensures siblings see the collision.
-- **`CLM-02` (Advisory Lease Acquisition & Renewal)**:
-  - Calling `CodingHarness::claim_resource` with `check_only = false`:
-    1. Query active peer claims via `kernel.list_state(prefix = Some(format!("coding:claim:{resource}:")))` across `scope_chain`, filtering `author_id != ctx.author_id`.
-    2. If `expected_hash` is `Some(exp)` and `resource` starts with `file:`: hash the current file via `kernel.fs().read_capped(root, path, ...)` using `req.ctx.workspace_root` (if `workspace_root` is `None`, yield `hash_conflict` with `actual = null`) as SHA-256 of its raw bytes (no newline normalization; unlike `code_span`), respecting `ANC-02` secret/size guardrails (a withheld or oversized file yields `hash_conflict` with `actual = null`). If current SHA-256 != `exp`, do NOT upsert the claim; return `Ok(ClaimResponse { granted: false, hash_conflict: Some(HashConflict { expected, actual }), .. })`. Transports map a non-null `hash_conflict` to HTTP `409` / CLI exit `5` / `ERR_HASH_CONFLICT` (`CON-12`).
-    3. Upsert the slot via `kernel.put_state` (`expected_version = None`, `ttl_ms = Some(ttl_sec * 1000)` — automatically renews the caller's own lease).
-    4. Return `granted = active_peer_claims.is_empty()` alongside `active_peer_claims` so callers always see concurrent writers even when the lease is advisory.
-- **`CLM-03` (Check-Only Mode)**:
-  - When `check_only = true`, perform steps 1–2 without writing to `state_slots` and return `active_peer_claims` + optional `hash_conflict`.
+- **`CLM-01`**. Use a structured identity of nearest bound non-ephemeral Scope, ResourceKey and Author. Preserve prefix and value without concatenating unescaped delimiters. Default TTL is 300 seconds, range 30–3600. Exclude expired Claims on read and collect expired rows without reusing lease generations.
+- **`CLM-02`**. For a file with `expected_hash`, first observe raw SHA-256 through the bound `WorkspaceFs`, respecting `ANC-02`. A mismatch or unknown hash returns `granted: false` and `hash_conflict` (unknown actual is null, CLI exit 5, HTTP 409). Do not register. Otherwise serialize observation of live peers and registration or renewal under the same writer transaction. Return the observed peers and grant only when there were none. Concurrent registrations may overlap but the later caller must see the earlier live Claim. Renew or delete only the caller's current generation.
+- **`CLM-03`**. Check-only performs the observation without registering or renewing. A result describes that observation only.
 
 ---
 
 ## 4. Traces (`cz-core`), Deterministic `$0` Citation Check, and Offline `mem replay` (`cz-coding`) (`TRC-*`)
 
 - **`TRC-01` (Trace Recording — `cz-core`)**:
-  - `cz-core` records a trace on `search` (when `record_trace = true`), `slice_events`, and `save_item`, and exposes `Kernel::record_trace(RecordTraceRequest)` (with optional `max_busy_ms` cap and concurrent-forget tombstone checking, `SDK-04`) so `cz-coding` (`run_gate`, `resume`) and custom verticals log structured telemetry cleanly.
+  - The Kernel records a Trace for search, slice and save. Gate requires the compound Session, Trace and turn commit (`CON-06`, `RT-36`). A standalone Trace cannot replace the compound operation.
   - `emitted_ids_json` stores the exact ordered list of `ItemId`/`EventId` strings emitted (along with their anchored file paths / distinctive symbols inside `candidates_json`) so citation matching and replay can check retention of specific cited evidence.
   - `candidates_json` for `cz-coding` `run_gate` MUST store the top `10` scored candidate summaries (`{ id, source, score, raw_bm25, bm25_norm, entity_boost, scope_bonus, kind_bonus, trust_mult, anchor_mult, scope_depth, anchor_status, has_exact_entity_hit, token_cost, byte_cost, root_id, citation_tokens, pinned }`) plus the `10 × 10` pairwise lexical Jaccard matrix (45 floats) so `mem replay` can re-evaluate alternative thresholds, margins, `mmr_lambda`, and token caps offline.
 - **`TRC-02` (Kernel-Internal `$0` Turn Outcome & Cited-ID Recording — `cz-core`)**:
@@ -136,13 +124,13 @@ Implemented in `cz-coding` strictly on top of `cz-core`'s `state_slots` (native 
     Conditions 1–2 alone pass *any* more permissive policy: a policy that fires on every turn loses no `helped` trace and retains no extra `hurt` trace, because newly fired traces carry no feedback label at all. Note that condition 2 (`hurt_retained <= hurt_baseline`) is structurally non-increasing over stored baseline traces because `hurt` is only observable on turns where the baseline fired (`hurt_retained` is a subset of `hurt_baseline`); it is retained as an explicit invariant alongside conditions 3–4 (`silence_rate_candidate` and `token_delta_total`), which are the active guards against noisy-auto-RAG regressions (`INV-02`). Any future strict-improvement mode (e.g. requiring `hurt_eliminated > 0` or penalizing newly fired unlabeled turns) should be decided via an explicit ADR before changing this contract.
   - **What replay can and cannot evaluate**: replay re-decides over *stored* candidates, so it covers `score_threshold`, `margin_threshold`, `mmr_lambda`, `max_card_tokens`, and re-weighting of the stored score components. It cannot evaluate changes to the tokenizer, FTS5 query construction, candidate retrieval, anchor verification, or Zone 1 compilation, because those change *which* candidates exist. Such changes MUST pass the golden fixtures and eval suite (`VER-05`, `EVL-01`) instead.
   - `cited` from `record_turn_outcome` is a weak label. An assistant that mentions a file path it would have mentioned anyway counts as "cited". Treat `feedback` as primary and `cited`/`cited_ids` as tie-breaking evidence.
-- **`TRC-04` (Retention)**: `traces` rows older than `KernelConfig.trace_retention_days` (default `30`, `CON-13`) are deleted by a lazy purge on write. Traces carry no user content beyond IDs, citation tokens, and scores, so they are not subject to `Tombstone` semantics.
+- **`TRC-04` (Retention)** — Lazily purge Traces beyond the configured retention period (default 30 days). Purge must scrub stored IDs, citation tokens and other derived evidence per ADR-0007 regardless of retention.
 
 ---
 
 ## 5. Future Extension Seams (Zero Core Edits — Do NOT Build on Day 1)
 
-Because `cz-core` exposes `RecallReranker`, post-commit `EventHook` (`MemoryEvent`), `state_slots`, `links`, and open-string kinds, future extensions snap on outside `cz-core` with zero schema edits:
+These are candidate extensions. A local post-commit callback cannot guarantee durable sync. A Recall Reranker can reorder retrieved candidates only. Independent evidence and recovery tests are required before promising either capability.
 
 | Future Capability | Out-of-Core Extension Seam | Attaches Via |
 | :--- | :--- | :--- |

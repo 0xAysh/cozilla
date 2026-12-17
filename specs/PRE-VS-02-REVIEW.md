@@ -5,6 +5,8 @@
 - **Reviewed**: [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md), [docs/pre-vs-02.md](../docs/pre-vs-02.md), [CONTEXT.md](../CONTEXT.md), specs `00`, `01`, `03`, `06`, `09`, `README.md`, and the working-tree `cz-core` implementation (`schema.sql`, `kernel.rs`, `gate.rs`, `sessions.rs`, `zones.rs`, `search.rs`, `ingest.rs`), `Makefile`, and `ast-grep/rules/*.yml`.
 - **Baseline observed**: working tree passes `73/73` workspace tests (`cargo test --workspace --locked`), schema `user_version = 3`. `HEAD` (`448f5c0`) is still `user_version = 2` with `60` tests — the baseline the spec depends on is **uncommitted**.
 
+**December 14 follow-up.** This review records the December 11 baseline. The v3 baseline landed in `46f9903` (`PRV-17`). [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) and [09](09-WORK-PACKETS.md) now separate coding continuity from SDK publication. Revised requirements in PRE, `CON-06` and `CON-08b` assign `RT-31` through `RT-36` to the four Critical findings. These are proposed safeguards. The replacement interfaces and remaining High findings still need review. The block remains in force.
+
 Finding IDs use the prefix `PRV-` (Pre-VS-02 Review). Each carries a severity (`Critical` / `High` / `Medium` / `Low`) and a confidence level (`high` / `moderate` / `low`).
 
 ---
@@ -246,5 +248,5 @@ The direction (thin kernel, flagship vertical on top) is sound. The packet as wr
 
 - [ ] Every `Critical` finding (`PRV-01`..`PRV-04`) is resolved in [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) and [01-CONTRACTS.md](01-CONTRACTS.md), with a red-team test ID (`RT-*`) assigned in [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md).
 - [ ] Every `High` finding is resolved in the spec or explicitly deferred to `PV2-B` with a recorded reason.
-- [ ] `PRV-00` is decided in an ADR (amend [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md) or add a new ADR).
-- [ ] [09-WORK-PACKETS.md](09-WORK-PACKETS.md) reflects the `PV2-A` / `PV2-B` split if adopted.
+- [x] `PRV-00` is decided in an ADR (amend [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md) or add a new ADR).
+- [x] [09-WORK-PACKETS.md](09-WORK-PACKETS.md) reflects the `PV2-A` / `PV2-B` split if adopted.

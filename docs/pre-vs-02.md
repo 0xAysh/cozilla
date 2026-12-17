@@ -2,7 +2,7 @@
 
 > **Quick links**: Normative spec in [specs/PRE-VS-02-CORE-SDK-AND-CLEANUP.md](../specs/PRE-VS-02-CORE-SDK-AND-CLEANUP.md) · Frozen contracts in [specs/01-CONTRACTS.md](../specs/01-CONTRACTS.md) · Decision record in [ADR-0009](adr/0009-layered-memory-kernel-sdk-and-verticals.md)
 
-This document explains **why** we are inserting `Pre-VS-02` between `VS-01` and `VS-02`, **what** changes across crates, SQLite tables, and developer ergonomics, and **how** the refactor executes step by step without breaking a single verified `VS-01` capability.
+**Design history, not a runnable guide.** The [review](../specs/PRE-VS-02-REVIEW.md) blocks this combined proposal. The [current order](../specs/09-WORK-PACKETS.md#execution-order) separates internal extraction, coding continuity and conditional SDK publication. The examples and migration below describe targets, not current behavior.
 
 ---
 
@@ -194,9 +194,9 @@ Two runnable end-to-end vertical recipes ship alongside `sdk/ts/`:
 
 ---
 
-## 6. Recommended Implementation Order
+## 6. Original Implementation Order (superseded)
 
-Execute `Pre-VS-02` in 5 incremental, always-compiling phases (keeping `make check-fast` green after every phase):
+The original proposal bundled five phases:
 
 1. **Phase 1 — Clean up `cz-core/src/types/` & Schema `v4` (`CLN-02`, `STO-10`)**
    - Split `crates/cz-core/src/types.rs` into `types/{mod,ids,context,records,ops}.rs`.

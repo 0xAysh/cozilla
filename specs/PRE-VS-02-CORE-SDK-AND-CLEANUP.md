@@ -1,8 +1,8 @@
 # Pre-`VS-02` — Universal Memory Kernel SDK, Cleanup & Vertical Split
 
-- **Status**: Normative Pre-`VS-02` Specification & Work Packet
+- **Status**: **Blocked.** The [review](PRE-VS-02-REVIEW.md) and [ADR-0009 amendment](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) supersede this bundled execution plan. Sections 3–7 are design inputs, not permission to migrate data, extract modules or publish an SDK. See [09](09-WORK-PACKETS.md) for prerequisites.
 - **Depends on**: `VS-01` (verified clean baseline: 73/73 tests, `user_version = 3`)
-- **Unblocks**: `VS-02` (`Anchors` + `Resume Packet`), `VS-03` (Full Taint/Governance), `VS-04` (`Claims` + `Watchlist` + `OPEN-05`), and external vertical builders (state-managing agents, personal agents, custom coding harnesses)
+- **Replacement path** — PV2-A covers parity on v3. VS-02 needs reviewed storage for its own evidence. PV2-B is conditional on independent builder demand.
 - **Canonical ADR**: [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)
 
 ---
@@ -64,9 +64,9 @@ Verification & Simulation Harness
    - Move `gate.rs`, `zones.rs`, `replay.rs`, and the coding-specific parts of `sessions.rs` (Zone 1 cache state, `TurnLedger` / `finalize_turn`, watchlist helpers) to `crates/cz-coding/src/{gate.rs,zones.rs,replay.rs,turns.rs,types.rs,lib.rs}`.
    - Keep `cz-core/src/sessions.rs` strictly for durable `Session Taint` monotonicity, `prune_sessions`, and generic CAS-guarded `session_state.meta_json` accessors.
    - Move `GatePolicy`, `GateRequest`, `GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`, `Zone1Packet`, `OverflowWarning`, `ReplayRequest`, `ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`, `FinalizeTurnReceipt`, `AnchorInput`, and `AnchorStatus` into `cz-coding`.
-3. **Eliminate unused coding-vertical SQLite tables from `cz-core`'s schema (`v4`)**:
+3. **Separate storage design from extraction**
    - Fresh `v4` stores contain **8 universal Core tables** (`scopes`, `events`, `items`, `tombstones`, `state_slots`, `links`, `session_state`, `traces`) plus `events_fts` and `items_fts`.
-   - Unused `VS-02`/`VS-04` tables (`anchors`, `anchor_cache`, `claims`, `event_resources`) and `session_turns` are removed from `schema.sql` because `cz-coding` builds all of them cleanly on top of `links`, `state_slots`, and `session_state.meta_json` (Section 6).
+   - Keep `anchors`, `anchor_cache`, `claims`, `event_resources` and `session_turns` in v3. The proposed mapping in §6 needs separate evidence and review before any replacement (`STO-10`).
 4. **LOC & Hygiene Discipline**:
    - Target production LOC for `crates/cz-core/src/`: `5,500–6,500 LOC` (hard review alarm above `7,000 LOC`).
    - Zero dead code (`dead_code = "deny"`), zero `#[allow(clippy::too_many_arguments)]`, zero compatibility shims.
@@ -175,15 +175,11 @@ Every `SandboxedReadHandle` materializes four scoped `TEMP VIEW`s on top of `_ct
   CREATE TEMP VIEW scoped_links AS SELECT * FROM _cz_lk_<nonce>;
   ```
 
-### Forward-Only Migration `v3 -> v4` (`STO-10`)
-Inside one `BEGIN IMMEDIATE` transaction when `user_version == 3`:
-1. `ALTER TABLE items ADD COLUMN valid_from INTEGER;` and `ALTER TABLE items ADD COLUMN valid_to INTEGER;` + `CREATE INDEX IF NOT EXISTS idx_items_valid ...`.
-2. Create `state_slots` and `links` tables and indexes.
-3. Rebuild `session_state` into the slim v4 table, migrating existing `zone1_*` / `watched_resources_json` / `last_watch_lamport_ts` fields into `meta_json` under key `"coding"` (`meta_version = 1`) while preserving `tainted`, `taint_reason`, `tainted_at` verbatim.
-4. Drop legacy unused tables `anchor_cache`, `anchors`, `claims`, `event_resources`, and `session_turns` (migrating any active unfinalized `session_turns` rows into the matching session's `session_state.meta_json["coding"]["turns"]` before dropping `session_turns`).
-5. Set `PRAGMA user_version = 4;`.
+### Populated upgrade requirements (`STO-10`, blocked)
 
-Result: a DB migrated `v1 -> v2 -> v3 -> v4` is schema-identical to a fresh `v4` DB.
+PV2-A stays on v3. Before considering a replacement, compare a fresh database with an upgraded populated copy. Verify the same constraints, including invalid validity ranges, index behavior, visibility and erasure. Preserve all Anchor definitions, resource indexes, Session Taint, Zone 1 behavior, cursor state, Claims and active and finalized turns. Rebuild a disposable cache only after proving the evidence survives.
+
+Backfill and verify before removing anything. Test forced rollback, restart, concurrent openers, multi-Anchor approval, purge and an old Stop retry. Advance the version only after successful verification in the same transaction. The former proposal to drop tables and add unconstrained columns is withdrawn.
 
 ---
 
@@ -197,15 +193,15 @@ Result: a DB migrated `v1 -> v2 -> v3 -> v4` is schema-identical to a fresh `v4`
   - `put_state(PutStateRequest { ctx, scope, key, value, expected_version, ttl_ms })`:
     - Validates `scope` lies inside `ctx.binding` (`ERR_PRIVILEGE_VIOLATION`).
     - Serialized `value` MUST be `<= 256 KiB` (`ERR_PAYLOAD_TOO_LARGE`). Applies `ING-03` secret redaction to all JSON string leaves before persistence (`P2`).
-    - Evaluates live row in `(scope, key)` where `expires_at IS NULL OR expires_at > now_ms`:
-      - `expected_version == None`: unconditional upsert (`version = prev_live_version + 1`, or `1` if absent/expired).
+    - Evaluate only the live local row in `(scope, key)` under the writer. An inherited parent version cannot authorize a mutation. Return the owning Scope on read.
+      - `expected_version == None` permits an unconditional local upsert. Allocate a strictly increasing generation across expiry, deletion, collection and recreation. Never reuse an old lease version. The draft DDL cannot guarantee this yet.
       - `expected_version == Some(0)`: succeeds ONLY if absent or expired; otherwise returns `KernelError::Conflict` (`ERR_CONFLICT`, HTTP `409`, CLI exit `5`).
       - `expected_version == Some(v)` (`v >= 1`): succeeds ONLY if live row exists with `version == v`; otherwise returns `KernelError::Conflict`.
     - `ttl_ms = Some(ttl)`: validates `ttl >= 1` (`ERR_INVALID_INPUT`); `expires_at = now_ms + ttl` (checked overflow).
   - `delete_state(DeleteStateRequest { ctx, scope, key, expected_version })` enforces `ctx.binding` and optional CAS `expected_version` (`ERR_CONFLICT` on mismatch).
 - **`STA-03` (Taint & Security Wall)**:
-  - `put_state` derives `trust_tier` deterministically from `ChannelTrustPolicy` AND checks `session_state(ctx.session_id).tainted`: if the bound session is tainted (or channel is tainted), the slot is stored with `trust_tier = 'tainted'` (and is therefore excluded from `scoped_state_slots` reads by clean sessions — `RT-31`).
-  - `gc_ephemeral_scopes` deletes `state_slots` belonging to collected ephemeral scopes.
+  - Reject unbound writers, tainted Channels and tainted Sessions for both `put_state` and `delete_state` before any mutation, including a create, overwrite or inherited shadow. Check inside the transaction. Return `ERR_PRIVILEGE_VIOLATION` with no new row or version change. No value is pending approval or available to read back. Preserve the prior visible value (`CON-06`, `RT-31`).
+  - Collect expired State Slots in bounded batches, including on long-lived Scopes. Preserve generation safety and expose expired counts to the operator. Collect entries with ephemeral Scopes.
 - **`STA-04` (Error Contract)**:
   - Add `KernelError::Conflict(String)` → `ERR_CONFLICT`, HTTP `409`, CLI exit `5`.
   - Add `KernelError::LinkNotFound(String)` → `ERR_NOT_FOUND`, HTTP `404`, CLI exit `4`.
@@ -222,9 +218,9 @@ Result: a DB migrated `v1 -> v2 -> v3 -> v4` is schema-identical to a fresh `v4`
     - Queries `scoped_links` (automatically excluding tainted edges and any edge whose `src_id` or `dst_id` is tombstoned).
     - Deduplicates by `(src_id, dst_id, rel)` keeping the smallest `scope_depth` (CoW shadowing), filters by optional `rel` and optional `since_ms` (`created_at >= since_ms`), ordered by `(scope_depth ASC, created_at DESC, id ASC)`, default limit `100` (max `500`).
 - **`LNK-03` (Taint, GC & Purge Cleanup)**:
-  - `add_link` inherits `TrustTier::Tainted` from tainted channels or tainted sessions (`RT-32`).
+  - Apply `STA-03` to `add_link` and `remove_link` as well. A rejected write cannot alter or remove an existing edge, including its weight, timestamps or Trust Tier (`RT-32`).
   - `gc_ephemeral_scopes` deletes `links` in collected ephemeral scopes.
-  - `ForgetMode::Purge` deletes all `links` where `src_id == target_id OR dst_id == target_id` atomically inside the purge transaction.
+  - Purge removes incident Links and dependent evidence, including caches and derived facts whose endpoints omit the erased ID. Track supporting IDs and preserve facts with independent visible support. The draft endpoint-only DDL is insufficient (`PRV-13`).
 
 ### 4.3 Bi-Temporal Validity on `Items` (`BTM-01`..`BTM-02`)
 - **`BTM-01` (Optional Validity Window)**:
@@ -234,14 +230,14 @@ Result: a DB migrated `v1 -> v2 -> v3 -> v4` is schema-identical to a fresh `v4`
   - `SearchRequest` and `ListItemsRequest` add `as_of: Option<EpochMs>`.
   - When `as_of = Some(t)`, SQL filters items BEFORE `LIMIT`:
     `(i.valid_from IS NULL OR i.valid_from <= ?as_of) AND (i.valid_to IS NULL OR i.valid_to > ?as_of)`.
-  - When `as_of = None`, validity bounds do not filter (callers see all active unshadowed items unless they explicitly ask for a point in time, preserving 100% compatibility with non-temporal facts).
+  - Deferred to PV2-B (`PRV-05`). Default to current time. Determine which facts and successors apply at the requested time before Supersession. The current draft view shadows too early. Define valid time versus recorded time, Correction, gaps, overlaps and retroactive erasure before implementing historical reads.
 
 ### 4.4 Core Read Primitives & Pluggable Seams (`SDK-01`..`SDK-05`)
 - **`SDK-01` (Core Item & Scope Introspection)**:
   - `Kernel::get_item(ctx, scope_chain, item_id) -> Result<Option<ItemRecord>, KernelError>` (via `scoped_items`).
   - `Kernel::list_items(ListItemsRequest { ctx, scope_chain, kind, pinned, as_of, limit }) -> Result<Vec<ItemRecord>, KernelError>` (ordered by `scope_depth ASC, updated_at DESC, id ASC`, cap `500`).
   - `Kernel::list_scopes(ctx, scope_chain) -> Result<Vec<ScopeRecord>, KernelError>` (returns resolved chain scopes in depth order with `ephemeral`/`protected` metadata).
-  - `Kernel::scope_stats(ctx, scope_chain) -> Result<Vec<ScopeStats>, KernelError>` (per-scope active item count, event count, and top tags/entities — powers both general dashboard inspection and `cz-coding`'s Zone 1 Memory Map without raw SQL!).
+  - `list_events`, `get_events` and `scope_stats` follow `CON-06`. Compare exact summaries, emitted bytes and hashes with v3. Exercise pagination and invisible IDs (`PRV-06`).
   - `Kernel::get_session_state(session_id)` and `Kernel::update_session_meta(UpdateSessionMetaRequest { session_id, scope_id, author_id, expected_version, meta, max_busy_ms })` (CAS-guarded per-session runtime metadata; never alters `tainted`!).
 - **`SDK-02` (Hybrid Retrieval & `RecallReranker` Seam)**:
   - `SearchRequest` gains:
@@ -256,14 +252,15 @@ Result: a DB migrated `v1 -> v2 -> v3 -> v4` is schema-identical to a fresh `v4`
 - **`SDK-03` (Post-Commit Lifecycle `EventHook`)**:
   - `pub enum MemoryEvent`: `EventIngested`, `ItemSaved`, `StateUpdated`, `StateDeleted`, `LinkAdded`, `LinkRemoved`, `Forgotten`.
   - `Kernel::on_event(&self, hook: impl Fn(&MemoryEvent) + Send + Sync + 'static)` registers an observer invoked strictly **after** the SQLite writer transaction commits and the writer mutex is released (so hooks may safely re-enter `Kernel` without deadlocking).
-  - Enables out-of-core vector indexers, Markdown/Obsidian projectors, or telemetry streams with zero write-time LLMs inside `cz-core` (`INV-01`, `INV-05`).
-- **`SDK-04` (Generic Trace Recording with Bounded Busy Timeout)**:
+  - This notification is process-local and can be missed. Durable projection is deferred until a builder needs a restartable stream with deletion, replay and reconciliation (`PRV-14`). A reranker only rescores existing candidates. Defer candidate fusion and require scoped revalidation of any external IDs (`PRV-15`).
+- **`SDK-04` (Atomic recall and Trace recording, PRV-04)**
+  - Gate uses the single `commit_recall` operation in `CON-06` for visibility, Session revision, Trace and turn. A stale revision or hidden candidate invalidates the prepared output. Cover concurrent forget, Pin invalidation, contention, MCP trace registration and late failure with `RT-36`. Separate successful writes cannot provide this guarantee.
   - `Kernel::record_trace(RecordTraceRequest { ..., max_busy_ms: Option<u32> }) -> Result<RecordTraceReceipt, KernelError>`:
-    - Checks `tombstones` against `emitted_ids` inside the commit transaction and returns `tombstoned_emitted_ids` so callers preserve concurrent-forget response/trace parity.
-    - When `max_busy_ms = Some(ms)`, temporarily applies `PRAGMA busy_timeout = ms` and ALWAYS restores `config.busy_timeout_ms` on every exit path, returning `Ok(RecordTraceReceipt { trace_id: None, ... })` on `Busy` so latency-sensitive verticals like `Gate` never stall past their budget.
+    - Use standalone Trace recording only where there is no dependent Session or turn update. Never persist hidden candidate content and report it for removal afterward.
+    - Respect `max_busy_ms` and restore `config.busy_timeout_ms` on every exit. Standalone recording on Busy returns no Trace ID.
 - **`SDK-05` (Ergonomic Rust SDK — `Kernel::open_local` & `ScopeHandle`)**:
   - `Kernel::open_local(db_path)` opens a local OS-backed kernel with default `KernelConfig`.
-  - `kernel.scope(scope_id)` idempotently ensures the scope and returns a `ScopeHandle<'_, C, F, E>` with sensible local SDK defaults (`author_id = "local:sdk"`, `channel = "sdk"`, `session_id = Some("sdk:local")`, `binding = single(scope_id)`), with fluent overrides `.with_author(...)`, `.with_channel(...)`, `.with_session(...)`, `.with_extra_roots(...)`, `.with_workspace_root(...)`, `.child(child_id)?`.
+  - `kernel.scope(scope_id)` is a write that idempotently ensures a Scope for a trusted local builder. Require a caller-bound Session for an ongoing run or generate a fresh one with `Entropy` for a new run. Preserve it across derived handles and never share an implicit Session across independent builders. RPC cannot use this helper to change its binding.
   - Fluent builders on `ScopeHandle`: `.append_event(...)`, `.item(...)`, `.get_item(...)`, `.list_items()`, `.put_state(...)`, `.get_state(...)`, `.list_state()`, `.delete_state(...)`, `.add_link(...)`, `.list_links(...)`, `.remove_link(...)`, `.recall(query).as_of(...).rerank(...).send()`, `.slice(...)`, `.diff(...)`, `.forget(...)`.
   - **Security invariant**: `ScopeHandle` NEVER bypasses `HumanApproval`, `Scope Binding` narrowing, `Session Taint`, or secret redaction.
 
@@ -276,26 +273,12 @@ Modeled directly on `pi --mode rpc`, `mem rpc` turns the compiled Rust binary in
 ### `mem rpc` Contract (`RPC-01`..`RPC-03`)
 - **`RPC-01` (Protocol & Method Surface)**:
   - Framing: one JSON-RPC 2.0 request per line on `stdin`, one JSON-RPC 2.0 response per line on `stdout`. Unknown methods return `-32601`; `KernelError` maps to `-32000` with `data: { code: "ERR_...", message }`.
-  - Methods (strictly Layer 1 Universal Core primitives):
-    - `kernel.info`, `kernel.doctor`
-    - `scope.ensure`, `scope.list`, `scope.stats`, `scope.gc`
-    - `event.append`, `event.slice`
-    - `item.put`, `item.get`, `item.list`, `item.inbox`, `item.quarantine`
-    - `state.put`, `state.get`, `state.list`, `state.delete`
-    - `link.add`, `link.remove`, `link.list`
-    - `recall` (supports `as_of`, `kind`, `limit`, `include_events`, `include_items`, `compact`)
-    - `session.taint`
-    - `trace.list`, `trace.stats`, `trace.feedback`
-    - `diff`
-  - **Strict `serde(deny_unknown_fields)`** on all params; caller-supplied `trust_tier` rejected with `ERR_PRIVILEGE_VIOLATION`.
-- **`RPC-02` (Transport Security & Privilege Isolation)**:
-  - `mem rpc` MUST NEVER construct `HumanApproval` (`approve`, `forget`, `clear_session_taint`, `prune_sessions` are NOT exposed over `mem rpc`; pinned/protected saves enter `Quarantine` with `requires_human_approval = true`).
-  - Channel binding (`ADR-0008`): defaults to `channel = "rpc"` (`provisional`); `--channel cli` (or any trusted channel override) without a controlling TTY MUST downgrade to `"rpc"`.
-  - Scope ceiling: if `MEM_SCOPE` (+ optional `MEM_EXTRA_ROOTS`) is set in launch env, every RPC request is strictly narrowed against that ceiling (`ERR_PRIVILEGE_VIOLATION` on widening). If unset, `mem rpc` runs in local SDK mode where each request binds to its requested scope chain (still enforcing `Session Taint`, `Quarantine`, and secret redaction).
-- **`RPC-03` (Zero-Dep TypeScript SDK & Runnable Vertical Recipes)**:
-  - `sdk/ts/` (`package.json`, `index.ts`): zero runtime npm dependencies (Node/Bun built-ins only), full TypeScript types, `CozillaClient.spawn(...)` managing a single long-lived `mem rpc` child process, fluent `ScopeClient` mirroring Rust `ScopeHandle`, and optional client-side `rerank` callback over returned candidates.
-  - `examples/sdk/state-agent.ts`: runnable recipe demonstrating a state-managing workflow agent using CoW branch scopes, CAS optimistic locks (`expectedVersion`), TTL leases, and audit `Event`s.
-  - `examples/sdk/personal-agent.ts`: runnable recipe demonstrating a personal assistant using bi-temporal `validFrom`/`validTo` + `asOf`, `Supersession` vs `Correction`, typed entity `Link`s (`person:maya --lives_in--> city:sf`), and hybrid recall.
+  - Use only the [CON-08b allowlist](01-CONTRACTS.md#42b-conditional-mem-rpc-protocol-con-08b-pv2-b). Require the bound `RequestContext` on every Kernel operation. Reject global diagnostics, Trace operations, Scope creation or collection, inbox, Quarantine, erasure and privilege operations as unknown methods. No nested identity overrides, trust fields or arbitrary Session mutation (`RT-35`).
+- **`RPC-02` (Transport security, PRV-02/03)**
+  - Require an explicit Author and Scope at launch. Bind Session, Channel, roots and workspace once per process as specified in `CON-08b`. Reuse an explicit Session on reconnect. Generate an independent Session via `Entropy` for each new run lacking one. Check every resolved Scope chain against the launch binding. Requests can only narrow it (`RT-33/34`).
+  - Apply unattended trusted Channel downgrade. Keep privileged saves quarantined. No handler, helper or delegated path can create `HumanApproval`. `session.taint` affects only the bound Session.
+- **`RPC-03` (Conditional language adapter)**
+  - Defer language support until independent builders demonstrate the need. The first example must use the reviewed allowlist and exercise process startup, Session continuity, error handling, restart and version compatibility. State Slot and graph recipes require separate contracts.
 
 ---
 
@@ -306,25 +289,23 @@ Modeled directly on `pi --mode rpc`, `mem rpc` turns the compiled Rust binary in
 ### Exact Mapping of Existing `VS-01` Coding Features onto `cz-core`
 | Coding Feature | Former Implementation (in `cz-core`) | New Implementation (in `cz-coding`, zero raw SQL) |
 | :--- | :--- | :--- |
-| **`Gate` (`<50 ms`)** | `cz-core/src/gate.rs` (raw SQL + `sessions.rs`) | `cz-coding/src/gate.rs`: calls `kernel.search(record_trace=false, exclude_session_id, exclude_pinned_items)`, `compile_zone1`, `kernel.record_trace(max_busy_ms=25)`, and updates turn ledger via `update_session_meta` |
-| **`Zone 1` Compiler** | `cz-core/src/zones.rs` (raw SQL on `scoped_items` + `session_state`) | `cz-coding/src/zones.rs`: calls `kernel.list_items(pinned=true)`, `kernel.scope_stats(...)`, `kernel.get_session_state(...)` (reading `meta.coding.zone1`), `kernel.update_session_meta(expected_version=...)` (CAS lost-update guard!) |
-| **`TurnLedger` (`session_turns`)** | `cz-core/src/sessions.rs` (`session_turns` table) | `cz-coding/src/turns.rs`: stores bounded active/recent turns inside `session_state.meta_json["coding"]["turns"]` using `update_session_meta` CAS; `finalize_turn` atomically backfills model + calls `kernel.record_turn_outcome` |
+| **`Gate` (`<50 ms`)** | `cz-core/src/gate.rs` | Prepare from scoped reads, call `commit_recall` once and render the validated result (`CON-06`, `RT-36`). |
+| **`Zone 1` Compiler** | `cz-core/src/zones.rs` | Use exact Scope statistics and visible Pins. Include any cache update in the same commit as the Trace. |
+| **Turn ledger** | `cz-core/src/sessions.rs` | Preserve active and retained finalized turns, cursor, trace registration, retry and atomic attribution behind the Kernel interface. Never expose SQL. |
 | **`Replay` (`mem replay`)** | `cz-core/src/replay.rs` | `cz-coding/src/replay.rs`: reads `gate` traces via `kernel.list_traces_filtered(..., Some("gate"))`, replays `GatePolicy` over stored `candidates_json`, checks all 4 `TRC-03` non-regression conditions |
 | **`cz-mcp` & `cz-cli` hooks** | Direct `cz_core::Kernel` Gate/Zone/Turn calls | Calls `cz-core` for universal ops (`ingest`, `save`, `search`, `slice`, `forget`, `inbox`, `approve`, `diff`, `doctor`, `rpc`) and `cz-coding` for `gate`, `hook`, `replay`, and MCP turn-ledger registration |
 
-### How Upcoming `VS-02` and `VS-04` Snap Cleanly Into `cz-coding` (Zero Core Schema Edits!)
-- **`VS-02` `Anchors` & `anchor_cache`**:
-  - Anchor definitions stored as typed `Link`s (`src_id = item_id`, `dst_id = "file:<path>"`, `rel = "anchored_to"`, `meta = { verifier, ref, fingerprint }`) — automatically tombstone-filtered and purged with the `Item`, PLUS free reverse lookup (`list_links(node = "file:<path>", Incoming)`)!
-  - Per-worktree freshness cache stored in `state_slots` (`key = "coding:acache:<worktree_hash>:<link_id>"`, TTL 7 days) — zero mutations to `items.status` (`OPEN-03`)!
-- **`VS-02` `Resume Packet`**:
-  - Built in `cz-coding/src/resume.rs` from `list_items(kind="checkpoint")`, `list_items(kind="anti_pattern")`, `kernel.fs().workspace_snapshot(root)`, `list_state(prefix="coding:claim:")`, and recent `events`.
-- **`VS-04` `Claims` & `Watchlist`**:
-  - Advisory `Claim`s stored in `state_slots` in the nearest non-ephemeral ancestor (discovered via `kernel.list_scopes`) under key `"coding:claim:<resource>:<author_id>"` with native `ttl_ms` and `expected_hash` verified via `kernel.fs()`.
-  - `Watchlist` resource index stored as typed `Link`s (`src_id = event_id`, `dst_id = resource_key`, `rel = "touches"`), queried in one batch via `kernel.list_links(node_ids = watched_resources, Incoming, rel = "touches")`, with watched resources and cursor persisted in `session_state.meta_json["coding"]`!
+### Requirements before choosing storage for VS-02 or VS-04
+
+- **Anchors** need distinct identities for two references in the same file. Commit and approve the complete evidence set with its Item. Hide and Purge must also cover derived data and caches (`RT-37`).
+- **Resume** needs bounded, scoped Event reads by ID and recency. Worktree task state stays local. Claims first appear in VS-04.
+- **Claims** need atomic observation and registration with non-reused lease versions. **Watchlist** needs atomic resource indexing on every ingest path and causal pagination. The original concatenated keys and wall-clock cursors are insufficient (`RT-38`).
 
 ---
 
-## 7. Verification Commands & Exhaustive Completion Criteria
+## 7. Original combined checklist (superseded)
+
+These paths and commands record the old proposal. Do not use them to execute a replacement packet. [09](09-WORK-PACKETS.md) requires a fresh checklist per slice.
 
 ### Owned Paths for `Pre-VS-02`
 - `Cargo.toml`, `Makefile`, `.github/workflows/ci.yml`, `ast-grep/rules/*.yml`
@@ -338,7 +319,7 @@ Modeled directly on `pi --mode rpc`, `mem rpc` turns the compiled Rust binary in
 ### Verification Commands
 1. `make check-fast` (fmt, clippy `-D warnings`, all workspace tests including `cz-core`, `cz-coding`, `cz-mcp`, `cz-cli`, `cz-testkit`, plus `make check-boundary`).
 2. `cargo tree -p cz-core` — assert zero `cz-coding`, `cz-mcp`, `cz-cli`, `tokio`, `reqwest`, `hyper`, `axum`.
-3. `cargo tree -p cz-coding` — assert zero `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`.
+3. `cargo tree -p cz-coding --depth 1` — assert zero direct dependencies on `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`. SQLite is expected transitively through `cz-core`.
 4. `cargo test -p cz-core --test sdk_primitives --locked --offline` — full SDK primitive suite (`state_slots`, `links`, bi-temporal `as_of`, `RecallReranker`, `EventHook`, `ScopeHandle`).
 5. `cargo test -p cz-cli --test cli_commands rpc_ --locked --offline` — `mem rpc` protocol, ceiling enforcement, taint/quarantine, and TTY channel downgrade.
 6. Run `examples/sdk/state-agent.ts` and `examples/sdk/personal-agent.ts` against the compiled `mem` binary (`node` / `bun`) and assert exit `0` + clean output.

@@ -11,13 +11,13 @@ Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-0
     1. Create parent directories if missing (`$MEM_HOME` with mode `0700`).
     2. Open the writer connection with `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_CREATE`.
     3. Outside any transaction, apply `PRAGMA journal_mode = WAL; PRAGMA synchronous = <level>; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;` (`<level>` is `NORMAL` unless **OPEN-05** chooses `FULL`), then read back `PRAGMA journal_mode` (must be `wal`) and `PRAGMA foreign_keys` (must be `1`), failing with `KernelError::Storage` otherwise. Inside a transaction SQLite silently ignores both PRAGMAs, so the read-back is the only proof they took effect.
-    4. Check `PRAGMA user_version`. If `< 0` or `> 4`, fail with `KernelError::Storage`. If `< 4`, open one `BEGIN IMMEDIATE` transaction, re-read `PRAGMA user_version`, and apply:
-       - `0`: run `store.sql` (`CON-02`, DDL only, 8 universal Core tables) and `PRAGMA user_version = 4`.
-       - `1..3`: apply ordered forward-only `MIGRATIONS` sequentially (`v1 -> v2`: initial `session_turns`; `v2 -> v3`: composite `session_turns`; `v3 -> v4`: add `items.{valid_from, valid_to}`, create `state_slots` and `links`, rebuild `session_state` with `meta_json`/`meta_version` migrating legacy `zone1`/`watchlist`/`session_turns` metadata under `meta_json["coding"]`, and drop legacy coding-specific tables per `STO-10`) advancing `PRAGMA user_version` after each step to `4`.
-       - `4`: already migrated by a concurrent opener; commit as a no-op.
+    4. Check `PRAGMA user_version` against `CURRENT_SCHEMA_VERSION` (currently `3`). Reject unsupported versions. When an upgrade is required, re-read the version under `BEGIN IMMEDIATE` before making changes.
+       - `0` initializes the [current schema](../crates/cz-core/src/schema.sql) and sets the current version.
+       - `1..2` applies the ordered `v1 → v2 → v3` migrations. Preserve existing rows when changing the turn ledger key.
+       - `3` requires no upgrade. The proposed `STO-10` migration remains blocked.
   - `synchronous`, `foreign_keys`, and `busy_timeout` are per-connection: every connection the kernel opens (writer and every reader) applies them; `journal_mode = WAL` is persistent in the file.
   - Durability: with `synchronous = NORMAL` in WAL mode, a committed transaction survives a process crash but MAY roll back after power loss or an OS crash. Any surface that promises "durable after ACK" (`DAE-02`) inherits exactly this guarantee until **OPEN-05** decides otherwise.
-  - If `PRAGMA user_version < 0` or `PRAGMA user_version > 4`, `Kernel::open` MUST fail with `KernelError::Storage` describing the unsupported schema version (never silently downgrade or mutate).
+  - Fail with `KernelError::Storage` on any negative or newer unsupported schema version. Never silently downgrade.
 - **`STO-02` (Reader / Writer Isolation)**:
   - Every read operation MUST use a `SQLITE_OPEN_READONLY` connection (with `PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;`) separate from the writer connection, wrapped in a per-request `SandboxedReadHandle` (`SBX-05`).
   - Under SQLite WAL, concurrent read handles MUST proceed without blocking the writer and without seeing uncommitted writes.

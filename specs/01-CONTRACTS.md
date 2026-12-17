@@ -1,6 +1,8 @@
-# 01 — Frozen Contracts (Single Source of Truth)
+# 01 — Kernel and transport contracts
 
-This file is the **single source of truth** for the frozen database schema (`store.sql`, schema `v4`), Layer 1 `cz-core` (`Kernel<C, F, E>` + `ScopeHandle`) and Layer 3 `cz-coding` (`CodingHarness`) Rust interfaces and domain types, wire schemas (JSONL ingest, Layer 2 headless `mem rpc`, 6 v1 MCP tools + Post-v1 `memory_query`, optional HTTP/UDS endpoints, `<mem-recall>` / `L0 TOC` formats, CLI commands), and canonical error codes. All behavioral specs (`02`–`06`, `PRE-VS-02`) reference these definitions without duplicating them.
+**Availability:** v3 is implemented. The v4 DDL and new SDK surfaces below are blocked design targets, not migration instructions or a compatibility promise. See the [execution order](09-WORK-PACKETS.md#execution-order) and [PRE review](PRE-VS-02-REVIEW.md).
+
+This file defines shared interfaces, limits and error codes for the behavioral specs. Treat the proposed interfaces for extraction, the v4 schema and the external SDK as separate decisions. The requirements below constrain any replacement packet.
 
 ---
 
@@ -19,9 +21,9 @@ This file is the **single source of truth** for the frozen database schema (`sto
 
 ---
 
-## 2. Frozen SQLite Schema (`store.sql`, Schema `v4`) (`CON-02`)
+## 2. Proposed SQLite schema (`store.sql`, schema `v4`, blocked) (`CON-02`)
 
-Executed verbatim on database initialization inside one `BEGIN IMMEDIATE` transaction that also sets `PRAGMA user_version = 4` (`STO-01`, `STO-10`, with automatic forward-only `v1 -> v2 -> v3 -> v4` migrations). `store.sql` contains DDL only: connection PRAGMAs (`journal_mode`, `synchronous`, `foreign_keys`, `busy_timeout`) are per-connection setup applied *before* any transaction (`STO-01`), because SQLite silently ignores `journal_mode` and `foreign_keys` changes inside a transaction. All **8 universal Core tables** (`scopes`, `events`, `items`, `tombstones`, `state_slots`, `links`, `session_state`, `traces`) plus `events_fts` and `items_fts` live in `main`; coding-agent vertical features (`cz-coding`: `Zone 1` cache, `TurnLedger`, `Anchors`, `anchor_cache`, `Claims`, `Watchlist`) build strictly on top of `links`, `state_slots`, and `session_state.meta_json` ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). Per-connection read-view objects (`_ctx_scopes`, `_cz_ev_<nonce>`, `_cz_it_<nonce>`, `_cz_st_<nonce>`, `_cz_lk_<nonce>`, `scoped_events`, `scoped_items`, `scoped_state_slots`, `scoped_links`) live in `temp`.
+The [v3 schema](../crates/cz-core/src/schema.sql) remains authoritative for existing stores. The following draft DDL is for review only. No automatic v3 → v4 migration is authorized. See `STO-01` and the populated upgrade requirements in `STO-10`. Keep connection PRAGMAs outside transactions and scoped read views in `temp`.
 
 ```sql
 -- ============================================================================
@@ -431,6 +433,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
     // Lossless L2 Events & Durable Session Security/Metadata
     pub fn ingest(&self, reqs: Vec<IngestRequest>) -> Result<Vec<IngestReceipt>, KernelError>;
+    pub fn ingest_session_event(&self, req: IngestRequest, previous_ref: Option<&str>) -> Result<IngestReceipt, KernelError>;
     pub fn get_session_state(&self, session_id: &SessionId) -> Result<Option<SessionState>, KernelError>;
     pub fn update_session_meta(&self, req: UpdateSessionMetaRequest) -> Result<SessionState, KernelError>;
     pub fn mark_session_tainted(&self, session_id: &SessionId, scope_id: &ScopeId, author_id: &AuthorId, reason: &str) -> Result<SessionState, KernelError>;
@@ -462,10 +465,13 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError>;
     pub fn search_with_reranker(&self, req: SearchRequest, reranker: Option<&dyn RecallReranker>) -> Result<SearchResponse, KernelError>;
     pub fn slice_events(&self, req: SliceRequest) -> Result<SliceResponse, KernelError>;
+    pub fn list_events(&self, req: ListEventsRequest) -> Result<EventPage, KernelError>;
+    pub fn get_events(&self, req: GetEventsRequest) -> Result<Vec<EventRecord>, KernelError>;
     // Post-v1 deferred (VS-06, ADR-0004):
     // pub fn query_sql(&self, req: QuerySqlRequest) -> Result<QuerySqlResponse, KernelError>;
 
     // Generic Observability, Feedback & Diagnostics
+    pub fn commit_recall(&self, req: CommitRecallRequest) -> Result<CommitRecallReceipt, KernelError>;
     pub fn record_trace(&self, req: RecordTraceRequest) -> Result<RecordTraceReceipt, KernelError>;
     pub fn list_traces(&self, limit: usize, scope_id: Option<&ScopeId>) -> Result<Vec<TraceRecord>, KernelError>;
     pub fn list_traces_filtered(&self, limit: usize, scope_id: Option<&ScopeId>, op_kind: Option<&str>) -> Result<Vec<TraceRecord>, KernelError>;
@@ -507,8 +513,12 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
 
 **Ordering & Concurrency Contract**:
 - Every write method in `cz-core` runs inside an atomic SQLite WAL transaction (`BEGIN IMMEDIATE`). Every method that appends an `Event` (including audit events) assigns `lamport_ts = max(events.lamport_ts) + 1` inside that transaction (`STO-03`). Post-commit `EventHook` callbacks fire strictly AFTER `COMMIT` and AFTER releasing the writer mutex.
-- Every read method (`search`, `slice_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
-- `cz-coding` methods compose `cz-core` read and CAS-guarded write calls (`update_session_meta`, `put_state`, `record_trace` with `max_busy_ms = Some(25)` on `Gate`) with zero raw SQLite queries.
+- Every read method (`search`, `slice_events`, `list_events`, `get_events`, `get_item`, `list_items`, `get_state`, `list_state`, `list_links`, `scope_stats`, `diff`) reads through a per-request `SandboxedReadHandle` (`SBX-05`) so reads never block writers and writers never block reads.
+- **Scoped evidence (PV2-A, PRV-06).** `list_events` and `get_events` require a bound context and narrowed chain. Apply visibility and any primary-only or kind filters before limiting. List in descending `(lamport_ts, event_id)` order using an exclusive cursor. Return at most 100 records per call. By-ID reads accept at most 128 IDs, preserve first occurrence order and omit invisible or missing IDs identically. Never substitute unrestricted `diff` or a relevance query.
+- **Scope statistics (PV2-A).** Count visible Events and Items per Scope in resolved order. Match [v3](../crates/cz-core/src/zones.rs#L344) exactly. Tokenize all nonempty Item tags. Only if no eligible tokens remain, take the first 200 visible Events with nonempty entities by ascending ID and up to five tokens per Event. Lowercase, discard tokens shorter than two UTF-8 bytes, count, then take five by descending frequency and ascending lexical order. Bucketing and rendering stay with the coding policy.
+- **Atomic recall commit (PV2-A, PRV-04, RT-36).** `CommitRecallRequest` contains a bound `RequestContext`, the narrowed chain, expected Session revision, typed candidate summaries and ordered emitted IDs, Pin IDs, pending Session changes, Trace fields and optional turn ID and cursor. Validate existing limits before taking the writer. No raw SQL, caller-supplied authority or opaque preformatted response.
+- Under one `BEGIN IMMEDIATE`, revalidate the revision and visibility of every candidate and Pin, including Trust Tier, Quarantine, Supersession and Tombstones. If visibility or revision changed, roll back with `ERR_CONFLICT` and rebuild from scoped reads. Otherwise atomically persist the Zone 1 update, last use, Trace and turn ledger. A failed ledger insert rolls back the entire operation. The receipt returns committed IDs in order, the new revision, Trace ID and any turn ID. Only render a matching, validated result. Preserve the 25 ms total contention budget including retries and restore connection settings on all exits. On Busy preserve the v3 consistent-read fallback without Trace or turn IDs. Never reuse a snapshot rejected for a visibility conflict.
+- **Mutable writes (conditional, PRV-01, RT-31/32).** Validate the bound Session, Channel and requested Scope in the writer transaction before every State Slot or Link mutation, including delete. Reject unbound or tainted writers with `ERR_PRIVILEGE_VIOLATION` before lookup or mutation. No invisible replacement, inherited shadow, pending value or read-back exception. Append-only Events and versioned Items retain `ING-06` and `TNT-05`. This rule does not permit omitting tainted evidence from a compound Item save.
 
 ### Request / Response Types Partition (`CON-06a`)
 
@@ -519,7 +529,7 @@ Starting in `Pre-VS-02`, `crates/cz-core/src/types/` is split cleanly into `ids.
 | **`cz-core` (`types/ids.rs`)** | `ScopeId`, `EventId`, `ItemId`, `LinkId`, `TraceId`, `StateKey`, `SessionId`, `AuthorId`, `ChannelName`, `ResourceKey`, `LamportTs`, `EpochMs`, `TokenCount`, `Sha256Hex`, `WorkspaceRoot` | `CON-04`, `STA-01`, `LNK-01` |
 | **`cz-core` (`types/context.rs`)** | `RequestContext`, `ScopeChainRequest`, `HumanApproval`, `TrustTier`, `ForgetMode`, `TombstoneTarget`, `UnboundSessionPolicy` | `CON-04`, `STO-06`, `STO-09` |
 | **`cz-core` (`types/records.rs`)** | `ScopeRecord`, `ScopeStats`, `EventRecord`, `ItemRecord` (incl. `valid_from`/`valid_to`), `ItemStatus`, `StateSlotRecord`, `LinkRecord`, `LinkDirection`, `SessionState` (incl. `meta`/`meta_version`), `TombstoneRecord`, `TraceRecord`, `TraceFeedback`, `TraceStats`, `LatencySummary`, `MemoryEvent`, `HitSource`, `SearchHit`, `SimilarItemHit` | `CON-04`, `STA-*`, `LNK-*`, `BTM-*`, `SDK-*` |
-| **`cz-core` (`types/ops.rs`)** | `KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel`, `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `ListItemsRequest`, `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `UpdateSessionMetaRequest`, `RecordTraceRequest`/`RecordTraceReceipt`, `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `ForgetTargetPreview`, `DiffReport`, `DoctorReport` | `CON-06`, `PRE-VS-02` |
+| **`cz-core` (`types/ops.rs`)** | `KernelConfig`, `ChannelTrustPolicy`, `ToolTaintPolicy`, `KernelFeatures`, `SynchronousLevel`, `EnsureScopeRequest`, `GcReport`, `IngestRequest`/`IngestReceipt`, `SaveItemRequest`/`SaveItemReceipt`, `ListItemsRequest`, `PutStateRequest`, `DeleteStateRequest`, `ListStateRequest`, `AddLinkRequest`, `ListLinksRequest`, `SearchRequest`/`SearchResponse`, `SliceRequest`/`SliceResponse`, `UpdateSessionMetaRequest`, `ListEventsRequest`/`EventPage`, `GetEventsRequest`, `CommitRecallRequest`/`CommitRecallReceipt`, `RecordTraceRequest`/`RecordTraceReceipt`, `TurnOutcomeReceipt`, `FeedbackReceipt`, `InboxRequest`, `QuarantineReport`, `PruneReport`, `ForgetTargetPreview`, `DiffReport`, `DoctorReport` | `CON-06`, `PRE-VS-02` |
 | **`cz-coding` (`types.rs`)** | `GatePolicy`, `GateRequest`/`GateResponse`, `GateDecisionReason`, `GateCandidatesPayload`, `TraceCandidateSummary`, `Zone1Request`/`Zone1Packet`, `OverflowWarning`, `ReplayRequest`/`ReplayReport`, `SessionTurn`, `FinalizeTurnRequest`/`FinalizeTurnReceipt`, plus `VS-02` (`AnchorId`, `AnchorInput`, `AnchorStatus`, `ResumeRequest`/`ResumeResponse`, `VerifyRequest`/`VerifyResponse`, `ItemVerificationResult`, `ItemSummary`, `EventPointer`) and `VS-04` (`ClaimRequest`/`ClaimResponse`, `ClaimRecord`, `HashConflict`) | `CON-08`, `GAT-*`, `ZON-*`, `RES-*`, `ANC-*`, `CLM-*` |
 
 ---
@@ -593,9 +603,13 @@ Every MCP tool runs over JSON-RPC 2.0 stdio and returns structured JSON (plus re
    - Input: `{ "sql": string, "params"?: (string | number | null)[], "scope": string, "parent_scopes"?: string[] }`
    - Output: `{ "columns": string[], "rows": json[][], "truncated": bool, "row_count": int, "byte_count": int, "elapsed_ms": number, "trace_id": string }`
 
-### 4.2b Layer 2 Headless `mem rpc` JSON-Line Protocol (`CON-08b`, `Pre-VS-02`)
+### 4.2b Conditional `mem rpc` protocol (`CON-08b`, PV2-B)
 
-Served by `mem rpc [--channel <ch>]` over newline-delimited JSON-RPC 2.0 (`stdin`/`stdout`; diagnostics strictly to `stderr`). Exposes strictly Layer 1 Universal Core primitives (`kernel.info`, `kernel.doctor`, `scope.{ensure,list,stats,gc}`, `event.{append,slice}`, `item.{put,get,list,inbox,quarantine}`, `state.{put,get,list,delete}`, `link.{add,remove,list}`, `recall`, `session.taint`, `trace.{list,stats,feedback}`, `diff`). Enforces `serde(deny_unknown_fields)`, `ERR_PRIVILEGE_VIOLATION` on caller `trust_tier`, TTY downgrade on trusted channel overrides, optional `MEM_SCOPE` ceiling narrowing, and compile-time prohibition of `HumanApproval` (`RPC-01`..`RPC-03`).
+If a builder needs stdio, start with newline-delimited JSON-RPC 2.0. Use stdout for replies and stderr for diagnostics. Process one bounded request at a time. Exact framing limits and supported runtimes must be settled before publication.
+
+- **PRV-02 / RT-33–34.** Require explicit Author and primary Scope at launch (`--author` / `MEM_AUTHOR`, `--scope` / `MEM_SCOPE`). Bind optional extra roots and workspace root once. Use the operator-bound Session or generate one from `Entropy` once per process. Reuse the same explicit Session when reconnecting a continuing run. No unbound mode or shared default. Channel defaults to provisional `rpc`, with unattended trusted overrides downgraded per ADR-0008.
+- **PRV-03 / RT-35.** Start with `event.append`, `event.slice`, `item.put`, `item.get`, `item.list`, `recall` and `session.taint` for the current Session only. Each reachable Kernel operation must take the launch-bound `RequestContext` and enforce narrowing on every resolved chain, object, parent and write. No automatic Scope creation. Context-free Rust operations are ineligible. Reject request identity, Channel, workspace, approval, trust and unknown fields, including nested envelopes. Widening or caller-supplied trust yields `ERR_PRIVILEGE_VIOLATION`.
+- No global diagnostics, Trace access, maintenance, inbox, Quarantine mutation, approval, erasure or other Session management. No RPC path may construct `HumanApproval`. Protected and pinned saves follow MCP Quarantine rules. New methods require separate review and isolation tests.
 
 ### 4.3 Optional `memd` HTTP / Unix Domain Socket Endpoints (`CON-09`)
 
@@ -648,7 +662,7 @@ Binary: `mem` (daemon binary: `memd`). All commands support `--json` for machine
 | :--- | :--- |
 | `mem ingest --scope <id> [--channel <ch>] [--parent <id>]` | Stream JSONL from stdin into the Ingest Pipeline |
 | `mem gate --scope <id> [--session <id>] [--files <csv>]` | Run `<50 ms` pre-turn Gate + Zone 1/2 output. Reads the prompt from **stdin**, never argv: Linux caps one argv string at 128 KiB (`MAX_ARG_STRLEN`) and argv is visible to every local user via `ps` |
-| `mem hook <user-prompt-submit\|post-tool-use\|stop>` | Read the harness hook JSON from stdin and run the matching kernel step (gate / watch + `ToolTaintPolicy` taint / turn ingest), so connector scripts stay one line and security classification stays in tested Rust (`TNT-08`, `CNN-01`) |
+| `mem hook <user-prompt-submit\|post-tool-use\|stop> [--scope <id>]` | Run Gate, tool observation or turn ingest from harness JSON. Requires explicit Scope (`MEM_SCOPE` or flag) and Session (launch or harness); hook errors exit 1 (`CLI-05`). |
 | `mem resume <scope_id> [--session <id>]` | Print Zone-2 `Resume Packet` |
 | `mem search <query> --scope <id> [--kind <k>] [--limit <n>]` | Run 4-slot FTS5 + MMR search |
 | `mem slice <event_id> --scope <id> [--window <n>]` | Print raw L2 causal slice |
@@ -664,7 +678,7 @@ Binary: `mem` (daemon binary: `memd`). All commands support `--json` for machine
 | `mem diff --scope <id> --since <duration_or_ms>` | Show `Items`, `Events`, `Tombstones`, and `Anchors` changed since timestamp |
 | `mem replay [--last <n>] [--threshold <f>] [--margin <f>] [--mmr-lambda <f>] [--max-card-tokens <n>]` | Offline non-regression replay over logged `traces` (incl. cited-ID retention) |
 | `mem doctor` | Verify WAL integrity, FTS5 sync, view self-test, and optional socket health |
-| `mem rpc [--channel <ch>]` | Run headless JSON-line JSON-RPC 2.0 server over stdio for Layer 2 SDK embedding (`RPC-01`..`RPC-02`) |
+| `mem rpc --scope <id> --author <id> [--channel <ch>]` | Proposed stdio adapter, with environment equivalents under `CON-08b` (conditional PV2-B) |
 | `mem mcp` | Run 6-tool v1 Coding-Agent MCP stdio server |
 | `mem query <sql> --scope <id> [--include-tainted]` *(Post-v1)* | Deferred to `VS-06`: run sandboxed read-only SQL |
 
@@ -680,7 +694,7 @@ Every `KernelError` maps deterministically to one stable `code` string across Ru
 | :--- | :--- | :--- | :--- |
 | `InvalidInput` | `ERR_INVALID_INPUT` | `400` | `2` |
 | `ScopeNotFound` / `ItemNotFound` / `EventNotFound` / `TraceNotFound` / `LinkNotFound` | `ERR_NOT_FOUND` | `404` | `4` |
-| `Conflict` (optimistic CAS `expected_version` mismatch on `state_slots` or `session_state.meta_version`) | `ERR_CONFLICT` | `409` | `5` |
+| `Conflict` (conflicting immutable Event reference or optimistic CAS mismatch) | `ERR_CONFLICT` | `409` | `5` |
 | `ScopeCycle` / `LineageCycle` | `ERR_CYCLE_DETECTED` | `409` | `5` |
 | `PrivilegeViolation` | `ERR_PRIVILEGE_VIOLATION` | `403` | `3` |
 | `Unauthorized` (missing/invalid `memd` bearer token, bad `Host`, `Origin` present) | `ERR_UNAUTHORIZED` | `401` | `3` |
@@ -708,6 +722,8 @@ Single source of truth for every number the behavioral specs enforce. If a numbe
 | Sandbox SQL text *(Post-v1)* | `<= 16,384` bytes (`SQLITE_LIMIT_SQL_LENGTH`) | `SBX-01` |
 | Read value/row length | `1,048,576` bytes (`SQLITE_LIMIT_LENGTH`; must exceed the largest storable row) | `SBX-01` |
 | Ingest fields | `title <= 4 KiB`, `body <= 256 KiB`, `raw` accepted `<= 1 MiB`, stored `raw <= 65,536` bytes incl. marker | `ING-01`, `ING-03` |
+| Item provenance | `source_ids`: at most 128 Event IDs or external references, each at most 512 UTF-8 bytes, at most 64 KiB for the serialized JSON array | `TNT-03`, `P7` |
+| Proposed scoped Event reads | 100 records per recent page, 128 input IDs at most for by-ID reads | `CON-06`, `PRV-06` |
 | `memd` request *(if built in `VS-04`)* | body `<= 4 MiB`, NDJSON `<= 500` lines | `DAE-01` |
 | `memd` batcher *(conditional, `OPEN-05`)* | `25 ms` / `64` ops / queue `512` (only if embedded WAL fails `Fixture 6`) | `DAE-02` |
 | Scope hierarchy | depth `<= 16`; bound chain `<= 32` scopes | `STO-05`, `STO-06` |

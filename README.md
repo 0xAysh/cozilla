@@ -1,44 +1,10 @@
-# Cozilla (`cozilla`)
+# Cozilla
 
-A lean, embedded, local-first **Memory Kernel SDK** for builders creating custom agent memory systems (state-managing agents, personal assistants, custom harnesses) — plus our flagship **Coding-Agent Vertical** built cleanly on top of the exact same SDK.
+Cozilla helps a developer switch coding agents without losing the thread of unfinished work. The goal is to answer three questions in **this checkout**: What did we try? What failed? What evidence is still current?
 
-Built on Rust + bundled SQLite WAL + FTS5 with zero write-time LLM calls, Copy-on-Write scopes, scoped working state (`CAS + TTL`), typed graph links, bi-temporal items, kernel taint isolation, and deterministic verification.
+**Available now (VS-01, schema v3):** Save a Checkpoint, search scoped Items and Events, inspect the surrounding Events, and review what the Gate emitted. The CLI, Claude Code hook and MCP adapter share a local Rust Kernel backed by SQLite WAL and FTS5. The Kernel makes no model calls on write.
 
-## Architecture: Three Layers (`pi-mono` Model)
-
-Just as `pi-mono` layers `pi-ai` → `pi-agent-core` → `pi-coding-agent`, Cozilla separates universal memory primitives from domain-specific harness opinions ([ADR-0009](docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)):
-
-1. **Layer 1 — Universal Memory Kernel (`crates/cz-core`, target `5.5–6.5k LOC`)**
-   - **Hierarchical CoW `Scopes`**: parent-child isolation, multi-root chains, ephemeral GC, opt-in `protected` scopes.
-   - **Lossless L2 `Events` + 4-slot FTS5**: `$0` write-time LLM cost, monotonic `lamport_ts`, `external_ref` idempotency, deterministic code+text tokenizer, narrow fail-closed secret redaction, `<mem-recall>` echo stripping.
-   - **Versioned Bi-Temporal L0/L1 `Items`**: `[valid_from, valid_to)` + `as_of` retrieval, `Supersession` vs `Correction` lineage, `Tombstone` hide + human-approved `--purge` erasure ([ADR-0007](docs/adr/0007-erasure-hide-vs-purge.md)).
-   - **Scoped Working State (`State Slots`)**: CoW-inherited JSON key-value slots with optimistic CAS (`expected_version`) and TTL — powers workflow state machines, advisory leases, and caches.
-   - **Scoped Typed `Links`**: directed `(src_id, rel, dst_id, weight, meta)` edges with CoW deduplication, batch lookup, and automatic `Tombstone`/taint filtering.
-   - **Hybrid-Ready Retrieval & Lifecycle Seams**: 4-slot FTS5 + scope-local DF + cold-start identifier boost + `Origin Root` dedup + lexical MMR, plus caller-pluggable `RecallReranker` (vector fusion / temporal decay) and post-commit `EventHook` (`MemoryEvent`).
-   - **Kernel Security Wall**: Per-request `SQLITE_OPEN_READONLY` + `PRAGMA query_only = ON` scoped `TEMP VIEW`s, deterministic `Trust Tier`, monotonic `Session Taint`, non-blocking `Quarantine`, and transport-bound identity ([ADR-0008](docs/adr/0008-transport-bound-identity-and-approval.md)).
-   - **Zero-Ceremony Rust SDK**: `Kernel::open_local(path)` + fluent `ScopeHandle`.
-2. **Layer 2 — Headless Embedding Surface (`mem rpc` + `sdk/ts/`)**
-   - Newline-delimited JSON-RPC 2.0 stdio server (`mem rpc`) exposing Layer 1 primitives to any language without SQLite reimplementation.
-   - Zero-dependency TypeScript SDK (`sdk/ts/`) + runnable recipes (`examples/sdk/state-agent.ts`, `examples/sdk/personal-agent.ts`).
-3. **Layer 3 — Flagship Coding-Agent Vertical (`crates/cz-coding`, `crates/cz-mcp`, `crates/cz-cli`)**
-   - Built **100% on `cz-core`'s public SDK** (zero `rusqlite` outside `cz-core`): `<50 ms` proactive `Gate`, Two-Zone KV-cache-safe prompt compiler (`Zone 1` `L0 TOC <= 800 tokens` + pull-verified `Pin` invalidation, [ADR-0005](docs/adr/0005-two-zone-kv-split-and-session-state.md)), offline `mem replay`, Claude Code hooks, and neutral `memory_*` MCP stdio tools — plus `VS-02` `Anchors`/`Resume` and `VS-04` `Claims`/`Watchlist`.
-
-## Workspace Layout
-
-| Path | Layer | Description |
-| --- | --- | --- |
-| [crates/cz-core](crates/cz-core) | Layer 1 | Deep embedded Memory Kernel (`Kernel<C, F, E>`, `ScopeHandle`, SQLite WAL/FTS5, 8 universal tables) |
-| `sdk/ts` *(Pre-`VS-02`)* | Layer 2 | Zero-dep TypeScript SDK wrapping `mem rpc` (+ `examples/sdk` vertical recipes) |
-| `crates/cz-coding` *(Pre-`VS-02`)* | Layer 3 | Flagship Coding-Agent Vertical (`Gate`, `Zone 1/2`, `Replay`, turn ledger; `VS-02` `Anchors`/`Resume`; `VS-04` `Claims`/`Watchlist`) |
-| [crates/cz-mcp](crates/cz-mcp) | Layer 3 | JSON-RPC 2.0 stdio MCP adapter (transport-bound `RequestContext`, strict schema validation) |
-| [crates/cz-cli](crates/cz-cli) | Layer 2 + 3 | `mem` CLI binary (Core ops, `mem rpc`, Coding vertical ops/hooks, `mem mcp`) |
-| [crates/cz-testkit](crates/cz-testkit) | Verify | Deterministic simulation adapters (`SimClock`, `SimWorkspaceFs`, `SimEntropy`) and `ReferenceOracle` |
-| [examples/hooks/claude-code-hook.sh](examples/hooks/claude-code-hook.sh) | Layer 3 | Reference Claude Code hook integration (`UserPromptSubmit`, `PostToolUse`, `Stop`) |
-| [CONTEXT.md](CONTEXT.md) | Docs | Canonical domain glossary (Core + Coding Vertical) |
-| [AGENTS.md](AGENTS.md) | Docs | Agent guide and architectural invariants |
-| [docs/pre-vs-02.md](docs/pre-vs-02.md) | Docs | Human-readable Pre-`VS-02` architecture, SDK walkthrough, and execution guide |
-| [docs/adr/](docs/adr/) | Docs | Architectural Decision Records (`0001`–`0009`) |
-| [specs/](specs/README.md) | Docs | Complete specification kit, [Pre-`VS-02` spec](specs/PRE-VS-02-CORE-SDK-AND-CLEANUP.md), and vertical-slice roadmap |
+**Not available yet:** automatic recovery of missing turns, live Anchor verification, a verified Resume Packet, Claims, `cz-coding` as a separate crate, `mem rpc` or a TypeScript SDK. Search results are recorded evidence, not proof that the code still matches.
 
 ## Quickstart
 
@@ -55,36 +21,52 @@ make vendor
 cargo build --release --bin mem --locked
 ```
 
-### Coding-Agent CLI & MCP Usage (`VS-01` Live Today)
+### Try a handoff with synthetic data
+
+Run from the repository root. The first two Sessions share a worktree Scope and use different Authors. The last command checks a different Scope.
 
 ```bash
-# Save an L1 item and run a pre-turn Gate check
-mem --session sess_demo save --scope repo:app --kind anti_pattern \
-  --title "Never retry verifySession in src/auth/session.ts" \
-  --body "Causes PgBouncer pool exhaustion" \
-  --tags "verifySession src/auth/session.ts"
+(
+set -e
+unset MEM_DB_PATH MEM_SCOPE MEM_EXTRA_ROOTS MEM_PARENT_SCOPE MEM_SESSION_ID MEM_WORKSPACE_ROOT
+export PATH="$PWD/target/release:$PATH"
+MEM_HOME="$(mktemp -d)"
+export MEM_HOME
 
-echo "refactor verifySession" | mem --session sess_demo gate --scope repo:app
+mem --author agent:first --session first save --scope ws:app-jwt \
+  --kind checkpoint --title "verifySession timeout" \
+  --body "Retrying exhausted the pool. Next: run the pool-limit test before editing."
 
-# Inspect traces, review inbox, and run offline replay
-mem inbox
-mem trace --stats
-mem feedback <trace_id> helped
-mem replay --last 50
-mem doctor
-
-# Run the MCP stdio server (VS-01: memory_search, memory_slice, memory_save)
-MEM_AUTHOR="alice:agent" MEM_SCOPE="repo:app" mem mcp
+mem --author agent:second --session second search verifySession \
+  --scope ws:app-jwt --kind checkpoint --no-events --full
+mem --json --author agent:other --session other hook user-prompt-submit \
+  --scope ws:other <<< '{"prompt":"verifySession"}'
+)
 ```
 
-## Roadmap Status
+The second Session should find the Checkpoint. The hook creates the unrelated Scope and should emit no Checkpoint. Use `mem slice <event_id> --scope ws:app-jwt` to inspect a cited Event, `mem trace --stats` to inspect activity, and `mem replay --last 50` to check recorded Gate decisions. Replay cannot tell whether the next edit was correct.
 
-Execution follows [specs/09-WORK-PACKETS.md](specs/09-WORK-PACKETS.md):
+### Bind hooks and MCP
 
-- **`VS-01` (Done & Verified):** Embedded WAL storage, scoped read views, ingest pipeline, curated items & `--purge` erasure, 4-slot FTS5 search, `<50 ms` Gate, Zone 1 compiler, traces & replay, `mem inbox`/`approve`, 3-tool `mem mcp`, and Claude Code hook (73/73 tests green).
-- **`Pre-VS-02` (Next — [Spec](specs/PRE-VS-02-CORE-SDK-AND-CLEANUP.md)):** Split pure `cz-core` (`5.5–6.5k LOC`) from `cz-coding`, clean up `types/`, add `state_slots` (CoW/CAS/TTL), `links`, bi-temporal `items`, `RecallReranker`, `EventHook`, fluent `ScopeHandle`, headless `mem rpc`, and zero-dep `sdk/ts/` + vertical recipes.
-- **`VS-02`:** Per-worktree `Anchors` (over `links` + `state_slots`), `memory_verify`, `<25 ms` `Resume Packet` (`memory_resume`, 5/6 MCP tools), and JSONL/Markdown connectors.
-- **`VS-03`:** Full `Trust Tier` / `ToolTaintPolicy`, monotonic `Session Taint` across all 4 Core tables (`RT-31`, `RT-32`), and low-friction operator governance.
-- **`VS-04`:** Advisory `Claims` (over `state_slots`), `memory_claim` (6/6 MCP tools), 4-layer `Watchlist` (over `links`), and empirical `OPEN-05` embedded WAL benchmark (`Fixture 6`).
-- **`VS-05`:** Full `ReferenceOracle`, seeded DST, fuzz/mutation suites, 4-arm evals, and real-trace `GatePolicy` calibration (`ADR-0010`).
-- **`VS-06` *(Post-v1 — Deferred)*:** Sandboxed raw LLM SQL (`memory_query`) and OS-level `HumanApproval`.
+Set the same **worktree-specific** `MEM_SCOPE`, `MEM_WORKSPACE_ROOT` and `MEM_AUTHOR` for the [reference hook](examples/hooks/claude-code-hook.sh) and its MCP process. Use a distinct Session per run and a distinct Author per concurrent agent. Set `MEM_SESSION_ID` to the harness's actual ID if available; otherwise see the hook's PID fallback. Do not put a fixed Session ID or worktree Scope in a global shell profile.
+
+```bash
+MEM_SCOPE=ws:app-jwt MEM_WORKSPACE_ROOT="$PWD" MEM_AUTHOR=agent:second \
+  MEM_SESSION_ID=second ./target/release/mem mcp
+```
+
+MCP exposes `memory_search`, `memory_slice` and `memory_save`. The reference hook requires an explicit Scope and a Session from the launch or harness. Missing or conflicting bindings exit 1. Keep worktree-specific Checkpoints out of shared parent Scopes.
+
+Use stable turn IDs for retries. `mem --json hook stop` reports whether it received assistant text, only a prompt, no content or a previously forgotten Event. A missing Stop leaves a gap. After upgrading, submit a new turn before relying on transcript capture because older cursors lack the Scope needed for verification.
+
+Scope filtering controls which records can be returned. FTS5 still uses database-wide statistics, so invisible records can change ranking and whether the Gate fires. For projects that require independent ranking, use separate `MEM_HOME` directories with `MEM_DB_PATH` unset.
+
+Use synthetic or redacted data during evaluation. `mem forget` hides records; `--purge` scrubs local payloads, not old backups. The TTY challenge cannot defend against a process controlling a pseudo-terminal under the same account. Use the hook's deny rules. See [erasure](docs/adr/0007-erasure-hide-vs-purge.md) and [Human Approval](docs/adr/0008-transport-bound-identity-and-approval.md).
+
+## Architecture and roadmap
+
+- **Foundation:** [cz-core](crates/cz-core) owns SQLite, Scope visibility, the Ingest Pipeline, Session Taint, Quarantine, provenance, Correction and erasure. Builders choose their own models and extraction policy. Today the Gate, Zones, turn ledger and replay still live here.
+- **Product:** [mem](crates/cz-cli) and [MCP](crates/cz-mcp) are the current coding adapters. Next, compare a one-line evidence pointer with an explicit, verified handoff, native resume and the best installed alternative. Measure correct actions and repeated mistakes, not just hits.
+- **Proposed split:** move coding policy into `cz-coding` over the same Rust interface, with [cz-testkit](crates/cz-testkit) and real SQLite regression tests. Publishing language adapters is a separate decision. The [PRE review](specs/PRE-VS-02-REVIEW.md) **blocks** the bundled v4 migration and SDK packet.
+
+See [ADR-0009](docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md), [work packets](specs/09-WORK-PACKETS.md), [validation and reproductions](docs/pre-vs-02-validation.md), [market research](docs/pre-vs-02-market-research.md) and the [glossary](CONTEXT.md).

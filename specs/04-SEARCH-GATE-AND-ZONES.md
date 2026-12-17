@@ -96,7 +96,7 @@ Applied strictly at **read time** (`memory_search` and `run_gate`)—NEVER at wr
 
 ## 2. Calibrated `<50 ms` Proactive Gate (`GAT-*`, `cz-coding`)
 
-`CodingHarness::run_gate(req)` executes before the model streams a turn, targeting `<30 ms` median and `<50 ms` p99 locally with `$0` LLM calls, calling exclusively `cz-core`'s public SDK (`search_with_reranker` with `record_trace = false`, `list_items`, `scope_stats`, `get_session_state`, `update_session_meta`, `list_state`, `list_links`, and `record_trace` with `max_busy_ms = Some(25)`).
+`CodingHarness::run_gate(req)` prepares the decision from scoped Kernel reads and uses the atomic `CON-06` commit. Targets remain `<30 ms` median and `<50 ms` p99 locally, with zero model calls.
 
 ### `GatePolicy` Parameters (`GAT-01`)
 
@@ -135,7 +135,7 @@ pub struct GatePolicy {
    - Always-on runtime invariant (`ENG-04`): assert `injected_tokens <= 250` for recall gate cards (up to `400` only when carrying a `[CONFLICT ESCALATION]` + peer alerts) and assert ZERO `tainted`, `quarantined`, `tombstoned`, or `missing`-anchored items appear in the emitted XML.
 5. **Phase 5 — Bounded Commit (`<50 ms` Latency Protection)**:
    - All Gate reads run strictly via `cz-core`'s read-only SDK methods (no writer mutex held across retrieval or Zone 1 compilation, and zero trace-retention purge on the hot path).
-   - Final trace persistence uses `Kernel::record_trace` with `max_busy_ms = Some(25)` (`SDK-04`, always restoring `config.busy_timeout_ms`), and session metadata updates use `Kernel::update_session_meta` with `max_busy_ms = Some(25)`. If another writer holds SQLite's lock past 25 ms (`KernelError::Busy`), `run_gate` skips persisting the trace/turn row and returns the read-consistent Gate recall (`trace_id = None`, `turn_id = None`) rather than stalling the user's turn.
+   - Use `commit_recall` under `CON-06` (`RT-36`). Rebuild on conflict within the same total 25 ms contention budget. Never split the Trace, Session update and turn across transactions. The Busy fallback has neither a Trace ID nor a turn ID.
 
 ### Canonical Zone-2 Gate Card Format (`GAT-03`)
 
@@ -166,7 +166,7 @@ pub struct GatePolicy {
    - If pinned items exceed `800` tokens (leaving at least `120` tokens reserved for the `Memory Map` header/lines):
      - Include pinned items greedily in `(scope_depth ASC, updated_at DESC)` order while `tokens <= 680`.
      - Populate `Zone1Packet.overflow_warning = Some(OverflowWarning { omitted_pinned_ids, suggested_unpin_ids })`, where `suggested_unpin_ids` ranks pinned items by **lowest historical citation count** in `traces` (via `kernel.list_traces`, last 30 days) so the user knows exactly which pinned rules to unpin.
-5. Compute `zone1_hash = sha256(placeholder_toc)` over the deterministic placeholder-header TOC (before substituting the 12-char hash prefix into the `<!-- MEM L0 TOC ... -->` banner) so `zone1_hash` is a pure function of the compiled content, and persist `{ zone1_hash, zone1_compiled_at, zone1_pinned_ids, scope_chain_hash, last_turn_at }` inside `session_state.meta_json["coding"]["zone1"]` via `Kernel::update_session_meta` using optimistic CAS (`expected_version`) to prevent concurrent lost updates ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
+5. Compute `zone1_hash = sha256(placeholder_toc)` over the deterministic placeholder-header TOC (before substituting the 12-char hash prefix into the `<!-- MEM L0 TOC ... -->` banner) so `zone1_hash` is a pure function of the compiled content. Include the hash, compilation time, Pin IDs, Scope chain hash and last use in the pending Session update. During Gate evaluation persist it only through `commit_recall`.
 
 ### Cold-Cache Refresh & Pull-Verified Pin Invalidation Policy (`ZON-02`)
 
@@ -192,18 +192,18 @@ pub struct GatePolicy {
 
 ## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Circuit Breaker (`WCH-*`, `cz-coding`, `VS-04`)
 
-Built in `cz-coding` strictly on `cz-core`'s universal primitives (`events`, `state_slots` for `Claims`, `links` with `rel = "touches"` for resource indexing, and `session_state.meta_json["coding"]["watchlist"]` for watched resources & causal cursor) with zero coding-specific Core tables ([ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)). A **peer** is a different `Author` (`CONTEXT.md`). Parallel agents MUST therefore run under distinct `AuthorId`s (`RequestContext`); two agents sharing one author id are invisible to each other here.
+A peer has a different Author. Use distinct Author IDs for concurrent agents. Preserve causal ordering and Scope visibility under any storage mapping. Test `RT-38` before replacing the v3 resource index.
 
 - **`WCH-01` (Forward Awareness)**: When `run_gate` receives `open_files` or `active_resources`:
-  1. Surface any non-expired `Claims` (`kernel.list_state(prefix = "coding:claim:")`) held by `author_id != ctx.author_id` on overlapping resources across `scope_chain`.
-  2. Surface the most recent peer `file_change` or `contract` event (`author_id != ctx.author_id`, `ingested_at` within `conflict_window_sec`) touching those resources via `kernel.list_links(node_ids = active_resources, direction = Incoming, rel = Some("touches"))` so the agent sees *what + why + invariants* before editing.
+  1. Surface non-expired peer Claims overlapping those resources within the bound chain.
+  2. Surface the most recent visible peer `file_change` or `contract` Event touching those resources within the conflict window.
 - **`WCH-02` (Reverse Breakage Watchlist)**:
   - Whenever an agent reads or edits files/symbols, the harness calls `CodingHarness::record_watched_resources(session_id, scope_id, author_id, resources)` (deduplicated, capped at `256` most recent resources in `session_state.meta_json["coding"]["watchlist"]["resources"]` via `update_session_meta` CAS).
-  - On the session's next `run_gate`, query `kernel.list_links(node_ids = watched_resources, direction = Incoming, rel = Some("touches"), since_ms = Some(last_watch_ts), limit = 50)` — which filters strictly by resource **in SQL before LIMIT** over `idx_links_dst(dst_id, rel)` on `scoped_links` (`LNK-02`), then resolves the linked peer `file_change`/`contract` events (`author_id != ctx.author_id`, `lamport_ts > last_watch_lamport_ts`).
-  - Advance `last_watch_lamport_ts` in `session_state.meta_json` (CAS) to the max `lamport_ts` of the rows *returned* after constructing the alert card. Delivery is at-least-once with respect to a kernel crash.
+  - On the next Gate, read visible peer `file_change` and `contract` Events after the causal cursor. Filter by bound Scope, resources and Author before limiting. Order by ascending `(lamport_ts, event_id)`, deduplicate Events touching multiple resources and page without gaps. A wall-clock timestamp cannot substitute for the causal cursor.
+  - Advance only through processed Events in the same commit as the resulting Trace and turn (`CON-06`). Preserve the cursor on failed writes.
   - Emit `<mem-recall op="peer_change_alert" scope="...">` citing peer author, resource, what/why, and `memory_slice("<event_id>")`.
 - **`WCH-03` (Ping-Pong Conflict Escalation Circuit Breaker)**:
-  - For each watched/open resource touched by a new peer `file_change`, inspect the `file_change` events linked via `rel = "touches"` with `ingested_at` in `[now - conflict_window_sec, now]`, ordered by `lamport_ts`. Use `ingested_at`, never the caller-supplied `event_time`: back-filled events would otherwise count as fresh edits.
+  - For each watched/open resource touched by a new peer `file_change`, inspect the `file_change` events touching the resource with `ingested_at` in `[now - conflict_window_sec, now]`, ordered by `lamport_ts`. Use `ingested_at`, never the caller-supplied `event_time`: back-filled events would otherwise count as fresh edits.
   - Count **alternations**: consecutive edits whose authors differ.
   - If `distinct_authors >= policy.conflict_min_authors` (default `2`) AND `alternations >= policy.conflict_min_alternations` (default `3`, i.e. `A→B→A→B`):
     - Emit `<mem-recall op="conflict_escalation" scope="...">` with `[CONFLICT ESCALATION]` listing the competing authors, recent edit count, and event IDs, instructing the agent to pause editing and coordinate/escalate to the human operator.
