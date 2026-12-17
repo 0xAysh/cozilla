@@ -1162,10 +1162,7 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
             .collect::<Vec<_>>(),
         vec!["org:eng", "user:alice"]
     );
-    assert_eq!(
-        cfg_flag.parent_scope.as_ref().map(ScopeId::as_str),
-        Some("org:parent")
-    );
+    assert_eq!(cfg_flag.parent_scope.as_deref(), Some("org:parent"));
     assert_eq!(cfg_flag.harness_pid, Some(4242));
     assert!(cfg_flag.debug);
     assert!(cfg_flag.strict_scope);
