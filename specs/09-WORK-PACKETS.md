@@ -45,7 +45,7 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md) (`RT-42`)
 - **Requirements Covered**: `CLI-05` (PID hardening), `CLI-06a` (`mem init`), `CLI-06b` (canonical Git-hash & scratch auto-binding), `CLI-06c` (missing-`Stop` transcript catch-up), `CON-11` (`mem init`, `mem scope resolve`, `mem catchup`), `RT-42`.
 - **Owned Paths**:
-  - `crates/cz-cli/src/{config.rs,commands.rs,hooks.rs,io.rs,mcp.rs,pid_session.rs,init.rs,auto_scope.rs,catchup.rs,local_files.rs,lib.rs}`
+  - `crates/cz-cli/src/{config.rs,commands/{mod.rs,trace.rs},hooks.rs,io.rs,mcp.rs,pid_session.rs,init/{mod.rs,targets.rs,guard.rs,json.rs,codex.rs,files.rs},auto_scope.rs,catchup.rs,turn.rs,local_files.rs,lib.rs}`
   - `crates/cz-cli/tests/{cli_commands.rs,cli_hooks.rs,auto_binding_and_catchup.rs,cli_init.rs,cli_process.rs}`
   - `crates/cz-core/src/sessions.rs` and `crates/cz-core/tests/recall_commit.rs` (review fix: `finalize_turn` retains `cursor_json` so late `Stop`s stay Scope-checked)
   - `crates/cz-coding/tests/pv2a_adversarial.rs` and `crates/cz-coding/tests/fixtures/{pv2a_parity_golden,rt39_cross_session,rt39_restart_retry}.json` (updated for retained `cursor_json`)
