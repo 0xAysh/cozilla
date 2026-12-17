@@ -2,7 +2,7 @@
 
 Cozilla is a **local-first persistent memory engine for coding and multi-channel agents**, built around an embedded Rust + SQLite WAL + FTS5 Memory Kernel (`cz-core`), a zero-SQL coding vertical (`cz-coding`), universal MCP & CLI surfaces (`cz-mcp`, `cz-cli`), and optional out-of-core sidecars (`cz-embed`, `memd`, channel connectors, idle curator, encrypted sync).
 
-Execute the sequential milestones in [09-WORK-PACKETS.md](09-WORK-PACKETS.md) **one by one (`M1 → M2 → M3 → M4a → M4b → M5`)** to ship the complete, daily-usable v1 product from the already-green `M0` baseline (`VS-01` + `PV2-A`, 169 passing tests).
+Execute the remaining sequential milestones in [09-WORK-PACKETS.md](09-WORK-PACKETS.md) **one by one (`M2 → M3 → M4a → M4b → M5`)** to ship the complete, daily-usable v1 product on top of the green `M0`–`M1` baseline.
 
 ---
 
@@ -40,7 +40,7 @@ Execute the sequential milestones in [09-WORK-PACKETS.md](09-WORK-PACKETS.md) **
 | [06-SURFACES-AND-DAEMON.md](06-SURFACES-AND-DAEMON.md) | `mem init` & canonical auto-binding, missing-`Stop` catch-up, `mem` CLI/hooks, 6-tool `mem mcp`, `memd` UDS/HTTP/Streamable HTTP MCP, thin channel connectors | `CLI-*`, `MCP-*`, `DAE-*`, `CNN-*` | CLI, hooks, MCP, daemon, connectors |
 | [07-ENGINEERING-STANDARDS.md](07-ENGINEERING-STANDARDS.md) | Crate graph, lint/clippy/ast-grep walls, interface-first testing, runtime invariants, DST, hermetic CI tiers | `ENG-*` | Workspace layout, lints, CI |
 | [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md) | `ReferenceOracle`, property & fuzz tests, seeded DST, red-team matrix (`RT-01..46`), 7 golden fixtures, mutation testing, 4-arm evals | `VER-*`, `EVL-*`, `RT-*` | Tests, oracle, DST, security, evals |
-| [09-WORK-PACKETS.md](09-WORK-PACKETS.md) | Sequential product roadmap (`M0` Done → `M1` → `M2` → `M3` → `M4a` → `M4b` → `M5` → `Post-v1`), exact owned paths, commands, and completion gates | `M0`–`M5` | Picking & verifying a milestone |
+| [09-WORK-PACKETS.md](09-WORK-PACKETS.md) | Sequential product roadmap (`M0`–`M1` Done → `M2` → `M3` → `M4a` → `M4b` → `M5` → `Post-v1`), exact owned paths, commands, and completion gates | `M0`–`M5` | Picking & verifying a milestone |
 | [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) | *Archived*: Superseded bundled v4/RPC proposal (retained for Post-v1 `PV2-B` reference) | *(historical)* | Post-v1 `PV2-B` only |
 | [PRE-VS-02-REVIEW.md](PRE-VS-02-REVIEW.md) | *Archived*: Design review whose findings (`PRV-*`) are resolved in `01`–`09` | *(historical)* | Audit trail only |
 
@@ -48,7 +48,7 @@ Execute the sequential milestones in [09-WORK-PACKETS.md](09-WORK-PACKETS.md) **
 
 ## How to Execute Milestones One by One
 
-1. Open [09-WORK-PACKETS.md](09-WORK-PACKETS.md) and pick the next incomplete milestone in strict order (`M1` → `M2` → `M3` → `M4a` → `M4b` → `M5`).
+1. Open [09-WORK-PACKETS.md](09-WORK-PACKETS.md) and pick the next incomplete milestone in strict order (`M2` → `M3` → `M4a` → `M4b` → `M5`).
 2. Read [CONTEXT.md](../CONTEXT.md), [00](00-INVARIANTS-AND-NON-GOALS.md), [01](01-CONTRACTS.md), and the milestone's **Required Reading** list.
 3. Implement strictly within the milestone's **Owned Paths**, obeying [01-CONTRACTS.md](01-CONTRACTS.md) and [07-ENGINEERING-STANDARDS.md](07-ENGINEERING-STANDARDS.md).
 4. Run every command in **Verification Commands** and confirm every box in **Exhaustive Completion Criteria** before moving to the next milestone.

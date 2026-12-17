@@ -18,7 +18,7 @@ Follow `CONTEXT.md` vocabulary strictly and keep the Kernel deep, lean, boring, 
 
 Every task reads [CONTEXT.md](CONTEXT.md), [specs/00-INVARIANTS-AND-NON-GOALS.md](specs/00-INVARIANTS-AND-NON-GOALS.md), and [specs/01-CONTRACTS.md](specs/01-CONTRACTS.md). A milestone's **Required Reading** list adds the rest; otherwise load by topic:
 
-- **Sequential product roadmap (`M0` Done → `M1`..`M5` → Post-v1)**: [specs/09-WORK-PACKETS.md](specs/09-WORK-PACKETS.md).
+- **Sequential product roadmap (`M0`–`M1` Done → `M2`..`M5` → Post-v1)**: [specs/09-WORK-PACKETS.md](specs/09-WORK-PACKETS.md).
 - **Database schema (`v3` + additive `v4`–`v6`), CoW scopes, `change_log`, TEMP VIEWs, or sandbox handle**: [specs/02-STORAGE-AND-SANDBOX.md](specs/02-STORAGE-AND-SANDBOX.md) and [docs/adr/0004-double-view-sqlite-authorizer-sandbox.md](docs/adr/0004-double-view-sqlite-authorizer-sandbox.md).
 - **Ingest pipeline, redaction, echo-strip, tokenizer, trust/tool-taint policy, or quarantine**: [specs/03-INGEST-AND-TAINT.md](specs/03-INGEST-AND-TAINT.md).
 - **FTS5 ranking, `cz-embed` RRF hybrid recall, scope-local IDF, `<50 ms` Gate, Zone 1/2 compiler, or Watchlist**: [specs/04-SEARCH-GATE-AND-ZONES.md](specs/04-SEARCH-GATE-AND-ZONES.md) and [docs/adr/0005-two-zone-kv-split-and-session-state.md](docs/adr/0005-two-zone-kv-split-and-session-state.md).

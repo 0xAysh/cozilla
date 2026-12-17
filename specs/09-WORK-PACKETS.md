@@ -5,8 +5,8 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 | Milestone | Deliverable | Schema | Product Checkpoint |
 | :--- | :--- | :--- | :--- |
 | **`M0`** *(Done)* | Embedded Kernel (`VS-01`) + `cz-coding` Extraction (`PV2-A`) | `v3` | Clean 2-layer Rust foundation (169/169 tests green on `main`) |
-| **`M1`** *(Next)* | Zero-Friction Setup (`mem init`), Canonical Auto-Binding & Missing-`Stop` Catch-Up | `v3` | Zero-config onboarding across repos, worktrees & non-project chats |
-| **`M2`** | Live Per-Worktree `Anchors`, `memory_verify`, `memory_resume` (5 MCP tools) & Local Connectors | `v3` | **Daily-Usable Solo Coding MVP** |
+| **`M1`** *(Done)* | Zero-Friction Setup (`mem init`), Canonical Auto-Binding & Missing-`Stop` Catch-Up | `v3` | Zero-config onboarding across repos, worktrees & non-project chats |
+| **`M2`** *(Next)* | Live Per-Worktree `Anchors`, `memory_verify`, `memory_resume` (5 MCP tools) & Local Connectors | `v3` | **Daily-Usable Solo Coding MVP** |
 | **`M3`** | Hybrid Whole-Record Semantic Recall (`change_log`, RRF fusion, `cz-embed`) & Scope-Local IDF | `v4` | **Competitive Paraphrase Recall** (matches/beats cloud RAG locally) |
 | **`M4a`** | Trust, Taint & Governance Fortress (`VS-03`) | `v4` | Full OWASP ASI06 / MINJA defense across CLI, hooks & MCP |
 | **`M4b`** | Advisory `Claims` (6/6 MCP tools), 4-Layer `Watchlist`, `memd` + Streamable HTTP MCP & Channel Sidecars (`VS-04`) | `v5` | **Complete Multi-Agent & Multi-Channel Product** (Claude/Codex/T3/Devin + Slack/Discord/GitHub/Obsidian) |
@@ -35,8 +35,9 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M1` *(Next)* — Zero-Friction Setup, Canonical Auto-Binding & Missing-`Stop` Catch-Up
+## `M1` *(Done & Verified — Baseline `TBD`)* — Zero-Friction Setup, Canonical Auto-Binding & Missing-`Stop` Catch-Up
 
+- **Verified Baseline**: `TBD` workspace tests passing (`--locked --offline`), schema `user_version = 3`, `make check-fast` & `make check-boundary` green.
 - **Depends on**: `M0`
 - **Goal**: Make Cozilla effortless on Day 1 across Claude Code, Codex, and T3 Code with zero manual `MEM_SCOPE` env vars, zero same-name repository collisions, hardened PID session linkage, and automatic recovery when a session exits before `Stop` fires.
 - **Required Reading**:
@@ -52,16 +53,16 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - `cargo test -p cz-cli --test auto_binding_and_catchup --locked`
   - `cargo test -p cz-cli --locked`
 - **Exhaustive Completion Criteria**:
-  - [ ] `mem scope resolve` and `LaunchConfig` resolve canonical scopes deterministically with zero `git` subprocesses: `repo:<sha256(canonical_git_common_dir)[..12]>` for main repos, `ws:<sha256(canonical_worktree_root)[..12]>` with `parent = repo:<hash>` for linked worktrees, `scratch:<sha256(thread_id)[..12]>` (`ephemeral = true`, `parent = user:local`) or `user:local` outside Git.
-  - [ ] Explicit `--scope`/`MEM_SCOPE` overrides auto-binding; `--strict-scope`/`MEM_STRICT_SCOPE=1` rejects missing explicit scope; once bound at launch, LLM/hook calls cannot widen the binding (`RT-25`, `RT-42`).
-  - [ ] `mem init --harness claude|codex|t3` initializes `$MEM_HOME` (`0700`) and `store.db`, writes or prints (`--print`) valid harness hook/MCP config + deny rules without touching Git-tracked repo files.
-  - [ ] `$MEM_HOME/sessions/<pid>.session` rejects symlinks, enforces `0700` same-UID directory ownership, writes atomically, and checks process identity against PID reuse.
-  - [ ] Unfinalized prior turns with a valid `cursor_json` are recovered idempotently on the next `user-prompt-submit` (within `15 ms` hook budget) or `mem catchup`, never rewinding to byte `0` on truncation and never duplicating or resurrecting tombstoned events when a delayed `Stop` arrives (`RT-42`).
-  - [ ] All `M0` tests + `RT-42` pass green with zero warnings.
+  - [x] `mem scope resolve` and `LaunchConfig` resolve canonical scopes deterministically with zero `git` subprocesses: `repo:<sha256(canonical_git_common_dir)[..12]>` for main repos, `ws:<sha256(canonical_worktree_root)[..12]>` with `parent = repo:<hash>` for linked worktrees, `scratch:<sha256(thread_id)[..12]>` (`ephemeral = true`, `parent = user:local`) or `user:local` outside Git.
+  - [x] Explicit `--scope`/`MEM_SCOPE` overrides auto-binding; `--strict-scope`/`MEM_STRICT_SCOPE=1` rejects missing explicit scope; once bound at launch, LLM/hook calls cannot widen the binding (`RT-25`, `RT-42`).
+  - [x] `mem init --harness claude|codex|t3` initializes `$MEM_HOME` (`0700`) and `store.db`, writes or prints (`--print`) valid harness hook/MCP config + deny rules without touching Git-tracked repo files.
+  - [x] `$MEM_HOME/sessions/<pid>.session` rejects symlinks, enforces `0700` same-UID directory ownership, writes atomically, and checks process identity against PID reuse.
+  - [x] Unfinalized prior turns with a valid `cursor_json` are recovered idempotently on the next `user-prompt-submit` (within `15 ms` hook budget) or `mem catchup`, never rewinding to byte `0` on truncation and never duplicating or resurrecting tombstoned events when a delayed `Stop` arrives (`RT-42`).
+  - [x] All `M0` tests + `RT-42` pass green with zero warnings.
 
 ---
 
-## `M2` — Live Per-Worktree `Anchors` & Explicit `memory_resume` (`VS-02`) → *Daily-Usable Solo MVP*
+## `M2` *(Next)* — Live Per-Worktree `Anchors` & Explicit `memory_resume` (`VS-02`) → *Daily-Usable Solo MVP*
 
 - **Depends on**: `M1`
 - **Goal**: Give every solo developer a complete, ground-truth coding memory tool: live per-worktree code/Markdown freshness checks (`memory_verify` + Gate/Zone-1 integration), cross-model `memory_resume` (even without a `Checkpoint`), 5 MCP tools, and local JSONL + Obsidian/Markdown ingestion.
