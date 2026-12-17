@@ -10,7 +10,7 @@
 //! Deterministic prepare -> commit races (forget / quarantine / supersede of a candidate, forget
 //! of a rendered Pin, persistent conflict, Busy fallback) need a seam between Phase A and the
 //! commit and live as unit tests in `src/gate.rs`. This file covers what the public interface can
-//! reach: `RT-39` turn-ledger parity with the v3 `Kernel::run_gate` path on twin stores, and a
+//! reach: `RT-39` turn-ledger parity against captured v3 `Kernel::run_gate` results, and a
 //! threaded writer racing the Gate.
 
 mod support;
@@ -25,8 +25,7 @@ use cz_core::{
 };
 use serde_json::{Value, json};
 use support::{
-    GatePath, IdNormalizer, START_MS, SimKernel, Turn, approval, chain, ctx, ensure_scope, open,
-    run_gate,
+    IdNormalizer, START_MS, SimKernel, Turn, approval, chain, ctx, ensure_scope, open, run_gate,
 };
 use tempfile::TempDir;
 
@@ -118,14 +117,14 @@ fn observe(
 }
 
 /// RT-39 restart/retry scenario; returns the normalized observation log.
-fn rt39_restart_retry(path: GatePath) -> Vec<Value> {
+fn rt39_restart_retry() -> Vec<Value> {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("store.db");
     let scope = "repo:restart";
     let keys = [("sess_r", "turn_restart_1")];
     let mut log = Vec::new();
 
-    let kernel = open(path, &db, START_MS, SEED);
+    let kernel = open(&db, START_MS, SEED);
     ensure_scope(&kernel, scope, None);
     save_item(
         &kernel,
@@ -143,15 +142,15 @@ fn rt39_restart_retry(path: GatePath) -> Vec<Value> {
         "Where does restartGuard run in src/restart.rs?",
         Some(json!({ "offset": 10 })),
     );
-    let first = run_gate(path, &kernel, &t);
+    let first = run_gate(&kernel, &t);
     log.push(observe(&kernel, "first gate", Some(first), &keys));
     mcp_search(&kernel, "sess_r", scope, "restartGuard");
     log.push(observe(&kernel, "mid-turn mcp search", None, &keys));
     drop(kernel);
 
     // Kernel restart, harness retries the same (session, turn).
-    let kernel = open(path, &db, START_MS + 60_000, SEED + 1);
-    let retry = run_gate(path, &kernel, &t);
+    let kernel = open(&db, START_MS + 60_000, SEED + 1);
+    let retry = run_gate(&kernel, &t);
     log.push(observe(&kernel, "retry after restart", Some(retry), &keys));
     kernel.clock().advance_ms(2);
     let fin = kernel
@@ -168,8 +167,8 @@ fn rt39_restart_retry(path: GatePath) -> Vec<Value> {
     drop(kernel);
 
     // Restart again and retry the finalized turn.
-    let kernel = open(path, &db, START_MS + 120_000, SEED + 2);
-    let late = run_gate(path, &kernel, &t);
+    let kernel = open(&db, START_MS + 120_000, SEED + 2);
+    let late = run_gate(&kernel, &t);
     log.push(observe(
         &kernel,
         "retry after finalize + restart",
@@ -182,14 +181,14 @@ fn rt39_restart_retry(path: GatePath) -> Vec<Value> {
 }
 
 /// RT-39 cross-session scenario: the same `turn_id` in two Sessions.
-fn rt39_cross_session(path: GatePath) -> Vec<Value> {
+fn rt39_cross_session() -> Vec<Value> {
     let dir = TempDir::new().unwrap();
     let db = dir.path().join("store.db");
     let scope = "repo:shared";
     let keys = [("sess_a", "shared_turn_1"), ("sess_b", "shared_turn_1")];
     let mut log = Vec::new();
 
-    let kernel = open(path, &db, START_MS, SEED);
+    let kernel = open(&db, START_MS, SEED);
     ensure_scope(&kernel, scope, None);
     save_item(
         &kernel,
@@ -202,7 +201,6 @@ fn rt39_cross_session(path: GatePath) -> Vec<Value> {
     kernel.clock().advance_ms(30_000);
     let prompt = "tune sharedRetryBudget";
     let a = run_gate(
-        path,
         &kernel,
         &turn(
             "sess_a",
@@ -215,7 +213,6 @@ fn rt39_cross_session(path: GatePath) -> Vec<Value> {
     log.push(observe(&kernel, "gate sess_a", Some(a), &keys));
     kernel.clock().advance_ms(2);
     let b = run_gate(
-        path,
         &kernel,
         &turn(
             "sess_b",
@@ -251,8 +248,9 @@ fn ledger_trace_count(step: &Value, idx: usize) -> usize {
 
 #[test]
 fn rt39_retry_after_restart_same_turn_id_matches_v3_core_path() {
-    let core = rt39_restart_retry(GatePath::Core);
-    let coding = rt39_restart_retry(GatePath::Coding);
+    let core: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/rt39_restart_retry.json")).unwrap();
+    let coding = rt39_restart_retry();
     assert_eq!(
         coding,
         core,
@@ -282,8 +280,9 @@ fn rt39_retry_after_restart_same_turn_id_matches_v3_core_path() {
 
 #[test]
 fn rt39_cross_session_identical_turn_id_matches_v3_and_is_isolated() {
-    let core = rt39_cross_session(GatePath::Core);
-    let coding = rt39_cross_session(GatePath::Coding);
+    let core: Vec<Value> =
+        serde_json::from_str(include_str!("fixtures/rt39_cross_session.json")).unwrap();
+    let coding = rt39_cross_session();
     assert_eq!(
         coding,
         core,

@@ -2,17 +2,21 @@
 //! PV2-A typed recall seams: `inspect_zone1_state`, `retrieve_recall_candidates`, `commit_zone1`,
 //! and `commit_recall` (`CON-06`, `PRV-04`, `RT-36`, `RT-40`, v3 turn-ledger parity).
 
+#[path = "support/recall.rs"]
+mod recall;
+use recall::payload_from;
+
 use std::path::Path;
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 use cz_core::{
     AuthorId, ChannelName, Clock, CommitRecallRequest, CommitZone1Request, EnsureScopeRequest,
-    EventId, FinalizeTurnRequest, ForgetMode, GateCandidatesPayload, GateRequest, GateResponse,
-    HitSource, HumanApproval, IngestRequest, ItemId, Kernel, KernelConfig, KernelError,
-    RecallCandidatesRequest, RecallCandidatesResponse, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SearchRequest, SessionId, Sha256Hex, TokenCount, TombstoneTarget,
-    TraceCandidateSummary, TraceOpKind, Zone1CommitUpdate, lexical_jaccard,
+    EventId, FinalizeTurnRequest, ForgetMode, GateCandidatesPayload, HitSource, HumanApproval,
+    IngestRequest, ItemId, Kernel, KernelConfig, KernelError, RecallCandidatesRequest,
+    RecallCandidatesResponse, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
+    SearchRequest, SessionId, Sha256Hex, TokenCount, TombstoneTarget, TraceOpKind,
+    Zone1CommitUpdate,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -33,6 +37,12 @@ fn open_at(path: &Path, busy_timeout_ms: u32) -> SimKernel {
 fn open_at_generation(path: &Path, busy_timeout_ms: u32, generation: u32) -> SimKernel {
     let mut config = KernelConfig::for_db(path.join("store.db"));
     config.busy_timeout_ms = busy_timeout_ms;
+    // Match the v3 retrieval fixture explicitly, independent of Kernel defaults.
+    config.scoring_profile.item_base_bonus = 0.10;
+    config
+        .scoring_profile
+        .item_kind_bonuses
+        .insert("anti_pattern".to_owned(), 0.08);
     let base = SimClock::default().now_ms().0;
     Kernel::open(
         config,
@@ -232,19 +242,6 @@ fn seed(kernel: &SimKernel, fillers: usize) -> Seeded {
     }
 }
 
-fn gate_request(sid: &str, turn_id: Option<&str>, cursor: Option<Value>) -> GateRequest {
-    GateRequest {
-        ctx: ctx_with(Some(sid)),
-        scope_chain: chain(),
-        prompt: QUERY.to_owned(),
-        open_files: Vec::new(),
-        active_resources: Vec::new(),
-        force_cold_refresh: false,
-        turn_id: turn_id.map(str::to_owned),
-        turn_cursor: cursor,
-    }
-}
-
 fn retrieve(kernel: &SimKernel, limit: usize) -> RecallCandidatesResponse {
     kernel
         .retrieve_recall_candidates(RecallCandidatesRequest {
@@ -263,49 +260,6 @@ fn retrieve(kernel: &SimKernel, limit: usize) -> RecallCandidatesResponse {
 }
 
 /// Build a Gate-shaped payload from retrieved candidates (summaries + upper-triangular Jaccard).
-fn payload_from(resp: &RecallCandidatesResponse) -> GateCandidatesPayload {
-    let cands = &resp.candidates;
-    let mut pairwise = Vec::new();
-    for i in 0..cands.len() {
-        for j in (i + 1)..cands.len() {
-            pairwise.push(lexical_jaccard(&cands[i].word_set, &cands[j].word_set));
-        }
-    }
-    GateCandidatesPayload {
-        candidates: cands
-            .iter()
-            .map(|c| TraceCandidateSummary {
-                id: c.hit.id.clone(),
-                source: c.hit.source,
-                score: c.hit.score,
-                raw_bm25: c.hit.raw_bm25,
-                bm25_norm: c.hit.bm25_norm,
-                entity_boost: c.hit.entity_boost,
-                scope_bonus: c.hit.scope_bonus,
-                kind_bonus: c.hit.kind_bonus,
-                trust_mult: c.hit.trust_mult,
-                anchor_mult: c.hit.anchor_mult,
-                scope_depth: c.hit.scope_depth,
-                anchor_status: c.hit.anchor_status,
-                has_exact_entity_hit: c.hit.has_exact_entity_hit,
-                token_cost: 10,
-                byte_cost: Some(40),
-                root_id: c.hit.root_id.clone(),
-                citation_tokens: c.citation_tokens.clone(),
-                pinned: c.hit.pinned,
-            })
-            .collect(),
-        pairwise_jaccard: pairwise,
-        card_overhead_tokens: 10,
-        card_overhead_bytes: Some(40),
-        decision_reason: None,
-        trigger_candidate_id: None,
-        zone1_recompiled: Some(true),
-        zone1_critical_invalidation: Some(false),
-        erasure_affected: false,
-    }
-}
-
 fn hash(byte: u8) -> Sha256Hex {
     Sha256Hex::from_digest([byte; 32])
 }
@@ -346,7 +300,7 @@ fn firing_request(kernel: &SimKernel, s: &Seeded, turn_id: &str) -> CommitRecall
 }
 
 /// Every durable side effect `commit_recall` may produce, read through a separate connection.
-#[derive(Debug, PartialEq)]
+#[derive(Debug, PartialEq, serde::Deserialize)]
 struct WriteSnapshot {
     gate_traces: Vec<Vec<Value>>,
     session_state: Option<Vec<Value>>,
@@ -450,11 +404,9 @@ fn retrieve_recall_candidates_reproduces_gate_trace_candidates() {
     let kernel = open_at(dir.path(), 5_000);
     let s = seed(&kernel, 14);
 
-    let gate = kernel
-        .run_gate(gate_request(SID, Some("t1"), None))
-        .unwrap();
-    let trace = kernel.get_trace(gate.trace_id.as_ref().unwrap()).unwrap();
-    let stored = trace.gate_payload().unwrap();
+    // Frozen top ten from v3 run_gate on this seeded store, before the extraction.
+    let stored: GateCandidatesPayload =
+        serde_json::from_str(include_str!("v3/retrieve.json")).unwrap();
     assert_eq!(
         stored.candidates.len(),
         10,
@@ -550,200 +502,123 @@ fn retrieve_recall_candidates_reproduces_gate_trace_candidates() {
     assert!(matches!(err, KernelError::PrivilegeViolation(_)), "{err:?}");
 }
 
-#[test]
-fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
-    let dir = TempDir::new().unwrap();
-    let kernel = open_at(dir.path(), 5_000);
-    let s = seed(&kernel, 0);
-
-    let cold = kernel.inspect_zone1_state(&ctx(), &chain()).unwrap();
-    assert_eq!(cold.resolved_scopes, vec![(scope(), 0)]);
-    assert!(cold.warm.is_none());
-    assert!(cold.observed_zone1_compiled_at.is_none());
-    assert!(!cold.any_rendered_pin_missing);
-
-    let gate = kernel.run_gate(gate_request(SID, None, None)).unwrap();
-    let z1 = gate.zone1.expect("first turn compiles Zone 1");
-    let warm = kernel.inspect_zone1_state(&ctx(), &chain()).unwrap();
-    assert_eq!(warm.scope_chain_hash, cold.scope_chain_hash);
-    let w = warm.warm.clone().expect("warm state after a Gate turn");
-    assert_eq!(w.zone1_hash, z1.zone1_hash);
-    assert_eq!(w.pinned_ids, z1.pinned_ids);
-    assert_eq!(w.scope_chain_hash, Some(warm.scope_chain_hash.clone()));
-    assert_eq!(w.last_turn_at, Some(kernel.clock().now_ms()));
-    assert_eq!(w.zone1_compiled_at, Some(kernel.clock().now_ms()));
-    assert_eq!(warm.observed_zone1_compiled_at, w.zone1_compiled_at);
-    assert!(!warm.any_rendered_pin_missing);
-
-    // Unbound callers never see Session state.
-    let unbound = kernel
-        .inspect_zone1_state(&ctx_with(None), &chain())
-        .unwrap();
-    assert!(unbound.warm.is_none());
-
-    kernel
-        .forget(
-            TombstoneTarget::Item(s.pin_b.clone()),
-            ForgetMode::Hide,
-            "obsolete",
-            approval(),
-        )
-        .unwrap();
-    let after = kernel.inspect_zone1_state(&ctx(), &chain()).unwrap();
-    assert!(after.any_rendered_pin_missing);
-    // ... exactly as v3's warm path decides: the next Gate turn recompiles with critical invalidation.
-    let g2 = kernel.run_gate(gate_request(SID, None, None)).unwrap();
-    assert!(g2.zone1.as_ref().unwrap().critical_invalidation);
-    assert!(
-        !kernel
-            .inspect_zone1_state(&ctx(), &chain())
-            .unwrap()
-            .any_rendered_pin_missing
-    );
-    let _ = s.pin_a;
-}
-
 // ============================================================================
 // commit_recall: v3 trace-row parity (happy path)
 // ============================================================================
 
 #[test]
 fn commit_recall_happy_path_writes_the_same_rows_as_run_gate() {
-    let dir_a = TempDir::new().unwrap();
-    let dir_b = TempDir::new().unwrap();
-    let a = open_at(dir_a.path(), 5_000);
-    let b = open_at(dir_b.path(), 5_000);
-    let sa = seed(&a, 3);
-    let sb = seed(&b, 3);
-    assert_eq!(sa.top, sb.top, "deterministic seeding yields identical IDs");
-
-    let cursor = json!({"offset": 7});
-    let gate: GateResponse = a
-        .run_gate(gate_request(SID, Some("turn_1"), Some(cursor.clone())))
-        .unwrap();
-    assert!(gate.gate_fired, "fixture must make the Gate fire");
-    let z1 = gate.zone1.clone().unwrap();
-    let trace_a = a.get_trace(gate.trace_id.as_ref().unwrap()).unwrap();
-
-    // Reproduce on B via the typed seams only.
-    let status = b.inspect_zone1_state(&ctx(), &chain()).unwrap();
+    // Captured v3 SQL rows, including the original candidates_json bytes. Replay the
+    // typed input on a fresh store and compare every column except generated trace IDs.
+    let cold: WriteSnapshot = serde_json::from_str(include_str!("v3/cold.json")).unwrap();
+    let warm: WriteSnapshot = serde_json::from_str(include_str!("v3/warm.json")).unwrap();
+    let dir = TempDir::new().unwrap();
+    let kernel = open_at(dir.path(), 5_000);
+    let seeded = seed(&kernel, 3);
+    let status = kernel.inspect_zone1_state(&ctx(), &chain()).unwrap();
     assert!(status.warm.is_none());
-    let resp_b = retrieve(&b, 10);
-    let mut referenced = Vec::new();
-    for id in &gate.emitted_ids {
-        let c = resp_b.candidates.iter().find(|c| &c.hit.id == id).unwrap();
-        referenced.extend(c.hit.source_ids.iter().take(1).cloned());
+    let resp = retrieve(&kernel, 10);
+    for (index, expected) in [cold, warm].into_iter().enumerate() {
+        if index == 1 {
+            kernel.clock().advance_ms(1_000);
+        }
+        let row = &expected.gate_traces[index];
+        let hash = Sha256Hex::parse(row[5].as_str().unwrap()).unwrap();
+        let emitted_ids: Vec<String> = serde_json::from_str(row[8].as_str().unwrap()).unwrap();
+        assert_eq!(emitted_ids[0], seeded.top.as_str());
+        let referenced_source_ids = emitted_ids
+            .iter()
+            .flat_map(|id| {
+                resp.candidates
+                    .iter()
+                    .find(|c| &c.hit.id == id)
+                    .unwrap()
+                    .hit
+                    .source_ids
+                    .iter()
+                    .take(1)
+                    .cloned()
+            })
+            .collect();
+        let status = kernel.inspect_zone1_state(&ctx(), &chain()).unwrap();
+        let pins = match status.warm {
+            None => vec![seeded.pin_a.clone(), seeded.pin_b.clone()],
+            Some(warm) => {
+                assert_eq!(warm.zone1_hash, hash);
+                warm.pinned_ids
+            }
+        };
+        let turn_id = format!("turn_{}", index + 1);
+        let cursor = (index == 0).then(|| json!({"offset": 7}));
+        let receipt = kernel
+            .commit_recall(CommitRecallRequest {
+                ctx: ctx(),
+                scope_chain: chain(),
+                zone1_update: (index == 0).then(|| Zone1CommitUpdate {
+                    zone1_hash: hash.clone(),
+                    pinned_ids: pins.clone(),
+                    scope_chain_hash: status.scope_chain_hash,
+                    compiled_at: kernel.clock().now_ms(),
+                    expected_prev_compiled_at: status.observed_zone1_compiled_at,
+                }),
+                rendered_pin_ids: pins,
+                zone1_hash: hash,
+                candidates_payload: serde_json::from_str(row[11].as_str().unwrap()).unwrap(),
+                emitted_ids: emitted_ids.clone(),
+                referenced_source_ids,
+                exclude_caller_session_events: true,
+                exclude_pinned_items: true,
+                gate_fired: true,
+                injected_tokens: serde_json::from_value(row[7].clone()).unwrap(),
+                turn_id: Some(turn_id.clone()),
+                turn_cursor: cursor.clone(),
+                start_us: kernel.clock().monotonic_us(),
+            })
+            .unwrap();
+        assert_eq!(receipt.turn_id.as_deref(), Some(turn_id.as_str()));
+        assert_eq!(receipt.emitted_ids, emitted_ids);
+        assert_eq!(
+            snapshot(&kernel, SID),
+            expected,
+            "trace row, session_state, and turn ledger are byte-identical"
+        );
+        let turn = kernel
+            .get_turn(&SessionId::parse(SID).unwrap(), Some(&turn_id))
+            .unwrap()
+            .unwrap();
+        assert_eq!(turn.trace_ids, vec![receipt.trace_id]);
+        assert_eq!(turn.cursor, cursor);
+        assert!(!turn.finalized);
     }
-    let receipt = b
-        .commit_recall(CommitRecallRequest {
-            ctx: ctx(),
-            scope_chain: chain(),
-            zone1_update: Some(Zone1CommitUpdate {
-                zone1_hash: z1.zone1_hash.clone(),
-                pinned_ids: z1.pinned_ids.clone(),
-                scope_chain_hash: status.scope_chain_hash.clone(),
-                compiled_at: b.clock().now_ms(),
-                expected_prev_compiled_at: status.observed_zone1_compiled_at,
-            }),
-            rendered_pin_ids: z1.pinned_ids.clone(),
-            zone1_hash: z1.zone1_hash.clone(),
-            candidates_payload: trace_a.gate_payload().unwrap(),
-            emitted_ids: gate.emitted_ids.clone(),
-            referenced_source_ids: referenced,
-            exclude_caller_session_events: true,
-            exclude_pinned_items: true,
-            gate_fired: gate.gate_fired,
-            injected_tokens: gate.injected_tokens,
-            turn_id: Some("turn_1".to_owned()),
-            turn_cursor: Some(cursor.clone()),
-            start_us: b.clock().monotonic_us(),
-        })
-        .unwrap();
-    assert_eq!(receipt.turn_id.as_deref(), Some("turn_1"));
-    assert_eq!(receipt.emitted_ids, gate.emitted_ids);
-
-    let snap_a = snapshot(&a, SID);
-    let snap_b = snapshot(&b, SID);
-    assert_eq!(snap_a.gate_traces.len(), 1);
-    assert_eq!(
-        snap_a, snap_b,
-        "trace row, session_state, and turn ledger are byte-identical"
-    );
-
-    let turn_a = a
-        .get_turn(&SessionId::parse(SID).unwrap(), Some("turn_1"))
-        .unwrap()
-        .unwrap();
-    let turn_b = b
-        .get_turn(&SessionId::parse(SID).unwrap(), Some("turn_1"))
-        .unwrap()
-        .unwrap();
-    assert_eq!(turn_b.trace_ids, vec![receipt.trace_id.clone()]);
-    assert_eq!(turn_a.cursor, turn_b.cursor);
-    assert_eq!(turn_a.finalized, turn_b.finalized);
-
-    // Warm follow-up turn: no Zone 1 update, rendered warm pins revalidated, trace still matches.
-    a.clock().advance_ms(1_000);
-    b.clock().advance_ms(1_000);
-    let gate2 = a.run_gate(gate_request(SID, Some("turn_2"), None)).unwrap();
-    assert!(gate2.zone1.is_none());
-    let trace_a2 = a.get_trace(gate2.trace_id.as_ref().unwrap()).unwrap();
-    let warm = b
-        .inspect_zone1_state(&ctx(), &chain())
-        .unwrap()
-        .warm
-        .unwrap();
-    b.commit_recall(CommitRecallRequest {
-        ctx: ctx(),
-        scope_chain: chain(),
-        zone1_update: None,
-        rendered_pin_ids: warm.pinned_ids,
-        zone1_hash: warm.zone1_hash,
-        candidates_payload: trace_a2.gate_payload().unwrap(),
-        emitted_ids: gate2.emitted_ids.clone(),
-        referenced_source_ids: Vec::new(),
-        exclude_caller_session_events: true,
-        exclude_pinned_items: true,
-        gate_fired: gate2.gate_fired,
-        injected_tokens: gate2.injected_tokens,
-        turn_id: Some("turn_2".to_owned()),
-        turn_cursor: None,
-        start_us: b.clock().monotonic_us(),
-    })
-    .unwrap();
-    assert_eq!(snapshot(&a, SID), snapshot(&b, SID));
 }
 
 #[test]
 fn commit_zone1_persists_the_same_session_state_as_compile_zone1() {
-    let dir_a = TempDir::new().unwrap();
-    let dir_b = TempDir::new().unwrap();
-    let a = open_at(dir_a.path(), 5_000);
-    let b = open_at(dir_b.path(), 5_000);
-    seed(&a, 0);
-    seed(&b, 0);
-
-    let pkt = a
-        .compile_zone1(cz_core::Zone1Request {
-            ctx: ctx(),
-            scope_chain: chain(),
-            force_cold_refresh: false,
-        })
-        .unwrap();
+    let expected: WriteSnapshot = serde_json::from_str(include_str!("v3/zone.json")).unwrap();
+    let dir = TempDir::new().unwrap();
+    let b = open_at(dir.path(), 5_000);
+    let seeded = seed(&b, 0);
+    let pins = vec![seeded.pin_a, seeded.pin_b];
+    let zone1_hash = Sha256Hex::parse(
+        expected.session_state.as_ref().unwrap()[0]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
     let status = b.inspect_zone1_state(&ctx(), &chain()).unwrap();
     b.commit_zone1(CommitZone1Request {
         ctx: ctx(),
         scope_chain: chain(),
         update: Zone1CommitUpdate {
-            zone1_hash: pkt.zone1_hash.clone(),
-            pinned_ids: pkt.pinned_ids.clone(),
+            zone1_hash: zone1_hash.clone(),
+            pinned_ids: pins.clone(),
             scope_chain_hash: status.scope_chain_hash,
             compiled_at: b.clock().now_ms(),
             expected_prev_compiled_at: status.observed_zone1_compiled_at,
         },
     })
     .unwrap();
-    assert_eq!(snapshot(&a, SID), snapshot(&b, SID));
+    assert_eq!(expected, snapshot(&b, SID));
 
     // Unbound callers cannot persist Session state.
     let err = b
@@ -751,7 +626,7 @@ fn commit_zone1_persists_the_same_session_state_as_compile_zone1() {
             ctx: ctx_with(None),
             scope_chain: chain(),
             update: Zone1CommitUpdate {
-                zone1_hash: pkt.zone1_hash.clone(),
+                zone1_hash: zone1_hash.clone(),
                 pinned_ids: Vec::new(),
                 scope_chain_hash: hash(1),
                 compiled_at: b.clock().now_ms(),
@@ -764,7 +639,7 @@ fn commit_zone1_persists_the_same_session_state_as_compile_zone1() {
     // A forgotten Pin conflicts and leaves session_state untouched.
     let before = snapshot(&b, SID);
     b.forget(
-        TombstoneTarget::Item(pkt.pinned_ids[0].clone()),
+        TombstoneTarget::Item(pins[0].clone()),
         ForgetMode::Hide,
         "gone",
         approval(),
@@ -777,7 +652,7 @@ fn commit_zone1_persists_the_same_session_state_as_compile_zone1() {
             scope_chain: chain(),
             update: Zone1CommitUpdate {
                 zone1_hash: hash(3),
-                pinned_ids: pkt.pinned_ids.clone(),
+                pinned_ids: pins.clone(),
                 scope_chain_hash: hash(4),
                 compiled_at: b.clock().now_ms(),
                 expected_prev_compiled_at: None,
@@ -797,9 +672,10 @@ fn rt36_failed_ledger_write_rolls_back_trace_zone1_and_last_turn_at() {
     let dir = TempDir::new().unwrap();
     let kernel = open_at(dir.path(), 2_000);
     let s = seed(&kernel, 0);
-    kernel
-        .run_gate(gate_request(SID, Some("t0"), None))
-        .unwrap();
+    let mut initial = firing_request(&kernel, &s, "t0");
+    initial.zone1_hash = hash(8);
+    initial.zone1_update.as_mut().unwrap().zone1_hash = hash(8);
+    kernel.commit_recall(initial).unwrap();
     kernel.clock().advance_ms(5_000);
     let before = snapshot(&kernel, SID);
     assert_eq!(before.gate_traces.len(), 1);
@@ -1157,28 +1033,20 @@ fn finalize(kernel: &SimKernel, sid: &str, tid: &str) {
         .unwrap();
 }
 
-/// Runs the same ledger scenario through `run_gate` (v3) or `commit_recall` (PV2-A) and records
-/// the ledger shape after every step, including across Kernel restarts.
-fn ledger_scenario(dir: &Path, via_commit: bool) -> Vec<LedgerShape> {
-    let turn = |k: &SimKernel, sid: &str, tid: &str, cursor: Option<Value>| {
-        if via_commit {
-            silent_commit(k, sid, tid, cursor);
-        } else {
-            k.run_gate(gate_request(sid, Some(tid), cursor)).unwrap();
-        }
-    };
+/// Record ledger shape at each step, including across Kernel restarts.
+fn ledger_scenario(dir: &Path) -> Vec<LedgerShape> {
     let mut shapes = Vec::new();
     {
         let k = open_at(dir, 2_000);
         seed(&k, 0);
-        turn(&k, "sess_a", "turn_restart", Some(json!({"offset": 10})));
+        silent_commit(&k, "sess_a", "turn_restart", Some(json!({"offset": 10})));
         mid_turn_search(&k, "sess_a");
         shapes.push(ledger_shape(&k));
     }
     {
         // Retry after a Kernel restart with the same (session, turn).
         let k = open_at_generation(dir, 2_000, 1);
-        turn(&k, "sess_a", "turn_restart", Some(json!({"offset": 11})));
+        silent_commit(&k, "sess_a", "turn_restart", Some(json!({"offset": 11})));
         shapes.push(ledger_shape(&k));
         finalize(&k, "sess_a", "turn_restart");
         shapes.push(ledger_shape(&k));
@@ -1186,11 +1054,11 @@ fn ledger_scenario(dir: &Path, via_commit: bool) -> Vec<LedgerShape> {
     {
         // Retry after finalization: v3 re-opens the row.
         let k = open_at_generation(dir, 2_000, 2);
-        turn(&k, "sess_a", "turn_restart", None);
+        silent_commit(&k, "sess_a", "turn_restart", None);
         shapes.push(ledger_shape(&k));
         // Same turn_id in two Sessions stays isolated.
-        turn(&k, "sess_a", "shared_turn", Some(json!({"a": 1})));
-        turn(&k, "sess_b", "shared_turn", Some(json!({"b": 1})));
+        silent_commit(&k, "sess_a", "shared_turn", Some(json!({"a": 1})));
+        silent_commit(&k, "sess_b", "shared_turn", Some(json!({"b": 1})));
         mid_turn_search(&k, "sess_a");
         finalize(&k, "sess_a", "shared_turn");
         shapes.push(ledger_shape(&k));
@@ -1200,12 +1068,9 @@ fn ledger_scenario(dir: &Path, via_commit: bool) -> Vec<LedgerShape> {
 
 #[test]
 fn rt39_turn_ledger_semantics_match_v3_run_gate_exactly() {
-    let dir_v3 = TempDir::new().unwrap();
-    let dir_new = TempDir::new().unwrap();
-    let v3 = ledger_scenario(dir_v3.path(), false);
-    let new = ledger_scenario(dir_new.path(), true);
-    assert_eq!(new, v3);
-
+    let dir = TempDir::new().unwrap();
+    let v3 = ledger_scenario(dir.path());
+    assert_eq!(v3.iter().map(|s| s.1).collect::<Vec<_>>(), [1, 2, 2, 3, 5]);
     // Pin down what v3 actually does (O-1): ON CONFLICT replaces trace_ids/cursor, resets finalized.
     let a = |sid: &str, tid: &str, n: usize, cursor: Option<Value>, fin: bool| {
         (sid.to_owned(), tid.to_owned(), n, cursor, fin)

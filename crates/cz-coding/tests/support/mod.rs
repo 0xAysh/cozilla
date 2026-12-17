@@ -1,7 +1,5 @@
-//! Shared twin-store helpers: drive the same Gate turn through `Kernel::run_gate` (v3 core path)
-//! or `cz_coding::CodingHarness::run_gate` and compare serialized results.
-
-#![allow(dead_code, clippy::unwrap_used, clippy::expect_used)]
+//! Deterministic Gate scenarios for the v3 turn-ledger fixtures.
+#![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -19,27 +17,15 @@ pub(crate) type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
 
 pub(crate) const START_MS: i64 = 1_765_000_000_000;
 
-/// Which Gate implementation a twin store is driven through.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum GatePath {
-    /// v3 `Kernel::{run_gate, compile_zone1, replay_traces}` on `KernelConfig::for_db`.
-    Core,
-    /// `CodingHarness` on `coding_kernel_config`.
-    Coding,
-}
-
-pub(crate) fn config(path: GatePath, db: &Path) -> KernelConfig {
-    let mut config = match path {
-        GatePath::Core => KernelConfig::for_db(db),
-        GatePath::Coding => coding_kernel_config(db),
-    };
+fn config(db: &Path) -> KernelConfig {
+    let mut config = coding_kernel_config(db);
     config.default_model_id = "claude-opus-5-5".to_owned();
     config
 }
 
-pub(crate) fn open(path: GatePath, db: &Path, now_ms: i64, seed: u64) -> SimKernel {
+pub(crate) fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
     Kernel::open(
-        config(path, db),
+        config(db),
         SimClock::new(now_ms),
         SimWorkspaceFs::new(),
         SimEntropy::new(seed),
@@ -80,7 +66,7 @@ pub(crate) fn approval() -> HumanApproval {
     HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "pv2a").unwrap()
 }
 
-/// One Gate turn, independent of which implementation runs it.
+/// One scripted Gate turn.
 #[derive(Clone, Debug)]
 pub(crate) struct Turn {
     pub session: Option<String>,
@@ -93,102 +79,25 @@ pub(crate) struct Turn {
     pub turn_cursor: Option<Value>,
 }
 
-/// Run `turn` through `path` and return the serialized `GateResponse` (identical serde shape).
-pub(crate) fn run_gate(path: GatePath, kernel: &SimKernel, turn: &Turn) -> Value {
+/// Serialize a response for comparison with v3.
+pub(crate) fn run_gate(kernel: &SimKernel, turn: &Turn) -> Value {
     let ctx = ctx(turn.session.as_deref(), turn.binding.clone());
-    match path {
-        GatePath::Core => serde_json::to_value(
-            kernel
-                .run_gate(cz_core::GateRequest {
-                    ctx,
-                    scope_chain: turn.chain.clone(),
-                    prompt: turn.prompt.clone(),
-                    open_files: turn.open_files.clone(),
-                    active_resources: Vec::new(),
-                    force_cold_refresh: turn.force_cold_refresh,
-                    turn_id: turn.turn_id.clone(),
-                    turn_cursor: turn.turn_cursor.clone(),
-                })
-                .unwrap(),
-        )
-        .unwrap(),
-        GatePath::Coding => serde_json::to_value(
-            CodingHarness::with_default_policy(kernel)
-                .unwrap()
-                .run_gate(cz_coding::GateRequest {
-                    ctx,
-                    scope_chain: turn.chain.clone(),
-                    prompt: turn.prompt.clone(),
-                    open_files: turn.open_files.clone(),
-                    active_resources: Vec::new(),
-                    force_cold_refresh: turn.force_cold_refresh,
-                    turn_id: turn.turn_id.clone(),
-                    turn_cursor: turn.turn_cursor.clone(),
-                })
-                .unwrap(),
-        )
-        .unwrap(),
-    }
-}
-
-/// Serialized `compile_zone1` packet through `path`.
-pub(crate) fn compile_zone1(
-    path: GatePath,
-    kernel: &SimKernel,
-    session: Option<&str>,
-    binding: ScopeChainRequest,
-    chain: ScopeChainRequest,
-    force: bool,
-) -> Value {
-    let ctx = ctx(session, binding);
-    match path {
-        GatePath::Core => serde_json::to_value(
-            kernel
-                .compile_zone1(cz_core::Zone1Request {
-                    ctx,
-                    scope_chain: chain,
-                    force_cold_refresh: force,
-                })
-                .unwrap(),
-        )
-        .unwrap(),
-        GatePath::Coding => serde_json::to_value(
-            CodingHarness::with_default_policy(kernel)
-                .unwrap()
-                .compile_zone1(cz_coding::Zone1Request {
-                    ctx,
-                    scope_chain: chain,
-                    force_cold_refresh: force,
-                })
-                .unwrap(),
-        )
-        .unwrap(),
-    }
-}
-
-/// Serialized default-policy replay report through `path`.
-pub(crate) fn replay(path: GatePath, kernel: &SimKernel, last_n: usize) -> Value {
-    match path {
-        GatePath::Core => serde_json::to_value(
-            kernel
-                .replay_traces(cz_core::ReplayRequest::new(
-                    last_n,
-                    cz_core::GatePolicy::default(),
-                ))
-                .unwrap(),
-        )
-        .unwrap(),
-        GatePath::Coding => serde_json::to_value(
-            CodingHarness::with_default_policy(kernel)
-                .unwrap()
-                .replay_traces(cz_coding::ReplayRequest::new(
-                    last_n,
-                    cz_coding::GatePolicy::default(),
-                ))
-                .unwrap(),
-        )
-        .unwrap(),
-    }
+    serde_json::to_value(
+        CodingHarness::with_default_policy(kernel)
+            .unwrap()
+            .run_gate(cz_coding::GateRequest {
+                ctx,
+                scope_chain: turn.chain.clone(),
+                prompt: turn.prompt.clone(),
+                open_files: turn.open_files.clone(),
+                active_resources: Vec::new(),
+                force_cold_refresh: turn.force_cold_refresh,
+                turn_id: turn.turn_id.clone(),
+                turn_cursor: turn.turn_cursor.clone(),
+            })
+            .unwrap(),
+    )
+    .unwrap()
 }
 
 /// Replaces every generated ULID-shaped id by `ID#n`, numbered by first appearance across all

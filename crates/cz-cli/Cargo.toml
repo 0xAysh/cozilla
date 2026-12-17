@@ -18,6 +18,7 @@ workspace = true
 
 [dependencies]
 clap.workspace = true
+cz-coding.workspace = true
 cz-core.workspace = true
 cz-mcp.workspace = true
 serde.workspace = true

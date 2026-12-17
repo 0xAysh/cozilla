@@ -9,8 +9,8 @@ use cz_cli::{
 };
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, EpochMs, ForgetMode, HumanApproval, IngestRequest,
-    Kernel, KernelConfig, RequestContext, ResourceKey, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SessionId, TombstoneTarget, TraceId, WorkspaceRoot,
+    Kernel, RequestContext, ResourceKey, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
+    TombstoneTarget, TraceId, WorkspaceRoot,
 };
 use cz_mcp::McpServer;
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -22,17 +22,14 @@ type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
 fn open_sim_kernel(model_id: &str, seed: u64) -> (TempDir, LaunchConfig, SimKernel) {
     let dir = TempDir::new().unwrap();
     let mem_home = dir.path().join("mem_home");
-    let db_path = dir.path().join("store.db");
-    let mut cfg = KernelConfig::for_db(&db_path);
-    cfg.default_model_id = model_id.to_owned();
+    let launch = LaunchConfig::for_test(mem_home, dir.path().join("store.db"));
     let kernel = Kernel::open(
-        cfg,
+        launch.kernel_config(Some(model_id)),
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::new(seed),
     )
     .unwrap();
-    let launch = LaunchConfig::for_test(mem_home, db_path);
     (dir, launch, kernel)
 }
 

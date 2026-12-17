@@ -1,0 +1,158 @@
+[
+  {
+    "gate_response": {
+      "emitted_ids": [
+        "ID#1"
+      ],
+      "gate_fired": true,
+      "injected_tokens": 55,
+      "trace_id": "ID#2",
+      "turn_id": "turn_restart_1",
+      "zone1": {
+        "critical_invalidation": false,
+        "overflow_warning": null,
+        "pinned_ids": [],
+        "recompiled": true,
+        "toc_markdown": "<!-- MEM L0 TOC (scope: repo:restart · hash: 839171c011f5) -->\n## Hard Invariants\n- (none)\n\n## Memory Map\n- repo:restart: 1+ items, 0 events (guard, restart, restartguard, rs, src)\n<!-- /MEM L0 TOC -->",
+        "token_count": 51,
+        "zone1_hash": "839171c011f5bc58a393bc46104ad13c98aff43d1772e4e849912b2976d02b33"
+      },
+      "zone2_xml": "<mem-recall op=\"gate\" scope=\"repo:restart\">\n[RECALL · ID#1] anti_pattern: Never skip restartGuard in src/restart.rs (restartGuard must replay the journal before accepting writes.)\n</mem-recall>"
+    },
+    "gate_trace_count": 1,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 10
+        },
+        "finalized": false,
+        "session_id": "sess_r",
+        "trace_ids": [
+          "ID#2"
+        ],
+        "turn_id": "turn_restart_1",
+        "updated_at": 1765000030004
+      }
+    ],
+    "step": "first gate",
+    "trace_count": 2
+  },
+  {
+    "gate_response": null,
+    "gate_trace_count": 1,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 10
+        },
+        "finalized": false,
+        "session_id": "sess_r",
+        "trace_ids": [
+          "ID#2",
+          "ID#3"
+        ],
+        "turn_id": "turn_restart_1",
+        "updated_at": 1765000030006
+      }
+    ],
+    "step": "mid-turn mcp search",
+    "trace_count": 3
+  },
+  {
+    "gate_response": {
+      "emitted_ids": [
+        "ID#1"
+      ],
+      "gate_fired": true,
+      "injected_tokens": 55,
+      "trace_id": "ID#4",
+      "turn_id": "turn_restart_1",
+      "zone1": null,
+      "zone2_xml": "<mem-recall op=\"gate\" scope=\"repo:restart\">\n[RECALL · ID#1] anti_pattern: Never skip restartGuard in src/restart.rs (restartGuard must replay the journal before accepting writes.)\n</mem-recall>"
+    },
+    "gate_trace_count": 2,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 10
+        },
+        "finalized": false,
+        "session_id": "sess_r",
+        "trace_ids": [
+          "ID#4"
+        ],
+        "turn_id": "turn_restart_1",
+        "updated_at": 1765000060000
+      }
+    ],
+    "step": "retry after restart",
+    "trace_count": 4
+  },
+  {
+    "finalize_receipt": {
+      "cited": true,
+      "cursor": {
+        "offset": 10
+      },
+      "evaluated_trace_ids": [
+        "ID#4"
+      ],
+      "finalized": true,
+      "model_updated_count": 0,
+      "outcomes": [
+        {
+          "cited": true,
+          "cited_ids": [
+            "ID#1"
+          ],
+          "trace_id": "ID#4"
+        }
+      ],
+      "turn_id": "turn_restart_1"
+    },
+    "gate_response": null,
+    "gate_trace_count": 2,
+    "ledger": [
+      {
+        "cursor": null,
+        "finalized": true,
+        "session_id": "sess_r",
+        "trace_ids": [],
+        "turn_id": "turn_restart_1",
+        "updated_at": 1765000060002
+      }
+    ],
+    "step": "finalize",
+    "trace_count": 4
+  },
+  {
+    "gate_response": {
+      "emitted_ids": [
+        "ID#1"
+      ],
+      "gate_fired": true,
+      "injected_tokens": 55,
+      "trace_id": "ID#5",
+      "turn_id": "turn_restart_1",
+      "zone1": null,
+      "zone2_xml": "<mem-recall op=\"gate\" scope=\"repo:restart\">\n[RECALL · ID#1] anti_pattern: Never skip restartGuard in src/restart.rs (restartGuard must replay the journal before accepting writes.)\n</mem-recall>"
+    },
+    "gate_trace_count": 3,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 10
+        },
+        "finalized": false,
+        "session_id": "sess_r",
+        "trace_ids": [
+          "ID#5"
+        ],
+        "turn_id": "turn_restart_1",
+        "updated_at": 1765000120000
+      }
+    ],
+    "step": "retry after finalize + restart",
+    "trace_count": 5
+  }
+]

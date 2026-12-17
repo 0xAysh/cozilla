@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest};
 use cz_core::{
-    AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode, GatePolicy, GateRequest,
-    InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, ReplayRequest,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
-    TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier,
-    WorkspaceFs, parse_ingest_envelope_json,
+    AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode, InboxRequest,
+    IngestEnvelopeDefaults, ItemId, Kernel, KernelError, SaveItemRequest, ScopeChainRequest,
+    ScopeId, SearchRequest, SessionId, SliceRequest, TombstoneTarget, TraceFeedback, TraceId,
+    TraceOpKind, TraceRecord, TraceStats, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
 };
 
 use crate::config::LaunchConfig;
@@ -379,7 +379,7 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         None,
         None,
     )?;
-    let resp = env.kernel.run_gate(GateRequest {
+    let resp = CodingHarness::with_default_policy(env.kernel)?.run_gate(GateRequest {
         ctx,
         scope_chain,
         prompt,
@@ -1136,8 +1136,7 @@ pub(crate) fn cmd_replay<C: Clock, F: WorkspaceFs, E: Entropy>(
         policy.max_card_tokens = v;
     }
 
-    let report = env
-        .kernel
+    let report = CodingHarness::with_default_policy(env.kernel)?
         .replay_traces(ReplayRequest::new(args.last, policy))?;
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&report)?)?;

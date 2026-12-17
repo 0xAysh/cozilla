@@ -1,5 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+#[path = "support/recall.rs"]
+mod recall;
+
 use std::collections::BTreeSet;
 
 use cz_core::{
@@ -743,6 +746,50 @@ fn protected_scope_case_b_and_ordinary_scope_low_friction() {
     assert!(matches!(err, KernelError::PrivilegeViolation(_)));
 }
 
+/// Persist a real scoped recall candidate to exercise erasure and migration of v3 Traces.
+fn commit_item_recall(
+    kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>,
+    ctx: &RequestContext,
+    query: &str,
+    cursor: Option<serde_json::Value>,
+) -> cz_core::CommitRecallReceipt {
+    let candidates = kernel
+        .retrieve_recall_candidates(cz_core::RecallCandidatesRequest {
+            ctx: ctx.clone(),
+            scope_chain: ctx.binding().clone(),
+            query: query.to_owned(),
+            kind: None,
+            include_events: false,
+            include_items: true,
+            compact: true,
+            exclude_caller_session_events: true,
+            exclude_pinned_items: true,
+            limit: 1,
+        })
+        .unwrap();
+    let payload = recall::payload_from(&candidates);
+    let hit = payload.candidates.first().expect("matching visible Item");
+    kernel
+        .commit_recall(cz_core::CommitRecallRequest {
+            ctx: ctx.clone(),
+            scope_chain: ctx.binding().clone(),
+            zone1_update: None,
+            rendered_pin_ids: Vec::new(),
+            zone1_hash: cz_core::Sha256Hex::from_digest([1; 32]),
+            emitted_ids: vec![hit.id.clone()],
+            referenced_source_ids: Vec::new(),
+            exclude_caller_session_events: true,
+            exclude_pinned_items: true,
+            gate_fired: true,
+            injected_tokens: cz_core::TokenCount(hit.token_cost + payload.card_overhead_tokens),
+            candidates_payload: payload,
+            turn_id: None,
+            turn_cursor: cursor,
+            start_us: 0,
+        })
+        .unwrap()
+}
+
 #[test]
 fn review_regressions_governance_taint_policy_and_trace_purge() {
     let (dir, kernel) = open_test_kernel();
@@ -873,18 +920,15 @@ fn review_regressions_governance_taint_policy_and_trace_purge() {
             Some(approval.clone()),
         ))
         .unwrap();
-    let g = kernel
-        .run_gate(cz_core::GateRequest {
-            ctx: ctx_for("repo:a", &[], "cli"),
-            scope_chain: ScopeChainRequest::single(repo_a),
-            prompt: format!("check {trace_canary}"),
-            open_files: Vec::new(),
-            active_resources: Vec::new(),
-            force_cold_refresh: false,
-            turn_id: None,
-            turn_cursor: None,
-        })
-        .unwrap();
+    let receipt = commit_item_recall(&kernel, &ctx_for("repo:a", &[], "cli"), trace_canary, None);
+    let g = kernel.get_trace(&receipt.trace_id).unwrap();
+    assert_eq!(g.emitted_ids, [leaked_item.item.id.as_str()]);
+    let citation = trace_canary.to_ascii_lowercase();
+    assert!(
+        g.gate_payload().unwrap().candidates[0]
+            .citation_tokens
+            .contains(&citation)
+    );
     assert!(g.gate_fired);
     kernel
         .forget(
@@ -898,7 +942,7 @@ fn review_regressions_governance_taint_policy_and_trace_purge() {
     assert!(
         !db_bytes
             .windows(trace_canary.len())
-            .any(|w| w == trace_canary.as_bytes()),
+            .any(|w| w == trace_canary.as_bytes() || w == citation.as_bytes()),
         "M3: purged canary survived in traces/store.db!"
     );
 }
@@ -999,18 +1043,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         assert_eq!(diff.items[0].title, "Legacy v1 item");
 
         // Verify session_turns sidecar works cleanly after migration.
-        let gate = kernel
-            .run_gate(cz_core::GateRequest {
-                ctx: ctx.clone(),
-                scope_chain: ScopeChainRequest::single(scope),
-                prompt: "check legacySymbol".to_owned(),
-                open_files: Vec::new(),
-                active_resources: Vec::new(),
-                force_cold_refresh: false,
-                turn_id: None,
-                turn_cursor: Some(json!({"offset": 42})),
-            })
-            .unwrap();
+        let gate = commit_item_recall(&kernel, &ctx, "legacySymbol", Some(json!({"offset": 42})));
         let sid = ctx.session_id().cloned().unwrap();
         let tid = gate.turn_id.clone().expect("turn_id");
         let turn = kernel
@@ -1018,7 +1051,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
             .unwrap()
             .expect("active turn");
         assert!(!turn.finalized);
-        assert_eq!(turn.trace_ids, vec![gate.trace_id.unwrap()]);
+        assert_eq!(turn.trace_ids, vec![gate.trace_id]);
         let finalized = kernel
             .finalize_turn(cz_core::FinalizeTurnRequest {
                 session_id: sid,

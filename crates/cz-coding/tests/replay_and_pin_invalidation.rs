@@ -1,10 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+use cz_coding::{
+    CodingHarness, GatePolicy, GateRequest, ReplayRequest, Zone1Request, coding_kernel_config,
+};
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, ForgetMode, GateCandidatesPayload,
-    GateDecisionReason, GatePolicy, GateRequest, HumanApproval, Kernel, KernelConfig,
-    ReplayRequest, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
-    TombstoneTarget, TraceFeedback, Zone1Request,
+    GateDecisionReason, HumanApproval, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest,
+    ScopeId, SessionId, TombstoneTarget, TraceFeedback,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -14,7 +16,7 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("store.db");
     let kernel = Kernel::open(
-        KernelConfig::for_db(db_path),
+        coding_kernel_config(db_path),
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::default(),
@@ -92,7 +94,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
         .unwrap();
 
     // First Gate compiles Zone 1 with both pins.
-    let g1 = kernel
+    let g1 = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -109,7 +112,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
     assert!(z1.toc_markdown.contains("PIN_BETA_TO_FORGET"));
 
     // Second turn stays warm (recompiled == false, zone1 == None).
-    let g2 = kernel
+    let g2 = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -134,7 +138,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
         .unwrap();
 
     // Next turn MUST detect missing pin via zone1_pinned_ids_json and immediately recompile!
-    let g3 = kernel
+    let g3 = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -158,7 +163,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
     kernel
         .quarantine_item(&pin_a.item.id, "wrong invariant")
         .unwrap();
-    let z1_q = kernel
+    let z1_q = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -226,7 +232,8 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
         })
         .unwrap();
 
-    let gate = kernel
+    let gate = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -263,7 +270,8 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
     assert_eq!(outcome.cited_ids, vec![item2.item.id.as_str().to_owned()]);
 
     // Baseline policy replay MUST pass non-regression.
-    let base_replay = kernel
+    let base_replay = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
         .unwrap();
     assert!(base_replay.passed_non_regression);
@@ -275,7 +283,8 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
         max_card_tokens: 85,
         ..GatePolicy::default()
     };
-    let tight_replay = kernel
+    let tight_replay = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .replay_traces(ReplayRequest::new(50, tight_policy))
         .unwrap();
     assert_eq!(tight_replay.candidate_fired, 1, "Gate still fired on item1");
@@ -395,7 +404,8 @@ fn gate_replay_parity_pin_exclusion_and_scoped_source_ids() {
             .unwrap();
     }
 
-    let g = kernel
+    let g = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -418,7 +428,8 @@ fn gate_replay_parity_pin_exclusion_and_scoped_source_ids() {
     );
 
     // Exact same-policy replay over > 10 candidates MUST have 0 drift!
-    let replay = kernel
+    let replay = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
         .unwrap();
     assert!(replay.passed_non_regression);
@@ -437,8 +448,7 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
         margin_threshold: 0.20,
         ..GatePolicy::default()
     };
-    let mut cfg_margin = KernelConfig::for_db(dir_margin.path().join("store.db"));
-    cfg_margin.gate_policy = margin_policy.clone();
+    let cfg_margin = coding_kernel_config(dir_margin.path().join("store.db"));
     let kernel_margin = Kernel::open(
         cfg_margin,
         SimClock::default(),
@@ -490,7 +500,8 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
             .unwrap();
     }
 
-    let g_margin = kernel_margin
+    let harness = CodingHarness::new(&kernel_margin, margin_policy.clone()).unwrap();
+    let g_margin = harness
         .run_gate(GateRequest {
             ctx: ctx_m,
             scope_chain: ScopeChainRequest::single(scope_m),
@@ -516,7 +527,7 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
     ));
     assert_eq!(payload_margin.trigger_candidate_id, None);
 
-    let replay_margin = kernel_margin
+    let replay_margin = harness
         .replay_traces(ReplayRequest::new(50, margin_policy))
         .unwrap();
     assert_eq!(replay_margin.unevaluable_traces, 0);
@@ -531,8 +542,7 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
         max_card_tokens: 10,
         ..GatePolicy::default()
     };
-    let mut cfg_budget = KernelConfig::for_db(dir_budget.path().join("store.db"));
-    cfg_budget.gate_policy = tight_cap_policy.clone();
+    let cfg_budget = coding_kernel_config(dir_budget.path().join("store.db"));
     let kernel_budget = Kernel::open(
         cfg_budget,
         SimClock::default(),
@@ -571,7 +581,8 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
         })
         .unwrap();
 
-    let g_budget = kernel_budget
+    let harness = CodingHarness::new(&kernel_budget, tight_cap_policy.clone()).unwrap();
+    let g_budget = harness
         .run_gate(GateRequest {
             ctx: ctx_b,
             scope_chain: ScopeChainRequest::single(scope_b),
@@ -602,7 +613,7 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
         Some(saved_b.item.id.as_str())
     );
 
-    let replay_budget = kernel_budget
+    let replay_budget = harness
         .replay_traces(ReplayRequest::new(50, tight_cap_policy))
         .unwrap();
     assert_eq!(replay_budget.unevaluable_traces, 0);
@@ -617,7 +628,7 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("store.db");
     let kernel = Kernel::open(
-        KernelConfig::for_db(db_path.clone()),
+        coding_kernel_config(db_path.clone()),
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::default(),
@@ -654,10 +665,11 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
         })
         .unwrap();
 
-    let gate = kernel
+    let gate = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
-            ctx,
-            scope_chain: ScopeChainRequest::single(scope),
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
             prompt: "update legacyReplaySymbol".to_owned(),
             open_files: Vec::new(),
             active_resources: Vec::new(),
@@ -668,32 +680,41 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
         .unwrap();
     assert!(gate.gate_fired);
 
-    // Strip `card_overhead_bytes` and per-candidate `byte_cost` directly in SQLite to simulate a legacy trace.
-    let gate_tid = gate.trace_id.as_ref().expect("gate trace_id");
-    let conn = rusqlite::Connection::open(&db_path).unwrap();
-    let raw_json: String = conn
-        .query_row(
-            "SELECT candidates_json FROM traces WHERE trace_id = ?1",
-            rusqlite::params![gate_tid.as_str()],
-            |r| r.get(0),
-        )
-        .unwrap();
-    let mut val: serde_json::Value = serde_json::from_str(&raw_json).unwrap();
+    // Decode the pre-byte-cost wire format and commit it as the newest Trace.
+    let mut trace = kernel.get_trace(gate.trace_id.as_ref().unwrap()).unwrap();
+    let val = trace.candidates_json.as_mut().unwrap();
     let obj = val.as_object_mut().unwrap();
     obj.remove("card_overhead_bytes");
     for cand in obj.get_mut("candidates").unwrap().as_array_mut().unwrap() {
         cand.as_object_mut().unwrap().remove("byte_cost");
     }
-    let legacy_json = serde_json::to_string(&val).unwrap();
-    conn.execute(
-        "UPDATE traces SET candidates_json = ?1 WHERE trace_id = ?2",
-        rusqlite::params![legacy_json, gate_tid.as_str()],
-    )
-    .unwrap();
-    drop(conn);
+    let legacy = trace.gate_payload().unwrap();
+    assert_eq!(legacy.card_overhead_bytes, None);
+    assert!(legacy.candidates.iter().all(|c| c.byte_cost.is_none()));
+    kernel.clock().advance_ms(1);
+    kernel
+        .commit_recall(cz_core::CommitRecallRequest {
+            ctx,
+            scope_chain: ScopeChainRequest::single(scope),
+            zone1_update: None,
+            rendered_pin_ids: Vec::new(),
+            zone1_hash: gate.zone1.unwrap().zone1_hash,
+            candidates_payload: legacy,
+            emitted_ids: gate.emitted_ids,
+            referenced_source_ids: Vec::new(),
+            exclude_caller_session_events: true,
+            exclude_pinned_items: true,
+            gate_fired: gate.gate_fired,
+            injected_tokens: gate.injected_tokens,
+            turn_id: None,
+            turn_cursor: None,
+            start_us: 0,
+        })
+        .unwrap();
 
-    let replay = kernel
-        .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
+    let replay = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
+        .replay_traces(ReplayRequest::new(1, GatePolicy::default()))
         .unwrap();
     assert_eq!(replay.unevaluable_traces, 0);
     assert_eq!(replay.total_traces, 1);
@@ -742,7 +763,8 @@ fn replay_rejects_nan_infinite_and_out_of_range_policy_knobs() {
             ..GatePolicy::default()
         },
     ] {
-        let err = kernel
+        let err = CodingHarness::with_default_policy(&kernel)
+            .unwrap()
             .replay_traces(ReplayRequest::new(50, bad_policy.clone()))
             .unwrap_err();
         assert!(
@@ -751,18 +773,16 @@ fn replay_rejects_nan_infinite_and_out_of_range_policy_knobs() {
         );
     }
 
-    // Kernel::open must also reject invalid GatePolicy in config.
-    let dir2 = TempDir::new().unwrap();
-    let mut bad_cfg = KernelConfig::for_db(dir2.path().join("bad.db"));
-    bad_cfg.gate_policy.score_threshold = f64::NAN;
-    let open_err = Kernel::open(
-        bad_cfg,
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
+    // Live policy is validated at harness construction.
+    let open_err = CodingHarness::new(
+        &kernel,
+        GatePolicy {
+            score_threshold: f64::NAN,
+            ..GatePolicy::default()
+        },
     )
     .err()
-    .expect("Kernel::open must reject NaN gate threshold");
+    .expect("CodingHarness must reject NaN gate threshold");
     assert!(matches!(open_err, cz_core::KernelError::InvalidInput(_)));
 }
 
@@ -866,7 +886,8 @@ fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility
         vec![item_b.item.id.as_str().to_owned()]
     );
 
-    let gate = kernel
+    let gate = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -895,7 +916,8 @@ fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility
         vec![item_b.item.id.as_str().to_owned()]
     );
 
-    let rep = kernel
+    let rep = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
         .unwrap();
     assert_eq!(rep.erasure_excluded_traces, 0);

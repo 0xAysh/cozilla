@@ -204,7 +204,7 @@ impl LaunchConfig {
         {
             config.default_model_id = override_model.trim().to_owned();
         }
-        config
+        cz_coding::apply_coding_policy(config)
     }
 
     /// Resolve `session_id` from launch config or `$MEM_HOME/sessions/<harness_pid>.session`.

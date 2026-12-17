@@ -11,8 +11,8 @@ use cz_cli::{
 };
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, ItemStatus, Kernel,
-    KernelConfig, KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SearchRequest, SessionId, TraceFeedback, TraceId, TraceOpKind, TrustTier, WorkspaceRoot,
+    KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
+    SessionId, TraceFeedback, TraceId, TraceOpKind, TrustTier, WorkspaceRoot,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
@@ -23,21 +23,20 @@ type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
 fn open_sim_kernel_with_seed(seed: u64) -> (TempDir, LaunchConfig, SimKernel) {
     let dir = TempDir::new().unwrap();
     let mem_home = dir.path().join("mem_home");
-    let db_path = dir.path().join("store.db");
+    let launch = LaunchConfig::for_test(mem_home, dir.path().join("store.db"));
     let kernel = Kernel::open(
-        KernelConfig::for_db(&db_path),
+        launch.kernel_config(None),
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::new(seed),
     )
     .unwrap();
-    let launch = LaunchConfig::for_test(mem_home, db_path);
     (dir, launch, kernel)
 }
 
 fn open_sim_kernel_at(db_path: &Path, clock: SimClock, seed: u64) -> SimKernel {
     Kernel::open(
-        KernelConfig::for_db(db_path),
+        cz_coding::coding_kernel_config(db_path),
         clock,
         SimWorkspaceFs::new(),
         SimEntropy::new(seed),

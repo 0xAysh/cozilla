@@ -3,10 +3,11 @@
 use std::io::Cursor;
 use std::sync::{Arc, Mutex};
 
+use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest, GateRequest,
-    HumanApproval, IngestRequest, ItemStatus, Kernel, KernelConfig, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TraceId,
+    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest, HumanApproval,
+    IngestRequest, ItemStatus, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
+    SessionId, TraceId,
 };
 use cz_mcp::McpServer;
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -17,7 +18,7 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("store.db");
     let kernel = Kernel::open(
-        KernelConfig::for_db(db_path),
+        coding_kernel_config(db_path),
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::default(),
@@ -558,7 +559,8 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
         "transcript_path": "/tmp/transcript.jsonl",
         "transcript_offset": 128
     });
-    let gate_resp = kernel
+    let gate_resp = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: gate_ctx,
             scope_chain: ScopeChainRequest::single(scope),

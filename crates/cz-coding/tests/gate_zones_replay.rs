@@ -1,9 +1,10 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
+use cz_coding::{CodingHarness, GateRequest, Zone1Request, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, GateRequest, HumanApproval, IngestRequest,
-    Kernel, KernelConfig, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SearchRequest, SessionId, SliceRequest, TokenCount, Zone1Request,
+    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, IngestRequest, Kernel,
+    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId,
+    SliceRequest, TokenCount,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use proptest::prelude::*;
@@ -14,7 +15,7 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("store.db");
     let kernel = Kernel::open(
-        KernelConfig::for_db(db_path),
+        coding_kernel_config(db_path),
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::default(),
@@ -125,7 +126,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
     }
 
     // Gate fires on exact symbol match.
-    let gate_hit = kernel
+    let gate_hit = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx_repo.clone(),
             scope_chain: ScopeChainRequest::single(repo.clone()),
@@ -153,7 +155,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
     assert!(gate_hit.injected_tokens.0 <= 250);
 
     // Unrelated turn stays silent (INV-02).
-    let gate_silent = kernel
+    let gate_silent = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx_repo.clone(),
             scope_chain: ScopeChainRequest::single(repo.clone()),
@@ -193,7 +196,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
         .unwrap();
     let self_ev_id = ev_rec[0].event_id.clone().unwrap();
 
-    let self_gate = kernel
+    let self_gate = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx_repo,
             scope_chain: ScopeChainRequest::single(repo.clone()),
@@ -212,7 +216,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
     );
 
     // A DIFFERENT session DOES fire Gate on the exact same high-scoring event!
-    let other_gate = kernel
+    let other_gate = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx_for("repo:pay", &[], Some("sess_other")),
             scope_chain: ScopeChainRequest::single(repo.clone()),
@@ -284,7 +289,8 @@ fn p5_zone1_800_token_cap_overflow_warning_and_p6_compile_determinism() {
             .unwrap();
     }
 
-    let z1 = kernel
+    let z1 = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -305,7 +311,8 @@ fn p5_zone1_800_token_cap_overflow_warning_and_p6_compile_determinism() {
     assert!(!warn.suggested_unpin_ids.is_empty());
 
     // Warm second call returns recompiled == false with identical zone1_hash.
-    let z1_warm = kernel
+    let z1_warm = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -339,7 +346,8 @@ fn p5_zone1_800_token_cap_overflow_warning_and_p6_compile_determinism() {
     }
     kernel.ingest(batch).unwrap();
 
-    let z1_a = kernel
+    let z1_a = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -388,7 +396,8 @@ fn p5_zone1_800_token_cap_overflow_warning_and_p6_compile_determinism() {
         ])
         .unwrap();
 
-    let z1_b = kernel
+    let z1_b = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -440,7 +449,8 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
         .unwrap();
 
     // Warm Zone 1 initially compiled with user:alice in extra_roots.
-    let z1_alice = kernel
+    let z1_alice = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx: alice_ctx.clone(),
             scope_chain: alice_ctx.binding().clone(),
@@ -452,7 +462,8 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
 
     // Same session rebound to pair compartment [session:pair, repo:pay, org:acme] while Zone 1 is warm!
     let pair_ctx = ctx_for("session:pair", &["repo:pay", "org:acme"], Some("sess_rt26"));
-    let z1_pair = kernel
+    let z1_pair = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx: pair_ctx.clone(),
             scope_chain: pair_ctx.binding().clone(),
@@ -468,7 +479,8 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
 
     // Also prove scope_chain_hash triggers recompile even when the rendered Pin set is IDENTICAL (empty -> empty)!
     let pair_ctx_narrower = ctx_for("session:pair", &["repo:pay"], Some("sess_rt26"));
-    let z1_narrow = kernel
+    let z1_narrow = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx: pair_ctx_narrower.clone(),
             scope_chain: pair_ctx_narrower.binding().clone(),
@@ -517,7 +529,8 @@ fn p5_long_32_scope_chain_still_respects_800_token_zone1_cap() {
         chain.clone(),
         None,
     );
-    let z1 = kernel
+    let z1 = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .compile_zone1(Zone1Request {
             ctx,
             scope_chain: chain,
@@ -593,7 +606,8 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
     assert_eq!(slice.events[0].body.len(), body_256k.len());
     assert!(slice.events[0].raw.len() <= 65_536);
 
-    let gate = kernel
+    let gate = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -609,444 +623,12 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
     assert!(gate.injected_tokens.0 <= 250);
 }
 
-proptest! {
-    #![proptest_config(ProptestConfig::with_cases(48))]
-
-    #[test]
-    fn p3_fts5_query_crash_freedom(query in ".*") {
-        let (_dir, kernel) = open_test_kernel();
-        let scope = ScopeId::parse("repo:fts").unwrap();
-        kernel.ensure_scope(EnsureScopeRequest {
-            id: scope.clone(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        }).unwrap();
-        // Seed non-empty FTS5 indexes so every generated query hits real index segments.
-        kernel.ingest(vec![IngestRequest {
-            scope: scope.clone(),
-            parent_scope: None,
-            auto_create_scope: false,
-            channel: ChannelName::parse("cli").unwrap(),
-            event_time: EpochMs(100),
-            author: AuthorId::parse("alice:human").unwrap(),
-            session_id: None,
-            bound_session_id: None,
-            external_ref: None,
-            entities: "verifySession src/auth/session.ts".to_owned(),
-            title: "Seeded auth event".to_owned(),
-            body: "Contains NEAR NOT AND quotes \"test\" and symbols".to_owned(),
-            raw: String::new(),
-            kind: "turn".to_owned(),
-            root_id: None,
-            meta: json!({}),
-        }]).unwrap();
-        let ctx = ctx_for("repo:fts", &[], None);
-        let res = kernel.search(SearchRequest {
-            ctx,
-            scope_chain: ScopeChainRequest::single(scope),
-            query,
-            kind: None,
-            limit: 8,
-            include_events: true,
-            include_items: true,
-            verify_anchors: false,
-            compact: true,
-        });
-        prop_assert!(res.is_ok(), "search must never fail with FTS5 syntax error: {:?}", res.err());
-    }
-}
-
-#[test]
-fn events_cold_start_fallback_discovers_sixth_token_and_caps_at_ten() {
-    let (_dir, kernel) = open_test_kernel();
-    let scope = ScopeId::parse("repo:ev_fallback").unwrap();
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope.clone(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-    let ctx = ctx_for("repo:ev_fallback", &[], Some("sess_ev_fb"));
-
-    // 1. Seed one event whose title contains the 6th code token (`m6_ff`) ONLY as a substring
-    // (`prem6_ffsuf`), so FTS5 returns 0 hits and discovery requires iterating >= 6 code tokens (take(8)).
-    let sixth_rec = kernel
-        .ingest(vec![IngestRequest {
-            scope: scope.clone(),
-            parent_scope: None,
-            auto_create_scope: false,
-            channel: ChannelName::parse("cli").unwrap(),
-            event_time: EpochMs(1_765_000_000_000),
-            author: AuthorId::parse("alice:human").unwrap(),
-            session_id: None,
-            bound_session_id: None,
-            external_ref: None,
-            entities: String::new(),
-            title: "prem6_ffsuf".to_owned(),
-            body: "unique sixth token fallback body".to_owned(),
-            raw: String::new(),
-            kind: "turn".to_owned(),
-            root_id: None,
-            meta: json!({}),
-        }])
-        .unwrap();
-    let sixth_id = sixth_rec[0].event_id.clone().unwrap();
-
-    let sixth_resp = kernel
-        .search(SearchRequest {
-            ctx: ctx.clone(),
-            scope_chain: ScopeChainRequest::single(scope.clone()),
-            query: "m1_aa m2_bb m3_cc m4_dd m5_ee m6_ff".to_owned(),
-            kind: None,
-            limit: 20,
-            include_events: true,
-            include_items: false,
-            verify_anchors: false,
-            compact: true,
-        })
-        .unwrap();
-    assert_eq!(sixth_resp.hits.len(), 1);
-    assert_eq!(sixth_resp.hits[0].id, sixth_id.as_str());
-
-    // 2. Seed 14 fallback-only events across two code tokens (7 matching `c1_aa`, 7 matching `c2_bb`).
-    // Total fallback events MUST be capped at <= 10 across outer + inner loops.
-    let mut batch = Vec::new();
-    for i in 0..7 {
-        batch.push(IngestRequest {
-            scope: scope.clone(),
-            parent_scope: None,
-            auto_create_scope: false,
-            channel: ChannelName::parse("cli").unwrap(),
-            event_time: EpochMs(1_765_000_001_000 + i),
-            author: AuthorId::parse("alice:human").unwrap(),
-            session_id: None,
-            bound_session_id: None,
-            external_ref: None,
-            entities: String::new(),
-            title: format!("prec1_aasuf{i:02}"),
-            body: format!("distinct fallback event alpha_{i:02}"),
-            raw: String::new(),
-            kind: "turn".to_owned(),
-            root_id: None,
-            meta: json!({}),
-        });
-        batch.push(IngestRequest {
-            scope: scope.clone(),
-            parent_scope: None,
-            auto_create_scope: false,
-            channel: ChannelName::parse("cli").unwrap(),
-            event_time: EpochMs(1_765_000_002_000 + i),
-            author: AuthorId::parse("alice:human").unwrap(),
-            session_id: None,
-            bound_session_id: None,
-            external_ref: None,
-            entities: String::new(),
-            title: format!("prec2_bbsuf{i:02}"),
-            body: format!("distinct fallback event beta_{i:02}"),
-            raw: String::new(),
-            kind: "turn".to_owned(),
-            root_id: None,
-            meta: json!({}),
-        });
-    }
-    kernel.ingest(batch).unwrap();
-
-    let cap_resp = kernel
-        .search(SearchRequest {
-            ctx,
-            scope_chain: ScopeChainRequest::single(scope),
-            query: "c1_aa c2_bb".to_owned(),
-            kind: None,
-            limit: 20,
-            include_events: true,
-            include_items: false,
-            verify_anchors: false,
-            compact: true,
-        })
-        .unwrap();
-    assert_eq!(
-        cap_resp.hits.len(),
-        10,
-        "events cold-start fallback must be capped at 10 total candidates"
-    );
-}
-
-#[test]
-fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
-    let (_dir, kernel) = open_test_kernel();
-    let scope = ScopeId::parse("repo:df-drop").unwrap();
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope.clone(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-
-    let ctx = ctx_for("repo:df-drop", &[], Some("sess_df"));
-    let approval =
-        HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "df-test")
-            .unwrap();
-
-    // Seed 10 items (>= MIN_ROWS_FOR_DF_DROP = 8):
-    //   - ALL 10 contain the ubiquitous term `ubiquitousterm` (DF = 10/10 = 100% > 50%).
-    //   - ONLY 1 item contains the rare term `raresignal`.
-    for i in 0..9 {
-        kernel
-            .save_item(SaveItemRequest {
-                ctx: ctx.clone(),
-                scope: scope.clone(),
-                kind: "fact".to_owned(),
-                title: format!("ubiquitousterm filler item {i}"),
-                body: format!("ordinary ubiquitousterm details number {i}"),
-                tags: "ubiquitousterm".to_owned(),
-                pinned: false,
-                supersedes_id: None,
-                corrects_id: None,
-                source_ids: Vec::new(),
-                relies_on: Vec::new(),
-                root_id: None,
-                anchors: Vec::new(),
-                meta: json!({}),
-                approval: Some(approval.clone()),
-            })
-            .unwrap();
-    }
-    let rare_item = kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx.clone(),
-            scope: scope.clone(),
-            kind: "fact".to_owned(),
-            title: "ubiquitousterm raresignal target".to_owned(),
-            body: "contains raresignal marker".to_owned(),
-            tags: "ubiquitousterm raresignal".to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval),
-        })
-        .unwrap();
-
-    // Querying both `ubiquitousterm` (>50% DF, dropped via temp.it_vocab) and `raresignal`
-    // must drop `ubiquitousterm` so ONLY the 1 `raresignal` item is returned!
-    let item_resp = kernel
-        .search(SearchRequest {
-            ctx: ctx.clone(),
-            scope_chain: ScopeChainRequest::single(scope.clone()),
-            query: "ubiquitousterm raresignal".to_owned(),
-            kind: None,
-            limit: 10,
-            include_events: false,
-            include_items: true,
-            verify_anchors: false,
-            compact: true,
-        })
-        .unwrap();
-    assert_eq!(item_resp.hits.len(), 1);
-    assert_eq!(item_resp.hits[0].id, rare_item.item.id.as_str());
-
-    // Also exercise temp.ev_vocab DF drop on >= 8 events (including Porter-stem suffix stripping `ubiquitousings`).
-    let mut batch = Vec::new();
-    for i in 0..9 {
-        batch.push(IngestRequest {
-            scope: scope.clone(),
-            parent_scope: None,
-            auto_create_scope: false,
-            channel: ChannelName::parse("cli").unwrap(),
-            event_time: EpochMs(1_765_000_000_000 + i),
-            author: AuthorId::parse("alice:human").unwrap(),
-            session_id: None,
-            bound_session_id: None,
-            external_ref: None,
-            entities: String::new(),
-            title: format!("commonlog filler event {i}"),
-            body: format!("commonlog payload {i}"),
-            raw: String::new(),
-            kind: "turn".to_owned(),
-            root_id: None,
-            meta: json!({}),
-        });
-    }
-    batch.push(IngestRequest {
-        scope: scope.clone(),
-        parent_scope: None,
-        auto_create_scope: false,
-        channel: ChannelName::parse("cli").unwrap(),
-        event_time: EpochMs(1_765_000_000_100),
-        author: AuthorId::parse("alice:human").unwrap(),
-        session_id: None,
-        bound_session_id: None,
-        external_ref: None,
-        entities: String::new(),
-        title: "commonlog needlemarker".to_owned(),
-        body: "commonlog needlemarker payload".to_owned(),
-        raw: String::new(),
-        kind: "turn".to_owned(),
-        root_id: None,
-        meta: json!({}),
-    });
-    let receipts = kernel.ingest(batch).unwrap();
-    let needle_ev_id = receipts[9].event_id.clone().unwrap();
-
-    let ev_resp = kernel
-        .search(SearchRequest {
-            ctx,
-            scope_chain: ScopeChainRequest::single(scope),
-            query: "commonlogs needlemarker".to_owned(),
-            kind: None,
-            limit: 10,
-            include_events: true,
-            include_items: false,
-            verify_anchors: false,
-            compact: true,
-        })
-        .unwrap();
-    assert_eq!(ev_resp.hits.len(), 1);
-    assert_eq!(ev_resp.hits[0].id, needle_ev_id.as_str());
-}
-
-#[test]
-fn src_01_df_drop_is_strictly_scope_local() {
-    let (_dir, kernel) = open_test_kernel();
-    let other = ScopeId::parse("repo:other-corpus").unwrap();
-    let mine = ScopeId::parse("repo:mine-corpus").unwrap();
-    for s in [&other, &mine] {
-        kernel
-            .ensure_scope(EnsureScopeRequest {
-                id: s.clone(),
-                parent_id: None,
-                ephemeral: false,
-                protected: false,
-            })
-            .unwrap();
-    }
-
-    let ctx_other = ctx_for("repo:other-corpus", &[], Some("sess_other_df"));
-    let ctx_mine = ctx_for("repo:mine-corpus", &[], Some("sess_mine_df"));
-
-    // Seed 12 items in `repo:other-corpus`, ALL containing `crossScopeToken` (100% DF there).
-    for i in 0..12 {
-        kernel
-            .save_item(SaveItemRequest {
-                ctx: ctx_other.clone(),
-                scope: other.clone(),
-                kind: "fact".to_owned(),
-                title: format!("crossScopeToken noisy item {i}"),
-                body: format!("crossScopeToken corpus filler {i}"),
-                tags: "crossScopeToken".to_owned(),
-                pinned: false,
-                supersedes_id: None,
-                corrects_id: None,
-                source_ids: Vec::new(),
-                relies_on: Vec::new(),
-                root_id: None,
-                anchors: Vec::new(),
-                meta: json!({}),
-                approval: Some(approval()),
-            })
-            .unwrap();
-    }
-
-    // Seed 10 items in `repo:mine-corpus`: only 1 has `crossScopeToken` (10% DF locally),
-    // 1 has `otherRareTerm`, and 8 are neutral fillers.
-    let target = kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx_mine.clone(),
-            scope: mine.clone(),
-            kind: "fact".to_owned(),
-            title: "crossScopeToken precious note".to_owned(),
-            body: "Local rare signal for crossScopeToken".to_owned(),
-            tags: "crossScopeToken".to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap();
-    let second = kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx_mine.clone(),
-            scope: mine.clone(),
-            kind: "fact".to_owned(),
-            title: "otherRareTerm note".to_owned(),
-            body: "Local signal for otherRareTerm".to_owned(),
-            tags: "otherRareTerm".to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap();
-    for i in 0..8 {
-        kernel
-            .save_item(SaveItemRequest {
-                ctx: ctx_mine.clone(),
-                scope: mine.clone(),
-                kind: "fact".to_owned(),
-                title: format!("neutral local note {i}"),
-                body: format!("ordinary neutral body {i}"),
-                tags: "neutral".to_owned(),
-                pinned: false,
-                supersedes_id: None,
-                corrects_id: None,
-                source_ids: Vec::new(),
-                relies_on: Vec::new(),
-                root_id: None,
-                anchors: Vec::new(),
-                meta: json!({}),
-                approval: Some(approval()),
-            })
-            .unwrap();
-    }
-
-    // Searching `repo:mine-corpus` for `"crossScopeToken otherRareTerm"` MUST keep `crossScopeToken`
-    // (returning both local targets), proving `repo:other-corpus` never leaks DF statistics!
-    let resp = kernel
-        .search(SearchRequest {
-            ctx: ctx_mine,
-            scope_chain: ScopeChainRequest::single(mine),
-            query: "crossScopeToken otherRareTerm".to_owned(),
-            kind: None,
-            limit: 10,
-            include_events: false,
-            include_items: true,
-            verify_anchors: false,
-            compact: true,
-        })
-        .unwrap();
-    let hit_ids: Vec<&str> = resp.hits.iter().map(|h| h.id.as_str()).collect();
-    assert!(
-        hit_ids.contains(&target.item.id.as_str()),
-        "sibling scope DF must not drop locally rare term; got {hit_ids:?}"
-    );
-    assert!(hit_ids.contains(&second.item.id.as_str()));
-}
-
 #[test]
 fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("store.db");
     // Deliberately long default busy_timeout (5000 ms) to prove Gate uses its bounded <=25 ms commit cap.
-    let cfg = KernelConfig::for_db(db_path.clone());
+    let cfg = coding_kernel_config(db_path.clone());
     assert_eq!(cfg.busy_timeout_ms, 5000);
     let kernel = Kernel::open(
         cfg,
@@ -1087,12 +669,65 @@ fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
         })
         .unwrap();
 
-    // Hold a competing SQLite write lock from another connection.
-    let competing = rusqlite::Connection::open(&db_path).unwrap();
-    competing.execute_batch("BEGIN IMMEDIATE;").unwrap();
+    // Ingest assigns the Event ID inside its write transaction. Pause that writer
+    // until the other Kernel has returned from its bounded recall commit.
+    let (locked, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    struct PausedEntropy {
+        locked: std::sync::mpsc::Sender<()>,
+        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl cz_core::Entropy for PausedEntropy {
+        fn fill(&self, buf: &mut [u8]) {
+            self.locked.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            SimEntropy::default().fill(buf);
+        }
+    }
+    let writer_scope = scope.clone();
+    let competing = std::thread::spawn(move || {
+        let writer = Kernel::open(
+            coding_kernel_config(db_path),
+            SimClock::default(),
+            SimWorkspaceFs::new(),
+            PausedEntropy {
+                locked,
+                resume: std::sync::Mutex::new(resume),
+            },
+        )
+        .unwrap();
+        writer
+            .ingest(vec![IngestRequest {
+                scope: writer_scope,
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse("cli").unwrap(),
+                event_time: EpochMs(100),
+                author: AuthorId::parse("other").unwrap(),
+                session_id: None,
+                bound_session_id: None,
+                external_ref: None,
+                entities: String::new(),
+                title: "Concurrent write".to_owned(),
+                body: String::new(),
+                raw: String::new(),
+                kind: "turn".to_owned(),
+                root_id: None,
+                meta: json!({}),
+            }])
+            .unwrap();
+    });
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
 
     let started = std::time::Instant::now();
-    let resp = kernel
+    let resp = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -1125,10 +760,11 @@ fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
     );
 
     // Release external write lock and verify normal Gate commits succeed again.
-    competing.execute_batch("ROLLBACK;").unwrap();
-    drop(competing);
+    release.send(()).unwrap();
+    competing.join().unwrap();
 
-    let after = kernel
+    let after = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx,
             scope_chain: ScopeChainRequest::single(scope),
@@ -1207,7 +843,8 @@ fn gate_completes_under_50ms_on_seeded_store() {
     kernel.ingest(batch).unwrap();
 
     // Warm Zone 1 once, then measure 10 realistic warm turns (mix of firing and silent prompts).
-    kernel
+    CodingHarness::with_default_policy(&kernel)
+        .unwrap()
         .run_gate(GateRequest {
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -1235,7 +872,8 @@ fn gate_completes_under_50ms_on_seeded_store() {
     let mut durations_ms = Vec::with_capacity(prompts.len());
     for (idx, prompt) in prompts.iter().enumerate() {
         let start = std::time::Instant::now();
-        let resp = kernel
+        let resp = CodingHarness::with_default_policy(&kernel)
+            .unwrap()
             .run_gate(GateRequest {
                 ctx: ctx.clone(),
                 scope_chain: ScopeChainRequest::single(scope.clone()),
@@ -1327,7 +965,7 @@ proptest! {
                 .unwrap();
         }
 
-        let first = kernel
+        let first = CodingHarness::with_default_policy(&kernel).unwrap()
             .compile_zone1(Zone1Request {
                 ctx: ctx.clone(),
                 scope_chain: chain.clone(),
@@ -1343,7 +981,7 @@ proptest! {
         prop_assert_eq!(TokenCount::estimate(&first.toc_markdown), first.token_count);
 
         // P6: forced cold recompile over identical state must be byte-identical.
-        let second = kernel
+        let second = CodingHarness::with_default_policy(&kernel).unwrap()
             .compile_zone1(Zone1Request {
                 ctx,
                 scope_chain: chain,

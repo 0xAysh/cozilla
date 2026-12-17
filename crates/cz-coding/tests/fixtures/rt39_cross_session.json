@@ -1,0 +1,181 @@
+[
+  {
+    "gate_response": {
+      "emitted_ids": [
+        "ID#1"
+      ],
+      "gate_fired": true,
+      "injected_tokens": 50,
+      "trace_id": "ID#2",
+      "turn_id": "shared_turn_1",
+      "zone1": {
+        "critical_invalidation": false,
+        "overflow_warning": null,
+        "pinned_ids": [],
+        "recompiled": true,
+        "toc_markdown": "<!-- MEM L0 TOC (scope: repo:shared · hash: 44bfc6d1d31e) -->\n## Hard Invariants\n- (none)\n\n## Memory Map\n- repo:shared: 1+ items, 0 events (budget, retry, rs, shared, sharedretrybudget)\n<!-- /MEM L0 TOC -->",
+        "token_count": 52,
+        "zone1_hash": "44bfc6d1d31e39302c55b3796b888676d0d59581cf0d9f1f1ef3191beea37e5a"
+      },
+      "zone2_xml": "<mem-recall op=\"gate\" scope=\"repo:shared\">\n[RECALL · ID#1] warning: Bound sharedRetryBudget in src/retry.rs (An unbounded sharedRetryBudget amplifies outages.)\n</mem-recall>"
+    },
+    "gate_trace_count": 1,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 1
+        },
+        "finalized": false,
+        "session_id": "sess_a",
+        "trace_ids": [
+          "ID#2"
+        ],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030004
+      },
+      null
+    ],
+    "step": "gate sess_a",
+    "trace_count": 2
+  },
+  {
+    "gate_response": {
+      "emitted_ids": [
+        "ID#1"
+      ],
+      "gate_fired": true,
+      "injected_tokens": 50,
+      "trace_id": "ID#3",
+      "turn_id": "shared_turn_1",
+      "zone1": {
+        "critical_invalidation": false,
+        "overflow_warning": null,
+        "pinned_ids": [],
+        "recompiled": true,
+        "toc_markdown": "<!-- MEM L0 TOC (scope: repo:shared · hash: 44bfc6d1d31e) -->\n## Hard Invariants\n- (none)\n\n## Memory Map\n- repo:shared: 1+ items, 0 events (budget, retry, rs, shared, sharedretrybudget)\n<!-- /MEM L0 TOC -->",
+        "token_count": 52,
+        "zone1_hash": "44bfc6d1d31e39302c55b3796b888676d0d59581cf0d9f1f1ef3191beea37e5a"
+      },
+      "zone2_xml": "<mem-recall op=\"gate\" scope=\"repo:shared\">\n[RECALL · ID#1] warning: Bound sharedRetryBudget in src/retry.rs (An unbounded sharedRetryBudget amplifies outages.)\n</mem-recall>"
+    },
+    "gate_trace_count": 2,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 1
+        },
+        "finalized": false,
+        "session_id": "sess_a",
+        "trace_ids": [
+          "ID#2"
+        ],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030004
+      },
+      {
+        "cursor": {
+          "offset": 2
+        },
+        "finalized": false,
+        "session_id": "sess_b",
+        "trace_ids": [
+          "ID#3"
+        ],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030006
+      }
+    ],
+    "step": "gate sess_b",
+    "trace_count": 3
+  },
+  {
+    "gate_response": null,
+    "gate_trace_count": 2,
+    "ledger": [
+      {
+        "cursor": {
+          "offset": 1
+        },
+        "finalized": false,
+        "session_id": "sess_a",
+        "trace_ids": [
+          "ID#2",
+          "ID#4"
+        ],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030008
+      },
+      {
+        "cursor": {
+          "offset": 2
+        },
+        "finalized": false,
+        "session_id": "sess_b",
+        "trace_ids": [
+          "ID#3"
+        ],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030006
+      }
+    ],
+    "step": "mcp search sess_a",
+    "trace_count": 4
+  },
+  {
+    "finalize_receipt": {
+      "cited": true,
+      "cursor": {
+        "offset": 1
+      },
+      "evaluated_trace_ids": [
+        "ID#2",
+        "ID#4"
+      ],
+      "finalized": true,
+      "model_updated_count": 0,
+      "outcomes": [
+        {
+          "cited": true,
+          "cited_ids": [
+            "ID#1"
+          ],
+          "trace_id": "ID#2"
+        },
+        {
+          "cited": true,
+          "cited_ids": [
+            "ID#1"
+          ],
+          "trace_id": "ID#4"
+        }
+      ],
+      "turn_id": "shared_turn_1"
+    },
+    "gate_response": null,
+    "gate_trace_count": 2,
+    "ledger": [
+      {
+        "cursor": null,
+        "finalized": true,
+        "session_id": "sess_a",
+        "trace_ids": [],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030010
+      },
+      {
+        "cursor": {
+          "offset": 2
+        },
+        "finalized": false,
+        "session_id": "sess_b",
+        "trace_ids": [
+          "ID#3"
+        ],
+        "turn_id": "shared_turn_1",
+        "updated_at": 1765000030006
+      }
+    ],
+    "step": "finalize sess_a",
+    "trace_count": 4
+  }
+]

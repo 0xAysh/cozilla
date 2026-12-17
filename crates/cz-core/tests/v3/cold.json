@@ -1,0 +1,38 @@
+{
+  "gate_traces": [
+    [
+      "repo:rc",
+      "cli",
+      "unknown",
+      "gate",
+      0.0,
+      "2490e1fb9c596bed8d227549522e1a19c6b3a8c60c4bd51d4c6b63cbc6680dc2",
+      1,
+      111,
+      "[\"it_01KBS35CG0Z1EQJT8EBDXKF5EA\",\"it_01KBS35CG0N4K4WFW8MSXB9QJ2\",\"it_01KBS35CG014M9BN88NT23W39G\"]",
+      null,
+      null,
+      "{\"candidates\":[{\"id\":\"it_01KBS35CG0Z1EQJT8EBDXKF5EA\",\"source\":\"item\",\"score\":1.1253572523932114,\"raw_bm25\":-11.51964147780469,\"bm25_norm\":0.7422620873220188,\"entity_boost\":0.35,\"scope_bonus\":0.15,\"kind_bonus\":0.18,\"trust_mult\":1.0,\"anchor_mult\":1.0,\"scope_depth\":0,\"anchor_status\":null,\"has_exact_entity_hit\":true,\"token_cost\":44,\"byte_cost\":176,\"root_id\":\"it_01KBS35CG0Z1EQJT8EBDXKF5EA\",\"citation_tokens\":[\"frobnicate_widget\"],\"pinned\":false},{\"id\":\"it_01KBS35CG0N4K4WFW8MSXB9QJ2\",\"source\":\"item\",\"score\":0.6416251195693153,\"raw_bm25\":-4.322500199794196,\"bm25_norm\":0.5193751992821923,\"entity_boost\":0.08000000000000002,\"scope_bonus\":0.15,\"kind_bonus\":0.1,\"trust_mult\":1.0,\"anchor_mult\":1.0,\"scope_depth\":0,\"anchor_status\":null,\"has_exact_entity_hit\":false,\"token_cost\":25,\"byte_cost\":97,\"root_id\":\"it_01KBS35CG0N4K4WFW8MSXB9QJ2\",\"citation_tokens\":[],\"pinned\":false},{\"id\":\"ev_01KBS35CG00SCJ012T5Z0D9TAH\",\"source\":\"event\",\"score\":0.5000011257974611,\"raw_bm25\":-7.505330490405119e-6,\"bm25_norm\":1.876329101983775e-6,\"entity_boost\":0.35,\"scope_bonus\":0.15,\"kind_bonus\":0.0,\"trust_mult\":1.0,\"anchor_mult\":1.0,\"scope_depth\":0,\"anchor_status\":null,\"has_exact_entity_hit\":true,\"token_cost\":31,\"byte_cost\":123,\"root_id\":\"ev_01KBS35CG00SCJ012T5Z0D9TAH\",\"citation_tokens\":[\"frobnicate_widget\"],\"pinned\":false},{\"id\":\"it_01KBS35CG014M9BN88NT23W39G\",\"source\":\"item\",\"score\":0.4922380327410425,\"raw_bm25\":-1.4824315027355568,\"bm25_norm\":0.27039672123507086,\"entity_boost\":0.08000000000000002,\"scope_bonus\":0.15,\"kind_bonus\":0.1,\"trust_mult\":1.0,\"anchor_mult\":1.0,\"scope_depth\":0,\"anchor_status\":null,\"has_exact_entity_hit\":false,\"token_cost\":29,\"byte_cost\":116,\"root_id\":\"it_01KBS35CG014M9BN88NT23W39G\",\"citation_tokens\":[],\"pinned\":false},{\"id\":\"it_01KBS35CG0AJ0QCZ9J776ZS1JY\",\"source\":\"item\",\"score\":0.4922380327410425,\"raw_bm25\":-1.4824315027355568,\"bm25_norm\":0.27039672123507086,\"entity_boost\":0.08000000000000002,\"scope_bonus\":0.15,\"kind_bonus\":0.1,\"trust_mult\":1.0,\"anchor_mult\":1.0,\"scope_depth\":0,\"anchor_status\":null,\"has_exact_entity_hit\":false,\"token_cost\":29,\"byte_cost\":116,\"root_id\":\"it_01KBS35CG0AJ0QCZ9J776ZS1JY\",\"citation_tokens\":[],\"pinned\":false},{\"id\":\"it_01KBS35CG0Y6AW9NV39EZT24S4\",\"source\":\"item\",\"score\":0.4922380327410425,\"raw_bm25\":-1.4824315027355568,\"bm25_norm\":0.27039672123507086,\"entity_boost\":0.08000000000000002,\"scope_bonus\":0.15,\"kind_bonus\":0.1,\"trust_mult\":1.0,\"anchor_mult\":1.0,\"scope_depth\":0,\"anchor_status\":null,\"has_exact_entity_hit\":false,\"token_cost\":29,\"byte_cost\":116,\"root_id\":\"it_01KBS35CG0Y6AW9NV39EZT24S4\",\"citation_tokens\":[],\"pinned\":false}],\"pairwise_jaccard\":[0.2,0.26666666666666666,0.11764705882352941,0.11764705882352941,0.11764705882352941,0.18181818181818182,0.18181818181818182,0.18181818181818182,0.18181818181818182,0.07692307692307693,0.07692307692307693,0.07692307692307693,1.0,1.0,1.0],\"card_overhead_tokens\":13,\"card_overhead_bytes\":52,\"decision_reason\":{\"outcome\":\"fired_exact_entity\",\"top_score\":1.1253572523932114,\"threshold\":0.52},\"trigger_candidate_id\":\"it_01KBS35CG0Z1EQJT8EBDXKF5EA\",\"zone1_recompiled\":true,\"zone1_critical_invalidation\":false,\"erasure_affected\":false}",
+      null,
+      1765000000000
+    ]
+  ],
+  "session_state": [
+    "2490e1fb9c596bed8d227549522e1a19c6b3a8c60c4bd51d4c6b63cbc6680dc2",
+    1765000000000,
+    "[\"it_01KBS35CG036AWDE3NND3TFDQ4\",\"it_01KBS35CG05TV98ZYFVPCZRK0D\"]",
+    "7c7b7159b26e0012949404c33b2c034fabd34cfe4a6e106522a298e3c2fc22a9",
+    1765000000000,
+    "repo:rc",
+    "alice:human",
+    0
+  ],
+  "session_turns": [
+    [
+      "turn_1",
+      1,
+      "{\"offset\":7}",
+      0
+    ]
+  ]
+}

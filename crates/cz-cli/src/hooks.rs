@@ -5,9 +5,10 @@ use std::io::{BufRead, Read, Seek, SeekFrom, Write};
 
 use serde_json::{Value, json};
 
+use cz_coding::{CodingHarness, GateRequest};
 use cz_core::{
-    ChannelName, Clock, Entropy, FinalizeTurnRequest, GateRequest, IngestRequest, Kernel,
-    KernelError, ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs,
+    ChannelName, Clock, Entropy, FinalizeTurnRequest, IngestRequest, Kernel, KernelError,
+    ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs,
 };
 
 use crate::config::LaunchConfig;
@@ -150,7 +151,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             )?;
 
             // `run_gate` atomically starts `session_turns` AND persists `turn_cursor` in one tx.
-            let resp = kernel.run_gate(GateRequest {
+            let resp = CodingHarness::with_default_policy(kernel)?.run_gate(GateRequest {
                 ctx,
                 scope_chain,
                 prompt,
