@@ -1591,3 +1591,120 @@ fn codex_init_fails_safe_on_escaped_mcp_servers_keys_without_appending() {
         );
     }
 }
+
+#[test]
+fn relative_db_and_harness_paths_resolve_against_launch_cwd_not_workspace_root() {
+    let env = TestEnv::new(4073);
+    let nested_cwd = env.repo_dir.join("a/b");
+    fs::create_dir_all(&nested_cwd).unwrap();
+
+    // Case 1: cwd is `repo/a/b`, `--workspace-root` is `repo`, `--db ../oops.db` resolves to
+    // `repo/a/oops.db` (inside the worktree) and MUST be refused with `ERR_PRIVILEGE_VIOLATION`
+    // (previously resolved against `repo` -> `repo/../oops.db`, bypassing INV-03).
+    let outside_mem_home = env.scratch_dir.join("mem-home-rel-db");
+    let launch_db = env.launch_with_env(
+        &nested_cwd,
+        &[("MEM_HOME", outside_mem_home.to_str().unwrap())],
+    );
+    let (code_db, io_db) = run_cli(
+        &env.dummy_kernel,
+        &launch_db,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            env.repo_dir.to_str().unwrap(),
+            "--db",
+            "../oops.db",
+            "init",
+        ],
+    );
+    assert_eq!(
+        code_db,
+        3,
+        "stdout={} stderr={}",
+        io_db.stdout_str(),
+        io_db.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_db)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(!env.repo_dir.join("a/oops.db").exists());
+    assert!(!outside_mem_home.exists());
+
+    // Case 2: cwd is `repo/a/b`, `--workspace-root` is `repo`, relative `CODEX_HOME=../inside-codex`
+    // resolves to `repo/a/inside-codex` (inside the worktree) and MUST be refused.
+    let launch_codex_in = env.launch_with_env(
+        &nested_cwd,
+        &[
+            ("MEM_HOME", outside_mem_home.to_str().unwrap()),
+            ("CODEX_HOME", "../inside-codex"),
+        ],
+    );
+    let (code_in, io_in) = run_cli(
+        &env.dummy_kernel,
+        &launch_codex_in,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            env.repo_dir.to_str().unwrap(),
+            "init",
+            "--harness",
+            "codex",
+        ],
+    );
+    assert_eq!(
+        code_in,
+        3,
+        "stdout={} stderr={}",
+        io_in.stdout_str(),
+        io_in.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_in)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(!env.repo_dir.join("a/inside-codex").exists());
+    assert!(!outside_mem_home.exists());
+
+    // Case 3: cwd is OUTSIDE the repo (`scratch/launch-dir`), `--workspace-root` is `repo`,
+    // relative `CODEX_HOME=rel-codex` and `MEM_HOME=rel-mem` resolve against `launch-dir` (outside
+    // the repo), succeed, and write into `launch-dir`, NOT inside `repo`.
+    let outside_cwd = env.scratch_dir.join("launch-dir");
+    fs::create_dir_all(&outside_cwd).unwrap();
+    let launch_out = env.launch_with_env(
+        &outside_cwd,
+        &[("MEM_HOME", "rel-mem"), ("CODEX_HOME", "rel-codex")],
+    );
+    let (code_out, io_out) = run_cli(
+        &env.dummy_kernel,
+        &launch_out,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            env.repo_dir.to_str().unwrap(),
+            "--db",
+            "rel-mem/custom.db",
+            "init",
+            "--harness",
+            "codex",
+        ],
+    );
+    assert_eq!(
+        code_out,
+        0,
+        "stdout={} stderr={}",
+        io_out.stdout_str(),
+        io_out.stderr_str()
+    );
+    let rep_out = parse_stdout_json(&io_out);
+    assert_eq!(
+        rep_out["mem_home"],
+        outside_cwd.join("rel-mem").to_str().unwrap()
+    );
+    assert_eq!(
+        rep_out["db_path"],
+        outside_cwd.join("rel-mem/custom.db").to_str().unwrap()
+    );
+    assert!(outside_cwd.join("rel-mem").is_dir());
+    assert!(outside_cwd.join("rel-codex/config.toml").is_file());
+    assert!(!env.repo_dir.join("rel-mem").exists());
+    assert!(!env.repo_dir.join("rel-codex").exists());
+}

@@ -70,6 +70,10 @@ pub struct LaunchConfig {
     pub parent_scope: Option<ScopeId>,
     /// Workspace root from `--workspace-root`, `MEM_WORKSPACE_ROOT`, or current directory.
     pub workspace_root: Option<WorkspaceRoot>,
+    /// Raw process working directory captured at launch (`std::env::current_dir()` in production,
+    /// injectable via [`Self::from_lookup`]). Used to resolve relative destination paths and
+    /// discover enclosing Git worktrees even when the cwd cannot parse as a `WorkspaceRoot`.
+    pub launch_cwd: Option<PathBuf>,
     /// Default model identifier from `MEM_MODEL_ID`, if set.
     pub model_id: Option<String>,
     /// Harness process ID for `$MEM_HOME/sessions/<pid>.session` fallback (`OPEN-06`).
@@ -189,6 +193,7 @@ impl LaunchConfig {
             env_extra_roots,
             parent_scope,
             workspace_root,
+            launch_cwd: cwd.map(Path::to_path_buf),
             model_id,
             harness_pid,
             debug,
@@ -212,6 +217,7 @@ impl LaunchConfig {
             env_extra_roots: Vec::new(),
             parent_scope: None,
             workspace_root: None,
+            launch_cwd: None,
             model_id: None,
             harness_pid: None,
             debug: false,
@@ -254,6 +260,33 @@ impl LaunchConfig {
             Some(author) => Ok(author.clone()),
             None => AuthorId::parse("local:human"),
         }
+    }
+
+    /// Resolve a destination path against `launch_cwd` once into an absolute `PathBuf`.
+    ///
+    /// Absolute paths are returned as-is. Relative paths require an absolute `launch_cwd`;
+    /// fails closed with [`KernelError::InvalidInput`] when `launch_cwd` is missing or relative.
+    pub(crate) fn resolve_path_against_launch_cwd(
+        &self,
+        path: &Path,
+    ) -> Result<PathBuf, KernelError> {
+        if path.is_absolute() {
+            return Ok(path.to_path_buf());
+        }
+        let cwd = self.launch_cwd.as_deref().ok_or_else(|| {
+            KernelError::InvalidInput(format!(
+                "cannot resolve relative path '{}' without a known launch working directory",
+                path.display()
+            ))
+        })?;
+        if !cwd.is_absolute() {
+            return Err(KernelError::InvalidInput(format!(
+                "cannot resolve relative path '{}' against non-absolute launch working directory '{}'",
+                path.display(),
+                cwd.display()
+            )));
+        }
+        Ok(cwd.join(path))
     }
 
     /// Build a `KernelConfig` for `self.db_path`, applying `MEM_MODEL_ID` and any live `model_override`.

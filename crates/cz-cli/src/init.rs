@@ -109,6 +109,8 @@ struct PlannedFile {
 
 struct PreflightContext {
     binding: LaunchBinding,
+    mem_home: PathBuf,
+    db_path: PathBuf,
     mem_binary: PathBuf,
 }
 
@@ -399,10 +401,9 @@ fn check_inv03_guard(
             None => return Ok(()),
         },
     };
-    let base_dir = binding.workspace_root.as_deref();
 
-    let canon_mem_home_parent = resolve_canonical_parent(mem_home, base_dir)?;
-    let canon_mem_home = resolve_canonical_path(mem_home, base_dir)?;
+    let canon_mem_home_parent = resolve_canonical_parent(mem_home, None)?;
+    let canon_mem_home = resolve_canonical_path(mem_home, None)?;
     if canon_mem_home_parent.starts_with(&wt_root) || canon_mem_home.starts_with(&wt_root) {
         return Err(KernelError::PrivilegeViolation(format!(
             "refusing to initialize MEM_HOME '{}' inside Git worktree '{}' (INV-03)",
@@ -411,8 +412,8 @@ fn check_inv03_guard(
         )));
     }
 
-    let canon_db_parent = resolve_canonical_parent(db_path, base_dir)?;
-    let canon_db = resolve_canonical_path(db_path, base_dir)?;
+    let canon_db_parent = resolve_canonical_parent(db_path, None)?;
+    let canon_db = resolve_canonical_path(db_path, None)?;
     if canon_db_parent.starts_with(&wt_root) || canon_db.starts_with(&wt_root) {
         return Err(KernelError::PrivilegeViolation(format!(
             "refusing to initialize store '{}' inside Git worktree '{}' (INV-03)",
@@ -422,8 +423,8 @@ fn check_inv03_guard(
     }
 
     for target in target_files {
-        let canon_parent = resolve_canonical_parent(target, base_dir)?;
-        let canon_target = resolve_canonical_path(target, base_dir)?;
+        let canon_parent = resolve_canonical_parent(target, None)?;
+        let canon_target = resolve_canonical_path(target, None)?;
         if canon_parent.starts_with(&wt_root) || canon_target.starts_with(&wt_root) {
             return Err(KernelError::PrivilegeViolation(format!(
                 "refusing to write harness config '{}' inside Git worktree '{}' (INV-03)",
@@ -437,9 +438,14 @@ fn check_inv03_guard(
 
 fn claude_settings_path(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
     if let Some(ref dir) = launch.claude_config_dir {
-        Ok(dir.join("settings.json"))
+        Ok(launch
+            .resolve_path_against_launch_cwd(dir)?
+            .join("settings.json"))
     } else if let Some(ref home) = launch.user_home {
-        Ok(home.join(".claude").join("settings.json"))
+        Ok(launch
+            .resolve_path_against_launch_cwd(home)?
+            .join(".claude")
+            .join("settings.json"))
     } else {
         Err(KernelError::InvalidInput(
             "HOME or CLAUDE_CONFIG_DIR must be set to configure Claude Code".to_owned(),
@@ -449,9 +455,13 @@ fn claude_settings_path(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
 
 fn claude_json_path(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
     if let Some(ref dir) = launch.claude_config_dir {
-        Ok(dir.join(".claude.json"))
+        Ok(launch
+            .resolve_path_against_launch_cwd(dir)?
+            .join(".claude.json"))
     } else if let Some(ref home) = launch.user_home {
-        Ok(home.join(".claude.json"))
+        Ok(launch
+            .resolve_path_against_launch_cwd(home)?
+            .join(".claude.json"))
     } else {
         Err(KernelError::InvalidInput(
             "HOME or CLAUDE_CONFIG_DIR must be set to configure Claude Code".to_owned(),
@@ -459,18 +469,25 @@ fn claude_json_path(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
     }
 }
 
-fn claude_config_dir(launch: &LaunchConfig) -> Option<PathBuf> {
-    launch
-        .claude_config_dir
-        .clone()
-        .or_else(|| launch.user_home.as_ref().map(|h| h.join(".claude")))
+fn claude_config_dir(launch: &LaunchConfig) -> Result<Option<PathBuf>, KernelError> {
+    if let Some(ref dir) = launch.claude_config_dir {
+        Ok(Some(launch.resolve_path_against_launch_cwd(dir)?))
+    } else if let Some(ref home) = launch.user_home {
+        Ok(Some(
+            launch
+                .resolve_path_against_launch_cwd(home)?
+                .join(".claude"),
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 fn codex_home_dir(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
     if let Some(ref dir) = launch.codex_home {
-        Ok(dir.clone())
+        launch.resolve_path_against_launch_cwd(dir)
     } else if let Some(ref home) = launch.user_home {
-        Ok(home.join(".codex"))
+        Ok(launch.resolve_path_against_launch_cwd(home)?.join(".codex"))
     } else {
         Err(KernelError::InvalidInput(
             "HOME or CODEX_HOME must be set to configure Codex CLI".to_owned(),
@@ -478,18 +495,27 @@ fn codex_home_dir(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
     }
 }
 
-fn codex_home_opt(launch: &LaunchConfig) -> Option<PathBuf> {
-    launch
-        .codex_home
-        .clone()
-        .or_else(|| launch.user_home.as_ref().map(|h| h.join(".codex")))
+fn codex_home_opt(launch: &LaunchConfig) -> Result<Option<PathBuf>, KernelError> {
+    if let Some(ref dir) = launch.codex_home {
+        Ok(Some(launch.resolve_path_against_launch_cwd(dir)?))
+    } else if let Some(ref home) = launch.user_home {
+        Ok(Some(
+            launch.resolve_path_against_launch_cwd(home)?.join(".codex"),
+        ))
+    } else {
+        Ok(None)
+    }
 }
 
 fn t3_settings_path(launch: &LaunchConfig) -> Result<PathBuf, KernelError> {
     let home = launch.user_home.as_ref().ok_or_else(|| {
         KernelError::InvalidInput("HOME must be set to configure T3 Code".to_owned())
     })?;
-    Ok(home.join(".t3").join("userdata").join("settings.json"))
+    Ok(launch
+        .resolve_path_against_launch_cwd(home)?
+        .join(".t3")
+        .join("userdata")
+        .join("settings.json"))
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -519,12 +545,12 @@ fn planned_target_paths(
         }
         Harness::T3 => {
             let mut paths = vec![t3_settings_path(launch)?];
-            if let Some(cdir) = claude_config_dir(launch)
+            if let Some(cdir) = claude_config_dir(launch)?
                 && dir_exists(&cdir)
             {
                 paths.push(cdir.join("settings.json"));
             }
-            if let Some(xdir) = codex_home_opt(launch)
+            if let Some(xdir) = codex_home_opt(launch)?
                 && dir_exists(&xdir)
             {
                 paths.push(xdir.join("hooks.json"));
@@ -1452,7 +1478,7 @@ fn plan_harness(
                 notices,
             )?];
 
-            if let Some(cdir) = claude_config_dir(launch)
+            if let Some(cdir) = claude_config_dir(launch)?
                 && dir_exists(&cdir)
             {
                 planned.push(plan_claude_settings(
@@ -1470,7 +1496,7 @@ fn plan_harness(
                 ));
             }
 
-            if let Some(xdir) = codex_home_opt(launch) {
+            if let Some(xdir) = codex_home_opt(launch)? {
                 if dir_exists(&xdir) {
                     planned.push(plan_codex_hooks(
                         xdir.join("hooks.json"),
@@ -1751,14 +1777,18 @@ fn preflight_init(
 ) -> Result<PreflightContext, KernelError> {
     let binding = launch.resolve_binding(None, &[], None)?;
     let mem_binary = verify_mem_binary(launch.mem_binary.as_deref())?;
+    let mem_home = launch.resolve_path_against_launch_cwd(&launch.mem_home)?;
+    let db_path = launch.resolve_path_against_launch_cwd(&launch.db_path)?;
     let targets = planned_target_paths(launch, harness)?;
-    check_inv03_guard(&binding, &launch.mem_home, &launch.db_path, &targets)?;
-    check_db_path_not_symlink(&launch.db_path)?;
+    check_inv03_guard(&binding, &mem_home, &db_path, &targets)?;
+    check_db_path_not_symlink(&db_path)?;
     if !print {
         check_no_symlinked_targets(harness, &targets)?;
     }
     Ok(PreflightContext {
         binding,
+        mem_home,
+        db_path,
         mem_binary,
     })
 }
@@ -1766,9 +1796,23 @@ fn preflight_init(
 /// Validated, side-effect-free `mem init` execution plan (`CLI-06a`, `INV-03`).
 pub(crate) struct InitPlan {
     binding: LaunchBinding,
+    mem_home: PathBuf,
+    db_path: PathBuf,
     mem_binary: String,
     planned_files: Vec<PlannedFile>,
     notices: Vec<String>,
+}
+
+impl InitPlan {
+    /// Absolute `$MEM_HOME` path resolved once against `launch_cwd`.
+    pub(crate) fn mem_home(&self) -> &Path {
+        &self.mem_home
+    }
+
+    /// Absolute `store.db` path resolved once against `launch_cwd`.
+    pub(crate) fn db_path(&self) -> &Path {
+        &self.db_path
+    }
 }
 
 /// Validate binding, executable `mem` binary, `INV-03`, symlink guards, and all harness target
@@ -1787,6 +1831,8 @@ pub(crate) fn plan_init(
     };
     Ok(InitPlan {
         binding: preflight.binding,
+        mem_home: preflight.mem_home,
+        db_path: preflight.db_path,
         mem_binary,
         planned_files,
         notices,
@@ -1795,7 +1841,6 @@ pub(crate) fn plan_init(
 
 /// Commit a previously validated [`InitPlan`] and render the JSON or human report (`CLI-06a`).
 pub(crate) fn commit_and_report_init(
-    launch: &LaunchConfig,
     plan: InitPlan,
     harness: Option<Harness>,
     print: bool,
@@ -1805,8 +1850,8 @@ pub(crate) fn commit_and_report_init(
     let files = commit_planned_files(plan.planned_files)?;
 
     let report = InitReport {
-        mem_home: launch.mem_home.to_string_lossy().into_owned(),
-        db_path: launch.db_path.to_string_lossy().into_owned(),
+        mem_home: plan.mem_home.to_string_lossy().into_owned(),
+        db_path: plan.db_path.to_string_lossy().into_owned(),
         mem_binary: plan.mem_binary,
         harness: harness.map(Harness::as_str),
         mode: if print { "print" } else { "write" },
@@ -1869,8 +1914,8 @@ pub(crate) fn cmd_init(
     io: &mut CliIo<'_>,
 ) -> Result<i32, KernelError> {
     let plan = plan_init(launch, harness, print)?;
-    ensure_mem_home(&launch.mem_home)?;
-    commit_and_report_init(launch, plan, harness, print, as_json, io)
+    ensure_mem_home(plan.mem_home())?;
+    commit_and_report_init(plan, harness, print, as_json, io)
 }
 
 #[cfg(test)]

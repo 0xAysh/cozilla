@@ -309,3 +309,79 @@ fn init_process_refuses_symlinked_store_db_before_any_write() {
     assert!(!home_dir.join(".claude").exists());
     assert!(!home_dir.join(".claude.json").exists());
 }
+
+#[test]
+fn init_process_resolves_relative_db_and_harness_against_launch_cwd_not_workspace_root() {
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let repo_dir = init_git_repo(&root_canon.join("repo"), &home_dir);
+    let nested_cwd = repo_dir.join("a/b");
+    fs::create_dir_all(&nested_cwd).unwrap();
+
+    // From `repo/a/b`, `--workspace-root $repo --db ../oops.db init` resolves to `repo/a/oops.db`
+    // and MUST fail with exit 3 (`ERR_PRIVILEGE_VIOLATION`) without creating `repo/a/oops.db`.
+    let out = run_mem_process(
+        &nested_cwd,
+        &home_dir,
+        &mem_home,
+        &[],
+        &[
+            "--json",
+            "--workspace-root",
+            repo_dir.to_str().unwrap(),
+            "--db",
+            "../oops.db",
+            "init",
+        ],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(parse_stdout_json(&out)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(
+        !repo_dir.join("a/oops.db").exists(),
+        "relative --db inside worktree must not be created"
+    );
+    assert!(!mem_home.exists());
+
+    // From an outside cwd with `--workspace-root $repo`, relative `--db` and `CLAUDE_CONFIG_DIR`
+    // resolve against the launch cwd and create `store.db` and harness files there.
+    let outside_cwd = root_canon.join("outside-cwd");
+    fs::create_dir_all(&outside_cwd).unwrap();
+    let out_ok = run_mem_process(
+        &outside_cwd,
+        &home_dir,
+        &mem_home,
+        &[("CLAUDE_CONFIG_DIR", "rel-claude")],
+        &[
+            "--json",
+            "--workspace-root",
+            repo_dir.to_str().unwrap(),
+            "--db",
+            "rel.db",
+            "init",
+            "--harness",
+            "claude",
+        ],
+    );
+    assert_eq!(
+        out_ok.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out_ok.stdout),
+        String::from_utf8_lossy(&out_ok.stderr),
+    );
+    let rep = parse_stdout_json(&out_ok);
+    assert_eq!(rep["db_path"], outside_cwd.join("rel.db").to_str().unwrap());
+    assert!(outside_cwd.join("rel.db").is_file());
+    assert!(outside_cwd.join("rel-claude/settings.json").is_file());
+    assert!(!repo_dir.join("rel.db").exists());
+    assert!(!repo_dir.join("rel-claude").exists());
+}

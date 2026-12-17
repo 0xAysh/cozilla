@@ -368,14 +368,16 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
 
         if let Commands::Init { harness, print } = cli.command {
             let plan = init::plan_init(&launch, harness, print)?;
-            init::ensure_mem_home(&launch.mem_home)?;
+            init::ensure_mem_home(plan.mem_home())?;
+            let mut kernel_cfg = launch.kernel_config(None);
+            kernel_cfg.db_path = plan.db_path().to_path_buf();
             let _kernel = Kernel::open(
-                launch.kernel_config(None),
+                kernel_cfg,
                 OsClock::new(),
                 OsWorkspaceFs::new(),
                 OsEntropy::new(),
             )?;
-            return init::commit_and_report_init(&launch, plan, harness, print, as_json, io);
+            return init::commit_and_report_init(plan, harness, print, as_json, io);
         }
 
         if is_mcp {
