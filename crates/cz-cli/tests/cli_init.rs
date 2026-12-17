@@ -1135,3 +1135,117 @@ fn print_mode_writes_no_harness_files_and_emits_valid_snippets_for_all_harnesses
     assert!(human.contains("notice: Run /hooks inside Codex"));
     assert!(!env.home_dir.join(".codex").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn symlinked_harness_target_is_refused_in_write_mode_and_allowed_in_print_mode() {
+    use std::os::unix::fs::symlink;
+
+    let env = TestEnv::new(4050);
+    let dotfiles_dir = env.scratch_dir.join("dotfiles");
+    fs::create_dir_all(&dotfiles_dir).unwrap();
+    let dotfiles_settings = dotfiles_dir.join("claude-settings.json");
+    let orig_dotfiles_bytes = "{\n  \"theme\": \"dotfiles-keep\"\n}\n";
+    fs::write(&dotfiles_settings, orig_dotfiles_bytes).unwrap();
+
+    let claude_dir = env.home_dir.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let settings_link = claude_dir.join("settings.json");
+    symlink(&dotfiles_settings, &settings_link).unwrap();
+
+    let launch = env.launch_with_env(&env.repo_dir, &[]);
+
+    // (a) Write mode refuses the whole init before creating any file or `$MEM_HOME`.
+    let (code_w, io_w) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code_w,
+        3,
+        "stdout={} stderr={}",
+        io_w.stdout_str(),
+        io_w.stderr_str()
+    );
+    let err_json = parse_stdout_json(&io_w);
+    assert_eq!(err_json["code"], "ERR_PRIVILEGE_VIOLATION");
+    let msg = err_json["message"].as_str().unwrap();
+    assert!(
+        msg.contains(settings_link.to_str().unwrap()),
+        "error message must name symlink path: {msg}"
+    );
+    assert!(
+        msg.contains("mem init --harness claude --print"),
+        "error message must suggest --print command: {msg}"
+    );
+    assert!(
+        fs::symlink_metadata(&settings_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must remain intact"
+    );
+    assert_eq!(
+        fs::read_to_string(&dotfiles_settings).unwrap(),
+        orig_dotfiles_bytes,
+        "symlink target bytes must remain unchanged"
+    );
+    assert!(!env.home_dir.join(".claude.json").exists());
+    assert!(!claude_dir.join("settings.json.mem-init.bak").exists());
+    assert!(!launch.mem_home.exists());
+
+    // (b) Same layout with `--print` succeeds and reports the path without modifying anything.
+    let (code_p, io_p) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude", "--print"],
+    );
+    assert_eq!(
+        code_p,
+        0,
+        "stdout={} stderr={}",
+        io_p.stdout_str(),
+        io_p.stderr_str()
+    );
+    let rep_p = parse_stdout_json(&io_p);
+    assert_eq!(rep_p["mode"], "print");
+    let files_p = rep_p["files"].as_array().unwrap();
+    assert_eq!(files_p.len(), 2);
+    assert_eq!(files_p[0]["path"], settings_link.to_str().unwrap());
+    assert_eq!(files_p[0]["action"], "printed");
+    assert_eq!(files_p[1]["action"], "printed");
+    assert!(
+        fs::symlink_metadata(&settings_link)
+            .unwrap()
+            .file_type()
+            .is_symlink()
+    );
+    assert_eq!(
+        fs::read_to_string(&dotfiles_settings).unwrap(),
+        orig_dotfiles_bytes
+    );
+    assert!(!env.home_dir.join(".claude.json").exists());
+
+    // (c) Dangling symlinked Codex `config.toml` is also refused in write mode before creating hooks/rules.
+    let codex_dir = env.home_dir.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let dangling_toml = codex_dir.join("config.toml");
+    symlink(dotfiles_dir.join("does-not-exist.toml"), &dangling_toml).unwrap();
+    let (code_x, io_x) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_x, 3);
+    let err_x = parse_stdout_json(&io_x);
+    assert_eq!(err_x["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(
+        err_x["message"]
+            .as_str()
+            .unwrap()
+            .contains("mem init --harness codex --print")
+    );
+    assert!(!codex_dir.join("hooks.json").exists());
+    assert!(!codex_dir.join("rules").exists());
+}

@@ -708,7 +708,7 @@ fn merge_mcp_server_into_object(
 
 #[allow(clippy::disallowed_methods)]
 fn read_existing_file(path: &Path) -> Result<Option<(Vec<u8>, u32)>, KernelError> {
-    let meta = match fs::metadata(path) {
+    let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
         Err(err) => {
@@ -718,6 +718,12 @@ fn read_existing_file(path: &Path) -> Result<Option<(Vec<u8>, u32)>, KernelError
             )));
         }
     };
+    if meta.file_type().is_symlink() {
+        return Err(KernelError::PrivilegeViolation(format!(
+            "refusing to modify symlinked harness target '{}'",
+            path.display()
+        )));
+    }
     if !meta.is_file() {
         return Err(KernelError::InvalidInput(format!(
             "target path '{}' exists and is not a regular file",
@@ -1460,27 +1466,62 @@ fn commit_planned_files(planned: Vec<PlannedFile>) -> Result<Vec<InitFileReport>
     Ok(reports)
 }
 
+fn check_no_symlinked_targets(
+    harness: Option<Harness>,
+    target_files: &[PathBuf],
+) -> Result<(), KernelError> {
+    let hint = match harness {
+        Some(h) => format!("mem init --harness {} --print", h.as_str()),
+        None => "mem init --print".to_owned(),
+    };
+    for target in target_files {
+        match fs::symlink_metadata(target) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(KernelError::PrivilegeViolation(format!(
+                    "refusing to modify symlinked harness target '{}'; run `{hint}` to apply the snippet manually",
+                    target.display()
+                )));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(err) => {
+                return Err(KernelError::Storage(format!(
+                    "failed inspecting harness target '{}': {err}",
+                    target.display()
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
 fn preflight_init(
     launch: &LaunchConfig,
     harness: Option<Harness>,
+    print: bool,
 ) -> Result<PreflightContext, KernelError> {
     let binding = launch.resolve_binding(None, &[], None)?;
     let mem_binary = verify_mem_binary(launch.mem_binary.as_deref())?;
     let targets = planned_target_paths(launch, harness)?;
     check_inv03_guard(&binding, &launch.mem_home, &launch.db_path, &targets)?;
+    if !print {
+        check_no_symlinked_targets(harness, &targets)?;
+    }
     Ok(PreflightContext {
         binding,
         mem_binary,
     })
 }
 
-/// Process-entry preflight for `mem init`: validates binding, `mem_binary`, and `INV-03`,
-/// then creates/tightens `$MEM_HOME` (`0700`) strictly BEFORE `Kernel::open` (`CLI-06a`).
+/// Process-entry preflight for `mem init`: validates binding, `mem_binary`, `INV-03`, and
+/// symlinked targets (in write mode), then creates/tightens `$MEM_HOME` (`0700`) strictly
+/// BEFORE `Kernel::open` (`CLI-06a`).
 pub(crate) fn preflight_and_prepare_mem_home(
     launch: &LaunchConfig,
     harness: Option<Harness>,
+    print: bool,
 ) -> Result<(), KernelError> {
-    let _ = preflight_init(launch, harness)?;
+    let _ = preflight_init(launch, harness, print)?;
     ensure_mem_home(&launch.mem_home)
 }
 
@@ -1514,7 +1555,7 @@ pub(crate) fn cmd_init<C: Clock, F: WorkspaceFs, E: Entropy>(
     harness: Option<Harness>,
     print: bool,
 ) -> Result<i32, KernelError> {
-    let preflight = preflight_init(env.launch, harness)?;
+    let preflight = preflight_init(env.launch, harness, print)?;
     let mem_bin_str = preflight.mem_binary.to_string_lossy().into_owned();
 
     // Plan all harness file edits before mutating disk so invalid existing files fail cleanly.

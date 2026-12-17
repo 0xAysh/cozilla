@@ -354,8 +354,8 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
     let result = (|| -> Result<i32, KernelError> {
         let launch = LaunchConfig::from_env(&overrides)?;
 
-        if let Commands::Init { harness, .. } = cli.command {
-            init::preflight_and_prepare_mem_home(&launch, harness)?;
+        if let Commands::Init { harness, print } = cli.command {
+            init::preflight_and_prepare_mem_home(&launch, harness, print)?;
         }
 
         if is_mcp {
