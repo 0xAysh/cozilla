@@ -1004,3 +1004,134 @@ fn t3_init_writes_t3_mcp_conditional_provider_hooks_and_warns_on_duplicate_mcp()
         assert_eq!(entry["action"], "unchanged", "entry={entry}");
     }
 }
+
+#[test]
+fn print_mode_writes_no_harness_files_and_emits_valid_snippets_for_all_harnesses() {
+    let env = TestEnv::new(4040);
+    let launch = env.launch_with_env(&env.repo_dir, &[]);
+    let bin = env.mem_bin.to_str().unwrap();
+
+    // 1. `--harness claude --print`
+    let (code_c, io_c) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude", "--print"],
+    );
+    assert_eq!(
+        code_c,
+        0,
+        "stdout={} stderr={}",
+        io_c.stdout_str(),
+        io_c.stderr_str()
+    );
+    let rep_c = parse_stdout_json(&io_c);
+    assert_eq!(rep_c["harness"], "claude");
+    assert_eq!(rep_c["mode"], "print");
+    // Step 1 ran: `$MEM_HOME` and `store.db` exist.
+    assert!(launch.mem_home.is_dir());
+    assert!(launch.db_path.is_file());
+    // Zero harness files written.
+    assert!(!env.home_dir.join(".claude").exists());
+    assert!(!env.home_dir.join(".claude.json").exists());
+
+    let files_c = rep_c["files"].as_array().unwrap();
+    assert_eq!(files_c.len(), 2);
+    for entry in files_c {
+        assert_eq!(entry["action"], "printed");
+        let snippet = entry["snippet"].as_str().unwrap();
+        let parsed: Value =
+            serde_json::from_str(snippet).expect("Claude snippet must be valid JSON");
+        assert!(parsed.is_object());
+    }
+    let claude_settings_snip: Value =
+        serde_json::from_str(files_c[0]["snippet"].as_str().unwrap()).unwrap();
+    assert_eq!(
+        claude_settings_snip["permissions"]["deny"]
+            .as_array()
+            .unwrap()
+            .len(),
+        12
+    );
+    let claude_mcp_snip: Value =
+        serde_json::from_str(files_c[1]["snippet"].as_str().unwrap()).unwrap();
+    assert_eq!(claude_mcp_snip["mcpServers"]["mem"]["command"], bin);
+
+    // 2. `--harness codex --print`
+    let (code_x, io_x) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex", "--print"],
+    );
+    assert_eq!(code_x, 0, "stderr={}", io_x.stderr_str());
+    let rep_x = parse_stdout_json(&io_x);
+    assert_eq!(rep_x["harness"], "codex");
+    assert_eq!(rep_x["mode"], "print");
+    assert!(!env.home_dir.join(".codex").exists());
+
+    let files_x = rep_x["files"].as_array().unwrap();
+    assert_eq!(files_x.len(), 3);
+    for entry in files_x {
+        assert_eq!(entry["action"], "printed");
+        assert!(!entry["snippet"].as_str().unwrap().is_empty());
+    }
+    assert!(
+        files_x[0]["snippet"]
+            .as_str()
+            .unwrap()
+            .contains("[mcp_servers.mem]")
+    );
+    let codex_hooks_snip: Value = serde_json::from_str(files_x[1]["snippet"].as_str().unwrap())
+        .expect("Codex hooks snippet must be valid JSON");
+    assert!(codex_hooks_snip["hooks"]["PostToolUse"].is_array());
+    assert_eq!(
+        files_x[2]["snippet"]
+            .as_str()
+            .unwrap()
+            .matches("prefix_rule(")
+            .count(),
+        6
+    );
+    assert!(
+        rep_x["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|n| n.as_str().unwrap().contains("/hooks"))
+    );
+
+    // 3. `--harness t3 --print` (with no provider dirs, plus human-readable output check)
+    let (code_t, io_t) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "t3", "--print"],
+    );
+    assert_eq!(code_t, 0, "stderr={}", io_t.stderr_str());
+    let rep_t = parse_stdout_json(&io_t);
+    assert_eq!(rep_t["harness"], "t3");
+    assert_eq!(rep_t["mode"], "print");
+    assert!(!env.home_dir.join(".t3").exists());
+    let files_t = rep_t["files"].as_array().unwrap();
+    assert_eq!(files_t.len(), 1);
+    assert_eq!(files_t[0]["action"], "printed");
+    let t3_snip: Value = serde_json::from_str(files_t[0]["snippet"].as_str().unwrap())
+        .expect("T3 snippet must be valid JSON");
+    assert_eq!(
+        t3_snip["mcpServers"]["mem"]["env"]["MEM_AUTHOR"],
+        "t3:agent"
+    );
+
+    // Human output (non-`--json`) in print mode prints concise lines, target path, and snippet.
+    let (code_h, io_h) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "init", "--harness", "codex", "--print"],
+    );
+    assert_eq!(code_h, 0, "stderr={}", io_h.stderr_str());
+    let human = io_h.stdout_str();
+    assert!(human.contains("mem_home: "));
+    assert!(human.contains("scope: repo:"));
+    assert!(human.contains("target: "));
+    assert!(human.contains("[mcp_servers.mem]"));
+    assert!(human.contains("notice: Run /hooks inside Codex"));
+    assert!(!env.home_dir.join(".codex").exists());
+}
