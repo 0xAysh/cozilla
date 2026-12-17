@@ -1690,3 +1690,94 @@ fn keyed_turn_events_use_canonical_title_and_store_payload_title_in_meta() {
     assert_eq!(ev2.title, "agent turn");
     assert_eq!(ev2.meta["title"], "display title for t2");
 }
+
+#[test]
+fn stop_leaves_turn_open_and_reports_unreadable_when_transcript_unreadable_without_inline_text() {
+    let (dir, launch, kernel) = open_sim_kernel("unknown", 1093);
+    let scope = ScopeId::parse("ws:turns").unwrap();
+    let transcript = dir.path().join("vanishing.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let sid_str = "sess_stop_unreadable";
+    let sid = SessionId::parse(sid_str).unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Submit turn `u1` with a regular transcript.
+    let sub = run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({
+            "session_id": sid_str,
+            "turn_id": "u1",
+            "prompt": "Check unreadable stop",
+            "transcript_path": transcript.to_str().unwrap(),
+        }),
+    );
+    assert_eq!(sub["turn_id"], "u1");
+
+    // 2. Temporarily remove transcript and send Stop without inline assistant text.
+    fs::remove_file(&transcript).unwrap();
+    let (stop_code, stop_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": sid_str,
+            "turn_id": "u1",
+            "prompt": "Check unreadable stop",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(stop_code, 0, "stderr={}", stop_io.stderr_str());
+    assert!(
+        stop_io.stderr_str().contains("unreadable"),
+        "expected stderr warning about unreadable transcript, got: {}",
+        stop_io.stderr_str()
+    );
+    let stop_json = parse_stdout_json(&stop_io);
+    assert_eq!(stop_json["capture"], "unreadable");
+    assert_eq!(stop_json["event_id"], Value::Null);
+    assert_eq!(stop_json["turn_id"], Value::Null);
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("u1"))
+            .unwrap()
+            .unwrap()
+            .finalized,
+        "Stop on unreadable transcript must leave turn open for retry"
+    );
+
+    // 3. Restore transcript with the answer -> manual `mem catchup` recovers and finalizes `u1`.
+    fs::write(
+        &transcript,
+        "{\"type\":\"assistant\",\"content\":\"answer restored after unreadable stop\"}\n",
+    )
+    .unwrap();
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--session",
+            sid_str,
+            "catchup",
+            "--scope",
+            scope.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu_code, 0, "stderr={}", cu_io.stderr_str());
+    let cu_json = parse_stdout_json(&cu_io);
+    assert_eq!(cu_json["status"], "recovered");
+    assert_eq!(cu_json["finalized"], true);
+    assert!(
+        kernel
+            .get_turn(&sid, Some("u1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+}

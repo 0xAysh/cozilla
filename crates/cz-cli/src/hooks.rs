@@ -377,7 +377,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .get("transcript_path")
                 .and_then(Value::as_str)
                 .filter(|path| !path.is_empty());
-            let (transcript_text, transcript_model) = cursor
+            let (transcript_text, transcript_model, transcript_unreadable) = cursor
                 .filter(|_| cursor_scope.is_some())
                 .and_then(|value| {
                     let path = value["transcript_path"].as_str()?;
@@ -392,33 +392,18 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                             assistant_text,
                             observed_model,
                             ..
-                        } => (assistant_text, observed_model),
-                        TranscriptReadOutcome::Unreadable
-                        | TranscriptReadOutcome::Truncated
-                        | TranscriptReadOutcome::Unchanged => (None, None),
+                        } => (assistant_text, observed_model, false),
+                        TranscriptReadOutcome::Unreadable => (None, None, true),
+                        TranscriptReadOutcome::Truncated | TranscriptReadOutcome::Unchanged => {
+                            (None, None, false)
+                        }
                     }
                 })
-                .unwrap_or((None, None));
+                .unwrap_or((None, None, false));
 
+            let has_active_turn = active_turn.is_some();
             if observed_model.is_none() {
                 observed_model = transcript_model;
-            }
-
-            let assistant_text = inline_assistant.or(transcript_text).unwrap_or_default();
-            let user_prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or("");
-
-            let (body, mut capture) = if !assistant_text.trim().is_empty() {
-                (assistant_text.clone(), "assistant")
-            } else if !user_prompt.trim().is_empty() {
-                (user_prompt.to_owned(), "prompt_only")
-            } else {
-                (String::new(), "none")
-            };
-            if capture != "assistant" && active_turn.is_some() {
-                let _ = writeln!(
-                    io.stderr,
-                    "mem hook warning: no assistant text captured for this turn"
-                );
             }
 
             // Preserve the deterministic dedup key across finalized-turn retries so an inline Stop
@@ -444,6 +429,46 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 (Some(key), None) => (Some(key.to_owned()), None),
                 (None, None) => (None, None),
             };
+
+            // If there is no inline assistant message and the recorded transcript is unreadable,
+            // warn and leave the turn open so a later Stop or `mem catchup` can recover it (`CLI-06c`).
+            if inline_assistant.is_none() && transcript_unreadable {
+                let _ = writeln!(
+                    io.stderr,
+                    "mem hook warning: recorded transcript is unreadable; leaving turn open for retry"
+                );
+                if as_json {
+                    write_stdout_line(
+                        io.stdout,
+                        &serde_json::to_string(&json!({
+                            "event_id": Value::Null,
+                            "capture": "unreadable",
+                            "turn_id": Value::Null,
+                            "cited": Value::Null,
+                            "updated_traces": Vec::<String>::new(),
+                            "observed_model": observed_model,
+                        }))?,
+                    )?;
+                }
+                return Ok(());
+            }
+
+            let assistant_text = inline_assistant.or(transcript_text).unwrap_or_default();
+            let user_prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or("");
+
+            let (body, mut capture) = if !assistant_text.trim().is_empty() {
+                (assistant_text.clone(), "assistant")
+            } else if !user_prompt.trim().is_empty() {
+                (user_prompt.to_owned(), "prompt_only")
+            } else {
+                (String::new(), "none")
+            };
+            if capture != "assistant" && has_active_turn {
+                let _ = writeln!(
+                    io.stderr,
+                    "mem hook warning: no assistant text captured for this turn"
+                );
+            }
 
             let mut ingested_id = None;
             let mut tombstoned = false;
