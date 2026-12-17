@@ -289,8 +289,19 @@ fn verify_mem_binary(mem_binary: Option<&Path>) -> Result<PathBuf, KernelError> 
 }
 
 /// Resolve a path that may not exist yet by canonicalizing its nearest existing ancestor
-/// and applying the remaining lexical path components.
+/// (following symlinks, including dangling symlinks at the leaf) and applying the remaining
+/// lexical path components.
 fn resolve_canonical_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf, KernelError> {
+    resolve_canonical_path_depth(path, base_dir, 0)
+}
+
+fn resolve_canonical_path_depth(
+    path: &Path,
+    base_dir: Option<&Path>,
+    depth: u8,
+) -> Result<PathBuf, KernelError> {
+    const MAX_DANGLING_SYMLINK_DEPTH: u8 = 16;
+
     enum TailComp {
         Normal(OsString),
         ParentDir,
@@ -320,6 +331,23 @@ fn resolve_canonical_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBu
                 return Ok(canon);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
+                if depth < MAX_DANGLING_SYMLINK_DEPTH
+                    && let Ok(meta) = fs::symlink_metadata(existing)
+                    && meta.file_type().is_symlink()
+                    && let Ok(link_target) = fs::read_link(existing)
+                {
+                    let mut resolved =
+                        resolve_canonical_path_depth(&link_target, existing.parent(), depth + 1)?;
+                    for comp in tail.into_iter().rev() {
+                        match comp {
+                            TailComp::Normal(seg) => resolved.push(seg),
+                            TailComp::ParentDir => {
+                                let _ = resolved.pop();
+                            }
+                        }
+                    }
+                    return Ok(resolved);
+                }
                 if let Some(comp) = existing.components().next_back() {
                     match comp {
                         Component::Normal(seg) => tail.push(TailComp::Normal(seg.to_os_string())),
@@ -353,22 +381,30 @@ fn resolve_canonical_parent(
     resolve_canonical_path(parent, base_dir)
 }
 
-/// Enforce `INV-03`: refuse any target whose canonical parent directory (or canonical existing
-/// target) lies inside the current workspace's Git worktree root.
+/// Enforce `INV-03`: refuse any `$MEM_HOME`, `store.db`, or harness target whose canonical path
+/// (following leaf symlinks) or canonical parent lies inside the workspace's Git worktree root,
+/// regardless of whether the Scope Binding is explicit or auto-bound.
 fn check_inv03_guard(
     binding: &LaunchBinding,
     mem_home: &Path,
     db_path: &Path,
     target_files: &[PathBuf],
 ) -> Result<(), KernelError> {
-    let Some(ref raw_wt_root) = binding.worktree_root else {
-        return Ok(());
+    let wt_root = match &binding.worktree_root {
+        Some(raw_wt_root) => fs::canonicalize(raw_wt_root).unwrap_or_else(|_| raw_wt_root.clone()),
+        None => match binding.workspace_root.as_deref() {
+            Some(ws) => match crate::auto_scope::discover_git_worktree_root(ws)? {
+                Some(discovered) => discovered,
+                None => return Ok(()),
+            },
+            None => return Ok(()),
+        },
     };
-    let wt_root = fs::canonicalize(raw_wt_root).unwrap_or_else(|_| raw_wt_root.clone());
     let base_dir = binding.workspace_root.as_deref();
 
+    let canon_mem_home_parent = resolve_canonical_parent(mem_home, base_dir)?;
     let canon_mem_home = resolve_canonical_path(mem_home, base_dir)?;
-    if canon_mem_home.starts_with(&wt_root) {
+    if canon_mem_home_parent.starts_with(&wt_root) || canon_mem_home.starts_with(&wt_root) {
         return Err(KernelError::PrivilegeViolation(format!(
             "refusing to initialize MEM_HOME '{}' inside Git worktree '{}' (INV-03)",
             mem_home.display(),
@@ -377,7 +413,8 @@ fn check_inv03_guard(
     }
 
     let canon_db_parent = resolve_canonical_parent(db_path, base_dir)?;
-    if canon_db_parent.starts_with(&wt_root) {
+    let canon_db = resolve_canonical_path(db_path, base_dir)?;
+    if canon_db_parent.starts_with(&wt_root) || canon_db.starts_with(&wt_root) {
         return Err(KernelError::PrivilegeViolation(format!(
             "refusing to initialize store '{}' inside Git worktree '{}' (INV-03)",
             db_path.display(),
@@ -387,18 +424,10 @@ fn check_inv03_guard(
 
     for target in target_files {
         let canon_parent = resolve_canonical_parent(target, base_dir)?;
-        if canon_parent.starts_with(&wt_root) {
+        let canon_target = resolve_canonical_path(target, base_dir)?;
+        if canon_parent.starts_with(&wt_root) || canon_target.starts_with(&wt_root) {
             return Err(KernelError::PrivilegeViolation(format!(
                 "refusing to write harness config '{}' inside Git worktree '{}' (INV-03)",
-                target.display(),
-                wt_root.display()
-            )));
-        }
-        if let Ok(canon_target) = fs::canonicalize(target)
-            && canon_target.starts_with(&wt_root)
-        {
-            return Err(KernelError::PrivilegeViolation(format!(
-                "refusing to write harness config '{}' resolving inside Git worktree '{}' (INV-03)",
                 target.display(),
                 wt_root.display()
             )));
@@ -1590,6 +1619,21 @@ fn check_no_symlinked_targets(
     Ok(())
 }
 
+fn check_db_path_not_symlink(db_path: &Path) -> Result<(), KernelError> {
+    match fs::symlink_metadata(db_path) {
+        Ok(meta) if meta.file_type().is_symlink() => Err(KernelError::PrivilegeViolation(format!(
+            "refusing to open symlinked store '{}'",
+            db_path.display()
+        ))),
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(KernelError::Storage(format!(
+            "failed inspecting store '{}': {err}",
+            db_path.display()
+        ))),
+    }
+}
+
 fn preflight_init(
     launch: &LaunchConfig,
     harness: Option<Harness>,
@@ -1599,6 +1643,7 @@ fn preflight_init(
     let mem_binary = verify_mem_binary(launch.mem_binary.as_deref())?;
     let targets = planned_target_paths(launch, harness)?;
     check_inv03_guard(&binding, &launch.mem_home, &launch.db_path, &targets)?;
+    check_db_path_not_symlink(&launch.db_path)?;
     if !print {
         check_no_symlinked_targets(harness, &targets)?;
     }

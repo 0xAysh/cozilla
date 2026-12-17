@@ -1389,3 +1389,147 @@ fn codex_init_handles_subtable_inline_key_and_top_level_inline_mcp_servers_safel
     assert!(updated_n.starts_with(orig_n));
     assert_eq!(updated_n.matches("\n[mcp_servers.mem]\n").count(), 1);
 }
+
+#[test]
+fn explicit_mem_scope_still_enforces_inv03_guard_inside_git_worktree() {
+    let env = TestEnv::new(4070);
+    let nested_ws = env.repo_dir.join("crates/app");
+    fs::create_dir_all(&nested_ws).unwrap();
+    let home_in_repo = env.repo_dir.join("explicit-home");
+    fs::create_dir_all(&home_in_repo).unwrap();
+    let outside_mem_home = env.scratch_dir.join("outside-mem-home-explicit");
+
+    // Case 1: MEM_SCOPE set + HOME inside the Git worktree + `--harness claude`.
+    let launch_claude = env.launch_with_env(
+        &nested_ws,
+        &[
+            ("MEM_SCOPE", "repo:explicit-override"),
+            ("HOME", home_in_repo.to_str().unwrap()),
+            ("MEM_HOME", outside_mem_home.to_str().unwrap()),
+        ],
+    );
+    let (code, io) = run_cli(
+        &env.dummy_kernel,
+        &launch_claude,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code,
+        3,
+        "stdout={} stderr={}",
+        io.stdout_str(),
+        io.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(!home_in_repo.join(".claude").exists());
+    assert!(!home_in_repo.join(".claude.json").exists());
+    assert!(!outside_mem_home.exists());
+
+    // Case 2: MEM_SCOPE set + HOME (and therefore default MEM_HOME/store.db) inside the Git worktree.
+    let launch_bare = env.launch_with_env(
+        &nested_ws,
+        &[
+            ("MEM_SCOPE", "repo:explicit-override"),
+            ("HOME", home_in_repo.to_str().unwrap()),
+        ],
+    );
+    let (code2, io2) = run_cli(&env.dummy_kernel, &launch_bare, &["mem", "--json", "init"]);
+    assert_eq!(
+        code2,
+        3,
+        "stdout={} stderr={}",
+        io2.stdout_str(),
+        io2.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io2)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(!launch_bare.mem_home.exists());
+    assert!(!launch_bare.db_path.exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn symlinked_store_db_is_refused_before_kernel_open_and_preserves_target_bytes() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let env = TestEnv::new(4071);
+
+    // Case A: `$MEM_HOME/store.db` symlinked into a tracked file inside the Git worktree.
+    let tracked_file = env.repo_dir.join("README.md");
+    let orig_tracked_bytes = fs::read(&tracked_file).unwrap();
+    let mem_home_a = env.scratch_dir.join("mem-home-symlink-db-a");
+    fs::create_dir_all(&mem_home_a).unwrap();
+    fs::set_permissions(&mem_home_a, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_link_a = mem_home_a.join("store.db");
+    symlink(&tracked_file, &db_link_a).unwrap();
+
+    let launch_a =
+        env.launch_with_env(&env.repo_dir, &[("MEM_HOME", mem_home_a.to_str().unwrap())]);
+    let (code_a, io_a) = run_cli(
+        &env.dummy_kernel,
+        &launch_a,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code_a,
+        3,
+        "stdout={} stderr={}",
+        io_a.stdout_str(),
+        io_a.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_a)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert_eq!(
+        fs::read(&tracked_file).unwrap(),
+        orig_tracked_bytes,
+        "worktree target bytes must remain unchanged"
+    );
+    assert!(!env.home_dir.join(".claude").exists());
+    assert!(!env.home_dir.join(".claude.json").exists());
+
+    // Case B: `$MEM_HOME/store.db` symlinked outside any Git worktree (even with `--print`).
+    let outside_target = env.scratch_dir.join("outside-file.txt");
+    let orig_outside_bytes = b"sentinel outside bytes\n".to_vec();
+    fs::write(&outside_target, &orig_outside_bytes).unwrap();
+    let mem_home_b = env.scratch_dir.join("mem-home-symlink-db-b");
+    fs::create_dir_all(&mem_home_b).unwrap();
+    fs::set_permissions(&mem_home_b, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&outside_target, mem_home_b.join("store.db")).unwrap();
+
+    let launch_b = env.launch_with_env(
+        &env.scratch_dir,
+        &[("MEM_HOME", mem_home_b.to_str().unwrap())],
+    );
+    let (code_b, io_b) = run_cli(
+        &env.dummy_kernel,
+        &launch_b,
+        &["mem", "--json", "init", "--harness", "claude", "--print"],
+    );
+    assert_eq!(
+        code_b,
+        3,
+        "stdout={} stderr={}",
+        io_b.stdout_str(),
+        io_b.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_b)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert_eq!(fs::read(&outside_target).unwrap(), orig_outside_bytes);
+
+    // Case C: Dangling `$MEM_HOME/store.db` symlink pointing to a non-existent file inside the worktree.
+    let nonexistent_in_repo = env.repo_dir.join("would-be-created.db");
+    let mem_home_c = env.scratch_dir.join("mem-home-symlink-db-c");
+    fs::create_dir_all(&mem_home_c).unwrap();
+    fs::set_permissions(&mem_home_c, fs::Permissions::from_mode(0o700)).unwrap();
+    symlink(&nonexistent_in_repo, mem_home_c.join("store.db")).unwrap();
+
+    let launch_c =
+        env.launch_with_env(&env.repo_dir, &[("MEM_HOME", mem_home_c.to_str().unwrap())]);
+    let (code_c, io_c) = run_cli(&env.dummy_kernel, &launch_c, &["mem", "--json", "init"]);
+    assert_eq!(
+        code_c,
+        3,
+        "stdout={} stderr={}",
+        io_c.stdout_str(),
+        io_c.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_c)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(!nonexistent_in_repo.exists());
+}

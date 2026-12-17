@@ -100,19 +100,8 @@ pub(crate) fn user_local_scope() -> Result<ScopeId, KernelError> {
     ScopeId::parse("user:local")
 }
 
-/// Resolve a canonical `Scope` from `workspace_root` using pure filesystem inspection (`CLI-06b`, `RT-42`).
-///
-/// Walks upward from the canonicalized `workspace_root` looking for `.git`:
-/// - `.git` directory ⇒ standalone repo (`repo:<h(git_common_dir)>`).
-/// - `.git` pointer file with `gitdir:` + `commondir` ⇒ linked worktree (`ws:<h(worktree_root)>`, parent `repo:<h(git_common_dir)>`).
-/// - `.git` pointer file without `commondir` (submodule / `--separate-git-dir`) ⇒ standalone repo (`repo:<h(gitdir)>`).
-/// - Malformed `.git` file or unreadable `gitdir` ⇒ `KernelError::InvalidInput` (never falls back to `user:local`).
-/// - No `.git` found ⇒ `scratch:<h(thread_id)>` (`ephemeral = true`, parent `user:local`) if `thread_id` is non-empty, else `user:local`.
 #[allow(clippy::disallowed_methods)]
-pub(crate) fn resolve_workspace_scope(
-    workspace_root: &Path,
-    thread_id: Option<&str>,
-) -> Result<AutoScopeResolution, KernelError> {
+fn canonicalize_workspace_dir(workspace_root: &Path) -> Result<PathBuf, KernelError> {
     let canonical_workspace = fs::canonicalize(workspace_root).map_err(|err| {
         KernelError::InvalidInput(format!(
             "cannot canonicalize workspace root '{}': {err}",
@@ -131,8 +120,12 @@ pub(crate) fn resolve_workspace_scope(
             canonical_workspace.display()
         )));
     }
+    Ok(canonical_workspace)
+}
 
-    let mut cursor = Some(canonical_workspace.as_path());
+#[allow(clippy::disallowed_methods)]
+fn find_git_entry(canonical_workspace: &Path) -> Result<Option<(PathBuf, PathBuf)>, KernelError> {
+    let mut cursor = Some(canonical_workspace);
     while let Some(dir) = cursor {
         let dot_git = dir.join(".git");
         match fs::symlink_metadata(&dot_git) {
@@ -146,24 +139,56 @@ pub(crate) fn resolve_workspace_scope(
                 )));
             }
             Ok(_) => {
-                let meta = fs::metadata(&dot_git).map_err(|err| {
-                    KernelError::InvalidInput(format!(
-                        "unreadable git entry '{}': {err}",
-                        dot_git.display()
-                    ))
-                })?;
-                if meta.is_dir() {
-                    return resolve_git_dir(&canonical_workspace, dir, &dot_git);
-                }
-                if meta.is_file() {
-                    return resolve_git_file(&canonical_workspace, dir, &dot_git);
-                }
-                return Err(KernelError::InvalidInput(format!(
-                    "malformed .git entry '{}' (expected directory or file)",
-                    dot_git.display()
-                )));
+                return Ok(Some((dir.to_path_buf(), dot_git)));
             }
         }
+    }
+    Ok(None)
+}
+
+/// Discover the canonical Git worktree root enclosing `workspace_root`, if any (`INV-03`, `CLI-06a`).
+///
+/// Reuses the same upward `.git` filesystem walk as [`resolve_workspace_scope`] without
+/// requiring a thread identifier or binding source.
+pub(crate) fn discover_git_worktree_root(
+    workspace_root: &Path,
+) -> Result<Option<PathBuf>, KernelError> {
+    let canonical_workspace = canonicalize_workspace_dir(workspace_root)?;
+    Ok(find_git_entry(&canonical_workspace)?.map(|(checkout_root, _)| checkout_root))
+}
+
+/// Resolve a canonical `Scope` from `workspace_root` using pure filesystem inspection (`CLI-06b`, `RT-42`).
+///
+/// Walks upward from the canonicalized `workspace_root` looking for `.git`:
+/// - `.git` directory ⇒ standalone repo (`repo:<h(git_common_dir)>`).
+/// - `.git` pointer file with `gitdir:` + `commondir` ⇒ linked worktree (`ws:<h(worktree_root)>`, parent `repo:<h(git_common_dir)>`).
+/// - `.git` pointer file without `commondir` (submodule / `--separate-git-dir`) ⇒ standalone repo (`repo:<h(gitdir)>`).
+/// - Malformed `.git` file or unreadable `gitdir` ⇒ `KernelError::InvalidInput` (never falls back to `user:local`).
+/// - No `.git` found ⇒ `scratch:<h(thread_id)>` (`ephemeral = true`, parent `user:local`) if `thread_id` is non-empty, else `user:local`.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn resolve_workspace_scope(
+    workspace_root: &Path,
+    thread_id: Option<&str>,
+) -> Result<AutoScopeResolution, KernelError> {
+    let canonical_workspace = canonicalize_workspace_dir(workspace_root)?;
+
+    if let Some((dir, dot_git)) = find_git_entry(&canonical_workspace)? {
+        let meta = fs::metadata(&dot_git).map_err(|err| {
+            KernelError::InvalidInput(format!(
+                "unreadable git entry '{}': {err}",
+                dot_git.display()
+            ))
+        })?;
+        if meta.is_dir() {
+            return resolve_git_dir(&canonical_workspace, &dir, &dot_git);
+        }
+        if meta.is_file() {
+            return resolve_git_file(&canonical_workspace, &dir, &dot_git);
+        }
+        return Err(KernelError::InvalidInput(format!(
+            "malformed .git entry '{}' (expected directory or file)",
+            dot_git.display()
+        )));
     }
 
     if let Some(tid) = thread_id.map(str::trim).filter(|s| !s.is_empty()) {
