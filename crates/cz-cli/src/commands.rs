@@ -16,7 +16,7 @@ use cz_core::{
 
 use crate::auto_scope::BindingSource;
 use crate::config::{LaunchBinding, LaunchConfig};
-use crate::io::{CliIo, TtyApproval};
+use crate::io::{CliIo, TtyApproval, write_stdout_line as write_line};
 
 const INGEST_BATCH_SIZE: usize = 64;
 
@@ -144,10 +144,6 @@ fn effective_cli_channel<C: Clock, F: WorkspaceFs, E: Entropy>(
 fn open_ingest_file(path: &Path) -> Result<File, KernelError> {
     File::open(path)
         .map_err(|e| KernelError::InvalidInput(format!("cannot open {}: {e}", path.display())))
-}
-
-fn write_line(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
-    writeln!(out, "{line}").map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))
 }
 
 /// Run `mem ingest` streaming JSONL in batches of 64 (`CLI-04`, `ADR-0008`).

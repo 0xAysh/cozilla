@@ -477,7 +477,7 @@ fn claude_init_on_empty_home_creates_hooks_12_deny_rules_mcp_and_is_idempotent()
         &env.repo_dir,
         &[("CLAUDE_CONFIG_DIR", custom_claude_dir.to_str().unwrap())],
     );
-    custom_launch.mem_binary = Some(quoted_bin.clone());
+    custom_launch.mem_binary = Some(quoted_bin);
     let (code3, io3) = run_cli(
         &env.dummy_kernel,
         &custom_launch,
@@ -487,10 +487,16 @@ fn claude_init_on_empty_home_creates_hooks_12_deny_rules_mcp_and_is_idempotent()
     let custom_settings: Value =
         serde_json::from_str(&fs::read_to_string(custom_claude_dir.join("settings.json")).unwrap())
             .unwrap();
-    let escaped = quoted_bin.to_str().unwrap().replace('\'', "'\\''");
+    let scratch_prefix = env.scratch_dir.to_str().unwrap();
+    assert!(
+        !scratch_prefix.contains('\''),
+        "temp scratch dir should not contain single quotes: {scratch_prefix}"
+    );
     assert_eq!(
         custom_settings["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
-        format!("MEM_AUTHOR=claude-code:agent '{escaped}' hook user-prompt-submit")
+        format!(
+            "MEM_AUTHOR=claude-code:agent '{scratch_prefix}/dir'\\''with'\\''quote/mem' hook user-prompt-submit"
+        )
     );
     assert!(custom_claude_dir.join(".claude.json").is_file());
 }

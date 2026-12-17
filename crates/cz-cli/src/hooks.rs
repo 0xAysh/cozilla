@@ -1,7 +1,7 @@
 //! Harness hook handlers (`mem hook <user-prompt-submit|post-tool-use|stop>`, `CLI-05`, `OPEN-06`).
 
 use std::fs;
-use std::io::{BufRead, Write};
+use std::io::BufRead;
 
 use serde_json::{Value, json};
 
@@ -16,7 +16,7 @@ use crate::catchup::{
     catch_up_missed_turn, read_last_assistant_from_transcript_since, turn_event_refs,
 };
 use crate::config::{LaunchBinding, LaunchConfig};
-use crate::io::CliIo;
+use crate::io::{CliIo, write_stdout_line};
 use crate::pid_session::write_pid_session_file;
 
 /// Hook lifecycle event name.
@@ -223,13 +223,13 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 if let Some(obj) = out.as_object_mut() {
                     obj.insert("catchup".to_owned(), serde_json::to_value(&catchup_report)?);
                 }
-                write_stdout(io.stdout, &serde_json::to_string(&out)?)?;
+                write_stdout_line(io.stdout, &serde_json::to_string(&out)?)?;
             } else {
                 if let Some(ref z1) = resp.zone1 {
-                    write_stdout(io.stdout, &z1.toc_markdown)?;
+                    write_stdout_line(io.stdout, &z1.toc_markdown)?;
                 }
                 if let Some(ref z2) = resp.zone2_xml {
-                    write_stdout(io.stdout, z2)?;
+                    write_stdout_line(io.stdout, z2)?;
                 }
             }
             Ok(())
@@ -275,7 +275,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             }
 
             if as_json {
-                write_stdout(
+                write_stdout_line(
                     io.stdout,
                     &serde_json::to_string(&json!({
                         "tool_name": tool_name,
@@ -433,7 +433,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             }
 
             if as_json {
-                write_stdout(
+                write_stdout_line(
                     io.stdout,
                     &serde_json::to_string(&json!({
                         "event_id": ingested_id,
@@ -448,10 +448,6 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(())
         }
     }
-}
-
-fn write_stdout(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
-    writeln!(out, "{line}").map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))
 }
 
 #[allow(clippy::disallowed_methods)]

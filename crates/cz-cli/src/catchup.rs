@@ -13,7 +13,7 @@ use cz_core::{
 };
 
 use crate::config::{LaunchBinding, LaunchConfig};
-use crate::io::CliIo;
+use crate::io::{CliIo, write_stdout_line};
 
 /// Hard cap on transcript bytes scanned per Stop or catch-up call (`CON-13`, `CLI-06c`).
 pub(crate) const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
@@ -337,22 +337,22 @@ pub(crate) fn cmd_catchup<C: Clock, F: WorkspaceFs, E: Entropy>(
     )?;
 
     if as_json {
-        writeln!(io.stdout, "{}", serde_json::to_string(&report)?)
-            .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
+        write_stdout_line(io.stdout, &serde_json::to_string(&report)?)?;
     } else {
         let turn_label = report.turn_id.as_deref().unwrap_or("-");
         let event_label = report.event_id.as_ref().map_or("-", EventId::as_str);
-        writeln!(
+        write_stdout_line(
             io.stdout,
-            "catchup session={} turn={} status={} event={} bytes_read={} finalized={}",
-            report.session_id,
-            turn_label,
-            report.status.as_str(),
-            event_label,
-            report.bytes_read,
-            report.finalized,
-        )
-        .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
+            &format!(
+                "catchup session={} turn={} status={} event={} bytes_read={} finalized={}",
+                report.session_id,
+                turn_label,
+                report.status.as_str(),
+                event_label,
+                report.bytes_read,
+                report.finalized,
+            ),
+        )?;
     }
     Ok(0)
 }

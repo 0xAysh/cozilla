@@ -18,7 +18,7 @@ use cz_core::{Entropy, KernelError, OsEntropy};
 
 use crate::commands::binding_to_json;
 use crate::config::{LaunchBinding, LaunchConfig};
-use crate::io::CliIo;
+use crate::io::{CliIo, write_stdout_line};
 
 const AUTHOR_CLAUDE: &str = "claude-code:agent";
 const AUTHOR_CODEX: &str = "codex:agent";
@@ -1793,10 +1793,6 @@ pub(crate) fn plan_init(
     })
 }
 
-fn write_line(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
-    writeln!(out, "{line}").map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))
-}
-
 /// Commit a previously validated [`InitPlan`] and render the JSON or human report (`CLI-06a`).
 pub(crate) fn commit_and_report_init(
     launch: &LaunchConfig,
@@ -1820,11 +1816,11 @@ pub(crate) fn commit_and_report_init(
     };
 
     if as_json {
-        write_line(io.stdout, &serde_json::to_string(&report)?)?;
+        write_stdout_line(io.stdout, &serde_json::to_string(&report)?)?;
     } else {
-        write_line(io.stdout, &format!("mem_home: {}", report.mem_home))?;
-        write_line(io.stdout, &format!("db_path: {}", report.db_path))?;
-        write_line(io.stdout, &format!("mem_binary: {}", report.mem_binary))?;
+        write_stdout_line(io.stdout, &format!("mem_home: {}", report.mem_home))?;
+        write_stdout_line(io.stdout, &format!("db_path: {}", report.db_path))?;
+        write_stdout_line(io.stdout, &format!("mem_binary: {}", report.mem_binary))?;
         let mut scope_line = format!(
             "scope: {} ({})",
             plan.binding.chain.primary,
@@ -1836,25 +1832,25 @@ pub(crate) fn commit_and_report_init(
         if plan.binding.ephemeral {
             scope_line.push_str(", ephemeral");
         }
-        write_line(io.stdout, &scope_line)?;
+        write_stdout_line(io.stdout, &scope_line)?;
 
         for file in &report.files {
             if let Some(ref snippet) = file.snippet {
-                write_line(io.stdout, &format!("target: {} ({})", file.path, file.kind))?;
+                write_stdout_line(io.stdout, &format!("target: {} ({})", file.path, file.kind))?;
                 write!(io.stdout, "{snippet}")
                     .map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))?;
                 if !snippet.ends_with('\n') {
-                    write_line(io.stdout, "")?;
+                    write_stdout_line(io.stdout, "")?;
                 }
             } else {
-                write_line(
+                write_stdout_line(
                     io.stdout,
                     &format!("{}: {} ({})", file.action.as_str(), file.path, file.kind),
                 )?;
             }
         }
         for notice in &report.notices {
-            write_line(io.stdout, &format!("notice: {notice}"))?;
+            write_stdout_line(io.stdout, &format!("notice: {notice}"))?;
         }
     }
 

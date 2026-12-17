@@ -13,6 +13,11 @@ const CHALLENGE_WORDS: &[&str] = &[
     "pebble", "quartz", "raven", "saffron",
 ];
 
+/// Write a single line to a CLI `stdout` stream, mapping I/O errors to [`KernelError::Storage`].
+pub(crate) fn write_stdout_line(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
+    writeln!(out, "{line}").map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))
+}
+
 /// Borrowed CLI standard I/O streams injected into command, hook, and MCP handlers.
 pub struct CliIo<'a> {
     /// Standard input stream.
