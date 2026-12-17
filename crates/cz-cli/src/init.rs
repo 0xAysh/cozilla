@@ -4,13 +4,15 @@
 //! reports the canonical Scope Binding, and optionally installs user-level harness hooks, MCP
 //! server entries, and shell deny rules without ever touching Git-tracked repository files.
 
+use std::ffi::OsString;
+use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
 use std::path::{Component, Path, PathBuf};
 
 use clap::ValueEnum;
 use serde::Serialize;
-use serde_json::Value;
+use serde_json::{Map, Value, json};
 
 use cz_core::{
     Clock, Entropy, Kernel, KernelError, OsClock, OsEntropy, OsWorkspaceFs, WorkspaceFs,
@@ -18,6 +20,8 @@ use cz_core::{
 
 use crate::commands::{CommandEnv, binding_to_json};
 use crate::config::{LaunchBinding, LaunchConfig};
+
+const AUTHOR_CLAUDE: &str = "claude-code:agent";
 
 /// Supported coding-agent harnesses for `mem init --harness <name>` (`CLI-06a`, `CNN-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -44,13 +48,9 @@ impl Harness {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 enum FileAction {
-    #[allow(dead_code)]
     Created,
-    #[allow(dead_code)]
     Updated,
-    #[allow(dead_code)]
     Unchanged,
-    #[allow(dead_code)]
     Printed,
 }
 
@@ -84,6 +84,25 @@ struct InitReport {
     binding: Value,
     files: Vec<InitFileReport>,
     notices: Vec<String>,
+}
+
+struct ExistingBackup {
+    bytes: Vec<u8>,
+    mode: u32,
+}
+
+struct PendingWrite {
+    new_bytes: Vec<u8>,
+    mode: u32,
+    existing_backup: Option<ExistingBackup>,
+}
+
+struct PlannedFile {
+    path: PathBuf,
+    kind: &'static str,
+    action: FileAction,
+    snippet: Option<String>,
+    write_op: Option<PendingWrite>,
 }
 
 struct PreflightContext {
@@ -270,7 +289,7 @@ fn verify_mem_binary(mem_binary: Option<&Path>) -> Result<PathBuf, KernelError> 
 /// and applying the remaining lexical path components.
 fn resolve_canonical_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf, KernelError> {
     enum TailComp {
-        Normal(std::ffi::OsString),
+        Normal(OsString),
         ParentDir,
     }
 
@@ -485,6 +504,552 @@ fn planned_target_paths(
     }
 }
 
+fn posix_single_quote(raw: &str) -> String {
+    format!("'{}'", raw.replace('\'', "'\\''"))
+}
+
+fn hook_command(author: &str, mem_binary: &str, event: &str) -> String {
+    format!(
+        "MEM_AUTHOR={author} {} hook {event}",
+        posix_single_quote(mem_binary)
+    )
+}
+
+fn build_hook_specs(author: &str, mem_binary: &str) -> [(&'static str, String, Value); 3] {
+    let ups_cmd = hook_command(author, mem_binary, "user-prompt-submit");
+    let ptu_cmd = hook_command(author, mem_binary, "post-tool-use");
+    let stop_cmd = hook_command(author, mem_binary, "stop");
+    [
+        (
+            "UserPromptSubmit",
+            ups_cmd.clone(),
+            json!({
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": ups_cmd,
+                        "timeout": 10
+                    }
+                ]
+            }),
+        ),
+        (
+            "PostToolUse",
+            ptu_cmd.clone(),
+            json!({
+                "matcher": "*",
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": ptu_cmd,
+                        "timeout": 10
+                    }
+                ]
+            }),
+        ),
+        (
+            "Stop",
+            stop_cmd.clone(),
+            json!({
+                "hooks": [
+                    {
+                        "type": "command",
+                        "command": stop_cmd,
+                        "timeout": 15
+                    }
+                ]
+            }),
+        ),
+    ]
+}
+
+fn claude_deny_rules(mem_binary: &str) -> Vec<String> {
+    let mut rules = Vec::with_capacity(12);
+    for prefix in ["mem", mem_binary] {
+        rules.push(format!("Bash({prefix} approve *)"));
+        rules.push(format!("Bash({prefix} forget *)"));
+        rules.push(format!("Bash({prefix} session prune *)"));
+        rules.push(format!("Bash({prefix} inbox *--include-tainted*)"));
+        rules.push(format!("Bash({prefix} save *--pin*)"));
+        rules.push(format!("Bash({prefix} save *--approve*)"));
+    }
+    rules
+}
+
+fn mcp_server_entry(author: &str, mem_binary: &str, include_stdio_type: bool) -> Value {
+    let mut obj = Map::new();
+    if include_stdio_type {
+        obj.insert("type".to_owned(), Value::String("stdio".to_owned()));
+    }
+    obj.insert("command".to_owned(), Value::String(mem_binary.to_owned()));
+    obj.insert("args".to_owned(), json!(["mcp"]));
+    obj.insert("env".to_owned(), json!({ "MEM_AUTHOR": author }));
+    Value::Object(obj)
+}
+
+fn pretty_json_with_newline(value: &Value) -> Result<String, KernelError> {
+    let mut out = serde_json::to_string_pretty(value)?;
+    out.push('\n');
+    Ok(out)
+}
+
+fn merge_hooks_into_object(
+    root: &mut Map<String, Value>,
+    path: &Path,
+    author: &str,
+    mem_binary: &str,
+) -> Result<bool, KernelError> {
+    let hooks_entry = root
+        .entry("hooks".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let hooks_obj = hooks_entry.as_object_mut().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "expected 'hooks' to be a JSON object in '{}'",
+            path.display()
+        ))
+    })?;
+
+    let mut changed = false;
+    for (event_name, expected_cmd, group) in build_hook_specs(author, mem_binary) {
+        let arr_entry = hooks_obj
+            .entry(event_name.to_owned())
+            .or_insert_with(|| Value::Array(Vec::new()));
+        let groups = arr_entry.as_array_mut().ok_or_else(|| {
+            KernelError::InvalidInput(format!(
+                "expected 'hooks.{event_name}' to be a JSON array in '{}'",
+                path.display()
+            ))
+        })?;
+        let already_present = groups.iter().any(|existing_group| {
+            existing_group
+                .get("hooks")
+                .and_then(Value::as_array)
+                .is_some_and(|handlers| {
+                    handlers.iter().any(|handler| {
+                        handler.get("command").and_then(Value::as_str)
+                            == Some(expected_cmd.as_str())
+                    })
+                })
+        });
+        if !already_present {
+            groups.push(group);
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn merge_deny_rules_into_object(
+    root: &mut Map<String, Value>,
+    path: &Path,
+    mem_binary: &str,
+) -> Result<bool, KernelError> {
+    let perms_entry = root
+        .entry("permissions".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let perms_obj = perms_entry.as_object_mut().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "expected 'permissions' to be a JSON object in '{}'",
+            path.display()
+        ))
+    })?;
+    let deny_entry = perms_obj
+        .entry("deny".to_owned())
+        .or_insert_with(|| Value::Array(Vec::new()));
+    let deny_arr = deny_entry.as_array_mut().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "expected 'permissions.deny' to be a JSON array in '{}'",
+            path.display()
+        ))
+    })?;
+
+    let mut changed = false;
+    for rule in claude_deny_rules(mem_binary) {
+        if !deny_arr.iter().any(|v| v.as_str() == Some(rule.as_str())) {
+            deny_arr.push(Value::String(rule));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn merge_mcp_server_into_object(
+    root: &mut Map<String, Value>,
+    path: &Path,
+    entry: Value,
+    notices: &mut Vec<String>,
+) -> Result<bool, KernelError> {
+    let servers_entry = root
+        .entry("mcpServers".to_owned())
+        .or_insert_with(|| Value::Object(Map::new()));
+    let servers_obj = servers_entry.as_object_mut().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "expected 'mcpServers' to be a JSON object in '{}'",
+            path.display()
+        ))
+    })?;
+
+    if let Some(existing) = servers_obj.get("mem") {
+        if *existing != entry {
+            notices.push(format!(
+                "Existing mcpServers.mem in '{}' differs from generated config; left untouched.",
+                path.display()
+            ));
+        }
+        return Ok(false);
+    }
+
+    servers_obj.insert("mem".to_owned(), entry);
+    Ok(true)
+}
+
+#[allow(clippy::disallowed_methods)]
+fn read_existing_file(path: &Path) -> Result<Option<(Vec<u8>, u32)>, KernelError> {
+    let meta = match fs::metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(err) => {
+            return Err(KernelError::Storage(format!(
+                "failed inspecting '{}': {err}",
+                path.display()
+            )));
+        }
+    };
+    if !meta.is_file() {
+        return Err(KernelError::InvalidInput(format!(
+            "target path '{}' exists and is not a regular file",
+            path.display()
+        )));
+    }
+    let bytes = fs::read(path).map_err(|err| {
+        KernelError::Storage(format!("failed reading '{}': {err}", path.display()))
+    })?;
+    #[cfg(unix)]
+    let mode = {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o777
+    };
+    #[cfg(not(unix))]
+    let mode = 0o600;
+    Ok(Some((bytes, mode)))
+}
+
+fn plan_json_merge<F>(
+    path: PathBuf,
+    kind: &'static str,
+    print: bool,
+    mut apply: F,
+) -> Result<PlannedFile, KernelError>
+where
+    F: FnMut(&mut Map<String, Value>, &Path) -> Result<bool, KernelError>,
+{
+    if print {
+        let mut snippet_map = Map::new();
+        let _ = apply(&mut snippet_map, &path)?;
+        let snippet = pretty_json_with_newline(&Value::Object(snippet_map))?;
+        return Ok(PlannedFile {
+            path,
+            kind,
+            action: FileAction::Printed,
+            snippet: Some(snippet),
+            write_op: None,
+        });
+    }
+
+    let existing = read_existing_file(&path)?;
+    let (mut root, existed_backup) = match existing {
+        Some((bytes, mode)) => {
+            let parsed: Value = serde_json::from_slice(&bytes).map_err(|err| {
+                KernelError::InvalidInput(format!("invalid JSON in '{}': {err}", path.display()))
+            })?;
+            let map = match parsed {
+                Value::Object(map) => map,
+                _ => {
+                    return Err(KernelError::InvalidInput(format!(
+                        "expected top-level JSON object in '{}'",
+                        path.display()
+                    )));
+                }
+            };
+            (map, Some(ExistingBackup { bytes, mode }))
+        }
+        None => (Map::new(), None),
+    };
+
+    let changed = apply(&mut root, &path)?;
+    if !changed && existed_backup.is_some() {
+        return Ok(PlannedFile {
+            path,
+            kind,
+            action: FileAction::Unchanged,
+            snippet: None,
+            write_op: None,
+        });
+    }
+
+    let rendered = pretty_json_with_newline(&Value::Object(root))?;
+    let (action, mode, existing_backup) = match existed_backup {
+        Some(bak) => {
+            let m = bak.mode;
+            (FileAction::Updated, m, Some(bak))
+        }
+        None => (FileAction::Created, 0o600, None),
+    };
+
+    Ok(PlannedFile {
+        path,
+        kind,
+        action,
+        snippet: None,
+        write_op: Some(PendingWrite {
+            new_bytes: rendered.into_bytes(),
+            mode,
+            existing_backup,
+        }),
+    })
+}
+
+fn plan_claude_settings(
+    path: PathBuf,
+    mem_binary: &str,
+    print: bool,
+) -> Result<PlannedFile, KernelError> {
+    plan_json_merge(path, "claude_settings", print, |root, p| {
+        let hooks_changed = merge_hooks_into_object(root, p, AUTHOR_CLAUDE, mem_binary)?;
+        let deny_changed = merge_deny_rules_into_object(root, p, mem_binary)?;
+        Ok(hooks_changed || deny_changed)
+    })
+}
+
+fn plan_claude_mcp(
+    path: PathBuf,
+    mem_binary: &str,
+    print: bool,
+    notices: &mut Vec<String>,
+) -> Result<PlannedFile, KernelError> {
+    let entry = mcp_server_entry(AUTHOR_CLAUDE, mem_binary, true);
+    plan_json_merge(path, "claude_mcp", print, |root, p| {
+        merge_mcp_server_into_object(root, p, entry.clone(), notices)
+    })
+}
+
+fn plan_harness(
+    launch: &LaunchConfig,
+    harness: Harness,
+    mem_binary: &str,
+    print: bool,
+    notices: &mut Vec<String>,
+) -> Result<Vec<PlannedFile>, KernelError> {
+    match harness {
+        Harness::Claude => Ok(vec![
+            plan_claude_settings(claude_settings_path(launch)?, mem_binary, print)?,
+            plan_claude_mcp(claude_json_path(launch)?, mem_binary, print, notices)?,
+        ]),
+        Harness::Codex | Harness::T3 => Ok(Vec::new()),
+    }
+}
+
+#[allow(clippy::disallowed_methods)]
+fn create_dir_all_0700(dir: &Path) -> Result<(), KernelError> {
+    if dir.as_os_str().is_empty() {
+        return Ok(());
+    }
+    match fs::symlink_metadata(dir) {
+        Ok(meta) => {
+            if meta.is_dir() {
+                return Ok(());
+            }
+            if meta.file_type().is_symlink() && fs::metadata(dir).is_ok_and(|m| m.is_dir()) {
+                return Ok(());
+            }
+            Err(KernelError::InvalidInput(format!(
+                "path '{}' exists and is not a directory",
+                dir.display()
+            )))
+        }
+        Err(err) if err.kind() == ErrorKind::NotFound => {
+            if let Some(parent) = dir.parent() {
+                create_dir_all_0700(parent)?;
+            }
+            let mut builder = fs::DirBuilder::new();
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::DirBuilderExt;
+                builder.mode(0o700);
+            }
+            if let Err(err) = builder.create(dir)
+                && err.kind() != ErrorKind::AlreadyExists
+            {
+                return Err(KernelError::Storage(format!(
+                    "failed creating directory '{}': {err}",
+                    dir.display()
+                )));
+            }
+            Ok(())
+        }
+        Err(err) => Err(KernelError::Storage(format!(
+            "failed inspecting directory '{}': {err}",
+            dir.display()
+        ))),
+    }
+}
+
+fn backup_path_for(path: &Path) -> PathBuf {
+    let mut os = path.as_os_str().to_os_string();
+    os.push(".mem-init.bak");
+    PathBuf::from(os)
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    bytes.iter().fold(String::new(), |mut out, b| {
+        let _ = write!(out, "{b:02x}");
+        out
+    })
+}
+
+fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelError> {
+    let parent = path.parent().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "target path '{}' has no parent directory",
+            path.display()
+        ))
+    })?;
+    let file_name = path.file_name().ok_or_else(|| {
+        KernelError::InvalidInput(format!("target path '{}' has no file name", path.display()))
+    })?;
+    create_dir_all_0700(parent)?;
+
+    let mut rand_bytes = [0u8; 8];
+    OsEntropy::new().fill(&mut rand_bytes);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        hex_lower(&rand_bytes)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        use rustix::fs::{AtFlags, Mode, OFlags};
+
+        let dir_fd = rustix::fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            KernelError::Storage(format!(
+                "failed opening target directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+        let dir_file = File::from(dir_fd);
+
+        let create_mode = Mode::from_raw_mode((mode & 0o777) as _);
+        let fd = rustix::fs::openat(
+            &dir_file,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            create_mode,
+        )
+        .map_err(|e| {
+            KernelError::Storage(format!(
+                "failed creating temp file for '{}': {e}",
+                path.display()
+            ))
+        })?;
+        let mut file = File::from(fd);
+
+        let write_result = file
+            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_data());
+        if let Err(e) = write_result {
+            drop(file);
+            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+            return Err(KernelError::Storage(format!(
+                "failed writing temp file for '{}': {e}",
+                path.display()
+            )));
+        }
+        drop(file);
+
+        if let Err(e) = rustix::fs::renameat(&dir_file, &tmp_name, &dir_file, file_name) {
+            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+            return Err(KernelError::Storage(format!(
+                "failed committing '{}': {e}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = mode;
+        let tmp_path = parent.join(&tmp_name);
+        let mut file = fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|e| {
+                KernelError::Storage(format!(
+                    "failed creating temp file for '{}': {e}",
+                    path.display()
+                ))
+            })?;
+        let write_result = file
+            .write_all(bytes)
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_data());
+        if let Err(e) = write_result {
+            drop(file);
+            let _ = fs::remove_file(&tmp_path);
+            return Err(KernelError::Storage(format!(
+                "failed writing temp file for '{}': {e}",
+                path.display()
+            )));
+        }
+        drop(file);
+        if let Err(e) = fs::rename(&tmp_path, path) {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(KernelError::Storage(format!(
+                "failed committing '{}': {e}",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn commit_planned_files(planned: Vec<PlannedFile>) -> Result<Vec<InitFileReport>, KernelError> {
+    let mut reports = Vec::with_capacity(planned.len());
+    for file in planned {
+        if let Some(write_op) = file.write_op {
+            if let Some(backup) = write_op.existing_backup {
+                let bak_path = backup_path_for(&file.path);
+                if matches!(
+                    fs::symlink_metadata(&bak_path),
+                    Err(ref e) if e.kind() == ErrorKind::NotFound
+                ) {
+                    atomic_write_file(&bak_path, &backup.bytes, backup.mode)?;
+                }
+            }
+            atomic_write_file(&file.path, &write_op.new_bytes, write_op.mode)?;
+        }
+        reports.push(InitFileReport {
+            path: file.path.to_string_lossy().into_owned(),
+            kind: file.kind.to_owned(),
+            action: file.action,
+            snippet: file.snippet,
+        });
+    }
+    Ok(reports)
+}
+
 fn preflight_init(
     launch: &LaunchConfig,
     harness: Option<Harness>,
@@ -540,16 +1105,23 @@ pub(crate) fn cmd_init<C: Clock, F: WorkspaceFs, E: Entropy>(
     print: bool,
 ) -> Result<i32, KernelError> {
     let preflight = preflight_init(env.launch, harness)?;
+    let mem_bin_str = preflight.mem_binary.to_string_lossy().into_owned();
+
+    // Plan all harness file edits before mutating disk so invalid existing files fail cleanly.
+    let mut notices = Vec::new();
+    let planned_files = match harness {
+        Some(h) => plan_harness(env.launch, h, &mem_bin_str, print, &mut notices)?,
+        None => Vec::new(),
+    };
+
     ensure_mem_home(&env.launch.mem_home)?;
     ensure_store_db_exists(env.kernel, env.launch)?;
-
-    let files = Vec::<InitFileReport>::new();
-    let notices = Vec::<String>::new();
+    let files = commit_planned_files(planned_files)?;
 
     let report = InitReport {
         mem_home: env.launch.mem_home.to_string_lossy().into_owned(),
         db_path: env.launch.db_path.to_string_lossy().into_owned(),
-        mem_binary: preflight.mem_binary.to_string_lossy().into_owned(),
+        mem_binary: mem_bin_str,
         harness: harness.map(Harness::as_str),
         mode: if print { "print" } else { "write" },
         binding: binding_to_json(&preflight.binding),
@@ -619,5 +1191,14 @@ mod tests {
             ensure_mem_home_for_uid(&mem_home, foreign_uid),
             Err(KernelError::PrivilegeViolation(_))
         ));
+    }
+
+    #[test]
+    fn posix_single_quote_escapes_embedded_quotes() {
+        assert_eq!(
+            posix_single_quote("/usr/local/bin/mem"),
+            "'/usr/local/bin/mem'"
+        );
+        assert_eq!(posix_single_quote("/tmp/a'b/mem"), "'/tmp/a'\\''b/mem'");
     }
 }
