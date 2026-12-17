@@ -644,7 +644,7 @@ Served on Unix socket (`$MEM_HOME/memd.sock`, mode `0600`) and optional loopback
 
 Binary: `mem` (daemon: `memd`). All commands support global flags `--json`, `--db <path>`, `--socket <path>`, `--author <id>`, `--session <id>`, `--workspace-root <dir>`, `--strict-scope`, and `--thread-id <id>`.
 
-On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catchup`, `search`, `slice`, `save`, `diff`), `--scope` is optional and resolves via the unified §4.6 `LaunchBinding` precedence (explicit `--scope`/`MEM_SCOPE` → `--strict-scope`/`MEM_STRICT_SCOPE=1` error → canonical auto-binding).
+On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catchup`, `search`, `slice`, `save`, `resume`, `verify`, `diff`), the Scope (`<scope_id>` for `resume`, `--scope` otherwise) is optional and resolves via the unified §4.6 `LaunchBinding` precedence (explicit CLI Scope or `MEM_SCOPE` → `--strict-scope`/`MEM_STRICT_SCOPE=1` error → canonical auto-binding).
 
 | Command | Milestone | Purpose |
 | :--- | :--- | :--- |
@@ -656,9 +656,9 @@ On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catch
 | `mem gate [--scope <id>] [--extra-roots <csv>] [--files <csv>] [--force-cold]` | `M0`+`M1` | Run `<50 ms` Gate + Zone 1/2 (prompt read from stdin, never argv; `--scope` optional) |
 | `mem search <query> [--scope <id>] [--extra-roots <csv>] [--kind <k>] [--limit <n>] [--no-events] [--no-items] [--full]` | `M0`+`M1`+`M3` | Run 4-slot FTS5 (+ optional `cz-embed` RRF in `M3`) + MMR search (`--scope` optional) |
 | `mem slice <event_id> [--scope <id>] [--extra-roots <csv>] [--window <n>]` | `M0`+`M1` | Print raw L2 causal slice (`--scope` optional) |
-| `mem save [--scope <id>] --kind <k> --title <t> --body <b> [--tags <csv>] [--pin] [--supersedes <id>] [--corrects <id>] [--source <id>] [--anchor <spec>] [--approve] [--reason <r>]` | `M0`+`M1`+`M2` | Save curated `Item` (`--scope` optional; optional multi-Anchors in `M2`; `--pin`/`--approve` requires `/dev/tty` challenge) |
-| `mem resume [<scope_id>] [--session <id>]` | `M2` | Print Zone-2 `Resume Packet` (`<= 650` tokens) |
-| `mem verify <item_id...> [--scope <id>]` | `M2` | Live per-worktree `Anchor` verification |
+| `mem save [--scope <id>] --kind <k> --title <t> --body <b> [--tags <csv>] [--pin] [--supersedes <id>] [--corrects <id>] [--source <id>] [--anchor <spec>] [--approve] [--reason <r>]` | `M0`+`M1`+`M2` | Save curated `Item` (`--scope` optional; repeat `--anchor` up to 16 times using the inline JSON format below; `--pin`/`--approve` requires `/dev/tty` challenge) |
+| `mem resume [<scope_id>] [--session <id>]` | `M2` | Print the Zone 2 Resume Packet XML (`<= 650` tokens). `--json` prints the full `ResumeResponse` |
+| `mem verify <item_id...> [--scope <id>]` | `M2` | Verify 1–50 Item IDs against the bound worktree. Print one line per visible Item in deduplicated request order, `<id> <current\|drifted\|missing\|unknown\|unanchored>`, appending ` shifted_to=<compact JSON>` for each relocated Anchor. `--json` prints the full `VerifyResponse` |
 | `mem embed <sync\|status\|rebuild>` | `M3` | Manage optional local whole-record vector sidecar (`cz-embed`) |
 | `mem claim <resource> [--scope <id>] --intent <i> [--ttl <sec>] [--expected-hash <h>] [--check-only]` | `M4b` | Acquire/check advisory `Claim` |
 | `mem inbox [--scope <id>] [--limit <n>] [--include-tainted]` | `M0`+`M4a` | Non-blocking review of quarantined/pending `Items` (`--include-tainted` requires TTY challenge) |
@@ -673,6 +673,8 @@ On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catch
 | `mem curate [--scope <id>] [--dry-run]` | `M5` | Run opt-in Idle Curator over untainted L2 `Events` (`CUR-01..03`) |
 | `mem sync <push\|pull\|status>` | `M5` | Run optional encrypted `replica_id` delta sync (`SYN-01..03`) |
 | `mem mcp` | `M0`..`M4b` | Run v1 Coding-Agent MCP stdio server |
+
+Each `mem save --anchor` argument is a single inline JSON object with the same fields and fingerprinting rules as a `memory_save` Anchor (`CON-08`). For example, `--anchor '{"verifier":"code_span","ref_json":{"path":"src/a.ts","start_line":12,"end_line":40}}'` binds lines 12–40 inclusive. Invalid JSON, unknown Anchor fields, and more than 16 Anchors return `ERR_INVALID_INPUT` (exit `2`).
 
 **Canonical Exit Codes**: `0` OK · `1` hook error (`CLI-05`) · `2` invalid input/dry-run · `3` sandbox or privilege denied · `4` not found · `5` conflict (OCC hash mismatch or CAS/peer conflict) · `6` timeout / budget exceeded · `10` internal/storage error.
 

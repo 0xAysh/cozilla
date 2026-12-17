@@ -8,11 +8,12 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use cz_coding::{CodingHarness, GateRequest};
+use cz_coding::{CodingHarness, GateRequest, ResumeRequest, VerifyRequest};
 use cz_core::{
-    AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode, InboxRequest,
-    IngestEnvelopeDefaults, ItemId, Kernel, KernelError, SaveItemRequest, ScopeId, SearchRequest,
-    SessionId, SliceRequest, TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
+    AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode,
+    InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, RequestContext,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
+    TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
 };
 
 use crate::auto_scope::BindingSource;
@@ -75,6 +76,7 @@ pub(crate) struct SaveArgs {
     pub supersedes: Option<ItemId>,
     pub corrects: Option<ItemId>,
     pub source_ids: Vec<String>,
+    pub anchors: Vec<String>,
     pub approve: bool,
     pub reason: Option<String>,
 }
@@ -332,6 +334,22 @@ fn ingest_stream<C: Clock, F: WorkspaceFs, E: Entropy, R: BufRead>(
     Ok(stats)
 }
 
+fn read_context<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &CommandEnv<'_, '_, C, F, E>,
+    binding: LaunchBinding,
+) -> Result<(RequestContext, ScopeChainRequest), KernelError> {
+    if binding.source != BindingSource::Explicit {
+        env.launch.ensure_launch_scopes(env.kernel, &binding)?;
+    }
+    let ctx = env.launch.build_request_context(
+        binding.chain.clone(),
+        ChannelName::parse("cli")?,
+        None,
+        None,
+    )?;
+    Ok((ctx, binding.chain))
+}
+
 /// Run `mem gate` reading prompt strictly from stdin (`CON-11`, `CLI-05`).
 pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
@@ -354,16 +372,7 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         })
         .unwrap_or_default();
 
-    if args.binding.source != BindingSource::Explicit {
-        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
-    }
-    let scope_chain = args.binding.chain;
-    let ctx = env.launch.build_request_context(
-        scope_chain.clone(),
-        ChannelName::parse("cli")?,
-        None,
-        None,
-    )?;
+    let (ctx, scope_chain) = read_context(env, args.binding)?;
     let resp = CodingHarness::with_default_policy(env.kernel)?.run_gate(GateRequest {
         ctx,
         scope_chain,
@@ -393,16 +402,7 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SearchArgs,
 ) -> Result<i32, KernelError> {
-    if args.binding.source != BindingSource::Explicit {
-        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
-    }
-    let scope_chain = args.binding.chain;
-    let ctx = env.launch.build_request_context(
-        scope_chain.clone(),
-        ChannelName::parse("cli")?,
-        None,
-        None,
-    )?;
+    let (ctx, scope_chain) = read_context(env, args.binding)?;
     let resp = env.kernel.search(SearchRequest {
         ctx,
         scope_chain,
@@ -441,16 +441,7 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SliceArgs,
 ) -> Result<i32, KernelError> {
-    if args.binding.source != BindingSource::Explicit {
-        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
-    }
-    let scope_chain = args.binding.chain;
-    let ctx = env.launch.build_request_context(
-        scope_chain.clone(),
-        ChannelName::parse("cli")?,
-        None,
-        None,
-    )?;
+    let (ctx, scope_chain) = read_context(env, args.binding)?;
     let resp = env.kernel.slice_events(SliceRequest {
         ctx,
         scope_chain,
@@ -482,11 +473,77 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(0)
 }
 
+/// Run `mem resume` with a live workspace snapshot when available.
+pub(crate) fn cmd_resume<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    binding: LaunchBinding,
+) -> Result<i32, KernelError> {
+    let (ctx, scope_chain) = read_context(env, binding)?;
+    let resp = CodingHarness::with_default_policy(env.kernel)?.resume(ResumeRequest {
+        ctx,
+        scope_chain,
+        workspace_snapshot: None,
+    })?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
+    } else {
+        write_line(env.io.stdout, &resp.packet_xml)?;
+    }
+    Ok(0)
+}
+
+/// Run `mem verify` and include every relocated span on its Item's line.
+pub(crate) fn cmd_verify<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    binding: LaunchBinding,
+    item_ids: Vec<ItemId>,
+) -> Result<i32, KernelError> {
+    let (ctx, scope_chain) = read_context(env, binding)?;
+    let resp = CodingHarness::with_default_policy(env.kernel)?.verify_items(VerifyRequest {
+        ctx,
+        scope_chain,
+        item_ids,
+    })?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
+    } else {
+        for item in resp.results {
+            let status = item.status.map_or("unanchored", AnchorStatus::as_str);
+            let mut line = format!("{} {status}", item.item_id);
+            for shifted in item
+                .anchors
+                .into_iter()
+                .filter_map(|anchor| anchor.shifted_to)
+            {
+                line.push_str(" shifted_to=");
+                line.push_str(&serde_json::to_string(&shifted)?);
+            }
+            write_line(env.io.stdout, &line)?;
+        }
+    }
+    Ok(0)
+}
+
+fn parse_anchor(spec: &str) -> Result<AnchorInput, KernelError> {
+    if !spec.trim_start().starts_with('{') {
+        return Err(KernelError::InvalidInput(
+            "--anchor requires a JSON object".to_owned(),
+        ));
+    }
+    serde_json::from_str(spec)
+        .map_err(|err| KernelError::InvalidInput(format!("invalid --anchor: {err}")))
+}
+
 /// Run `mem save` (`CON-11`, `CLI-02`).
 pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SaveArgs,
 ) -> Result<i32, KernelError> {
+    let anchors = args
+        .anchors
+        .iter()
+        .map(|s| parse_anchor(s))
+        .collect::<Result<_, _>>()?;
     let author = env.launch.author_or_default()?;
     let approval = if args.pinned || args.approve {
         let approval_reason = args
@@ -524,6 +581,8 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
         .launch
         .build_request_context(scope_chain, channel, resolved_session, None)?;
 
+    let anchors =
+        CodingHarness::with_default_policy(env.kernel)?.fingerprint_anchors(&ctx, anchors)?;
     let receipt = env.kernel.save_item(SaveItemRequest {
         ctx,
         scope,
@@ -537,7 +596,7 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
         source_ids: args.source_ids,
         relies_on: Vec::new(),
         root_id: None,
-        anchors: Vec::new(),
+        anchors,
         meta: json!({}),
         approval,
     })?;
@@ -795,16 +854,7 @@ pub(crate) fn cmd_diff<C: Clock, F: WorkspaceFs, E: Entropy>(
     args: DiffArgs,
 ) -> Result<i32, KernelError> {
     let since_ms = parse_since_arg(&args.since, env.kernel.clock().now_ms())?;
-    if args.binding.source != BindingSource::Explicit {
-        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
-    }
-    let scope_chain = args.binding.chain;
-    let ctx = env.launch.build_request_context(
-        scope_chain.clone(),
-        ChannelName::parse("cli")?,
-        None,
-        None,
-    )?;
+    let (ctx, scope_chain) = read_context(env, args.binding)?;
     let report = env.kernel.diff(&ctx, &scope_chain, since_ms)?;
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&report)?)?;

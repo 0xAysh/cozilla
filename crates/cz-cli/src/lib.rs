@@ -192,10 +192,22 @@ pub enum Commands {
         corrects: Option<String>,
         #[arg(long = "source")]
         source_ids: Vec<String>,
+        /// Inline JSON Anchor with verifier and ref_json fields. Repeat up to 16 times.
+        #[arg(long = "anchor", value_name = "SPEC")]
+        anchors: Vec<String>,
         #[arg(long)]
         approve: bool,
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Print a Resume Packet for the selected Scope or the current worktree.
+    Resume { scope_id: Option<String> },
+    /// Check Anchor Freshness for 1–50 Items in the current worktree.
+    Verify {
+        #[arg(required = true, value_name = "ITEM_ID")]
+        item_ids: Vec<String>,
+        #[arg(long)]
+        scope: Option<String>,
     },
     /// Hide via Tombstone (default) or physically scrub SQLite/FTS5/WAL bytes (--purge).
     Forget {
@@ -593,6 +605,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             supersedes,
             corrects,
             source_ids,
+            anchors,
             approve,
             reason,
         } => {
@@ -611,10 +624,23 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                     supersedes: sup_id,
                     corrects: cor_id,
                     source_ids,
+                    anchors,
                     approve,
                     reason,
                 },
             )
+        }
+        Commands::Resume { scope_id } => {
+            let binding = effective_launch.resolve_binding(scope_id.as_deref(), &[], None)?;
+            commands::cmd_resume(&mut env, binding)
+        }
+        Commands::Verify { item_ids, scope } => {
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &[], None)?;
+            let item_ids = item_ids
+                .into_iter()
+                .map(ItemId::parse)
+                .collect::<Result<_, _>>()?;
+            commands::cmd_verify(&mut env, binding, item_ids)
         }
         Commands::Forget {
             target_id,

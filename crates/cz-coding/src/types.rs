@@ -313,7 +313,7 @@ pub struct ItemSummary {
     pub title: String,
     /// Item body (truncated with `...[cut by kernel]` when `> 320` tokens, or withheld on `Missing` anchors).
     pub body: String,
-    /// Optional author identifier read from `ItemRecord.meta` (`author_id` / `author`).
+    /// Author from `ItemRecord.meta["author_id"]`, absent on older Items without a valid ID.
     pub author_id: Option<AuthorId>,
     /// Last update timestamp in epoch milliseconds.
     pub updated_at: EpochMs,

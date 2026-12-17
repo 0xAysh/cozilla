@@ -76,11 +76,13 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md) (`RT-19`, `RT-37`, `Fixtures 1, 2, 3, 5`)
 - **Requirements Covered**: `RES-01`..`RES-04`, `ANC-01`..`ANC-04` (`OPEN-03`), `CON-06` (Anchor storage ops & `record_op_trace`), `CON-08` (`memory_resume`, `memory_verify` — 5 tools), `CNN-02`, `CNN-03`, `RT-19`, `RT-37`, `Fixtures 1, 2, 3, 5`.
 - **Owned Paths**:
-  - `crates/cz-core/src/{anchors.rs,items.rs,tombstones.rs,traces.rs,os_adapters.rs,kernel.rs,lib.rs,types/*.rs}` (atomic multi-Anchor persistence on v3 `anchors`/`anchor_cache`, Purge cleanup, linked `.git` worktree support in `OsWorkspaceFs`, `record_op_trace`)
-  - `crates/cz-coding/src/{anchors.rs,resume.rs,gate.rs,zones.rs,harness.rs,types.rs,lib.rs}`
-  - `crates/cz-mcp/src/{server.rs,tools.rs}` (5 advertised MCP tools)
-  - `crates/cz-cli/src/commands.rs` (`mem resume`, `mem verify`, `mem save --anchor`)
-  - `crates/cz-coding/tests/{anchors_and_resume.rs,golden_fixtures_m2.rs}`
+  - `crates/cz-core/src/{anchors.rs,items.rs,tombstones.rs,traces.rs,os_adapters.rs,seams.rs,kernel.rs,lib.rs,types/*.rs}` (atomic multi-Anchor persistence on v3 `anchors`/`anchor_cache`, Purge cleanup, linked `.git` worktree support in `OsWorkspaceFs`, `record_op_trace`)
+  - `crates/cz-coding/src/{anchors/*.rs,resume/*.rs,gate.rs,zones.rs,harness.rs,types.rs,lib.rs}`
+  - `crates/cz-mcp/src/{lib.rs,server.rs,tools.rs}` (5 advertised MCP tools)
+  - `crates/cz-cli/src/{lib.rs,mcp.rs,commands/mod.rs}` (`mem resume`, `mem verify`, `mem save --anchor`)
+  - `crates/cz-core/tests/{anchors_storage.rs,reads_rt41.rs,storage_and_tombstones.rs}`
+  - `crates/cz-coding/tests/{anchors_and_resume.rs,anchors_gate_zone1.rs,golden_fixtures_m2.rs,fixtures/pv2a_parity_golden.json,snapshots/golden_fixtures_m2__*.snap}`
+  - `crates/cz-mcp/tests/mcp_surface.rs` and `crates/cz-cli/tests/{cli_commands.rs,cli_resume_verify.rs}`
   - `examples/connectors/{jsonl-import.sh,markdown-watcher.py}`
 - **Verification Commands**:
   - `make check-fast`
