@@ -4,15 +4,21 @@
 //! The harness PID → Session ID map is a Claude-Code-style launch concern, so it lives at the
 //! `cz-cli` edge rather than in `cz-core`; `cz-mcp` receives it only as an injected resolver closure.
 
-use std::fs::{self, File, OpenOptions};
+#[cfg(unix)]
+use std::fs::{self, File};
+#[cfg(unix)]
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 
+#[cfg(unix)]
 use serde::{Deserialize, Serialize};
 
-use cz_core::{BrandConfig, Entropy, KernelError, OsEntropy, SessionId};
+use cz_core::{BrandConfig, KernelError, SessionId};
+#[cfg(unix)]
+use cz_core::{Entropy, OsEntropy};
 
 /// Hard upper bound on a PID session file size (`CLI-05`).
+#[cfg(unix)]
 const MAX_SESSION_FILE_BYTES: u64 = 4096;
 
 /// Opaque OS-level process start identity token used to detect PID reuse (`CLI-05`, `OPEN-06`).
@@ -27,6 +33,7 @@ impl ProcessStartToken {
 }
 
 /// On-disk JSON payload stored in `$MEM_HOME/sessions/<pid>.session` (`CLI-05`, `OPEN-06`).
+#[cfg(unix)]
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct PidSessionRecord {
@@ -124,6 +131,157 @@ pub(crate) fn process_start_token(_pid: u32) -> Option<ProcessStartToken> {
     None
 }
 
+#[cfg(unix)]
+fn current_uid() -> u32 {
+    rustix::process::getuid().as_raw()
+}
+
+#[cfg(unix)]
+fn is_secure_dir_metadata(meta: &fs::Metadata, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    meta.is_dir()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == expected_uid
+        && (meta.permissions().mode() & 0o777) == 0o700
+}
+
+#[cfg(unix)]
+fn is_secure_file_metadata(meta: &fs::Metadata, expected_uid: u32) -> bool {
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+    meta.is_file()
+        && !meta.file_type().is_symlink()
+        && meta.uid() == expected_uid
+        && (meta.permissions().mode() & 0o077) == 0
+}
+
+#[cfg(unix)]
+fn open_sessions_dir_for_read(mem_home: &Path, expected_uid: u32) -> Option<File> {
+    use rustix::fs::{Mode, OFlags};
+
+    let dir = mem_home.join("sessions");
+    let sym_meta = fs::symlink_metadata(&dir).ok()?;
+    if sym_meta.file_type().is_symlink() || !sym_meta.is_dir() {
+        return None;
+    }
+    let fd = rustix::fs::open(
+        &dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let dir_file = File::from(fd);
+    let meta = dir_file.metadata().ok()?;
+    if !is_secure_dir_metadata(&meta, expected_uid) {
+        return None;
+    }
+    Some(dir_file)
+}
+
+#[cfg(unix)]
+fn ensure_sessions_dir_for_write(mem_home: &Path, expected_uid: u32) -> Result<File, KernelError> {
+    use std::io::ErrorKind;
+    use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
+
+    use rustix::fs::{Mode, OFlags};
+
+    let dir = mem_home.join("sessions");
+    match fs::symlink_metadata(&dir) {
+        Ok(meta) => {
+            if meta.file_type().is_symlink() || !meta.is_dir() {
+                return Err(KernelError::PrivilegeViolation(
+                    "sessions path must be a real directory, not a symlink".to_owned(),
+                ));
+            }
+        }
+        Err(e) if e.kind() == ErrorKind::NotFound => {
+            fs::create_dir_all(mem_home).map_err(|err| {
+                KernelError::Storage(format!("failed creating MEM_HOME dir: {err}"))
+            })?;
+            let mut builder = fs::DirBuilder::new();
+            builder.mode(0o700);
+            if let Err(err) = builder.create(&dir)
+                && err.kind() != ErrorKind::AlreadyExists
+            {
+                return Err(KernelError::Storage(format!(
+                    "failed creating sessions dir: {err}"
+                )));
+            }
+        }
+        Err(e) => {
+            return Err(KernelError::Storage(format!(
+                "failed inspecting sessions dir: {e}"
+            )));
+        }
+    }
+
+    let fd = rustix::fs::open(
+        &dir,
+        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .map_err(|e| {
+        KernelError::PrivilegeViolation(format!(
+            "failed opening sessions dir securely without following symlinks: {e}"
+        ))
+    })?;
+    let dir_file = File::from(fd);
+    let meta = dir_file
+        .metadata()
+        .map_err(|e| KernelError::Storage(format!("failed fstat on sessions dir: {e}")))?;
+    if !meta.is_dir() {
+        return Err(KernelError::PrivilegeViolation(
+            "sessions path is not a directory".to_owned(),
+        ));
+    }
+    if meta.uid() != expected_uid {
+        return Err(KernelError::PrivilegeViolation(
+            "sessions directory is not owned by the current UID".to_owned(),
+        ));
+    }
+    if (meta.permissions().mode() & 0o777) != 0o700 {
+        // Tighten own-UID directory via fchmod on the open dirfd (never follows symlinks).
+        dir_file
+            .set_permissions(fs::Permissions::from_mode(0o700))
+            .map_err(|e| {
+                KernelError::Storage(format!("failed tightening sessions dir mode: {e}"))
+            })?;
+        let tightened = dir_file
+            .metadata()
+            .map_err(|e| KernelError::Storage(format!("failed re-stating sessions dir: {e}")))?;
+        if !is_secure_dir_metadata(&tightened, expected_uid) {
+            return Err(KernelError::PrivilegeViolation(
+                "sessions directory permissions could not be tightened to 0700".to_owned(),
+            ));
+        }
+    }
+    Ok(dir_file)
+}
+
+#[cfg(unix)]
+fn read_verified_record_in_dir(
+    dir_file: &File,
+    pid: u32,
+    expected_uid: u32,
+) -> Option<(PidSessionRecord, SessionId)> {
+    use rustix::fs::{Mode, OFlags};
+
+    let file_name = format!("{pid}.session");
+    let fd = rustix::fs::openat(
+        dir_file,
+        &file_name,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC,
+        Mode::empty(),
+    )
+    .ok()?;
+    let file = File::from(fd);
+    let meta = file.metadata().ok()?;
+    if !is_secure_file_metadata(&meta, expected_uid) || meta.len() > MAX_SESSION_FILE_BYTES {
+        return None;
+    }
+    parse_record_from_file(file, pid)
+}
+
+#[cfg(unix)]
 fn parse_record_from_file(file: File, expected_pid: u32) -> Option<(PidSessionRecord, SessionId)> {
     let mut buf = Vec::new();
     file.take(MAX_SESSION_FILE_BYTES + 1)
@@ -142,7 +300,6 @@ fn parse_record_from_file(file: File, expected_pid: u32) -> Option<(PidSessionRe
 
 /// Read `$MEM_HOME/sessions/<pid>.session` verified against a pre-computed `expected_start` token
 /// (`CLI-05`, `OPEN-06`, `RT-42`).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn read_pid_session_file_with_start(
     mem_home: &Path,
     pid: u32,
@@ -151,13 +308,21 @@ pub(crate) fn read_pid_session_file_with_start(
     if pid == 0 || expected_start.as_str().trim().is_empty() {
         return None;
     }
-    let path = mem_home.join("sessions").join(format!("{pid}.session"));
-    let file = File::open(path).ok()?;
-    let (record, session_id) = parse_record_from_file(file, pid)?;
-    if record.process_start != expected_start.as_str() {
-        return None;
+    #[cfg(unix)]
+    {
+        let uid = current_uid();
+        let dir_file = open_sessions_dir_for_read(mem_home, uid)?;
+        let (record, session_id) = read_verified_record_in_dir(&dir_file, pid, uid)?;
+        if record.process_start != expected_start.as_str() {
+            return None;
+        }
+        Some(session_id)
     }
-    Some(session_id)
+    #[cfg(not(unix))]
+    {
+        let _ = mem_home;
+        None
+    }
 }
 
 /// Read `$MEM_HOME/sessions/<pid>.session` fallback file, verifying live process identity
@@ -167,6 +332,7 @@ pub(crate) fn read_pid_session_file(mem_home: &Path, pid: u32) -> Option<Session
     read_pid_session_file_with_start(mem_home, pid, &live_start)
 }
 
+#[cfg(unix)]
 fn hex_lower(bytes: &[u8]) -> String {
     use std::fmt::Write as _;
     bytes.iter().fold(String::new(), |mut out, b| {
@@ -177,7 +343,6 @@ fn hex_lower(bytes: &[u8]) -> String {
 
 /// Atomically write `$MEM_HOME/sessions/<pid>.session` with mode `0600` inside a `0700` directory
 /// (`CLI-05`, `OPEN-06`, `RT-42`).
-#[allow(clippy::disallowed_methods)]
 pub(crate) fn write_pid_session_file(
     mem_home: &Path,
     pid: u32,
@@ -188,76 +353,83 @@ pub(crate) fn write_pid_session_file(
             "harness pid must be non-zero".to_owned(),
         ));
     }
-    let dir = mem_home.join("sessions");
-    fs::create_dir_all(&dir)
-        .map_err(|e| KernelError::Storage(format!("failed creating sessions dir: {e}")))?;
+
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(&dir, fs::Permissions::from_mode(0o700));
-    }
 
-    let final_path = dir.join(format!("{pid}.session"));
+        use rustix::fs::{AtFlags, Mode, OFlags};
 
-    // Fast path: skip start-token probe and atomic rewrite if an already-valid file maps this
-    // PID to the same Session (`CLI-05`).
-    if let Ok(existing) = File::open(&final_path)
-        && let Some((_record, existing_sid)) = parse_record_from_file(existing, pid)
-        && existing_sid == *session_id
-    {
-        return Ok(());
-    }
+        let uid = current_uid();
+        let dir_file = ensure_sessions_dir_for_write(mem_home, uid)?;
 
-    let start_token = process_start_token(pid).ok_or_else(|| {
-        KernelError::Storage(format!(
-            "failed probing live process start token for pid {pid}"
-        ))
-    })?;
-    let payload = serde_json::to_vec(&PidSessionRecord {
-        pid,
-        process_start: start_token.0,
-        session_id: session_id.as_str().to_owned(),
-    })?;
+        // Fast path: skip start-token probe and atomic rewrite if an already-valid, securely
+        // permissioned file maps this PID to the same Session (`CLI-05`).
+        if let Some((_record, existing_sid)) = read_verified_record_in_dir(&dir_file, pid, uid)
+            && existing_sid == *session_id
+        {
+            return Ok(());
+        }
 
-    let mut rand_bytes = [0u8; 8];
-    OsEntropy::new().fill(&mut rand_bytes);
-    let tmp_name = format!(
-        ".{pid}.session.tmp.{}.{}",
-        std::process::id(),
-        hex_lower(&rand_bytes)
-    );
-    let tmp_path = dir.join(tmp_name);
+        let start_token = process_start_token(pid).ok_or_else(|| {
+            KernelError::Storage(format!(
+                "failed probing live process start token for pid {pid}"
+            ))
+        })?;
+        let payload = serde_json::to_vec(&PidSessionRecord {
+            pid,
+            process_start: start_token.0,
+            session_id: session_id.as_str().to_owned(),
+        })?;
 
-    let mut opts = OpenOptions::new();
-    opts.write(true).create_new(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        opts.mode(0o600);
-    }
-    let mut file = opts
-        .open(&tmp_path)
+        let mut rand_bytes = [0u8; 8];
+        OsEntropy::new().fill(&mut rand_bytes);
+        let tmp_name = format!(
+            ".{pid}.session.tmp.{}.{}",
+            std::process::id(),
+            hex_lower(&rand_bytes)
+        );
+        let final_name = format!("{pid}.session");
+
+        let fd = rustix::fs::openat(
+            &dir_file,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            Mode::RUSR | Mode::WUSR,
+        )
         .map_err(|e| KernelError::Storage(format!("failed creating session temp file: {e}")))?;
-    if let Err(e) = file
-        .write_all(&payload)
-        .and_then(|()| file.flush())
-        .and_then(|()| file.sync_data())
-    {
-        drop(file);
-        let _ = fs::remove_file(&tmp_path);
-        return Err(KernelError::Storage(format!(
-            "failed writing session temp file: {e}"
-        )));
-    }
-    drop(file);
+        let mut file = File::from(fd);
 
-    if let Err(e) = fs::rename(&tmp_path, &final_path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(KernelError::Storage(format!(
-            "failed committing session file: {e}"
-        )));
+        let write_result = file
+            .set_permissions(fs::Permissions::from_mode(0o600))
+            .and_then(|()| file.write_all(&payload))
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_data());
+        if let Err(e) = write_result {
+            drop(file);
+            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+            return Err(KernelError::Storage(format!(
+                "failed writing session temp file: {e}"
+            )));
+        }
+        drop(file);
+
+        if let Err(e) = rustix::fs::renameat(&dir_file, &tmp_name, &dir_file, &final_name) {
+            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+            return Err(KernelError::Storage(format!(
+                "failed committing session file: {e}"
+            )));
+        }
+        Ok(())
     }
-    Ok(())
+
+    #[cfg(not(unix))]
+    {
+        let _ = (mem_home, session_id);
+        Err(KernelError::Storage(
+            "PID session map is only supported on Unix".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -406,5 +578,135 @@ mod tests {
         let non_numeric =
             "1234 (mem) S 1 1234 1234 0 -1 4194304 10 0 0 0 5 2 0 0 20 0 1 0 not_a_tick 1000";
         assert_eq!(parse_linux_proc_stat_starttime(non_numeric), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rejects_symlinks_permissive_modes_and_preserves_skip_rewrite_fast_path() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt, symlink};
+
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let sid = SessionId::parse("sess_hardened").unwrap();
+        let sid2 = SessionId::parse("sess_hardened_2").unwrap();
+
+        // 1. Symlinked `<pid>.session` pointing at a valid 0600 JSON file must be rejected on read.
+        write_pid_session_file(dir.path(), pid, &sid).unwrap();
+        let sessions_dir = dir.path().join("sessions");
+        let session_path = sessions_dir.join(format!("{pid}.session"));
+        let valid_json = fs::read_to_string(&session_path).unwrap();
+
+        let decoy_target = dir.path().join("decoy.json");
+        fs::write(&decoy_target, &valid_json).unwrap();
+        fs::set_permissions(&decoy_target, fs::Permissions::from_mode(0o600)).unwrap();
+        fs::remove_file(&session_path).unwrap();
+        symlink(&decoy_target, &session_path).unwrap();
+        assert_eq!(
+            read_pid_session_file(dir.path(), pid),
+            None,
+            "symlinked <pid>.session must fail closed"
+        );
+
+        // Writer replaces the symlink atomically with a regular 0600 file without modifying decoy.
+        write_pid_session_file(dir.path(), pid, &sid2).unwrap();
+        assert!(
+            !fs::symlink_metadata(&session_path)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(fs::read_to_string(&decoy_target).unwrap(), valid_json);
+        assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid2.clone()));
+
+        // 2. Skip-rewrite fast path: rewriting same (pid, sid2) keeps the same inode.
+        let ino_before = fs::symlink_metadata(&session_path).unwrap().ino();
+        write_pid_session_file(dir.path(), pid, &sid2).unwrap();
+        let ino_after = fs::symlink_metadata(&session_path).unwrap().ino();
+        assert_eq!(
+            ino_before, ino_after,
+            "identical valid (pid, session_id) must skip atomic rewrite"
+        );
+
+        // 3. Permissive file modes (0644, 0640, 0604) must be rejected on read,
+        //    and writer must NOT skip rewriting an insecure file.
+        for bad_mode in [0o644, 0o640, 0o604] {
+            fs::set_permissions(&session_path, fs::Permissions::from_mode(bad_mode)).unwrap();
+            assert_eq!(
+                read_pid_session_file(dir.path(), pid),
+                None,
+                "file mode {bad_mode:o} must fail closed"
+            );
+        }
+        write_pid_session_file(dir.path(), pid, &sid2).unwrap();
+        let repaired_mode = fs::symlink_metadata(&session_path)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(repaired_mode, 0o600);
+        assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid2.clone()));
+
+        // 4. Directory with mode 0755 must be rejected on read; writer tightens own-UID dir to 0700.
+        fs::set_permissions(&sessions_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(
+            read_pid_session_file(dir.path(), pid),
+            None,
+            "sessions dir mode 0755 must fail closed on read"
+        );
+        write_pid_session_file(dir.path(), pid, &sid).unwrap();
+        let tightened_dir_mode = fs::symlink_metadata(&sessions_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(tightened_dir_mode, 0o700);
+        assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid.clone()));
+
+        // 5. Symlinked `$MEM_HOME/sessions` directory must be rejected on BOTH read AND write.
+        let sym_home = TempDir::new().unwrap();
+        let real_sessions = dir.path().join("real_sessions");
+        fs::create_dir_all(&real_sessions).unwrap();
+        fs::set_permissions(&real_sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        let real_file = real_sessions.join(format!("{pid}.session"));
+        fs::write(&real_file, &valid_json).unwrap();
+        fs::set_permissions(&real_file, fs::Permissions::from_mode(0o600)).unwrap();
+        symlink(&real_sessions, sym_home.path().join("sessions")).unwrap();
+
+        assert_eq!(
+            read_pid_session_file(sym_home.path(), pid),
+            None,
+            "symlinked sessions dir must fail closed on read"
+        );
+        assert!(
+            write_pid_session_file(sym_home.path(), pid, &sid2).is_err(),
+            "symlinked sessions dir must fail closed on write"
+        );
+        // Target directory must remain untouched by rejected write.
+        assert_eq!(fs::read_to_string(&real_file).unwrap(), valid_json);
+
+        // 6. Regular file at `$MEM_HOME/sessions` must be rejected on BOTH read AND write.
+        let file_home = TempDir::new().unwrap();
+        fs::write(file_home.path().join("sessions"), "not a dir").unwrap();
+        assert_eq!(read_pid_session_file(file_home.path(), pid), None);
+        assert!(write_pid_session_file(file_home.path(), pid, &sid).is_err());
+
+        // 7. Foreign-owned directory or session file must be rejected on BOTH read AND write.
+        let foreign_uid = current_uid().wrapping_add(1);
+        assert!(
+            open_sessions_dir_for_read(dir.path(), foreign_uid).is_none(),
+            "foreign-owned sessions dir must fail closed on read"
+        );
+        assert!(
+            matches!(
+                ensure_sessions_dir_for_write(dir.path(), foreign_uid),
+                Err(KernelError::PrivilegeViolation(_))
+            ),
+            "foreign-owned sessions dir must fail closed on write"
+        );
+        let own_dir = open_sessions_dir_for_read(dir.path(), current_uid()).unwrap();
+        assert!(
+            read_verified_record_in_dir(&own_dir, pid, foreign_uid).is_none(),
+            "foreign-owned <pid>.session must fail closed on read"
+        );
     }
 }
