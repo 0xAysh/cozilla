@@ -5,8 +5,8 @@
 //! stored JSON, CLI output, and the PV2-A parity golden stay byte-identical.
 
 use cz_core::{
-    ItemId, KernelError, RequestContext, ResourceKey, ScopeChainRequest, Sha256Hex, TokenCount,
-    TraceId,
+    AnchorId, AnchorStatus, ItemId, KernelError, RequestContext, ResourceKey, ScopeChainRequest,
+    Sha256Hex, TokenCount, TraceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -233,4 +233,50 @@ pub struct ReplayReport {
     pub erasure_excluded_traces: usize,
     /// True only when at least one trace was evaluated, zero traces are unevaluable, and all four `TRC-03` conditions pass.
     pub passed_non_regression: bool,
+}
+
+/// Request for `CodingHarness::verify_items` (`CON-06`, `CON-08`, `ANC-01`).
+#[derive(Clone, Debug)]
+pub struct VerifyRequest {
+    /// Transport-bound caller identity (including optional per-worktree `workspace_root`).
+    pub ctx: RequestContext,
+    /// Scope chain to verify against (must narrow `ctx.binding`).
+    pub scope_chain: ScopeChainRequest,
+    /// Item IDs to verify (`1..=50`; empty or `> 50` returns `ERR_INVALID_INPUT`).
+    pub item_ids: Vec<ItemId>,
+}
+
+/// Per-anchor verification result returned by `CodingHarness::verify_items` (`CON-06`, `ANC-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AnchorVerification {
+    /// Persisted Anchor identifier (`an_<ULID>`).
+    pub anchor_id: AnchorId,
+    /// Verifier name (e.g. `file_exists`, `code_span`, `markdown_section`).
+    pub verifier: String,
+    /// Verified per-worktree freshness status.
+    pub status: AnchorStatus,
+    /// Relocated reference JSON (`{"path","start_line","end_line"}`) when `code_span` shifted.
+    pub shifted_to: Option<Value>,
+}
+
+/// Aggregated per-item verification result returned by `CodingHarness::verify_items` (`CON-06`, `ANC-04`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemVerificationResult {
+    /// Verified Item identifier.
+    pub item_id: ItemId,
+    /// Worst-wins status across all anchors (`None` when the Item has no anchors).
+    pub status: Option<AnchorStatus>,
+    /// Individual anchor verification results in persisted order `(created_at ASC, id ASC)`.
+    pub anchors: Vec<AnchorVerification>,
+}
+
+/// Response from `CodingHarness::verify_items` (`CON-06`, `CON-08`, `TRC-01`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct VerifyResponse {
+    /// Visible verified items in deduplicated request order (invisible/nonexistent omitted).
+    pub results: Vec<ItemVerificationResult>,
+    /// Measured verification latency in milliseconds.
+    pub elapsed_ms: f64,
+    /// Recorded `verify` trace identifier.
+    pub trace_id: TraceId,
 }

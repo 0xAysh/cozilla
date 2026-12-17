@@ -3,9 +3,10 @@
 use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
 
 use crate::types::{
-    GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, Zone1Packet, Zone1Request,
+    GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, VerifyRequest,
+    VerifyResponse, Zone1Packet, Zone1Request,
 };
-use crate::{gate, replay, zones};
+use crate::{anchors, gate, replay, zones};
 
 /// Coding-vertical harness: Zone 1 compilation, the pre-turn Gate, and offline replay, built only
 /// on `Kernel`'s public interface.
@@ -51,5 +52,14 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// Run offline non-regression replay over logged `gate` traces (`TRC-03`, `RT-30`).
     pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError> {
         replay::replay_traces(self.kernel, &req)
+    }
+
+    /// Verify live per-worktree `Anchor` freshness for `1..=50` Item IDs (`CON-06`, `ANC-01`..`ANC-04`, `RT-19`).
+    ///
+    /// Invisible and nonexistent Item IDs are omitted identically; visible unanchored Items return
+    /// `status: None` with zero filesystem calls. Persists cache deltas when `ctx.workspace_root()`
+    /// is bound and records a `TraceOpKind::Verify` trace.
+    pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError> {
+        anchors::verify_items(self.kernel, req)
     }
 }

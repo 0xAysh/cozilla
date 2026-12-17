@@ -4,6 +4,7 @@
 //! entirely on `cz-core`'s public `Kernel` interface: scoped reads, trace-free recall retrieval,
 //! and the atomic `commit_zone1` / `commit_recall` commits. This crate never touches SQLite.
 
+mod anchors;
 mod gate;
 mod harness;
 mod policy;
@@ -16,6 +17,7 @@ pub use policy::{
     apply_coding_policy, coding_echo_markers, coding_kernel_config, coding_scoring_profile,
 };
 pub use types::{
-    GatePolicy, GateRequest, GateResponse, OverflowWarning, ReplayReport, ReplayRequest,
-    Zone1Packet, Zone1Request,
+    AnchorVerification, GatePolicy, GateRequest, GateResponse, ItemVerificationResult,
+    OverflowWarning, ReplayReport, ReplayRequest, VerifyRequest, VerifyResponse, Zone1Packet,
+    Zone1Request,
 };
