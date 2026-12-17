@@ -973,11 +973,7 @@ fn parse_toml_dotted_segments(input: &str) -> Option<Vec<TomlKeySegment>> {
         if after_ws.is_empty() {
             return Some(segments);
         }
-        if let Some(next) = after_ws.strip_prefix('.') {
-            cur = next;
-        } else {
-            return None;
-        }
+        cur = after_ws.strip_prefix('.')?;
     }
 }
 
@@ -985,10 +981,9 @@ fn parse_toml_table_header_segments(line: &str) -> Option<(bool, Vec<TomlKeySegm
     let trimmed = line.trim_start();
     let (is_array, rest) = if let Some(after_double) = trimmed.strip_prefix("[[") {
         (true, after_double)
-    } else if let Some(after_single) = trimmed.strip_prefix('[') {
-        (false, after_single)
     } else {
-        return None;
+        let after_single = trimmed.strip_prefix('[')?;
+        (false, after_single)
     };
 
     let mut in_double = false;
@@ -1048,11 +1043,7 @@ fn parse_toml_key_path_before_eq(trimmed: &str) -> Option<Vec<TomlKeySegment>> {
         if after_ws.starts_with('=') {
             return Some(segments);
         }
-        if let Some(next) = after_ws.strip_prefix('.') {
-            cur = next;
-        } else {
-            return None;
-        }
+        cur = after_ws.strip_prefix('.')?;
     }
 }
 
