@@ -363,19 +363,22 @@ pub(crate) fn write_pid_session_file(
         let uid = current_uid();
         let dir_file = ensure_sessions_dir_for_write(mem_home, uid)?;
 
-        // Fast path: skip start-token probe and atomic rewrite if an already-valid, securely
-        // permissioned file maps this PID to the same Session (`CLI-05`).
-        if let Some((_record, existing_sid)) = read_verified_record_in_dir(&dir_file, pid, uid)
-            && existing_sid == *session_id
-        {
-            return Ok(());
-        }
-
         let start_token = process_start_token(pid).ok_or_else(|| {
             KernelError::Storage(format!(
                 "failed probing live process start token for pid {pid}"
             ))
         })?;
+
+        // Fast path: skip atomic rewrite only when an already-valid, securely permissioned file
+        // matches the live `(pid, process_start, session_id)` tuple (`CLI-05`).
+        if let Some((record, existing_sid)) = read_verified_record_in_dir(&dir_file, pid, uid)
+            && record.pid == pid
+            && existing_sid == *session_id
+            && record.process_start == start_token.as_str()
+        {
+            return Ok(());
+        }
+
         let payload = serde_json::to_vec(&PidSessionRecord {
             pid,
             process_start: start_token.0,
@@ -707,6 +710,56 @@ mod tests {
         assert!(
             read_verified_record_in_dir(&own_dir, pid, foreign_uid).is_none(),
             "foreign-owned <pid>.session must fail closed on read"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_rewrites_stale_process_start_and_fails_on_dead_pid_even_with_matching_file() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = TempDir::new().unwrap();
+        let pid = std::process::id();
+        let sid = SessionId::parse("sess_resumed").unwrap();
+
+        // Establish the 0700 sessions dir and capture the live process start token.
+        write_pid_session_file(dir.path(), pid, &sid).unwrap();
+        let live_token = process_start_token(pid).expect("current pid must have a live token");
+        let sessions_dir = dir.path().join("sessions");
+        let session_path = sessions_dir.join(format!("{pid}.session"));
+
+        // Simulate PID reuse on a resumed session: valid 0600 file with same pid & session_id
+        // but a stale process_start token.
+        let stale_json = serde_json::json!({
+            "pid": pid,
+            "process_start": "Thu Jan  1 00:00:00 1970",
+            "session_id": sid.as_str(),
+        });
+        fs::write(&session_path, stale_json.to_string()).unwrap();
+        fs::set_permissions(&session_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert_eq!(read_pid_session_file(dir.path(), pid), None);
+
+        // Writer MUST NOT skip the rewrite when process_start is stale.
+        write_pid_session_file(dir.path(), pid, &sid).unwrap();
+        let rewritten: serde_json::Value =
+            serde_json::from_str(&fs::read_to_string(&session_path).unwrap()).unwrap();
+        assert_eq!(rewritten["process_start"], live_token.as_str());
+        assert_eq!(read_pid_session_file(dir.path(), pid), Some(sid.clone()));
+
+        // Dead/unknown PID MUST fail even if a matching valid 0600 file already exists on disk.
+        let dead_pid = u32::MAX;
+        assert_eq!(process_start_token(dead_pid), None);
+        let dead_path = sessions_dir.join(format!("{dead_pid}.session"));
+        let dead_json = serde_json::json!({
+            "pid": dead_pid,
+            "process_start": "Thu Jan  1 00:00:00 1970",
+            "session_id": sid.as_str(),
+        });
+        fs::write(&dead_path, dead_json.to_string()).unwrap();
+        fs::set_permissions(&dead_path, fs::Permissions::from_mode(0o600)).unwrap();
+        assert!(
+            write_pid_session_file(dir.path(), dead_pid, &sid).is_err(),
+            "dead pid write must fail even when a matching file exists"
         );
     }
 }
