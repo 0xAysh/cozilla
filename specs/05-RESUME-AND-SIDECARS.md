@@ -54,9 +54,9 @@ Stored natively in v3 `anchors` (`id = "an_<ULID>"`, supporting multiple spans/h
 
   | Verifier | `ref_json` | Fingerprint | Algorithm |
   | :--- | :--- | :--- | :--- |
-  | `file_exists` | `{"path":"src/a.ts"}` | `""` | `fs.stat`: secret → `Unknown`; exists → `Current`; else → `Missing` (`0` file reads). |
-  | `code_span` | `{"path":"src/a.ts","start_line":12,"end_line":40}` | SHA-256 of `\n`-normalized lines | `stat` guardrails + racy-clean fast path → read capped `1 MiB` → check cached `shifted_ref_json` or `[start..=end]` → rolling-hash scan (`<= 5,000` lines; match updates `shifted_ref_json` + returns `Current` with `shifted_to`) → else `Drifted`. |
-  | `markdown_section` | `{"path":"notes/maya.md","heading":"## Diet"}` | SHA-256 of section body up to next heading of level `<=` | Same guardrails & fast path → match exact trimmed heading line, hash body until next heading of level `<= heading_level` or EOF → match `Current`, else `Drifted`. |
+  | `file_exists` | `{"path":"src/a.ts"}` | `""` | Path/secret guardrails (`0` FS calls on unsafe/secret) → `fs.stat`: `size > 1 MiB` → `Unknown`; exists → `Current`; else → `Missing` (`0` file reads). |
+  | `code_span` | `{"path":"src/a.ts","start_line":12,"end_line":40,"rolling"?: "<16 hex u64>"}` | SHA-256 of `\n`-joined `str::lines()` span (`\r\n`→`\n`, 1-based inclusive) | `stat` guardrails + racy-clean fast path → read capped `1 MiB` → check cached `shifted_ref_json` then `[start..=end]` → if `"rolling"` present, O(lines) FNV-1a + polynomial rolling-hash scan (`<= 5,000` lines, confirmed by SHA-256; match updates `shifted_ref_json` + returns `Current` with `shifted_to = {"path","start_line","end_line"}`) → else `Drifted`. Missing stored fingerprint → `Unknown`. |
+  | `markdown_section` | `{"path":"notes/maya.md","heading":"## Diet"}` | SHA-256 of `\n`-joined `str::lines()` section body (`\r\n`→`\n`) up to next ATX heading of level `<=` | Same guardrails & fast path → match first line with equal trimmed text, hash following lines until next ATX heading of level `<= heading_level` or EOF → match `Current`, else `Drifted`. Missing stored fingerprint → `Unknown`. |
 
 - **`ANC-04` (Worst-Wins Aggregation & Read-Time Only)**:
   - Multiple anchors on one Item aggregate by worst-wins: `Missing > Drifted > Unknown > Current`.

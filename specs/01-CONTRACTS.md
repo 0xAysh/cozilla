@@ -473,6 +473,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError>;
 
     // M2 (Live Anchors & Cross-Model Resume)
+    pub fn fingerprint_anchors(&self, ctx: &RequestContext, anchors: Vec<AnchorInput>) -> Result<Vec<AnchorInput>, KernelError>;
     pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
     pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
 
@@ -502,6 +503,18 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
   - `list_anchors_for_items`: accepts `<= 500` `ItemId`s (chunked `<= 60` bind params under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`), validates `scope_chain` narrowing against `ctx.binding()` even when empty, joins `scoped_items` in a single `read_snapshot` (invisible/nonexistent/unanchored IDs omitted identically), and orders each Item's anchors by `(created_at ASC, id ASC)`.
   - `read_anchor_cache`: accepts `<= 1,000` `AnchorId`s (chunked `<= 60` bind params on a read-only WAL snapshot) keyed by `root: &WorkspaceRoot`.
   - `upsert_anchor_cache`: accepts `<= 1,000` `AnchorCacheWrite`s (validating `shifted_ref_json` as a JSON object `<= 4 KiB` / depth `<= 127` and `cached_size <= i64::MAX`), runs in one `BEGIN IMMEDIATE` transaction, and silently skips entries whose `anchor_id` no longer exists (e.g., purged concurrently).
+- **Anchors Verification & Fingerprinting (`cz-coding`, `M2`, `ANC-01`..`ANC-04`, `RT-19`)**:
+  - Public types exported from `cz-coding` (all response types `Serialize`/`Deserialize` for the MCP wire):
+    - `VerifyRequest { ctx: RequestContext, scope_chain: ScopeChainRequest, item_ids: Vec<ItemId> }` (`1..=50` raw entries else `ERR_INVALID_INPUT`; `scope_chain` narrowing enforced by `Kernel`).
+    - `VerifyResponse { results: Vec<ItemVerificationResult>, elapsed_ms: f64, trace_id: TraceId }` (deduplicated request order; invisible and nonexistent IDs omitted identically with zero existence oracle; records a `TraceOpKind::Verify` trace via `Kernel::record_op_trace`).
+    - `ItemVerificationResult { item_id: ItemId, status: Option<AnchorStatus>, anchors: Vec<AnchorVerification> }` (`status == None` and `anchors == []` for visible unanchored Items with `0` FS calls; otherwise worst-wins `Missing > Drifted > Unknown > Current`, never mutating `items.status`).
+    - `AnchorVerification { anchor_id: AnchorId, verifier: String, status: AnchorStatus, shifted_to: Option<Value> }`.
+  - `CodingHarness::fingerprint_anchors(&self, ctx: &RequestContext, anchors: Vec<AnchorInput>) -> Result<Vec<AnchorInput>, KernelError>`: for `code_span` and `markdown_section` inputs with `fingerprint == None` and a bound `ctx.workspace_root()`, reads through `kernel.fs()` under `ANC-02` guardrails and populates `fingerprint` (plus `"rolling"` on `code_span`); caller-supplied fingerprints are preserved untouched and un-fingerprintable inputs are returned unchanged (verifying as `Unknown`).
+  - **Normalization & Rolling Hash (`ANC-03`)**:
+    - UTF-8 file text is split into lines with `str::lines()` (stripping `\r\n` and `\n` line terminators, without a phantom trailing empty line after a final newline). Non-UTF-8 files resolve to `Unknown`.
+    - `code_span`: `ref_json = {"path": string, "start_line": int >= 1, "end_line": int >= start_line, "rolling"?: string}` (1-based inclusive). Fingerprint = lowercase 64-char SHA-256 hex of `lines[(start_line - 1)..end_line].join("\n")` UTF-8 bytes. Optional `"rolling"` is a 16-char lowercase hex `u64` polynomial rolling hash over per-line 64-bit FNV-1a hashes (`offset = 0xcbf29ce484222325`, `prime = 0x00000100000001b3`) using base `B = 0x9e3779b97f4a7c15` modulo `2^64` (`R = sum_{j=0..k-1} h_j * B^(k-1-j) mod 2^64`). When `"rolling"` is absent, relocation is skipped (span-only check); when present and malformed, resolves to `Unknown`. Relocation scans at most the first `5,000` lines, confirms rolling hits with full SHA-256, picks nearest original `start_line` (tie → lower line), and emits `shifted_to = {"path", "start_line", "end_line"}`.
+    - `markdown_section`: `ref_json = {"path": string, "heading": string}` where `heading.trim()` is an ATX heading (`1..=6` `#` + ASCII space/tab + non-empty title). Matches the first line whose `trim()` equals `heading.trim()`; body = following lines until the next ATX heading of level `<= heading_level` or EOF; fingerprint = lowercase 64-char SHA-256 hex of `body_lines.join("\n")` UTF-8 bytes.
+    - Racy-clean fast path (`ANC-03`): trusts cached `status == Current` when `cached_mtime_ms == meta.mtime_ms && cached_size == meta.size_bytes && entry.checked_at - cached_mtime_ms >= 2000` (`0` reads). Cache deltas are persisted in one `Kernel::upsert_anchor_cache` call per verification pass when `ctx.workspace_root()` is bound.
 - **Vertical Operation Traces (`M2`, `TRC-01`, `ADR-0007`)**:
   - `record_op_trace(RecordOpTraceRequest { ctx, scope_id, latency_ms, model_id, payload }) -> Result<TraceId, KernelError>` records a `resume` trace for `OpTracePayload::Resume(ResumeTracePayload { checkpoint_id, emitted_ids, token_count, has_workspace_snapshot })` or a `verify` trace for `OpTracePayload::Verify(VerifyTracePayload { item_ids, statuses })`; the trace `op_kind` is derived from the payload, so other op kinds are unrepresentable. Negative/non-finite `latency_ms` fails with `ERR_INVALID_INPUT`; `scope_id` outside `ctx.binding()` fails with `ERR_PRIVILEGE_VIOLATION`.
   - Concurrently tombstoned IDs are stripped inside `BEGIN IMMEDIATE` before insertion, and `ForgetMode::Purge` scrubs purged IDs from stored `ResumeTracePayload` and `VerifyTracePayload` JSON alongside `emitted_ids_json` and `cited_ids_json`.
@@ -563,7 +576,7 @@ Served over **stdio** (`mem mcp`, `M0`–`M4b`) AND **Streamable HTTP** (`POST /
    - Output: `{ "packet_xml": string, "token_count": int, "checkpoint": ItemSummary | null, "anti_patterns": ItemSummary[], "active_claims": ClaimRecord[], "workspace": WorkspaceSnapshot | null, "l2_pointers": EventPointer[], "trace_id": string }`
 5. **`memory_verify`** *(M2)*
    - Input: `{ "item_ids": string[] (1..=50), "scope": string, "parent_scopes"?: string[] }`
-   - Output: `{ "results": ItemVerificationResult[], "elapsed_ms": number }`
+   - Output: `{ "results": ItemVerificationResult[], "elapsed_ms": number, "trace_id": string }`
 6. **`memory_claim`** *(M4b)*
    - Input: `{ "scope": string, "resource": string, "intent": string, "ttl_sec"?: int (30..=3600, default 300), "expected_hash"?: string, "check_only"?: bool (default false) }`
    - Output: `{ "granted": bool, "claim": ClaimRecord | null, "active_peer_claims": ClaimRecord[], "hash_conflict": HashConflict | null }`
@@ -716,7 +729,7 @@ Single source of truth for every numeric limit enforced across the kit. If any o
 | Catch-up & `Stop` transcript scan (`M1`) | max `2 MiB` (`2,097,152` bytes) read from tail window `[max(transcript_offset, len - 2 MiB), len)`; never reads before `transcript_offset` or rewinds to byte `0` on truncation | `CLI-05`, `CLI-06c` |
 | PID session file (`M1`) | max `4 KiB` (`4,096` bytes) read cap; file mode `0600` (no group/other bits) in `0700` same-UID directory | `CLI-05` |
 | Scope hierarchy | depth `<= 16`; bound chain `<= 32` scopes | `STO-05`, `STO-06` |
-| Anchors (`M2`) | file read `<= 1 MiB`; relocation scan `<= 5,000` lines; verify top `<= 12` candidates; `<= 16` Anchors per Item (`verifier` `1..=64` `[a-z0-9_]`, `ref_json`/`shifted_ref_json` JSON object `<= 4 KiB`); `list_anchors_for_items <= 500` Item IDs; `read_anchor_cache`/`upsert_anchor_cache <= 1,000` entries | `ANC-01`..`ANC-03`, `CON-06a` |
+| Anchors (`M2`) | file read `<= 1 MiB`; racy-clean `>= 2,000 ms`; relocation scan `<= 5,000` lines; `verify_items` `1..=50` Item IDs; verify top `<= 12` candidates; `<= 16` Anchors per Item (`verifier` `1..=64` `[a-z0-9_]`, `ref_json`/`shifted_ref_json` JSON object `<= 4 KiB`); `list_anchors_for_items <= 500` Item IDs; `read_anchor_cache`/`upsert_anchor_cache <= 1,000` entries | `ANC-01`..`ANC-03`, `CON-06a` |
 | Claims (`M4b`) | TTL `30..=3600 s`, default `300 s` | `CLM-01` |
 | Watchlist (`M4b`) | `<= 256` watched resources per session | `WCH-02` |
 | `memd` HTTP/UDS (`M4b`) | body `<= 4 MiB`, NDJSON `<= 500` lines; conditional batcher `25 ms` / `64` ops / queue `512` (`OPEN-05`) | `DAE-01`, `DAE-02` |
