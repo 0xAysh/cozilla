@@ -3,6 +3,7 @@ language: rust
 severity: error
 message: "Only cz-core may reference rusqlite directly (ENG-01)."
 files:
+  - crates/cz-coding/**/*.rs
   - crates/cz-mcp/**/*.rs
   - crates/cz-cli/**/*.rs
 rule:

@@ -1,0 +1,14 @@
+id: forbid-human-approval-in-coding
+language: rust
+severity: error
+message: "Only tests.rs modules in cz-coding/src may reference HumanApproval (ADR-0008)."
+files:
+  - crates/cz-coding/src/**/*.rs
+ignores:
+  - "**/tests.rs"
+rule:
+  any:
+    - pattern: HumanApproval::from_explicit_human($$$)
+    - pattern: HumanApproval
+    - kind: type_identifier
+      regex: "^HumanApproval$"
