@@ -301,8 +301,10 @@ name = "cz-testkit"
 version = "0.1.0"
 dependencies = [
  "cz-core",
+ "regex",
  "serde_json",
  "sha2",
+ "tempfile",
 ]
 
 [[package]]
