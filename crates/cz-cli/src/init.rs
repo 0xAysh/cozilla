@@ -23,6 +23,7 @@ use crate::config::{LaunchBinding, LaunchConfig};
 
 const AUTHOR_CLAUDE: &str = "claude-code:agent";
 const AUTHOR_CODEX: &str = "codex:agent";
+const AUTHOR_T3: &str = "t3:agent";
 const CODEX_TRUST_NOTICE: &str = "Run /hooks inside Codex to trust the new hooks (Codex keeps new hooks Untrusted until approved).";
 
 /// Supported coding-agent harnesses for `mem init --harness <name>` (`CLI-06a`, `CNN-01`).
@@ -1145,6 +1146,40 @@ fn plan_codex_rules(
     plan_owned_text_file(path, "codex_rules", codex_rules_content(mem_binary), print)
 }
 
+fn plan_t3_settings(
+    path: PathBuf,
+    mem_binary: &str,
+    print: bool,
+    notices: &mut Vec<String>,
+) -> Result<PlannedFile, KernelError> {
+    let entry = mcp_server_entry(AUTHOR_T3, mem_binary, false);
+    plan_json_merge(path, "t3_settings", print, |root, p| {
+        merge_mcp_server_into_object(root, p, entry.clone(), notices)
+    })
+}
+
+#[allow(clippy::disallowed_methods)]
+fn claude_json_has_mem_mcp(path: &Path) -> bool {
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    let Ok(parsed) = serde_json::from_slice::<Value>(&bytes) else {
+        return false;
+    };
+    parsed
+        .get("mcpServers")
+        .and_then(Value::as_object)
+        .is_some_and(|servers| servers.contains_key("mem"))
+}
+
+#[allow(clippy::disallowed_methods)]
+fn codex_toml_has_mem_mcp(path: &Path) -> bool {
+    let Ok(text) = fs::read_to_string(path) else {
+        return false;
+    };
+    codex_has_mem_mcp_header(&text)
+}
+
 fn plan_harness(
     launch: &LaunchConfig,
     harness: Harness,
@@ -1170,7 +1205,57 @@ fn plan_harness(
                 )?,
             ])
         }
-        Harness::T3 => Ok(Vec::new()),
+        Harness::T3 => {
+            let mut planned = vec![plan_t3_settings(
+                t3_settings_path(launch)?,
+                mem_binary,
+                print,
+                notices,
+            )?];
+
+            if let Some(cdir) = claude_config_dir(launch)
+                && dir_exists(&cdir)
+            {
+                planned.push(plan_claude_settings(
+                    cdir.join("settings.json"),
+                    mem_binary,
+                    print,
+                )?);
+            }
+            if let Ok(cjson) = claude_json_path(launch)
+                && claude_json_has_mem_mcp(&cjson)
+            {
+                notices.push(format!(
+                    "Warning: `mem` MCP server is already configured in '{}'; T3 Code also injects ~/.t3/userdata/settings.json, which may cause duplicate MCP registration.",
+                    cjson.display()
+                ));
+            }
+
+            if let Some(xdir) = codex_home_opt(launch) {
+                if dir_exists(&xdir) {
+                    planned.push(plan_codex_hooks(
+                        xdir.join("hooks.json"),
+                        mem_binary,
+                        print,
+                    )?);
+                    planned.push(plan_codex_rules(
+                        xdir.join("rules").join("cozilla-mem.rules"),
+                        mem_binary,
+                        print,
+                    )?);
+                    notices.push(CODEX_TRUST_NOTICE.to_owned());
+                }
+                let xtoml = xdir.join("config.toml");
+                if codex_toml_has_mem_mcp(&xtoml) {
+                    notices.push(format!(
+                        "Warning: `mem` MCP server is already configured in '{}'; T3 Code also injects ~/.t3/userdata/settings.json, which may cause duplicate MCP registration.",
+                        xtoml.display()
+                    ));
+                }
+            }
+
+            Ok(planned)
+        }
     }
 }
 

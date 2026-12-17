@@ -860,3 +860,147 @@ fn codex_init_appends_toml_merges_hooks_writes_rules_and_is_idempotent() {
     assert!(custom_codex.join("hooks.json").is_file());
     assert!(custom_codex.join("rules/cozilla-mem.rules").is_file());
 }
+
+#[test]
+fn t3_init_writes_t3_mcp_conditional_provider_hooks_and_warns_on_duplicate_mcp() {
+    let env = TestEnv::new(4030);
+    let launch = env.launch_with_env(&env.repo_dir, &[]);
+    let bin = env.mem_bin.to_str().unwrap();
+
+    // 1. Empty HOME (no Claude or Codex dirs): only `$HOME/.t3/userdata/settings.json` is written.
+    let (code1, io1) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "t3"],
+    );
+    assert_eq!(
+        code1,
+        0,
+        "stdout={} stderr={}",
+        io1.stdout_str(),
+        io1.stderr_str()
+    );
+    let report1 = parse_stdout_json(&io1);
+    assert_eq!(report1["harness"], "t3");
+    let files1 = report1["files"].as_array().unwrap();
+    assert_eq!(files1.len(), 1);
+    let t3_settings_path = env.home_dir.join(".t3/userdata/settings.json");
+    assert_eq!(files1[0]["path"], t3_settings_path.to_str().unwrap());
+    assert_eq!(files1[0]["action"], "created");
+
+    let t3_json: Value =
+        serde_json::from_str(&fs::read_to_string(&t3_settings_path).unwrap()).unwrap();
+    assert_eq!(
+        t3_json["mcpServers"]["mem"],
+        serde_json::json!({
+            "command": bin,
+            "args": ["mcp"],
+            "env": { "MEM_AUTHOR": "t3:agent" }
+        })
+    );
+    assert!(!env.home_dir.join(".claude").exists());
+    assert!(!env.home_dir.join(".claude.json").exists());
+    assert!(!env.home_dir.join(".codex").exists());
+
+    // 2. Only Claude dir exists: writes Claude hooks + deny, NOT `.claude.json` and NOT `.codex`.
+    fs::create_dir_all(env.home_dir.join(".claude")).unwrap();
+    let (code2, io2) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "t3"],
+    );
+    assert_eq!(code2, 0, "stderr={}", io2.stderr_str());
+    let report2 = parse_stdout_json(&io2);
+    let files2 = report2["files"].as_array().unwrap();
+    assert_eq!(files2.len(), 2);
+    assert_eq!(files2[0]["action"], "unchanged");
+    assert_eq!(
+        files2[1]["path"],
+        env.home_dir.join(".claude/settings.json").to_str().unwrap()
+    );
+    assert_eq!(files2[1]["action"], "created");
+    assert!(!env.home_dir.join(".claude.json").exists());
+    assert!(!env.home_dir.join(".codex").exists());
+
+    // 3. Both Claude and Codex dirs exist AND `mem` MCP already exists in both provider configs:
+    //    writes Codex hooks + rules (NOT config.toml), leaves provider MCP files untouched,
+    //    and emits double-registration warnings for both providers + Codex trust notice.
+    let claude_json_path = env.home_dir.join(".claude.json");
+    let orig_claude_json =
+        "{\"mcpServers\":{\"mem\":{\"type\":\"stdio\",\"command\":\"mem\",\"args\":[\"mcp\"]}}}\n";
+    fs::write(&claude_json_path, orig_claude_json).unwrap();
+
+    let codex_dir = env.home_dir.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+    let codex_toml_path = codex_dir.join("config.toml");
+    let orig_codex_toml = "[mcp_servers.mem]\ncommand = \"mem\"\nargs = [\"mcp\"]\n";
+    fs::write(&codex_toml_path, orig_codex_toml).unwrap();
+
+    let (code3, io3) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "t3"],
+    );
+    assert_eq!(code3, 0, "stderr={}", io3.stderr_str());
+    let report3 = parse_stdout_json(&io3);
+    let files3 = report3["files"].as_array().unwrap();
+    assert_eq!(files3.len(), 4);
+    assert_eq!(files3[0]["action"], "unchanged"); // t3 settings
+    assert_eq!(files3[1]["action"], "unchanged"); // claude settings
+    assert_eq!(
+        files3[2]["path"],
+        codex_dir.join("hooks.json").to_str().unwrap()
+    );
+    assert_eq!(files3[2]["action"], "created");
+    assert_eq!(
+        files3[3]["path"],
+        codex_dir.join("rules/cozilla-mem.rules").to_str().unwrap()
+    );
+    assert_eq!(files3[3]["action"], "created");
+
+    // Provider MCP configs untouched.
+    assert_eq!(
+        fs::read_to_string(&claude_json_path).unwrap(),
+        orig_claude_json
+    );
+    assert_eq!(
+        fs::read_to_string(&codex_toml_path).unwrap(),
+        orig_codex_toml
+    );
+
+    let notices: Vec<&str> = report3["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains(".claude.json") && n.to_ascii_lowercase().contains("duplicate")),
+        "expected Claude duplicate-MCP warning in {notices:?}"
+    );
+    assert!(
+        notices
+            .iter()
+            .any(|n| n.contains("config.toml") && n.to_ascii_lowercase().contains("duplicate")),
+        "expected Codex duplicate-MCP warning in {notices:?}"
+    );
+    assert!(
+        notices.contains(
+            &"Run /hooks inside Codex to trust the new hooks (Codex keeps new hooks Untrusted until approved)."
+        ),
+        "expected Codex trust notice in {notices:?}"
+    );
+
+    // 4. Re-running T3 init reports every file `unchanged`.
+    let (code4, io4) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "t3"],
+    );
+    assert_eq!(code4, 0, "stderr={}", io4.stderr_str());
+    for entry in parse_stdout_json(&io4)["files"].as_array().unwrap() {
+        assert_eq!(entry["action"], "unchanged", "entry={entry}");
+    }
+}
