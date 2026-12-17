@@ -333,6 +333,7 @@ pub(crate) fn cmd_catchup<C: Clock, F: WorkspaceFs, E: Entropy>(
     as_json: bool,
     io: &mut CliIo<'_>,
 ) -> Result<i32, KernelError> {
+    launch.ensure_launch_scopes(kernel, &binding)?;
     let report = catch_up_missed_turn(
         kernel,
         launch,

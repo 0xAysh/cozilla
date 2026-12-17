@@ -3411,3 +3411,179 @@ fn auto_bound_scope_parent_lineage_mismatch_fails_closed_while_explicit_preserve
         "explicit scope search should succeed and preserve existing lineage: {ok_json}"
     );
 }
+
+#[test]
+fn catchup_enforces_auto_bound_parent_lineage_and_ingest_rejects_parent_without_explicit_scope() {
+    let (dir, launch, kernel) = open_sim_kernel(2303);
+    let repo_main = init_git_repo(&dir.path().join("repo-main-c2"));
+    let wt_raw = dir.path().join("repo-wt-c2");
+    run_git(
+        &repo_main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/c2-lineage",
+            wt_raw.to_str().unwrap(),
+        ],
+    );
+    let wt_dir = fs::canonicalize(&wt_raw).unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // Resolve canonical `ws:<h>` and expected `repo:<h>` parent.
+    let (res_code, res_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "scope",
+            "resolve",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(res_code, 0, "stderr={}", res_io.stderr_str());
+    let resolved = parse_stdout_json(&res_io);
+    let ws_scope = resolved["primary"].as_str().unwrap().to_owned();
+    let expected_repo_parent = resolved["parent_scope"].as_str().unwrap().to_owned();
+
+    // Pre-create `user:other` so `--parent user:other` would actually create/poison `ws:<h>` if allowed.
+    kernel
+        .ensure_scope(cz_core::EnsureScopeRequest {
+            id: ScopeId::parse("user:other").unwrap(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+
+    // 1. Auto-bound `mem ingest --parent user:other` MUST fail with ERR_INVALID_INPUT
+    //    (exit 2) and must not create `ws:<h>`.
+    let (bad_ing_code, bad_ing_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+            "ingest",
+            "--parent",
+            "user:other",
+        ],
+        &json!({
+            "title": "must-reject-auto-parent",
+            "body": "Must not poison auto-bound scope lineage."
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(
+        bad_ing_code,
+        2,
+        "stdout={} stderr={}",
+        bad_ing_io.stdout_str(),
+        bad_ing_io.stderr_str()
+    );
+    let bad_ing_json = parse_stdout_json(&bad_ing_io);
+    assert_eq!(bad_ing_json["code"], "ERR_INVALID_INPUT");
+    assert_eq!(
+        bad_ing_json["message"],
+        "invalid input: --parent requires an explicit --scope or MEM_SCOPE"
+    );
+
+    // 2. Explicit `--scope` with `--parent user:other` still succeeds and creates `ws:<h>` under
+    //    foreign parent `user:other`.
+    let (exp_ing_code, exp_ing_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+            "ingest",
+            "--scope",
+            &ws_scope,
+            "--parent",
+            "user:other",
+        ],
+        &json!({
+            "title": "explicit-parent-seed",
+            "body": "Explicit scope with foreign parent user:other."
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(
+        exp_ing_code,
+        0,
+        "stdout={} stderr={}",
+        exp_ing_io.stdout_str(),
+        exp_ing_io.stderr_str()
+    );
+
+    // 3. Auto-bound `mem catchup` in that worktree MUST fail closed with ERR_PRIVILEGE_VIOLATION
+    //    (exit 3) naming the scope and expected parent.
+    let (bad_cu_code, bad_cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+            "--session",
+            "sess_c2_catchup",
+            "catchup",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        bad_cu_code,
+        3,
+        "stdout={} stderr={}",
+        bad_cu_io.stdout_str(),
+        bad_cu_io.stderr_str()
+    );
+    let bad_cu_json = parse_stdout_json(&bad_cu_io);
+    assert_eq!(bad_cu_json["code"], "ERR_PRIVILEGE_VIOLATION");
+    let msg = bad_cu_json["message"].as_str().unwrap();
+    assert!(msg.contains(&ws_scope), "missing scope in: {msg}");
+    assert!(
+        msg.contains(&expected_repo_parent),
+        "missing expected parent in: {msg}"
+    );
+
+    // 4. Explicit `--scope ws:<h>` on `mem catchup` preserves existing lineage and succeeds.
+    let (ok_cu_code, ok_cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+            "--session",
+            "sess_c2_catchup",
+            "catchup",
+            "--scope",
+            &ws_scope,
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        ok_cu_code,
+        0,
+        "stdout={} stderr={}",
+        ok_cu_io.stdout_str(),
+        ok_cu_io.stderr_str()
+    );
+    let ok_cu_json = parse_stdout_json(&ok_cu_io);
+    assert_eq!(ok_cu_json["status"], "nothing_to_recover");
+}

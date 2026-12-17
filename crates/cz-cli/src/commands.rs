@@ -155,6 +155,11 @@ pub(crate) fn cmd_ingest<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: IngestArgs,
 ) -> Result<i32, KernelError> {
+    if args.parent.is_some() && args.binding.source != BindingSource::Explicit {
+        return Err(KernelError::InvalidInput(
+            "--parent requires an explicit --scope or MEM_SCOPE".to_owned(),
+        ));
+    }
     if args.parent.is_none() {
         env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
     }
