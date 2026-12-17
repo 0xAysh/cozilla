@@ -16,6 +16,9 @@ This file is the **single source of truth** for the authoritative SQLite schema 
   - Recall XML wrapper: `<mem-recall ...>...</mem-recall>` (echo-stripper also recognizes `<cozilla-recall>`, `<memkernel-recall>`, `<debrief-recall>`)
   - Binary names: `mem`, `memd` (optional sidecars: `cz-embed`, `cz-sync`)
   - Environment variables: `MEM_HOME`, `MEM_DB_PATH`, `MEM_SOCKET`, `MEM_HTTP_ADDR`, `MEM_WORKSPACE_ROOT`, `MEM_SCOPE`, `MEM_EXTRA_ROOTS`, `MEM_PARENT_SCOPE`, `MEM_AUTHOR`, `MEM_SESSION_ID`, `MEM_THREAD_ID`, `MEM_MODEL_ID`, `MEM_HARNESS_PID`, `MEM_STRICT_SCOPE`, `MEM_DEBUG`
+    - `MEM_STRICT_SCOPE=1`: disables canonical auto-binding and requires an explicit `--scope` or `MEM_SCOPE` (`ERR_INVALID_INPUT` if absent; equivalent to `--strict-scope`).
+    - `MEM_THREAD_ID`: non-empty thread identifier used for non-Git `scratch:<hash>` auto-binding (overridden by `--thread-id`; see §4.6).
+    - Host/harness env vars also read by `cz-cli` (`LaunchConfig::from_env`): `HOME` (default `$MEM_HOME = $HOME/.cozilla` and user-level config root for `mem init`), `CLAUDE_CONFIG_DIR` (`mem init --harness claude|t3`), and `CODEX_HOME` (`mem init --harness codex|t3`).
 - Product-branded defaults live in `cz_core::BrandConfig`:
   - `DEFAULT_DATA_DIR_NAME = ".cozilla"`
   - `DEFAULT_DB_FILENAME = "store.db"`
@@ -597,19 +600,21 @@ Served on Unix socket (`$MEM_HOME/memd.sock`, mode `0600`) and optional loopback
 
 ### 4.5 CLI Surface & Exit Codes (`CON-11`)
 
-Binary: `mem` (daemon: `memd`). All commands support `--json`, `--db <path>`, `--socket <path>`, `--author`, `--session`, `--workspace-root`.
+Binary: `mem` (daemon: `memd`). All commands support global flags `--json`, `--db <path>`, `--socket <path>`, `--author <id>`, `--session <id>`, `--workspace-root <dir>`, `--strict-scope`, and `--thread-id <id>`.
+
+On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catchup`, `search`, `slice`, `save`, `diff`), `--scope` is optional and resolves via the unified §4.6 `LaunchBinding` precedence (explicit `--scope`/`MEM_SCOPE` → `--strict-scope`/`MEM_STRICT_SCOPE=1` error → canonical auto-binding).
 
 | Command | Milestone | Purpose |
 | :--- | :--- | :--- |
-| `mem init [--harness claude\|codex\|t3] [--print]` | `M1` | Zero-friction setup: creates `$MEM_HOME`, writes harness hooks/MCP config & deny rules, prints resolved canonical scope |
-| `mem scope resolve [--workspace-root <dir>]` | `M1` | Prints deterministic canonical auto-bound `Scope Chain` (`repo:<hash>` / `ws:<hash>` / `scratch:<hash>` / `user:local`) |
-| `mem catchup [--session <id>] [--transcript <path>]` | `M1` | Recovers missed turns after an unfinalized turn / missing `Stop` hook idempotently (`CLI-06`) |
-| `mem hook <user-prompt-submit\|post-tool-use\|stop> [--scope <id>]` | `M0`+`M1` | Harness lifecycle hook entrypoint (uses explicit scope or canonical auto-binding; hook errors exit `1`) |
-| `mem ingest [--scope <id>] [--channel <ch>] [--parent <id>]` | `M0` | Stream JSONL from stdin into Ingest Pipeline (TTY-gated `cli` vs `cli-unattended`) |
-| `mem gate [--scope <id>] [--session <id>] [--files <csv>]` | `M0` | Run `<50 ms` Gate + Zone 1/2 (prompt read from stdin, never argv) |
-| `mem search <query> [--scope <id>] [--kind <k>] [--limit <n>]` | `M0`+`M3` | Run 4-slot FTS5 (+ optional `cz-embed` RRF in `M3`) + MMR search |
-| `mem slice <event_id> [--scope <id>] [--window <n>]` | `M0` | Print raw L2 causal slice |
-| `mem save [--scope <id>] --kind <k> --title <t> --body <b> [--pin] [--supersedes <id>] [--corrects <id>] [--anchor <spec>] [--approve]` | `M0`+`M2` | Save curated `Item` (with optional multi-Anchors in `M2`; `--pin`/`--approve` requires `/dev/tty` challenge) |
+| `mem init [--harness claude\|codex\|t3] [--print]` | `M1` | Zero-friction setup: creates/tightens `$MEM_HOME` (`0700`, own UID, non-symlink), ensures `store.db` exists (creates no scopes), verifies executable `mem` binary, reports canonical binding, and optionally installs (or prints with `--print`) user-level harness config with one-time `.mem-init.bak` backups. `--json`: `{"mem_home","db_path","mem_binary","harness":null\|"claude"\|"codex"\|"t3","mode":"write"\|"print","binding":{…},"files":[{"path","kind","action":"created"\|"updated"\|"unchanged"\|"printed","snippet"?}],"notices":[…]}`. Targets: `claude` → `${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json` (shell hooks + 12 deny rules) & `${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json` (`mcpServers.mem`); `codex` → `${CODEX_HOME:-$HOME/.codex}/config.toml` (append-only `[mcp_servers.mem]`; prints snippet untouched when `mcp_servers` keys are inline/escaped), `hooks.json`, `rules/cozilla-mem.rules` (6 `prefix_rule`s) + `/hooks` trust notice; `t3` → `$HOME/.t3/userdata/settings.json` (`mcpServers.mem`) + conditional Claude/Codex provider hooks/rules (never provider MCP; warns on duplicate MCP). Refuses (`ERR_PRIVILEGE_VIOLATION`, exit `3`, writes nothing) any target, `$MEM_HOME`, or `store.db` inside the workspace's Git worktree regardless of binding source (`INV-03`), any symlinked `store.db` or `$MEM_HOME`, and symlinked harness targets in write mode (allowed in `--print`). |
+| `mem scope resolve [--scope <id>] [--extra-roots <csv>]` | `M1` | Prints deterministic `LaunchBinding` without mutating SQLite or creating scopes. `--json`: `{"primary","parent_scope","extra_roots","ephemeral","source":"explicit"\|"repo"\|"worktree"\|"scratch"\|"user_local","workspace_root","git_common_dir","worktree_root"}`. |
+| `mem catchup [--scope <id>] [--extra-roots <csv>] [--session <id>] [--transcript <path>]` | `M1` | Recovers an unfinalized prior turn idempotently (`CLI-06c`); requires `--session`/`MEM_SESSION_ID` (`ERR_INVALID_INPUT`); `--transcript` must match cursor `transcript_path` (`ERR_PRIVILEGE_VIOLATION` on mismatch). `--json` (also embedded under `"catchup"` in `mem hook user-prompt-submit --json`): `{"session_id","turn_id","status","event_id","bytes_read","finalized"}`, `status` ∈ `nothing_to_recover` \| `current_turn` \| `scope_mismatch` \| `no_transcript` \| `unreadable` \| `tombstoned` \| `conflict` \| `recovered` \| `deduplicated` \| `truncated` \| `no_text`. Finalize rule: both triggers finalize on `recovered`/`deduplicated` (never on `tombstoned`/`conflict`/`unreadable`/`current_turn`/`scope_mismatch`/`no_transcript`); `NextPrompt` (`user-prompt-submit`) also finalizes `truncated`/`no_text` with empty text, whereas `Manual` (`mem catchup`) never finalizes without recovered ingested text. Exits `0` for all non-error statuses. |
+| `mem hook <user-prompt-submit\|post-tool-use\|stop> [--scope <id>] [--extra-roots <csv>]` | `M0`+`M1` | Harness lifecycle hook entrypoint (explicit scope or canonical auto-binding; hook errors always exit `1`, never `2`) |
+| `mem ingest [--scope <id>] [--channel <ch>] [--parent <id>] [--file <path>] [--strict]` | `M0`+`M1` | Stream JSONL from stdin (or `--file`) into Ingest Pipeline (TTY-gated `cli` vs `cli-unattended`; `--scope` optional) |
+| `mem gate [--scope <id>] [--extra-roots <csv>] [--files <csv>] [--force-cold]` | `M0`+`M1` | Run `<50 ms` Gate + Zone 1/2 (prompt read from stdin, never argv; `--scope` optional) |
+| `mem search <query> [--scope <id>] [--extra-roots <csv>] [--kind <k>] [--limit <n>] [--no-events] [--no-items] [--full]` | `M0`+`M1`+`M3` | Run 4-slot FTS5 (+ optional `cz-embed` RRF in `M3`) + MMR search (`--scope` optional) |
+| `mem slice <event_id> [--scope <id>] [--extra-roots <csv>] [--window <n>]` | `M0`+`M1` | Print raw L2 causal slice (`--scope` optional) |
+| `mem save [--scope <id>] --kind <k> --title <t> --body <b> [--tags <csv>] [--pin] [--supersedes <id>] [--corrects <id>] [--source <id>] [--anchor <spec>] [--approve] [--reason <r>]` | `M0`+`M1`+`M2` | Save curated `Item` (`--scope` optional; optional multi-Anchors in `M2`; `--pin`/`--approve` requires `/dev/tty` challenge) |
 | `mem resume [<scope_id>] [--session <id>]` | `M2` | Print Zone-2 `Resume Packet` (`<= 650` tokens) |
 | `mem verify <item_id...> [--scope <id>]` | `M2` | Live per-worktree `Anchor` verification |
 | `mem embed <sync\|status\|rebuild>` | `M3` | Manage optional local whole-record vector sidecar (`cz-embed`) |
@@ -619,8 +624,8 @@ Binary: `mem` (daemon: `memd`). All commands support `--json`, `--db <path>`, `-
 | `mem quarantine <item_id> --reason <r>` | `M4a` | Quarantine item, retire copies, cascade relying dependents |
 | `mem forget <target_id> --reason <r> --yes [--purge]` | `M0` | Hide via `Tombstone` or physically scrub SQLite/FTS5/WAL/anchors/vectors (`--purge`) |
 | `mem session prune --older-than <dur> [--include-tainted] --reason <r>` | `M4a` | Human-approved deletion of old `session_state` rows |
-| `mem trace [--last <n>] [--scope <id>]` | `M0` | Inspect recent `traces` |
-| `mem diff [--scope <id>] --since <dur_or_ms>` | `M0` | Show `Items`, `Events`, `Tombstones`, and `Anchors` changed since timestamp |
+| `mem trace [--last <n>] [--scope <id>] [--op <op>] [--explain <id>] [--stats]` | `M0` | Inspect recent `traces`, explain a Gate decision, or view dogfooding stats |
+| `mem diff [--scope <id>] [--extra-roots <csv>] --since <dur_or_ms>` | `M0`+`M1` | Show `Items`, `Events`, `Tombstones`, and `Anchors` changed since timestamp (`--scope` optional) |
 | `mem replay [--last <n>] [--threshold <f>] [--margin <f>] [--mmr-lambda <f>] [--max-card-tokens <n>]` | `M0` | Offline non-regression replay over logged `traces` |
 | `mem doctor` | `M0` | Verify WAL, FTS5 integrity, scoped view self-test, and optional sidecar/socket health |
 | `mem curate [--scope <id>] [--dry-run]` | `M5` | Run opt-in Idle Curator over untainted L2 `Events` (`CUR-01..03`) |
@@ -628,6 +633,33 @@ Binary: `mem` (daemon: `memd`). All commands support `--json`, `--db <path>`, `-
 | `mem mcp` | `M0`..`M4b` | Run v1 Coding-Agent MCP stdio server |
 
 **Canonical Exit Codes**: `0` OK · `1` hook error (`CLI-05`) · `2` invalid input/dry-run · `3` sandbox or privilege denied · `4` not found · `5` conflict (OCC hash mismatch or CAS/peer conflict) · `6` timeout / budget exceeded · `10` internal/storage error.
+
+### 4.6 Launch Binding, PID Session File & Turn Cursor (`M1`)
+
+- **`LaunchBinding` Precedence (`CLI-06b`, `MCP-05`, `RT-42`)**: Resolved once in `cz-cli` `LaunchConfig::resolve_binding` (never inside `cz-core`, preserving `INV-05`) and installed as the immutable `RequestContext.binding` ceiling (LLM/tool calls may only narrow it, `RT-25`):
+  1. **Explicit (`source = "explicit"`)**: Per-command `--scope` and/or `MEM_SCOPE` (`--extra-roots`, falling back to `MEM_EXTRA_ROOTS`; `MEM_PARENT_SCOPE` as CoW parent). Conflicting `--scope` vs `MEM_SCOPE`, or `extra_roots` adding any scope outside `MEM_EXTRA_ROOTS` when `MEM_SCOPE` is set, fails with `ERR_PRIVILEGE_VIOLATION`. Ensuring an explicit scope preserves pre-existing CoW parent lineage.
+  2. **Strict**: If `--strict-scope` or `MEM_STRICT_SCOPE=1` is set without an explicit scope, fails with `ERR_INVALID_INPUT`.
+  3. **Canonical Auto-Binding**: Pure filesystem inspection from canonicalized `workspace_root` (zero `git` subprocesses; `MEM_PARENT_SCOPE` ignored; `--extra-roots`/`MEM_EXTRA_ROOTS` still apply; `h(x) = sha256_hex(bytes)[..12]` over raw `OsStr` path bytes on Unix / UTF-8 lossy on non-Unix, or UTF-8 bytes for thread IDs):
+     - Walk upward for `.git`:
+       - `.git` directory → canonicalize `.git` (following `commondir` if present): `primary = repo:<h(git_common_dir)>`, `parent = None`, `source = "repo"`.
+       - `.git` pointer file (`gitdir: <path>`, resolved against checkout root, canonicalized): if `gitdir/commondir` exists → linked worktree (`primary = ws:<h(canonical_worktree_root)>`, `parent = repo:<h(git_common_dir)>`, `source = "worktree"`); without `commondir` (submodule / `--separate-git-dir`) → standalone repo (`primary = repo:<h(gitdir)>`, `parent = None`, `source = "repo"`).
+       - Malformed `.git` entry, unreadable `gitdir`, or empty/unreadable `commondir` → `ERR_INVALID_INPUT` (never falls back to `user:local`).
+     - No `.git` ancestor (outside Git): thread ID precedence `--thread-id` > `MEM_THREAD_ID` > launch session (`--session`/`MEM_SESSION_ID`) > harness hook payload `session_id` (hooks only). Non-empty thread ID → `primary = scratch:<h(thread_id)>`, `parent = user:local`, `ephemeral = true`, `source = "scratch"`; otherwise → `primary = user:local`, `parent = None`, `ephemeral = false`, `source = "user_local"`.
+     - **Parent-lineage enforcement**: Auto-bound scopes (`repo`, `worktree`, `scratch`, `user_local`) fail closed with `ERR_PRIVILEGE_VIOLATION` if the scope already exists with a different `parent_id` (naming the scope, expected parent, and remedy).
+- **PID Session File (`$MEM_HOME/sessions/<pid>.session`, `CLI-05`, `OPEN-06`, `RT-42`)**:
+  - Strict JSON (`serde(deny_unknown_fields)`): `{"pid": <u32>, "process_start": "<opaque token>", "session_id": "<SessionId>"}`. Legacy plain-text files fail closed (`None`) and are replaced on the next hook write. Read capped at `4 KiB` (`CON-13`).
+  - **Directory & file rules (Unix)**: `$MEM_HOME/sessions` MUST NOT be a symlink, MUST be owned by the current UID, and MUST have exact mode `0700` (writer creates `0700` or tightens an own-UID directory via `fchmod` on an `O_NOFOLLOW` dirfd; reader rejects any violation). Files are opened with `openat(..., O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC)` and `fstat`-verified as a regular file owned by current UID with `(mode & 0o077) == 0`.
+  - **Atomic write**: Same-directory temp file (`O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC`, mode `0600`), `write` + `flush` + `sync_data`, `renameat` over `<pid>.session`. Skips the start-token probe and rewrite when an existing valid secure file already maps `(pid, session_id)`.
+  - **Process-start token (`process_start`)**:
+    - Linux: `/proc/<pid>/stat` field 22 (`starttime`, 0-based index 19 in whitespace-split fields after the last `)`), ASCII digits only.
+    - Other Unix (macOS/BSD): `ps -o lstart= -p <pid>` with `LC_ALL=C` and `TZ=UTC` (single trimmed non-empty line).
+    - Non-Unix or dead/zero PID: `None` (reads return `None`; writes fail).
+  - Read requires `record.pid == pid` and `record.process_start == live_token`. `mem mcp` probes the harness PID's live token once at startup and passes it into its session resolver closure.
+- **Turn Cursor (`session_turns.cursor_json`) & Turn-ID Resolution (`CLI-05`, `CLI-06c`, `RT-42`)**:
+  - Written atomically by `user-prompt-submit` (`run_gate`): `{"scope": "<primary ScopeId>", "transcript_path"?: "<path>", "transcript_offset"?: <u64 file byte len at submit>}` (`transcript_path`/`transcript_offset` are recorded only when `transcript_path` is an existing regular file).
+  - **Retained on finalize**: `finalize_turn` retains `cursor_json` (never NULLs it). `Stop` rejects any resolved turn (finalized or not) whose `cursor_json.scope` differs from the current primary Scope with `ERR_PRIVILEGE_VIOLATION` before reading transcripts or ingesting.
+  - **Turn-ID resolution**: Both `user-prompt-submit` and `stop` resolve payload `turn_id` (Codex) else `prompt_id` (Claude Code); either, if present and non-null, MUST be a nonblank string of `1..=128` non-control/non-NUL bytes (`ERR_INVALID_INPUT` otherwise).
+  - **Shared turn Event**: `Stop` and catch-up both read at most `2 MiB` from `[max(transcript_offset, file_len - 2 MiB), file_len)` (dropping a leading partial line when `window_start > transcript_offset`, never reading before `transcript_offset`) and ingest via `Kernel::ingest_session_event` with `channel = "claude-code"`, `kind = "turn"`, `external_ref = "hook:stop-v2:<session_len>:<session_id>:<turn_id>"`, and `previous_ref = "hook:stop:<turn_id>"`.
 
 ---
 
@@ -668,7 +700,8 @@ Single source of truth for every numeric limit enforced across the kit. If any o
 | Gate `commit_recall` & `commit_zone1` | `<= 50` candidates; serialized `candidates_json <= 992 KiB`; all `f64` finite; `trigger_candidate_id` in payload; `rendered_pin_ids`, `zone1_update.pinned_ids`, `referenced_source_ids` each `<= 256`; max 4 attempts (3 replans); per-commit `busy_timeout = min(25, config.busy_timeout_ms)` | `CON-06`, `GAT-02`, `TRC-01` |
 | Scoped reads | `list_events`: `1..=100`, `kinds <= 16`; `get_events`: `<= 128` (chunked `<= 60` under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`); `list_items`: `1..=500`; `retrieve_recall_candidates`: `1..=50` | `CON-06a`, `RT-41` |
 | External semantic candidates (`M3`) | `<= 64` `ExternalCandidate`s per search/Gate; `cz-embed` query timeout `<= 12 ms`; `read_change_log` limit `1..=500` | `SRC-05` |
-| Catch-up transcript scan (`M1`) | max `2 MiB` read per catch-up call; never rewinds to byte `0` on truncation | `CLI-06` |
+| Catch-up & `Stop` transcript scan (`M1`) | max `2 MiB` (`2,097,152` bytes) read from tail window `[max(transcript_offset, len - 2 MiB), len)`; never reads before `transcript_offset` or rewinds to byte `0` on truncation | `CLI-05`, `CLI-06c` |
+| PID session file (`M1`) | max `4 KiB` (`4,096` bytes) read cap; file mode `0600` (no group/other bits) in `0700` same-UID directory | `CLI-05` |
 | Scope hierarchy | depth `<= 16`; bound chain `<= 32` scopes | `STO-05`, `STO-06` |
 | Anchors (`M2`) | file read `<= 1 MiB`; relocation scan `<= 5,000` lines; verify top `<= 12` candidates; `<= 16` Anchors per Item | `ANC-01`..`ANC-03` |
 | Claims (`M4b`) | TTL `30..=3600 s`, default `300 s` | `CLM-01` |
