@@ -18,6 +18,17 @@ use crate::io::CliIo;
 /// Hard cap on transcript bytes scanned per Stop or catch-up call (`CON-13`, `CLI-06c`).
 pub(crate) const MAX_TRANSCRIPT_SCAN_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Trigger that invoked catch-up (`CLI-06c`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CatchupTrigger {
+    /// Invoked from `mem hook user-prompt-submit` before starting the next turn: proves the prior
+    /// turn has ended, so `truncated` and `no_text` settle (finalize) it with empty text.
+    NextPrompt,
+    /// Invoked manually via `mem catchup`: only finalizes when assistant text is actually recovered
+    /// and ingested (`recovered` / `deduplicated`), leaving live/empty/truncated turns open.
+    Manual,
+}
+
 /// Outcome status reported by missing-`Stop` catch-up (`CLI-06c`, `CON-11`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
@@ -96,6 +107,7 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
     launch: &LaunchConfig,
     session_id: &SessionId,
     scope_chain: &ScopeChainRequest,
+    trigger: CatchupTrigger,
     current_turn_id: Option<&str>,
     transcript_override: Option<&str>,
 ) -> Result<CatchupReport, KernelError> {
@@ -170,21 +182,30 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
     }
 
-    match read_last_assistant_from_transcript_since(recorded_path, recorded_offset) {
-        TranscriptReadOutcome::Truncated => {
+    let settle_empty = |turn_id: &str| -> Result<bool, KernelError> {
+        if trigger == CatchupTrigger::NextPrompt {
             let fin = kernel.finalize_turn(FinalizeTurnRequest {
                 session_id: session_id.clone(),
-                turn_id: Some(turn.turn_id.clone()),
+                turn_id: Some(turn_id.to_owned()),
                 assistant_text: String::new(),
                 observed_model: None,
             })?;
+            Ok(fin.finalized)
+        } else {
+            Ok(false)
+        }
+    };
+
+    match read_last_assistant_from_transcript_since(recorded_path, recorded_offset) {
+        TranscriptReadOutcome::Truncated => {
+            let finalized = settle_empty(&turn.turn_id)?;
             Ok(CatchupReport {
                 session_id: session_id.as_str().to_owned(),
                 turn_id: Some(turn.turn_id),
                 status: CatchupStatus::Truncated,
                 event_id: None,
                 bytes_read: 0,
-                finalized: fin.finalized,
+                finalized,
             })
         }
         TranscriptReadOutcome::Unreadable => Ok(CatchupReport::skipped(
@@ -193,19 +214,14 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
             CatchupStatus::Unreadable,
         )),
         TranscriptReadOutcome::Unchanged => {
-            let fin = kernel.finalize_turn(FinalizeTurnRequest {
-                session_id: session_id.clone(),
-                turn_id: Some(turn.turn_id.clone()),
-                assistant_text: String::new(),
-                observed_model: None,
-            })?;
+            let finalized = settle_empty(&turn.turn_id)?;
             Ok(CatchupReport {
                 session_id: session_id.as_str().to_owned(),
                 turn_id: Some(turn.turn_id),
                 status: CatchupStatus::NoText,
                 event_id: None,
                 bytes_read: 0,
-                finalized: fin.finalized,
+                finalized,
             })
         }
         TranscriptReadOutcome::Scanned {
@@ -213,19 +229,14 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
             bytes_read,
             ..
         } => {
-            let fin = kernel.finalize_turn(FinalizeTurnRequest {
-                session_id: session_id.clone(),
-                turn_id: Some(turn.turn_id.clone()),
-                assistant_text: String::new(),
-                observed_model: None,
-            })?;
+            let finalized = settle_empty(&turn.turn_id)?;
             Ok(CatchupReport {
                 session_id: session_id.as_str().to_owned(),
                 turn_id: Some(turn.turn_id),
                 status: CatchupStatus::NoText,
                 event_id: None,
                 bytes_read,
-                finalized: fin.finalized,
+                finalized,
             })
         }
         TranscriptReadOutcome::Scanned {
@@ -266,6 +277,28 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
                     finalized: false,
                 });
             }
+            if receipt.event_id.is_none() {
+                let finalized = if trigger == CatchupTrigger::NextPrompt {
+                    kernel
+                        .finalize_turn(FinalizeTurnRequest {
+                            session_id: session_id.clone(),
+                            turn_id: Some(turn.turn_id.clone()),
+                            assistant_text: text,
+                            observed_model,
+                        })?
+                        .finalized
+                } else {
+                    false
+                };
+                return Ok(CatchupReport {
+                    session_id: session_id.as_str().to_owned(),
+                    turn_id: Some(turn.turn_id),
+                    status: CatchupStatus::NoText,
+                    event_id: None,
+                    bytes_read,
+                    finalized,
+                });
+            }
 
             let fin = kernel.finalize_turn(FinalizeTurnRequest {
                 session_id: session_id.clone(),
@@ -275,8 +308,6 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
             })?;
             let status = if receipt.deduplicated {
                 CatchupStatus::Deduplicated
-            } else if receipt.event_id.is_none() {
-                CatchupStatus::NoText
             } else {
                 CatchupStatus::Recovered
             };
@@ -307,6 +338,7 @@ pub(crate) fn cmd_catchup<C: Clock, F: WorkspaceFs, E: Entropy>(
         launch,
         session_id,
         &binding.chain,
+        CatchupTrigger::Manual,
         None,
         transcript_override,
     )?;

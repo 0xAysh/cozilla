@@ -1778,6 +1778,8 @@ fn catchup_truncated_transcript_never_reads_before_offset_and_emits_no_event() {
     )
     .unwrap();
 
+    // 1. Manual `mem catchup` on a truncated transcript reports `truncated` with `finalized: false`
+    //    and leaves the turn open without reading before offset.
     let (cu, cu_io) = run_cli(
         &kernel,
         &launch,
@@ -1798,7 +1800,46 @@ fn catchup_truncated_transcript_never_reads_before_offset_and_emits_no_event() {
     assert_eq!(report["status"], "truncated");
     assert_eq!(report["event_id"], Value::Null);
     assert_eq!(report["bytes_read"], 0);
-    assert_eq!(report["finalized"], true);
+    assert_eq!(report["finalized"], false);
+    assert!(scope_events(&kernel, &scope).is_empty());
+    assert!(
+        !kernel
+            .get_turn(
+                &SessionId::parse("sess_trunc_1").unwrap(),
+                Some("turn_trunc_1")
+            )
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 2. Next prompt (`NextPrompt` trigger) settles the truncated prior turn (`finalized: true`, no Event).
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": "sess_trunc_1",
+            "turn_id": "turn_trunc_2",
+            "prompt": "Next turn after truncation",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    let ups2 = parse_stdout_json(&io2);
+    assert_eq!(ups2["catchup"]["status"], "truncated");
+    assert_eq!(ups2["catchup"]["event_id"], Value::Null);
+    assert_eq!(ups2["catchup"]["bytes_read"], 0);
+    assert_eq!(ups2["catchup"]["finalized"], true);
     assert!(scope_events(&kernel, &scope).is_empty());
     assert!(
         kernel
@@ -2852,4 +2893,199 @@ fn catchup_unreadable_transcript_reports_unreadable_without_finalizing_turn() {
         events[0].body,
         "Recovered after transient read failure cleared."
     );
+}
+
+#[test]
+fn manual_catchup_leaves_live_inflight_turn_open_for_subsequent_stop() {
+    let dir = TempDir::new().unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let launch = LaunchConfig::for_test(mem_home, dir.path().join("store.db"));
+    let kernel = Kernel::open(
+        launch.kernel_config(Some("unknown")),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(2211),
+    )
+    .unwrap();
+
+    let scope = ScopeId::parse("repo:catchup_live_manual").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let author = AuthorId::parse("local:human").unwrap();
+    let approval = HumanApproval::from_explicit_human(author.clone(), "seed live catchup").unwrap();
+    let seed_ctx = RequestContext::new(
+        None,
+        author,
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let item_p2 = kernel
+        .save_item(SaveItemRequest {
+            ctx: seed_ctx,
+            scope: scope.clone(),
+            kind: "decision".to_owned(),
+            title: "Use liveTurnSentinel in src/live_turn.rs".to_owned(),
+            body: "Always verify liveTurnSentinel before closing a live turn.".to_owned(),
+            tags: "liveTurnSentinel src/live_turn.rs".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval),
+        })
+        .unwrap()
+        .item
+        .id;
+
+    let transcript = dir.path().join("live_session.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid = SessionId::parse("sessA").unwrap();
+
+    // 1. Submit p1 (Stop missed), append assistant line for p1.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt_id": "p1",
+            "prompt": "First prompt p1",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-p1",
+                "content": "Completed p1 work before crash."
+            }
+        }),
+    );
+
+    // 2. Submit p2 -> hook catch-up recovers p1, and p2 is now live / in-flight.
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt_id": "p2",
+            "prompt": "How does liveTurnSentinel work in src/live_turn.rs?",
+            "open_files": ["src/live_turn.rs"],
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    let resp_p2 = parse_stdout_json(&io2);
+    assert_eq!(resp_p2["turn_id"], "p2");
+    assert_eq!(resp_p2["gate_fired"], true);
+    assert_eq!(resp_p2["catchup"]["status"], "recovered");
+    assert_eq!(resp_p2["catchup"]["turn_id"], "p1");
+    let trace_p2 = TraceId::parse(resp_p2["trace_id"].as_str().unwrap()).unwrap();
+
+    // 3. Manual `mem --session sessA catchup` while p2 is still live (`len == offset`)
+    //    must report `no_text`, `finalized: false`, and leave p2 open.
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--session",
+            sid.as_str(),
+            "catchup",
+            "--scope",
+            scope.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu_code, 0, "stderr={}", cu_io.stderr_str());
+    let cu_report = parse_stdout_json(&cu_io);
+    assert_eq!(cu_report["turn_id"], "p2");
+    assert_eq!(cu_report["status"], "no_text");
+    assert_eq!(cu_report["event_id"], Value::Null);
+    assert_eq!(cu_report["bytes_read"], 0);
+    assert_eq!(cu_report["finalized"], false);
+    assert!(
+        !kernel
+            .get_turn(&sid, Some("p2"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    assert_eq!(kernel.get_trace(&trace_p2).unwrap().cited, None);
+
+    // 4. Subsequent Stop for p2 with `last_assistant_message` ingests and finalizes p2 normally.
+    let p2_reply = "Verified liveTurnSentinel in src/live_turn.rs before closing.";
+    let (stop_code, stop_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt_id": "p2",
+            "last_assistant_message": p2_reply,
+            "model": "claude-p2",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(stop_code, 0, "stderr={}", stop_io.stderr_str());
+    let stop_json = parse_stdout_json(&stop_io);
+    assert_eq!(stop_json["turn_id"], "p2");
+    assert_eq!(stop_json["cited"], true);
+    assert!(stop_json["event_id"].is_string());
+
+    assert!(
+        kernel
+            .get_turn(&sid, Some("p2"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    let tr_p2_final = kernel.get_trace(&trace_p2).unwrap();
+    assert_eq!(tr_p2_final.cited, Some(true));
+    assert!(tr_p2_final.cited_ids.contains(&item_p2.as_str().to_owned()));
+    assert_eq!(tr_p2_final.model_id, "claude-p2");
+
+    let events = scope_events(&kernel, &scope);
+    assert_eq!(events.len(), 2);
+    assert!(events.iter().any(|e| e.body == p2_reply));
 }

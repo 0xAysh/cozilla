@@ -122,7 +122,7 @@ pub enum Commands {
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
     },
-    /// Recover an unfinalized prior turn after a missing Stop hook (`CON-11`, `CLI-06c`).
+    /// Recover an unfinalized turn for a session that ended without a Stop hook (`CON-11`, `CLI-06c`).
     Catchup {
         #[arg(long)]
         scope: Option<String>,

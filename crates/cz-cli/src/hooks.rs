@@ -12,8 +12,8 @@ use cz_core::{
 };
 
 use crate::catchup::{
-    TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request, catch_up_missed_turn,
-    read_last_assistant_from_transcript_since, turn_event_refs,
+    CatchupTrigger, TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request,
+    catch_up_missed_turn, read_last_assistant_from_transcript_since, turn_event_refs,
 };
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::CliIo;
@@ -151,6 +151,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 launch,
                 session_id,
                 &scope_chain,
+                CatchupTrigger::NextPrompt,
                 payload_turn_id.as_deref(),
                 None,
             ) {
