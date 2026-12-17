@@ -1,0 +1,42 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: variants_bundle
+---
+=== variant_1_missing_checkpoint ===
+<mem-recall op="resume" scope="ws:no-cp">
+[CHECKPOINT] none (showing last recorded turn; unverified)
+[LAST RECORDED TURN · <ev:last_turn> · author: alice:claude · 3m ago]
+  Title: Checked token refresh timeout handling
+  Body: Traced retry timeout path in session.ts; awaiting test run.
+[WORKSPACE] unknown (no workspace root bound)
+[L2 POINTERS]
+  - memory_slice("<ev:last_turn>") — Checked token refresh timeout handling
+</mem-recall>
+
+=== variant_2_conflicting_parent_checkpoint ===
+<mem-recall op="resume" scope="ws:conflict">
+[CHECKPOINT] none (no checkpoint or recorded turns in primary scope)
+[WORKSPACE] unknown (no workspace root bound)
+</mem-recall>
+
+=== variant_3_missing_anchor ===
+<mem-recall op="resume" scope="ws:missing-anchor">
+[CHECKPOINT · <it:missing_anchor_cp> · author: alice:codex · 1m ago · anchor: missing]
+  Title: Refactor verify.ts
+  Body: [withheld: checkpoint anchors are missing in this worktree]
+[WORKSPACE (live)] unknown (no git workspace detected)
+</mem-recall>
+
+=== variant_4_unknown_test_status ===
+<mem-recall op="resume" scope="ws:unknown-tests">
+[CHECKPOINT · <it:unknown_tests_cp> · author: unknown · 30s ago]
+  Title: Audit middleware metrics
+  Body: Added latency histograms; tests have not been executed yet.
+[WORKSPACE (reported)] branch: feat-metrics | status: unknown | tests: unknown
+</mem-recall>
+
+=== variant_5_empty_worktree ===
+<mem-recall op="resume" scope="ws:empty">
+[CHECKPOINT] none (no checkpoint or recorded turns in primary scope)
+[WORKSPACE] unknown (no workspace root bound)
+</mem-recall>

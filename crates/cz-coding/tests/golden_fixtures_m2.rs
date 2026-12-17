@@ -855,3 +855,482 @@ fn fixture5_20_turn_kv_stability_and_gate_silence() {
     let fired_cards_text = fired_cards.join("\n\n");
     insta::assert_snapshot!("fixture5_fired_cards", fired_cards_text);
 }
+
+// ============================================================================
+// Golden Fixture 3 (`VER-05`, M2 mode): Cross-Model Resume
+// ============================================================================
+
+const FIXTURE3_SEED: u64 = 0x0000_00F3_2026_0003;
+
+fn fixture3_ctx(
+    session: Option<&str>,
+    binding: ScopeChainRequest,
+    root: Option<&cz_core::WorkspaceRoot>,
+) -> cz_core::RequestContext {
+    cz_core::RequestContext::new(
+        session.map(|s| SessionId::parse(s).unwrap()),
+        AuthorId::parse("alice:codex").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        binding,
+        root.cloned(),
+    )
+}
+
+/// Golden Fixture 3 (`VER-05`, M2 mode): Cross-Model Resume on a seeded worktree with a verified
+/// Checkpoint, anti-pattern, reported workspace status, and 2 L2 Events.
+#[test]
+fn fixture3_cross_model_resume_m2() {
+    use cz_coding::{ResumeRequest, WorkspaceSource};
+    use cz_core::{
+        AnchorInput, AnchorStatus, TokenCount, TraceOpKind, WorkspaceRoot, WorkspaceSnapshot,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), START_MS, FIXTURE3_SEED);
+
+    ensure_scope(&kernel, "repo:payments", None);
+    ensure_scope(&kernel, "ws:a1b2c3d4e5f6", Some("repo:payments"));
+
+    let root = WorkspaceRoot::parse("/work/payments-jwt").unwrap();
+    let session_ts = "\
+export class RefreshMutex {\n\
+  private inflight = new Map<string, Promise<SessionToken>>();\n\
+  async refresh(userId: string): Promise<SessionToken> {\n\
+    const existing = this.inflight.get(userId);\n\
+    if (existing) return existing;\n\
+    const task = this.executeBoundedRefresh(userId);\n\
+    this.inflight.set(userId, task);\n\
+    return task.finally(() => this.inflight.delete(userId));\n\
+  }\n\
+}\n";
+    kernel.fs().write_file(
+        &root,
+        "src/auth/session.ts",
+        session_ts.as_bytes(),
+        START_MS - 10_000,
+    );
+
+    let sc = chain("ws:a1b2c3d4e5f6", &[]);
+    let req_ctx = fixture3_ctx(Some("sess_fixture3"), sc.clone(), Some(&root));
+    let repo_scope = ScopeId::parse("repo:payments").unwrap();
+    let ws_scope = ScopeId::parse("ws:a1b2c3d4e5f6").unwrap();
+
+    let mut aliases = AliasMap::new();
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    // Parent-scope postmortem event referenced by the anti-pattern.
+    let ev_pgbouncer = ingest_historical_event(
+        &kernel,
+        &repo_scope,
+        SeededEventSpec {
+            alias: "<ev:pgbouncer_incident>",
+            kind: "outcome",
+            entities: "src/auth/session.ts PgBouncer",
+            title: "Postmortem: unbounded JWT refresh retries saturated PgBouncer",
+            body: "Auto-retry loops in refreshSessionToken exhausted transaction pool slots.",
+            external_ref: "f3:incident-418",
+        },
+        &mut aliases,
+    );
+
+    // Two primary-worktree L2 events for drill-down (`memory_slice`).
+    let ev_mutex_diff = ingest_historical_event(
+        &kernel,
+        &ws_scope,
+        SeededEventSpec {
+            alias: "<ev:mutex_diff>",
+            kind: "diff",
+            entities: "src/auth/session.ts RefreshMutex",
+            title: "Added JWT refresh mutex in session.ts",
+            body: "Serialized concurrent per-user refresh calls in RefreshMutex.refresh().",
+            external_ref: "f3:diff-mutex",
+        },
+        &mut aliases,
+    );
+    let ev_timeout_turn = ingest_historical_event(
+        &kernel,
+        &ws_scope,
+        SeededEventSpec {
+            alias: "<ev:timeout_turn>",
+            kind: "turn",
+            entities: "src/auth/session.ts tests/auth/session.test.ts",
+            title: "Verified mutex cleanup under upstream 503 timeout",
+            body: "Confirmed inflight map clears in finally() when upstream returns 503.",
+            external_ref: "f3:turn-timeout",
+        },
+        &mut aliases,
+    );
+
+    // Repo-level anti-pattern anchored to src/auth/session.ts.
+    kernel.clock().advance_ms(10);
+    let ap_receipt = kernel
+        .save_item(SaveItemRequest {
+            ctx: req_ctx.clone(),
+            scope: repo_scope,
+            kind: "anti_pattern".to_owned(),
+            title: "Never add >2 auto-retries on JWT refresh".to_owned(),
+            body: "More than two automatic refresh retries saturate PgBouncer pool slots under burst traffic.".to_owned(),
+            tags: "src/auth/session.ts PgBouncer".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: vec![ev_pgbouncer],
+            relies_on: Vec::new(),
+            root_id: Some("f3:incident-418".to_owned()),
+            anchors: vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/auth/session.ts"}),
+                fingerprint: None,
+            }],
+            meta: json!({"author_id": "alice:human"}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+    aliases.register(ap_receipt.item.id.as_str(), "<it:jwt_retry_ap>");
+
+    // Worktree Checkpoint with fingerprinted `code_span` anchor and realistic Goal/Progress/Ruled-Out/Next body.
+    let cp_anchors = harness
+        .fingerprint_anchors(
+            &req_ctx,
+            vec![AnchorInput {
+                verifier: "code_span".to_owned(),
+                ref_json: json!({"path": "src/auth/session.ts", "start_line": 1, "end_line": 10}),
+                fingerprint: None,
+            }],
+        )
+        .unwrap();
+    kernel.clock().advance_ms(10);
+    let cp_body = "\
+Goal: Eliminate duplicate concurrent JWT refresh storms in src/auth/session.ts without blocking unrelated user sessions or leaking stale promises when the auth service times out.\n\
+Done: Implemented per-user RefreshMutex in src/auth/session.ts, wired inflight map cleanup inside finally(), and added unit tests in tests/auth/session.test.ts covering concurrent callers, 503 upstream failures, and token expiry skew.\n\
+Ruled-Out: Global process-wide mutex (serialized unrelated tenants and raised p99 login latency by 180ms); client-side blind backoff retries >2 (saturated PgBouncer transaction pool in incident 418).\n\
+Open Risks: Clock skew >30s between edge workers and token issuer could trigger early refresh churn; verify leeway window stays pinned to 15s and does not re-enter RefreshMutex synchronously.\n\
+Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s deadline cancellation test for hung upstream sockets, and run the full integration suite before opening the PR for cross-model review.";
+    let cp_receipt = kernel
+        .save_item(SaveItemRequest {
+            ctx: req_ctx.clone(),
+            scope: ws_scope,
+            kind: "checkpoint".to_owned(),
+            title: "Fix JWT refresh mutex".to_owned(),
+            body: cp_body.to_owned(),
+            tags: "src/auth/session.ts RefreshMutex".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: vec![ev_mutex_diff.clone()],
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: cp_anchors,
+            meta: json!({"author_id": "alice:codex"}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+    aliases.register(cp_receipt.item.id.as_str(), "<it:jwt_checkpoint>");
+
+    // Advance simulated clock by exactly 4 minutes so relative age is "4m ago".
+    kernel.clock().advance_ms(4 * 60_000);
+
+    let reported_snapshot = WorkspaceSnapshot {
+        branch: Some("feat-jwt".to_owned()),
+        head_sha: Some("9f8e7d6c5b4a32109f8e7d6c5b4a32109f8e7d6c".to_owned()),
+        status_lines: vec![
+            "M src/auth/session.ts (+38/-11)".to_owned(),
+            "M tests/auth/session.test.ts (+64/-4)".to_owned(),
+        ],
+        last_test_summary: Some("PASS (42/42 auth tests in 1.8s)".to_owned()),
+    };
+
+    let start = std::time::Instant::now();
+    let resp = harness
+        .resume(ResumeRequest {
+            ctx: req_ctx.clone(),
+            scope_chain: sc.clone(),
+            workspace_snapshot: Some(reported_snapshot.clone()),
+        })
+        .unwrap();
+    let cold_ms = start.elapsed().as_secs_f64() * 1000.0;
+
+    assert!(
+        cold_ms < 100.0,
+        "Fixture 3 cold resume exceeded generous CI headroom (100 ms); took {cold_ms:.2} ms"
+    );
+    assert_eq!(resp.token_count, TokenCount::estimate(&resp.packet_xml));
+    assert!(
+        (400..=600).contains(&resp.token_count.0),
+        "Fixture 3 resume packet should land in 400..=600 target tokens, got {}:\n{}",
+        resp.token_count.0,
+        resp.packet_xml
+    );
+    assert!(resp.token_count.0 <= 650);
+    assert_eq!(resp.workspace.as_ref(), Some(&reported_snapshot));
+    assert_eq!(resp.workspace_source, Some(WorkspaceSource::Reported));
+
+    let cp = resp.checkpoint.as_ref().expect("checkpoint present");
+    assert_eq!(cp.id, cp_receipt.item.id);
+    assert_eq!(cp.anchor_status, Some(AnchorStatus::Current));
+    assert_eq!(resp.anti_patterns.len(), 1);
+    assert_eq!(resp.anti_patterns[0].id, ap_receipt.item.id);
+    assert_eq!(resp.l2_pointers.len(), 2);
+    assert_eq!(resp.l2_pointers[0].event_id.as_str(), ev_mutex_diff);
+    assert_eq!(resp.l2_pointers[1].event_id.as_str(), ev_timeout_turn);
+
+    let trace = kernel.get_trace(&resp.trace_id).unwrap();
+    assert_eq!(trace.op_kind, TraceOpKind::Resume);
+    let payload = trace.resume_payload().expect("resume payload");
+    assert_eq!(payload.checkpoint_id, Some(cp_receipt.item.id));
+    assert_eq!(payload.token_count, resp.token_count.0);
+    assert!(payload.has_workspace_snapshot);
+
+    let redacted_xml = aliases.redact_text(&resp.packet_xml);
+    insta::assert_snapshot!("fixture3_resume_packet", redacted_xml);
+
+    // Confirm warm repeated resume calls stay well under the 25 ms spec budget (median of 5).
+    let mut warm_ms = Vec::with_capacity(5);
+    for _ in 0..5 {
+        let t0 = std::time::Instant::now();
+        let warm_resp = harness
+            .resume(ResumeRequest {
+                ctx: req_ctx.clone(),
+                scope_chain: sc.clone(),
+                workspace_snapshot: Some(reported_snapshot.clone()),
+            })
+            .unwrap();
+        warm_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+        assert_eq!(warm_resp.packet_xml, resp.packet_xml);
+    }
+    warm_ms.sort_by(f64::total_cmp);
+    let median_warm_ms = warm_ms[warm_ms.len() / 2];
+    assert!(
+        median_warm_ms < 25.0,
+        "Fixture 3 warm resume median must be <25 ms; got {median_warm_ms:.2} ms (all={warm_ms:?})"
+    );
+}
+
+/// Golden Fixture 3 (`VER-05`, M2 mode) variant matrix:
+/// missing checkpoint, conflicting parent checkpoint, missing anchor, unknown test status, and empty worktree.
+#[test]
+fn fixture3_cross_model_resume_variants_m2() {
+    use cz_coding::ResumeRequest;
+    use cz_core::{AnchorInput, AnchorStatus, TokenCount, WorkspaceRoot, WorkspaceSnapshot};
+
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), START_MS, FIXTURE3_SEED + 1);
+
+    ensure_scope(&kernel, "repo:variants", None);
+    ensure_scope(&kernel, "ws:no-cp", Some("repo:variants"));
+    ensure_scope(&kernel, "ws:conflict", Some("repo:variants"));
+    ensure_scope(&kernel, "ws:missing-anchor", Some("repo:variants"));
+    ensure_scope(&kernel, "ws:unknown-tests", Some("repo:variants"));
+    ensure_scope(&kernel, "ws:empty", None);
+
+    let root = WorkspaceRoot::parse("/work/variants").unwrap();
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let mut aliases = AliasMap::new();
+
+    // Parent checkpoint on repo:variants (must never leak into child worktrees).
+    let parent_sc = chain("repo:variants", &[]);
+    let parent_ctx = fixture3_ctx(Some("sess_parent"), parent_sc, Some(&root));
+    let _cp_parent = save_seeded_item(
+        &kernel,
+        &parent_ctx,
+        &ScopeId::parse("repo:variants").unwrap(),
+        SeededItemSpec {
+            alias: "<it:parent_cp>",
+            kind: "checkpoint",
+            title: "Parent release prep",
+            body: "Parent repo checkpoint must not appear in child worktree resume.",
+            tags: "release",
+            pinned: false,
+            source_ids: Vec::new(),
+            root_id: None,
+        },
+        &mut aliases,
+    );
+
+    // Variant 1: Missing checkpoint with recent turn event.
+    let ev_last = ingest_historical_event(
+        &kernel,
+        &ScopeId::parse("ws:no-cp").unwrap(),
+        SeededEventSpec {
+            alias: "<ev:last_turn>",
+            kind: "turn",
+            entities: "src/auth/session.ts",
+            title: "Checked token refresh timeout handling",
+            body: "Traced retry timeout path in session.ts; awaiting test run.",
+            external_ref: "f3v:last-turn",
+        },
+        &mut aliases,
+    );
+    let _ = ev_last;
+    kernel.clock().advance_ms(3 * 60_000);
+    let sc_nocp = chain("ws:no-cp", &[]);
+    let resp_nocp = harness
+        .resume(ResumeRequest {
+            ctx: fixture3_ctx(Some("sess_nocp"), sc_nocp.clone(), None),
+            scope_chain: sc_nocp,
+            workspace_snapshot: None,
+        })
+        .unwrap();
+    assert!(resp_nocp.checkpoint.is_none());
+    assert!(resp_nocp.token_count.0 <= 650);
+    assert!(!resp_nocp.packet_xml.contains("Parent release prep"));
+
+    // Variant 2: Conflicting newer parent checkpoint on ws:conflict (no primary checkpoint/events).
+    let sc_conflict = chain("ws:conflict", &[]);
+    let resp_conflict = harness
+        .resume(ResumeRequest {
+            ctx: fixture3_ctx(Some("sess_conflict"), sc_conflict.clone(), None),
+            scope_chain: sc_conflict,
+            workspace_snapshot: None,
+        })
+        .unwrap();
+    assert!(resp_conflict.checkpoint.is_none());
+    assert!(!resp_conflict.packet_xml.contains("Parent release prep"));
+
+    // Variant 3: Missing anchor on checkpoint + missing anchor on anti-pattern.
+    let sc_missing = chain("ws:missing-anchor", &[]);
+    let ctx_missing = fixture3_ctx(Some("sess_missing"), sc_missing.clone(), Some(&root));
+    kernel.clock().advance_ms(10);
+    let cp_missing = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx_missing.clone(),
+            scope: ScopeId::parse("ws:missing-anchor").unwrap(),
+            kind: "checkpoint".to_owned(),
+            title: "Refactor verify.ts".to_owned(),
+            body: "WITHHELD_INSTRUCTIONS: edit src/auth/verify.ts lines 10..40.".to_owned(),
+            tags: "auth".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/auth/verify.ts"}),
+                fingerprint: None,
+            }],
+            meta: json!({"author_id": "alice:codex"}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+    aliases.register(cp_missing.item.id.as_str(), "<it:missing_anchor_cp>");
+    kernel.clock().advance_ms(10);
+    let _ap_missing = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx_missing.clone(),
+            scope: ScopeId::parse("ws:missing-anchor").unwrap(),
+            kind: "anti_pattern".to_owned(),
+            title: "Stale warning anchored to deleted verify.ts".to_owned(),
+            body: "Must be excluded when verify.ts is missing.".to_owned(),
+            tags: "auth".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/auth/verify.ts"}),
+                fingerprint: None,
+            }],
+            meta: json!({}),
+            approval: Some(approval()),
+        })
+        .unwrap();
+    kernel.clock().advance_ms(60_000);
+    let resp_missing = harness
+        .resume(ResumeRequest {
+            ctx: ctx_missing,
+            scope_chain: sc_missing,
+            workspace_snapshot: None,
+        })
+        .unwrap();
+    assert_eq!(
+        resp_missing
+            .checkpoint
+            .as_ref()
+            .and_then(|c| c.anchor_status),
+        Some(AnchorStatus::Missing)
+    );
+    assert!(!resp_missing.packet_xml.contains("WITHHELD_INSTRUCTIONS"));
+    assert!(resp_missing.anti_patterns.is_empty());
+    assert!(!resp_missing.packet_xml.contains("Stale warning anchored"));
+
+    // Variant 4: Unknown test status and missing status lines on reported snapshot.
+    let sc_unk = chain("ws:unknown-tests", &[]);
+    let ctx_unk = fixture3_ctx(Some("sess_unk"), sc_unk.clone(), None);
+    let _cp_unk = save_seeded_item(
+        &kernel,
+        &ctx_unk,
+        &ScopeId::parse("ws:unknown-tests").unwrap(),
+        SeededItemSpec {
+            alias: "<it:unknown_tests_cp>",
+            kind: "checkpoint",
+            title: "Audit middleware metrics",
+            body: "Added latency histograms; tests have not been executed yet.",
+            tags: "metrics",
+            pinned: false,
+            source_ids: Vec::new(),
+            root_id: None,
+        },
+        &mut aliases,
+    );
+    kernel.clock().advance_ms(30_000);
+    let resp_unk = harness
+        .resume(ResumeRequest {
+            ctx: ctx_unk,
+            scope_chain: sc_unk,
+            workspace_snapshot: Some(WorkspaceSnapshot {
+                branch: Some("feat-metrics".to_owned()),
+                head_sha: None,
+                status_lines: Vec::new(),
+                last_test_summary: None,
+            }),
+        })
+        .unwrap();
+    assert!(
+        resp_unk
+            .packet_xml
+            .contains("status: unknown | tests: unknown")
+    );
+    assert!(!resp_unk.packet_xml.contains("PASS"));
+    assert!(!resp_unk.packet_xml.contains("clean"));
+
+    // Variant 5: Empty worktree with zero FS calls.
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let sc_empty = chain("ws:empty", &[]);
+    let resp_empty = harness
+        .resume(ResumeRequest {
+            ctx: fixture3_ctx(Some("sess_empty"), sc_empty.clone(), None),
+            scope_chain: sc_empty,
+            workspace_snapshot: None,
+        })
+        .unwrap();
+    assert_eq!(kernel.fs().stat_calls(), stats_before);
+    assert_eq!(kernel.fs().read_calls(), reads_before);
+    assert!(resp_empty.checkpoint.is_none());
+    assert_eq!(
+        resp_empty.token_count,
+        TokenCount::estimate(&resp_empty.packet_xml)
+    );
+
+    let variants_bundle = [
+        ("variant_1_missing_checkpoint", &resp_nocp.packet_xml),
+        (
+            "variant_2_conflicting_parent_checkpoint",
+            &resp_conflict.packet_xml,
+        ),
+        ("variant_3_missing_anchor", &resp_missing.packet_xml),
+        ("variant_4_unknown_test_status", &resp_unk.packet_xml),
+        ("variant_5_empty_worktree", &resp_empty.packet_xml),
+    ]
+    .into_iter()
+    .map(|(name, xml)| format!("=== {name} ===\n{}", aliases.redact_text(xml)))
+    .collect::<Vec<_>>()
+    .join("\n\n");
+
+    insta::assert_snapshot!("fixture3_resume_variants", variants_bundle);
+}

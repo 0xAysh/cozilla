@@ -1,0 +1,19 @@
+---
+source: crates/cz-coding/tests/golden_fixtures_m2.rs
+expression: redacted_xml
+---
+<mem-recall op="resume" scope="ws:a1b2c3d4e5f6">
+[CHECKPOINT · <it:jwt_checkpoint> · author: alice:codex · 4m ago]
+  Title: Fix JWT refresh mutex
+  Body: Goal: Eliminate duplicate concurrent JWT refresh storms in src/auth/session.ts without blocking unrelated user sessions or leaking stale promises when the auth service times out.
+    Done: Implemented per-user RefreshMutex in src/auth/session.ts, wired inflight map cleanup inside finally(), and added unit tests in tests/auth/session.test.ts covering concurrent callers, 503 upstream failures, and token expiry skew.
+    Ruled-Out: Global process-wide mutex (serialized unrelated tenants and raised p99 login latency by 180ms); client-side blind backoff retries >2 (saturated PgBouncer transaction pool in incident 418).
+    Open Risks: Clock skew >30s between edge workers and token issuer could trigger early refresh churn; verify leeway window stays pinned to 15s and does not re-enter RefreshMutex synchronously.
+    Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s deadline cancellation test for hung upstream sockets, and run the full integration suite before opening the PR for cross-model review.
+[WORKSPACE (reported)] branch: feat-jwt | M src/auth/session.ts (+38/-11), M tests/auth/session.test.ts (+64/-4) | tests: PASS (42/42 auth tests in 1.8s)
+[ANTI-PATTERNS]
+  - [<it:jwt_retry_ap>] Never add >2 auto-retries on JWT refresh (<ev:pgbouncer_incident>)
+[L2 POINTERS]
+  - memory_slice("<ev:mutex_diff>") — Added JWT refresh mutex in session.ts
+  - memory_slice("<ev:timeout_turn>") — Verified mutex cleanup under upstream 503 timeout
+</mem-recall>
