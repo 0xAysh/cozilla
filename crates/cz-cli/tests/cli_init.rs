@@ -1533,3 +1533,63 @@ fn symlinked_store_db_is_refused_before_kernel_open_and_preserves_target_bytes()
     assert_eq!(parse_stdout_json(&io_c)["code"], "ERR_PRIVILEGE_VIOLATION");
     assert!(!nonexistent_in_repo.exists());
 }
+
+#[test]
+fn codex_init_fails_safe_on_escaped_mcp_servers_keys_without_appending() {
+    let env = TestEnv::new(4072);
+    let bin = env.mem_bin.to_str().unwrap();
+
+    for (idx, orig) in [
+        "[mcp_servers.\"m\\u0065m\"]\ncommand = \"mem\"\n",
+        "[mcp_servers.\"\\u006dem\"]\ncommand = \"mem\"\n",
+        "[mcp_servers.\"m\\U00000065m\"]\ncommand = \"mem\"\n",
+        "[mcp_servers.\"m\\u0065m\".env]\nMEM_AUTHOR = \"codex:agent\"\n",
+        "[mcp_servers]\n\"m\\u0065m\" = { command = \"mem\" }\n",
+        "[mcp_servers]\n\"m\\U00000065m\".command = \"mem\"\n",
+        "[\"mcp\\u005fservers\".mem]\ncommand = \"mem\"\n",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let dir = env.scratch_dir.join(format!("codex-escaped-{idx}"));
+        fs::create_dir_all(&dir).unwrap();
+        let toml_path = dir.join("config.toml");
+        fs::write(&toml_path, orig).unwrap();
+
+        let launch = env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir.to_str().unwrap())]);
+        let (code, io) = run_cli(
+            &env.dummy_kernel,
+            &launch,
+            &["mem", "--json", "init", "--harness", "codex"],
+        );
+        assert_eq!(
+            code,
+            0,
+            "case {idx}: stdout={} stderr={}",
+            io.stdout_str(),
+            io.stderr_str()
+        );
+        let rep = parse_stdout_json(&io);
+        assert_eq!(
+            rep["files"][0]["action"], "unchanged",
+            "case {idx} must not append to escaped-key config.toml: {rep}"
+        );
+        assert_eq!(
+            fs::read_to_string(&toml_path).unwrap(),
+            orig,
+            "case {idx} must leave config.toml bytes untouched"
+        );
+        let snippet = rep["files"][0]["snippet"]
+            .as_str()
+            .expect("escaped-key case must include the TOML block snippet");
+        assert!(snippet.contains("[mcp_servers.mem]"));
+        assert!(snippet.contains(&format!("command = \"{bin}\"")));
+        assert!(
+            rep["notices"].as_array().unwrap().iter().any(|v| v
+                .as_str()
+                .is_some_and(|s| s.contains("cannot safely append [mcp_servers.mem]"))),
+            "case {idx} must emit a cannot-safely-append notice: {}",
+            rep["notices"]
+        );
+    }
+}
