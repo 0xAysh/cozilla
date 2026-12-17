@@ -1708,3 +1708,92 @@ fn relative_db_and_harness_paths_resolve_against_launch_cwd_not_workspace_root()
     assert!(!env.repo_dir.join("rel-mem").exists());
     assert!(!env.repo_dir.join("rel-codex").exists());
 }
+
+#[test]
+fn missing_dir_with_parent_or_cur_dir_traversal_is_rejected_without_creating_anything() {
+    let env = TestEnv::new(4074);
+    let outside_mem_home = env.scratch_dir.join("mem-home-traversal");
+
+    // Case 1 (symlink alias after missing/..): `alias -> repo`, `missing` absent,
+    // `CODEX_HOME="$tmp/missing/../alias"` MUST fail with exit 2 (`ERR_INVALID_INPUT`)
+    // and create neither `missing` nor `repo/config.toml`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let alias = env.scratch_dir.join("alias-to-repo");
+        symlink(&env.repo_dir, &alias).unwrap();
+        let sneaky_codex = format!("{}/missing/../alias-to-repo", env.scratch_dir.display());
+        let launch_alias = env.launch_with_env(
+            &env.repo_dir,
+            &[
+                ("MEM_HOME", outside_mem_home.to_str().unwrap()),
+                ("CODEX_HOME", &sneaky_codex),
+            ],
+        );
+        let (code, io) = run_cli(
+            &env.dummy_kernel,
+            &launch_alias,
+            &["mem", "--json", "init", "--harness", "codex"],
+        );
+        assert_eq!(
+            code,
+            2,
+            "stdout={} stderr={}",
+            io.stdout_str(),
+            io.stderr_str()
+        );
+        assert_eq!(parse_stdout_json(&io)["code"], "ERR_INVALID_INPUT");
+        assert!(!env.scratch_dir.join("missing").exists());
+        assert!(!env.repo_dir.join("config.toml").exists());
+        assert!(!outside_mem_home.exists());
+    }
+
+    // Case 2 (no symlinks): `CLAUDE_CONFIG_DIR="$repo/extra/../../outside"` MUST fail with exit 2
+    // without creating the intermediate `repo/extra` directory or `outside/settings.json`.
+    let outside_escape = env.scratch_dir.join("escaped-outside");
+    let sneaky_claude = format!(
+        "{}/extra/../../scratch/escaped-outside",
+        env.repo_dir.display()
+    );
+    let launch_escape = env.launch_with_env(
+        &env.repo_dir,
+        &[
+            ("MEM_HOME", outside_mem_home.to_str().unwrap()),
+            ("CLAUDE_CONFIG_DIR", &sneaky_claude),
+        ],
+    );
+    let (code2, io2) = run_cli(
+        &env.dummy_kernel,
+        &launch_escape,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code2,
+        2,
+        "stdout={} stderr={}",
+        io2.stdout_str(),
+        io2.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io2)["code"], "ERR_INVALID_INPUT");
+    assert!(
+        !env.repo_dir.join("extra").exists(),
+        "intermediate directory inside worktree must not be created"
+    );
+    assert!(!outside_escape.exists());
+    assert!(!outside_mem_home.exists());
+
+    // Case 3 (`.` in non-existing suffix, even outside Git): `MEM_HOME="$scratch/absent/./home"`
+    // MUST fail with exit 2 without creating `absent`.
+    let dot_in_missing = format!("{}/absent/./home", env.scratch_dir.display());
+    let launch_dot = env.launch_with_env(&env.scratch_dir, &[("MEM_HOME", &dot_in_missing)]);
+    let (code3, io3) = run_cli(&env.dummy_kernel, &launch_dot, &["mem", "--json", "init"]);
+    assert_eq!(
+        code3,
+        2,
+        "stdout={} stderr={}",
+        io3.stdout_str(),
+        io3.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io3)["code"], "ERR_INVALID_INPUT");
+    assert!(!env.scratch_dir.join("absent").exists());
+}

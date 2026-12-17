@@ -4,11 +4,13 @@
 //! reports the canonical Scope Binding, and optionally installs user-level harness hooks, MCP
 //! server entries, and shell deny rules without ever touching Git-tracked repository files.
 
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::fmt::Write as _;
 use std::fs::{self, File};
 use std::io::{ErrorKind, Write};
-use std::path::{Component, Path, PathBuf};
+#[cfg(not(unix))]
+use std::path::Component;
+use std::path::{Path, PathBuf};
 
 use clap::ValueEnum;
 use serde::Serialize;
@@ -289,9 +291,72 @@ fn verify_mem_binary(mem_binary: Option<&Path>) -> Result<PathBuf, KernelError> 
     Ok(canonical)
 }
 
-/// Resolve a path that may not exist yet by canonicalizing its nearest existing ancestor
-/// (following symlinks, including dangling symlinks at the leaf) and applying the remaining
-/// lexical path components.
+#[cfg(unix)]
+fn split_absolute_raw_segments(path: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+    let bytes = path.as_os_str().as_bytes();
+    if !bytes.starts_with(b"/") {
+        return None;
+    }
+    let segments = bytes
+        .split(|&b| b == b'/')
+        .filter(|seg| !seg.is_empty())
+        .map(|seg| OsString::from_vec(seg.to_vec()))
+        .collect();
+    Some((PathBuf::from("/"), segments))
+}
+
+#[cfg(not(unix))]
+fn split_absolute_raw_segments(path: &Path) -> Option<(PathBuf, Vec<OsString>)> {
+    if !path.is_absolute() {
+        return None;
+    }
+    let mut root = PathBuf::new();
+    let mut segments = Vec::new();
+    for comp in path.components() {
+        match comp {
+            Component::Prefix(prefix) => root.push(prefix.as_os_str()),
+            Component::RootDir => root.push(comp.as_os_str()),
+            Component::CurDir => segments.push(OsString::from(".")),
+            Component::ParentDir => segments.push(OsString::from("..")),
+            Component::Normal(seg) => segments.push(seg.to_os_string()),
+        }
+    }
+    Some((root, segments))
+}
+
+fn build_raw_prefix(root: &Path, segments: &[OsString]) -> PathBuf {
+    let mut prefix = root.to_path_buf();
+    for seg in segments {
+        prefix.push(seg);
+    }
+    prefix
+}
+
+fn append_validated_suffix(
+    base: &mut PathBuf,
+    suffix: &[OsString],
+    original: &Path,
+) -> Result<(), KernelError> {
+    let dot = OsStr::new(".");
+    let dotdot = OsStr::new("..");
+    for seg in suffix {
+        if seg.as_os_str() == dot || seg.as_os_str() == dotdot {
+            return Err(KernelError::InvalidInput(format!(
+                "refusing destination path '{}' containing '{}' in non-existing suffix",
+                original.display(),
+                seg.to_string_lossy()
+            )));
+        }
+        base.push(seg);
+    }
+    Ok(())
+}
+
+/// Resolve a path that may not exist yet by canonicalizing its longest existing prefix
+/// (following symlinks, including dangling symlinks at the leaf) and rejecting any `.` or `..`
+/// component in the remaining not-yet-existing suffix (`CLI-06a`, `INV-03`).
 fn resolve_canonical_path(path: &Path, base_dir: Option<&Path>) -> Result<PathBuf, KernelError> {
     resolve_canonical_path_depth(path, base_dir, 0)
 }
@@ -303,11 +368,6 @@ fn resolve_canonical_path_depth(
 ) -> Result<PathBuf, KernelError> {
     const MAX_DANGLING_SYMLINK_DEPTH: u8 = 16;
 
-    enum TailComp {
-        Normal(OsString),
-        ParentDir,
-    }
-
     let anchored = if path.is_absolute() {
         path.to_path_buf()
     } else if let Some(base) = base_dir {
@@ -316,51 +376,42 @@ fn resolve_canonical_path_depth(
         path.to_path_buf()
     };
 
-    let mut existing = anchored.as_path();
-    let mut tail: Vec<TailComp> = Vec::new();
-    loop {
-        match fs::canonicalize(existing) {
+    let (root, segments) = split_absolute_raw_segments(&anchored).ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "cannot resolve non-absolute destination path '{}'",
+            path.display()
+        ))
+    })?;
+
+    for k in (0..=segments.len()).rev() {
+        let prefix = build_raw_prefix(&root, &segments[..k]);
+        match fs::canonicalize(&prefix) {
             Ok(mut canon) => {
-                for comp in tail.into_iter().rev() {
-                    match comp {
-                        TailComp::Normal(seg) => canon.push(seg),
-                        TailComp::ParentDir => {
-                            let _ = canon.pop();
-                        }
-                    }
-                }
+                append_validated_suffix(&mut canon, &segments[k..], path)?;
                 return Ok(canon);
             }
             Err(err) if err.kind() == ErrorKind::NotFound => {
-                if depth < MAX_DANGLING_SYMLINK_DEPTH
-                    && let Ok(meta) = fs::symlink_metadata(existing)
+                if k > 0
+                    && let Ok(meta) = fs::symlink_metadata(&prefix)
                     && meta.file_type().is_symlink()
-                    && let Ok(link_target) = fs::read_link(existing)
                 {
+                    if depth >= MAX_DANGLING_SYMLINK_DEPTH {
+                        return Err(KernelError::InvalidInput(format!(
+                            "symlink depth exceeded while resolving destination path '{}'",
+                            path.display()
+                        )));
+                    }
+                    let link_target = fs::read_link(&prefix).map_err(|read_err| {
+                        KernelError::InvalidInput(format!(
+                            "cannot read symlink '{}': {read_err}",
+                            prefix.display()
+                        ))
+                    })?;
+                    let parent = build_raw_prefix(&root, &segments[..k - 1]);
                     let mut resolved =
-                        resolve_canonical_path_depth(&link_target, existing.parent(), depth + 1)?;
-                    for comp in tail.into_iter().rev() {
-                        match comp {
-                            TailComp::Normal(seg) => resolved.push(seg),
-                            TailComp::ParentDir => {
-                                let _ = resolved.pop();
-                            }
-                        }
-                    }
+                        resolve_canonical_path_depth(&link_target, Some(&parent), depth + 1)?;
+                    append_validated_suffix(&mut resolved, &segments[k..], path)?;
                     return Ok(resolved);
-                }
-                if let Some(comp) = existing.components().next_back() {
-                    match comp {
-                        Component::Normal(seg) => tail.push(TailComp::Normal(seg.to_os_string())),
-                        Component::ParentDir => tail.push(TailComp::ParentDir),
-                        Component::CurDir | Component::RootDir | Component::Prefix(_) => {}
-                    }
-                } else {
-                    return Ok(anchored);
-                }
-                match existing.parent() {
-                    Some(parent) if !parent.as_os_str().is_empty() => existing = parent,
-                    _ => return Ok(anchored),
                 }
             }
             Err(err) => {
@@ -371,6 +422,11 @@ fn resolve_canonical_path_depth(
             }
         }
     }
+
+    Err(KernelError::InvalidInput(format!(
+        "cannot canonicalize target path '{}'",
+        path.display()
+    )))
 }
 
 /// Resolve the canonical path of a file's parent directory (even if not yet created).
@@ -378,19 +434,48 @@ fn resolve_canonical_parent(
     target: &Path,
     base_dir: Option<&Path>,
 ) -> Result<PathBuf, KernelError> {
-    let parent = target.parent().unwrap_or_else(|| Path::new("."));
-    resolve_canonical_path(parent, base_dir)
+    let anchored = if target.is_absolute() {
+        target.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(target)
+    } else {
+        target.to_path_buf()
+    };
+    let (root, segments) = split_absolute_raw_segments(&anchored).ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "cannot resolve parent of non-absolute destination path '{}'",
+            target.display()
+        ))
+    })?;
+    let parent_len = segments.len().saturating_sub(1);
+    let parent = build_raw_prefix(&root, &segments[..parent_len]);
+    resolve_canonical_path(&parent, None)
 }
 
-/// Enforce `INV-03`: refuse any `$MEM_HOME`, `store.db`, or harness target whose canonical path
-/// (following leaf symlinks) or canonical parent lies inside the workspace's Git worktree root,
-/// regardless of whether the Scope Binding is explicit or auto-bound.
+/// Enforce `INV-03` and destination path hygiene: validate every destination path (rejecting
+/// `.` / `..` in non-existing suffixes even outside Git) and refuse any `$MEM_HOME`, `store.db`,
+/// or harness target whose canonical path (following leaf symlinks) or canonical parent lies
+/// inside the workspace's Git worktree root, regardless of whether the Scope Binding is explicit
+/// or auto-bound.
 fn check_inv03_guard(
     binding: &LaunchBinding,
     mem_home: &Path,
     db_path: &Path,
     target_files: &[PathBuf],
 ) -> Result<(), KernelError> {
+    let canon_mem_home = resolve_canonical_path(mem_home, None)?;
+    let canon_mem_home_parent = resolve_canonical_parent(mem_home, None)?;
+
+    let canon_db = resolve_canonical_path(db_path, None)?;
+    let canon_db_parent = resolve_canonical_parent(db_path, None)?;
+
+    let mut resolved_targets = Vec::with_capacity(target_files.len());
+    for target in target_files {
+        let canon_target = resolve_canonical_path(target, None)?;
+        let canon_parent = resolve_canonical_parent(target, None)?;
+        resolved_targets.push((target, canon_parent, canon_target));
+    }
+
     let wt_root = match &binding.worktree_root {
         Some(raw_wt_root) => fs::canonicalize(raw_wt_root).unwrap_or_else(|_| raw_wt_root.clone()),
         None => match binding.workspace_root.as_deref() {
@@ -402,8 +487,6 @@ fn check_inv03_guard(
         },
     };
 
-    let canon_mem_home_parent = resolve_canonical_parent(mem_home, None)?;
-    let canon_mem_home = resolve_canonical_path(mem_home, None)?;
     if canon_mem_home_parent.starts_with(&wt_root) || canon_mem_home.starts_with(&wt_root) {
         return Err(KernelError::PrivilegeViolation(format!(
             "refusing to initialize MEM_HOME '{}' inside Git worktree '{}' (INV-03)",
@@ -412,8 +495,6 @@ fn check_inv03_guard(
         )));
     }
 
-    let canon_db_parent = resolve_canonical_parent(db_path, None)?;
-    let canon_db = resolve_canonical_path(db_path, None)?;
     if canon_db_parent.starts_with(&wt_root) || canon_db.starts_with(&wt_root) {
         return Err(KernelError::PrivilegeViolation(format!(
             "refusing to initialize store '{}' inside Git worktree '{}' (INV-03)",
@@ -422,9 +503,7 @@ fn check_inv03_guard(
         )));
     }
 
-    for target in target_files {
-        let canon_parent = resolve_canonical_parent(target, None)?;
-        let canon_target = resolve_canonical_path(target, None)?;
+    for (target, canon_parent, canon_target) in resolved_targets {
         if canon_parent.starts_with(&wt_root) || canon_target.starts_with(&wt_root) {
             return Err(KernelError::PrivilegeViolation(format!(
                 "refusing to write harness config '{}' inside Git worktree '{}' (INV-03)",
