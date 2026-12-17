@@ -1,17 +1,16 @@
-//! `VS-01` 3-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
-//!
-//! Compile-time privilege wall (`MCP-02`): this crate NEVER imports or constructs `HumanApproval`.
+//! `M2` 5-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use cz_coding::CodingHarness;
+use cz_coding::{CodingHarness, ResumeRequest, VerifyRequest};
 use cz_core::{
-    AnchorInput, Clock, Entropy, EventId, ItemId, Kernel, KernelError, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SliceRequest, WorkspaceFs,
+    AnchorInput, Clock, Entropy, EventId, ItemId, Kernel, KernelError, MAX_ANCHORS_PER_ITEM,
+    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SliceRequest,
+    WorkspaceFs, WorkspaceSnapshot,
 };
 
-/// Return the MCP `tools/list` schema array advertising ONLY the 3 `VS-01` tools (`MCP-01`).
+/// Return the MCP `tools/list` schema array advertising the 5 `M2` tools (`MCP-01`).
 pub fn list_tools_json() -> Value {
     json!([
         {
@@ -68,8 +67,57 @@ pub fn list_tools_json() -> Value {
                     "source_ids": { "type": "array", "items": { "type": "string" } },
                     "relies_on": { "type": "array", "items": { "type": "string" } },
                     "root_id": { "type": "string" },
-                    "anchors": { "type": "array", "items": { "type": "object" } },
+                    "anchors": {
+                        "type": "array", "maxItems": MAX_ANCHORS_PER_ITEM,
+                        "items": {
+                            "type": "object", "additionalProperties": false,
+                            "required": ["verifier", "ref_json"],
+                            "properties": {
+                                "verifier": { "type": "string", "pattern": "^[a-z0-9_]{1,64}$" },
+                                "ref_json": { "type": "object" },
+                                "fingerprint": { "type": ["string", "null"], "pattern": "^[a-f0-9]{64}$" }
+                            }
+                        }
+                    },
                     "meta": { "type": "object" }
+                }
+            }
+        },
+        {
+            "name": "memory_resume",
+            "description": "Compile a Resume Packet with the worktree Checkpoint, verified Anchors and recent Event pointers.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["scope"],
+                "properties": {
+                    "scope": { "type": "string" },
+                    "parent_scopes": { "type": "array", "items": { "type": "string" } },
+                    "workspace_snapshot": {
+                        "type": "object",
+                        "additionalProperties": false,
+                        "required": ["status_lines"],
+                        "properties": {
+                            "branch": { "type": ["string", "null"] },
+                            "head_sha": { "type": ["string", "null"] },
+                            "status_lines": { "type": "array", "items": { "type": "string" } },
+                            "last_test_summary": { "type": ["string", "null"] }
+                        }
+                    }
+                }
+            }
+        },
+        {
+            "name": "memory_verify",
+            "description": "Check Anchor Freshness for visible Items against the bound worktree.",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["item_ids", "scope"],
+                "properties": {
+                    "item_ids": { "type": "array", "minItems": 1, "maxItems": 50, "items": { "type": "string" } },
+                    "scope": { "type": "string" },
+                    "parent_scopes": { "type": "array", "items": { "type": "string" } }
                 }
             }
         }
@@ -147,6 +195,29 @@ struct MemorySaveArgs {
     meta: Option<Value>,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryResumeArgs {
+    scope: String,
+    #[serde(default)]
+    parent_scopes: Vec<String>,
+    workspace_snapshot: Option<WorkspaceSnapshot>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryVerifyArgs {
+    scope: String,
+    #[serde(default)]
+    parent_scopes: Vec<String>,
+    item_ids: Vec<ItemId>,
+}
+
+fn parse_args<T: serde::de::DeserializeOwned>(name: &str, args: Value) -> Result<T, KernelError> {
+    serde_json::from_value(args)
+        .map_err(|e| KernelError::InvalidInput(format!("invalid {name} args: {e}")))
+}
+
 /// Dispatch a single `tools/call` invocation against `Kernel` using transport-bound `ctx` (`MCP-01`..`MCP-05`).
 pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
@@ -169,9 +240,7 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     match tool_name {
         "memory_search" => {
-            let args: MemorySearchArgs = serde_json::from_value(raw_args).map_err(|e| {
-                KernelError::InvalidInput(format!("invalid memory_search args: {e}"))
-            })?;
+            let args: MemorySearchArgs = parse_args(tool_name, raw_args)?;
             if args.limit == 0 || args.limit > 25 {
                 return Err(KernelError::InvalidInput("limit must be 1..=25".to_owned()));
             }
@@ -200,9 +269,7 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(serde_json::to_value(resp)?)
         }
         "memory_slice" => {
-            let args: MemorySliceArgs = serde_json::from_value(raw_args).map_err(|e| {
-                KernelError::InvalidInput(format!("invalid memory_slice args: {e}"))
-            })?;
+            let args: MemorySliceArgs = parse_args(tool_name, raw_args)?;
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
             let event_id = EventId::parse(args.event_id)?;
             let resp = kernel.slice_events(SliceRequest {
@@ -214,8 +281,17 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(serde_json::to_value(resp)?)
         }
         "memory_save" => {
-            let args: MemorySaveArgs = serde_json::from_value(raw_args)
-                .map_err(|e| KernelError::InvalidInput(format!("invalid memory_save args: {e}")))?;
+            // Serde also accepts positional arrays for structs. Require named fields on the wire.
+            if raw_args
+                .get("anchors")
+                .and_then(Value::as_array)
+                .is_some_and(|anchors| anchors.iter().any(|a| !a.is_object()))
+            {
+                return Err(KernelError::InvalidInput(
+                    "each anchor must be an object".to_owned(),
+                ));
+            }
+            let args: MemorySaveArgs = parse_args(tool_name, raw_args)?;
             let scope = ScopeId::parse(args.scope)?;
             let supersedes_id = args.supersedes_id.map(ItemId::parse).transpose()?;
             let corrects_id = args.corrects_id.map(ItemId::parse).transpose()?;
@@ -224,6 +300,8 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 relies_on.push(ItemId::parse(id)?);
             }
             let meta = args.meta.unwrap_or_else(|| json!({}));
+            let anchors = CodingHarness::with_default_policy(kernel)?
+                .fingerprint_anchors(ctx, args.anchors)?;
             let receipt = kernel.save_item(SaveItemRequest {
                 ctx: ctx.clone(),
                 scope,
@@ -237,12 +315,37 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 source_ids: args.source_ids,
                 relies_on,
                 root_id: args.root_id,
-                anchors: args.anchors,
+                anchors,
                 meta,
-                // MCP-02: NEVER construct HumanApproval in cz-mcp.
                 approval: None,
             })?;
             Ok(serde_json::to_value(receipt)?)
+        }
+        "memory_resume" => {
+            if raw_args
+                .get("workspace_snapshot")
+                .is_some_and(|s| !s.is_object())
+            {
+                return Err(KernelError::InvalidInput(
+                    "workspace_snapshot must be an object".to_owned(),
+                ));
+            }
+            let args: MemoryResumeArgs = parse_args(tool_name, raw_args)?;
+            let resp = CodingHarness::with_default_policy(kernel)?.resume(ResumeRequest {
+                ctx: ctx.clone(),
+                scope_chain: parse_scope_chain(&args.scope, &args.parent_scopes)?,
+                workspace_snapshot: args.workspace_snapshot,
+            })?;
+            Ok(serde_json::to_value(resp)?)
+        }
+        "memory_verify" => {
+            let args: MemoryVerifyArgs = parse_args(tool_name, raw_args)?;
+            let resp = CodingHarness::with_default_policy(kernel)?.verify_items(VerifyRequest {
+                ctx: ctx.clone(),
+                scope_chain: parse_scope_chain(&args.scope, &args.parent_scopes)?,
+                item_ids: args.item_ids,
+            })?;
+            Ok(serde_json::to_value(resp)?)
         }
         other => Err(KernelError::InvalidInput(format!(
             "unknown or unavailable tool: '{other}'"

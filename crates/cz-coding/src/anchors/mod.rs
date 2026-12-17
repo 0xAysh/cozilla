@@ -197,6 +197,13 @@ pub(crate) fn fingerprint_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     ctx: &RequestContext,
     anchors: Vec<AnchorInput>,
 ) -> Result<Vec<AnchorInput>, KernelError> {
+    // Enforce the per-Item limit before performing any workspace reads.
+    if anchors.len() > cz_core::MAX_ANCHORS_PER_ITEM {
+        return Err(KernelError::InvalidInput(format!(
+            "at most {} anchors per Item",
+            cz_core::MAX_ANCHORS_PER_ITEM
+        )));
+    }
     let Some(root) = ctx.workspace_root() else {
         return Ok(anchors);
     };

@@ -54,6 +54,7 @@ pub struct FileMeta {
 
 /// Optional live workspace snapshot (`RES-01`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct WorkspaceSnapshot {
     /// Current Git branch name, if detected.
     pub branch: Option<String>,

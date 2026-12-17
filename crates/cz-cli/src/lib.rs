@@ -275,7 +275,7 @@ pub enum Commands {
     },
     /// Verify SQLite WAL integrity, FTS5 sync, and scoped view health.
     Doctor,
-    /// Run the VS-01 3-tool MCP JSON-RPC 2.0 stdio server.
+    /// Run the M2 5-tool MCP JSON-RPC 2.0 stdio server.
     Mcp,
 }
 

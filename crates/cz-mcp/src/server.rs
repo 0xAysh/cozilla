@@ -318,6 +318,8 @@ fn debug_log_mcp(
         "memory_search" => "memory_search",
         "memory_slice" => "memory_slice",
         "memory_save" => "memory_save",
+        "memory_resume" => "memory_resume",
+        "memory_verify" => "memory_verify",
         _ => "unknown_tool",
     };
     let record = json!({

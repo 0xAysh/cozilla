@@ -6,8 +6,8 @@ use std::sync::{Arc, Mutex};
 use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
 use cz_core::{
     AnchorInput, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest,
-    HumanApproval, IngestRequest, ItemStatus, Kernel, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SessionId, TraceId, WorkspaceRoot,
+    IngestRequest, ItemStatus, Kernel, OsWorkspaceFs, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, SessionId, TraceId, WorkspaceFs, WorkspaceRoot,
 };
 use cz_mcp::McpServer;
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -27,7 +27,7 @@ fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>)
     (dir, kernel)
 }
 
-fn call_rpc(server: &McpServer<'_, SimClock, SimWorkspaceFs, SimEntropy>, req: Value) -> Value {
+fn call_rpc(server: &McpServer<'_, SimClock, impl WorkspaceFs, SimEntropy>, req: Value) -> Value {
     let input = format!("{}\n", serde_json::to_string(&req).unwrap());
     let mut out = Vec::new();
     server.serve_io(Cursor::new(input), &mut out).unwrap();
@@ -36,7 +36,7 @@ fn call_rpc(server: &McpServer<'_, SimClock, SimWorkspaceFs, SimEntropy>, req: V
 }
 
 #[test]
-fn mcp_01_tools_list_advertises_exact_3_vs01_tools_and_denies_unknown_fields() {
+fn mcp_01_tools_list_advertises_exact_5_m2_tools_and_denies_unknown_fields() {
     let (_dir, kernel) = open_test_kernel();
     let scope = ScopeId::parse("repo:pay").unwrap();
     kernel
@@ -65,14 +65,23 @@ fn mcp_01_tools_list_advertises_exact_3_vs01_tools_and_denies_unknown_fields() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "cozilla-mcp");
 
-    // 2. tools/list: strictly 3 tools in VS-01, no unimplemented stubs!
+    // 2. tools/list: strictly 5 tools in M2, no unimplemented stubs!
     let list = call_rpc(
         &server,
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
     );
     let tools = list["result"]["tools"].as_array().unwrap();
     let names: Vec<&str> = tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
-    assert_eq!(names, vec!["memory_search", "memory_slice", "memory_save"]);
+    assert_eq!(
+        names,
+        vec![
+            "memory_search",
+            "memory_slice",
+            "memory_save",
+            "memory_resume",
+            "memory_verify"
+        ]
+    );
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], json!(false));
     }
@@ -289,8 +298,6 @@ fn rt_25_pair_session_mcp_blocks_scope_widening_into_private_user_scopes() {
     }
 
     // Seed private facts in user:maya and user:alice.
-    let approval =
-        HumanApproval::from_explicit_human(AuthorId::parse("maya:human").unwrap(), "seed").unwrap();
     for (scope, secret) in [
         ("user:maya", "MAYA_PRIVATE_SALARY_CANARY"),
         ("user:alice", "ALICE_PRIVATE_HEALTH_CANARY"),
@@ -318,7 +325,7 @@ fn rt_25_pair_session_mcp_blocks_scope_widening_into_private_user_scopes() {
                 root_id: None,
                 anchors: Vec::new(),
                 meta: json!({}),
-                approval: Some(approval.clone()),
+                approval: None,
             })
             .unwrap();
         assert_eq!(r.item.status, ItemStatus::Active);
@@ -674,9 +681,6 @@ fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
         ScopeChainRequest::single(scope.clone()),
         Some(root),
     );
-    let approval =
-        HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "seed")
-            .unwrap();
 
     // Missing anchored anti_pattern (higher pre-anchor score) + Current anchored fact.
     let missing_id = kernel
@@ -699,7 +703,7 @@ fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
                 fingerprint: None,
             }],
             meta: json!({}),
-            approval: Some(approval.clone()),
+            approval: None,
         })
         .unwrap()
         .item
@@ -724,7 +728,7 @@ fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
                 fingerprint: None,
             }],
             meta: json!({}),
-            approval: Some(approval),
+            approval: None,
         })
         .unwrap()
         .item
@@ -807,4 +811,245 @@ fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
         "[STALE · MISSING] mcpAnchorToken deleted rule"
     );
     assert!((hits[1]["score"].as_f64().unwrap() - raw_missing_score * 0.25).abs() < 1e-12);
+}
+
+fn call_tool(
+    server: &McpServer<'_, SimClock, impl WorkspaceFs, SimEntropy>,
+    name: &str,
+    arguments: Value,
+) -> Value {
+    let response = call_rpc(
+        server,
+        json!({
+            "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+            "params": {"name": name, "arguments": arguments}
+        }),
+    );
+    let result = &response["result"];
+    let body: Value = serde_json::from_str(result["content"][0]["text"].as_str().unwrap()).unwrap();
+    if result["isError"] == false {
+        assert_eq!(result["structuredContent"], body);
+    } else {
+        assert_eq!(result["isError"], true);
+        assert!(body["message"].is_string());
+    }
+    body
+}
+
+fn m2_server<'a, F: WorkspaceFs>(
+    kernel: &'a Kernel<SimClock, F, SimEntropy>,
+    scope: &str,
+    root: Option<WorkspaceRoot>,
+) -> McpServer<'a, SimClock, F, SimEntropy> {
+    let id = ScopeId::parse(scope).unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: id.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    McpServer::new(
+        kernel,
+        RequestContext::new(
+            Some(SessionId::parse("sess_m2").unwrap()),
+            AuthorId::parse("alice:agent").unwrap(),
+            ChannelName::parse("mcp-tool").unwrap(),
+            ScopeChainRequest::single(id),
+            root,
+        ),
+    )
+    .unwrap()
+}
+
+#[test]
+fn mcp_resume_and_verify_use_bound_workspace_and_omit_invisible_items() {
+    let dir = TempDir::new().unwrap();
+    let kernel = Kernel::open(
+        coding_kernel_config(dir.path().join("store.db")),
+        SimClock::default(),
+        OsWorkspaceFs::new(),
+        SimEntropy::default(),
+    )
+    .unwrap();
+    std::fs::write(dir.path().join("app.ts"), "const timeout = 5;\n").unwrap();
+    let root = WorkspaceRoot::parse(dir.path().to_str().unwrap()).unwrap();
+    let server = m2_server(&kernel, "repo:app", Some(root));
+    let private = m2_server(&kernel, "user:private", None);
+    let hidden = call_tool(
+        &private,
+        "memory_save",
+        json!({
+            "scope":"user:private", "kind":"fact", "title":"Private", "body":"Private"
+        }),
+    );
+    let saved = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope":"repo:app", "kind":"checkpoint", "title":"Timeout", "body":"Test the new timeout",
+            "meta":{"author_id":"mallory:agent"},
+            "anchors":[{"verifier":"code_span", "ref_json":{"path":"app.ts","start_line":1,"end_line":1}}]
+        }),
+    );
+    let id = &saved["item"]["id"];
+    let invisible = &hidden["item"]["id"];
+    assert!(id.is_string() && invisible.is_string());
+    let verified = call_tool(
+        &server,
+        "memory_verify",
+        json!({
+            "scope":"repo:app","item_ids":[invisible,id,id]
+        }),
+    );
+    assert_eq!(verified["results"].as_array().unwrap().len(), 1);
+    let result = &verified["results"][0];
+    assert_eq!(result["item_id"], *id);
+    assert_eq!(result["status"], "current");
+    assert_eq!(result["anchors"][0]["verifier"], "code_span");
+    assert!(verified["elapsed_ms"].is_number() && verified["trace_id"].is_string());
+
+    let packet = call_tool(
+        &server,
+        "memory_resume",
+        json!({
+            "scope":"repo:app","workspace_snapshot":{"branch":"topic","status_lines":["M app.ts"]}
+        }),
+    );
+    assert_eq!(packet["checkpoint"]["id"], *id);
+    assert_eq!(packet["checkpoint"]["author_id"], "alice:agent");
+    assert_eq!(packet["checkpoint"]["anchor_status"], "current");
+    assert!(
+        packet["packet_xml"]
+            .as_str()
+            .unwrap()
+            .starts_with("<mem-recall op=\"resume\"")
+    );
+    assert!(packet["token_count"].as_u64().unwrap() <= 650);
+    assert_eq!(packet["workspace_source"], "reported");
+    assert_eq!(packet["workspace"]["branch"], "topic");
+    assert_eq!(packet["l2_pointers"], json!([]));
+    assert_eq!(packet["anti_patterns"], json!([]));
+    assert!(packet["trace_id"].is_string());
+    assert!(packet.get("active_claims").is_none());
+
+    std::fs::write(dir.path().join("app.ts"), "const timeout = 100;\n").unwrap();
+    let changed = call_tool(
+        &server,
+        "memory_verify",
+        json!({"scope":"repo:app","item_ids":[id]}),
+    );
+    assert_eq!(changed["results"][0]["status"], "drifted");
+}
+
+#[test]
+fn mcp_resume_and_verify_enforce_binding_identity_and_input_limits() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:app", None);
+    let _other = m2_server(&kernel, "user:private", None);
+    let saved = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope":"repo:app","kind":"fact","title":"Timeout","body":"5 seconds"
+        }),
+    );
+    let id = saved["item"]["id"].as_str().unwrap();
+    for (name, args) in [
+        ("memory_resume", json!({"scope":"repo:app"})),
+        ("memory_verify", json!({"scope":"repo:app","item_ids":[id]})),
+    ] {
+        for key in [
+            "author_id",
+            "session_id",
+            "workspace_root",
+            "binding",
+            "channel",
+            "extra",
+        ] {
+            let mut spoof = args.clone();
+            spoof[key] = json!("other");
+            assert_eq!(
+                call_tool(&server, name, spoof)["code"],
+                "ERR_INVALID_INPUT",
+                "{name} {key}"
+            );
+        }
+        for (key, value) in [
+            ("trust_tier", json!("trusted")),
+            ("scope", json!("user:private")),
+            ("parent_scopes", json!(["user:private"])),
+        ] {
+            let mut spoof = args.clone();
+            spoof[key] = value;
+            assert_eq!(
+                call_tool(&server, name, spoof)["code"],
+                "ERR_PRIVILEGE_VIOLATION",
+                "{name} {key}"
+            );
+        }
+    }
+    for ids in [vec![], vec![id; 51]] {
+        assert_eq!(
+            call_tool(
+                &server,
+                "memory_verify",
+                json!({"scope":"repo:app","item_ids":ids})
+            )["code"],
+            "ERR_INVALID_INPUT"
+        );
+    }
+    assert_eq!(
+        call_tool(
+            &server,
+            "memory_resume",
+            json!({
+                "scope":"repo:app","workspace_snapshot":{"status_lines":[],"workspace_root":"/other"}
+            })
+        )["code"],
+        "ERR_INVALID_INPUT"
+    );
+}
+
+#[test]
+fn mcp_save_rejects_excess_anchors_before_workspace_reads() {
+    let (_dir, kernel) = open_test_kernel();
+    let root = WorkspaceRoot::parse("/work/mcp-limit").unwrap();
+    let server = m2_server(&kernel, "repo:app", Some(root));
+    let anchor =
+        json!({"verifier":"code_span","ref_json":{"path":"app.ts","start_line":1,"end_line":1}});
+    let result = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope":"repo:app", "kind":"fact", "title":"Limit", "body":"Test", "anchors":vec![anchor;17]
+        }),
+    );
+    assert_eq!(result["code"], "ERR_INVALID_INPUT");
+    assert_eq!(kernel.fs().stat_calls(), 0);
+    assert_eq!(kernel.fs().read_calls(), 0);
+}
+
+#[test]
+fn mcp_nested_inputs_require_named_fields() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:app", None);
+    for (name, args) in [
+        (
+            "memory_resume",
+            json!({"scope":"repo:app","workspace_snapshot":[null,null,[],null]}),
+        ),
+        (
+            "memory_save",
+            json!({"scope":"repo:app", "kind":"fact", "title":"Timeout", "body":"Test",
+            "anchors":[["file_exists",{"path":"app.ts"},null]]}),
+        ),
+    ] {
+        assert_eq!(
+            call_tool(&server, name, args)["code"],
+            "ERR_INVALID_INPUT",
+            "{name}"
+        );
+    }
 }

@@ -1,4 +1,4 @@
-//! MCP stdio adapter crate (`cz-mcp`, `VS-01`: 3 core tools).
+//! MCP stdio adapter crate (`cz-mcp`, `M2`: 5 tools).
 
 pub mod server;
 pub mod tools;

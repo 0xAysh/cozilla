@@ -1,4 +1,4 @@
-//! `mem mcp` subcommand launching the `VS-01` 3-tool MCP stdio server (`MCP-01`..`MCP-05`, `OPEN-06`).
+//! `mem mcp` subcommand launching the `M2` 5-tool MCP stdio server (`MCP-01`..`MCP-05`, `OPEN-06`).
 //!
 //! This is the ONLY module in `cz-cli` that imports `cz_mcp`.
 

@@ -1301,7 +1301,13 @@ fn mcp_command_serves_stdio_through_generic_kernel() {
         .collect();
     assert_eq!(
         tool_names,
-        vec!["memory_search", "memory_slice", "memory_save"]
+        vec![
+            "memory_search",
+            "memory_slice",
+            "memory_save",
+            "memory_resume",
+            "memory_verify"
+        ]
     );
 }
 

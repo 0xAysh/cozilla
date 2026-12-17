@@ -15,7 +15,7 @@ use crate::types::{
 };
 
 /// Maximum number of anchors allowed on a single Item (`CON-13`, `ANC-01`).
-pub(crate) const MAX_ANCHORS_PER_ITEM: usize = 16;
+pub const MAX_ANCHORS_PER_ITEM: usize = 16;
 const ANCHOR_VERIFIER_MAX_BYTES: usize = 64;
 const ANCHOR_REF_JSON_MAX_BYTES: usize = 4 * 1024;
 const MAX_LIST_ANCHORS_ITEM_IDS: usize = 500;

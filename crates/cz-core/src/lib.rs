@@ -33,6 +33,7 @@ pub use types::{
     Zone1Status,
 };
 
+pub use anchors::MAX_ANCHORS_PER_ITEM;
 pub use brand::BrandConfig;
 pub use error::KernelError;
 pub use ingest::{IngestEnvelopeDefaults, parse_ingest_envelope_json};
