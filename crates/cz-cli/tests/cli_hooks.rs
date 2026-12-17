@@ -366,7 +366,8 @@ fn seed_item(
 fn hook_user_prompt_submit_writes_pid_session_runs_gate_and_sets_cursor() {
     let (dir, mut launch, kernel) = open_sim_kernel("claude-sonnet-4", 1001);
     let scope = ScopeId::parse("repo:hook_ups").unwrap();
-    launch.harness_pid = Some(98765);
+    let harness_pid = std::process::id();
+    launch.harness_pid = Some(harness_pid);
 
     seed_item(
         &kernel,
@@ -409,17 +410,31 @@ fn hook_user_prompt_submit_writes_pid_session_runs_gate_and_sets_cursor() {
     assert_eq!(resp["gate_fired"], true, "gate response={resp}");
     let gate_tid = TraceId::parse(resp["trace_id"].as_str().unwrap()).unwrap();
 
-    // Verify $MEM_HOME/sessions/<pid>.session written with mode 0o600 on Unix.
-    let session_file = launch.mem_home.join("sessions").join("98765.session");
+    // Verify $MEM_HOME/sessions/<pid>.session written as hardened JSON with mode 0o600 on Unix.
+    let session_file = launch
+        .mem_home
+        .join("sessions")
+        .join(format!("{harness_pid}.session"));
     assert!(session_file.exists(), "missing {}", session_file.display());
-    assert_eq!(
-        fs::read_to_string(&session_file).unwrap(),
-        "sess_hook_ups_1"
+    let record: Value = serde_json::from_str(&fs::read_to_string(&session_file).unwrap()).unwrap();
+    assert_eq!(record["pid"], json!(harness_pid));
+    assert_eq!(record["session_id"], json!("sess_hook_ups_1"));
+    assert!(
+        record["process_start"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "expected non-empty process_start in {record}"
     );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        let dir_mode = fs::metadata(launch.mem_home.join("sessions"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
         let mode = fs::metadata(&session_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(dir_mode, 0o700, "expected 0o700 dir mode, got {dir_mode:o}");
         assert_eq!(mode, 0o600, "expected 0o600 permissions, got {mode:o}");
     }
 
@@ -1254,15 +1269,39 @@ fn mcp_save_status(kernel: &SimKernel, launch: &LaunchConfig, scope: &str) -> St
     body["item"]["status"].as_str().unwrap().to_owned()
 }
 
+struct LiveChild(std::process::Child);
+
+impl LiveChild {
+    fn spawn() -> Self {
+        let child = std::process::Command::new("sleep")
+            .arg("60")
+            .spawn()
+            .expect("spawn sleep child for live PID test");
+        Self(child)
+    }
+
+    fn pid(&self) -> u32 {
+        self.0.id()
+    }
+}
+
+impl Drop for LiveChild {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
 #[test]
 fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
     let (_dir, mut launch, kernel) = open_sim_kernel("unknown", 1313);
     let scope = ScopeId::parse("repo:pid_e2e").unwrap();
-    launch.harness_pid = Some(31337);
+    let self_pid = std::process::id();
+    launch.harness_pid = Some(self_pid);
     launch.env_scope = Some(scope.clone());
     launch.explicit_author = Some(AuthorId::parse("alice:agent").unwrap());
 
-    // 1. The hook writes `$MEM_HOME/sessions/31337.session` (real file path, no mocks).
+    // 1. The hook writes `$MEM_HOME/sessions/<pid>.session` (real hardened JSON file, no mocks).
     let payload = json!({ "session_id": "sess_pid_e2e", "prompt": "hello pid session" });
     let mut tty = ScriptedTtyApproval::Unattended;
     let (code, io) = run_cli(
@@ -1273,8 +1312,19 @@ fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
         &mut tty,
     );
     assert_eq!(code, 0, "stderr={}", io.stderr_str());
-    let session_file = launch.mem_home.join("sessions").join("31337.session");
-    assert_eq!(fs::read_to_string(&session_file).unwrap(), "sess_pid_e2e");
+    let session_file = launch
+        .mem_home
+        .join("sessions")
+        .join(format!("{self_pid}.session"));
+    let record: Value = serde_json::from_str(&fs::read_to_string(&session_file).unwrap()).unwrap();
+    assert_eq!(record["pid"], json!(self_pid));
+    assert_eq!(record["session_id"], json!("sess_pid_e2e"));
+    assert!(
+        record["process_start"]
+            .as_str()
+            .is_some_and(|s| !s.trim().is_empty()),
+        "expected non-empty process_start in {record}"
+    );
 
     // 2. Taint that session; `mem mcp` (no static MEM_SESSION_ID) must pick it up via the PID file
     //    and quarantine the save.
@@ -1292,18 +1342,28 @@ fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
         "quarantined"
     );
 
-    // 3. A different harness PID with a clean (untainted) session file saves as active; one with
-    //    no file stays unbound, and unbound sessions fail closed to quarantine.
-    let sessions_dir = launch.mem_home.join("sessions");
-    fs::write(sessions_dir.join("31338.session"), "sess_pid_clean").unwrap();
+    // 3. A different live harness PID with a clean (untainted) session file saves as active; one
+    //    with no file stays unbound, and unbound sessions fail closed to quarantine.
+    let clean_child = LiveChild::spawn();
     let mut clean_pid = launch.clone();
-    clean_pid.harness_pid = Some(31338);
+    clean_pid.harness_pid = Some(clean_child.pid());
+    let clean_payload = json!({ "session_id": "sess_pid_clean", "prompt": "clean session" });
+    let (clean_code, clean_io) = run_cli(
+        &kernel,
+        &clean_pid,
+        &["mem", "--json", "hook", "user-prompt-submit"],
+        &clean_payload.to_string(),
+        &mut tty,
+    );
+    assert_eq!(clean_code, 0, "stderr={}", clean_io.stderr_str());
     assert_eq!(
         mcp_save_status(&kernel, &clean_pid, "repo:pid_e2e"),
         "active"
     );
+
+    let missing_child = LiveChild::spawn();
     let mut missing_pid = launch.clone();
-    missing_pid.harness_pid = Some(31339);
+    missing_pid.harness_pid = Some(missing_child.pid());
     assert_eq!(
         mcp_save_status(&kernel, &missing_pid, "repo:pid_e2e"),
         "quarantined"
@@ -1311,7 +1371,17 @@ fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
 
     // 4. With no known harness PID the server must NOT probe a bogus `0.session` file, even when
     //    one holds a clean session (regression for the former `harness_pid.unwrap_or(0)` lookup).
-    fs::write(sessions_dir.join("0.session"), "sess_pid_clean").unwrap();
+    let sessions_dir = launch.mem_home.join("sessions");
+    fs::write(
+        sessions_dir.join("0.session"),
+        json!({
+            "pid": 0,
+            "process_start": "bogus",
+            "session_id": "sess_pid_clean",
+        })
+        .to_string(),
+    )
+    .unwrap();
     let mut no_pid = launch.clone();
     no_pid.harness_pid = None;
     assert_eq!(
