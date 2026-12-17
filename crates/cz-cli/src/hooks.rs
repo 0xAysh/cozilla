@@ -12,15 +12,15 @@ use cz_core::{
     WorkspaceFs,
 };
 
-use crate::catchup::{
-    CatchupReport, CatchupTrigger, TranscriptReadOutcome, TurnEventInput,
-    build_turn_ingest_request, canonicalize_transcript_path, catch_up_missed_turn,
-    open_regular_file_nonblocking, read_last_assistant_from_transcript_since,
-    transcript_paths_match, turn_event_refs,
-};
+use crate::catchup::{CatchupReport, CatchupTrigger, catch_up_missed_turn};
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::{CliIo, write_stdout_line};
 use crate::pid_session::write_pid_session_file;
+use crate::turn::{
+    TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request, canonicalize_transcript_path,
+    extract_model_from_payload, open_regular_file_nonblocking,
+    read_last_assistant_from_transcript_since, transcript_paths_match, turn_event_refs,
+};
 
 /// Hook lifecycle event name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
@@ -48,17 +48,6 @@ pub fn parse_hook_stdin(stdin: &mut dyn BufRead) -> Result<Value, KernelError> {
     } else {
         Ok(serde_json::from_str(&stdin_buf)?)
     }
-}
-
-/// Extract validated `model_id` / `model` string from a hook JSON payload, if present.
-pub fn extract_model_from_payload(payload: &Value) -> Option<String> {
-    payload
-        .get("model_id")
-        .or_else(|| payload.get("model"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
-        .map(str::to_owned)
 }
 
 fn hook_identifier<'a>(payload: &'a Value, field: &str) -> Result<Option<&'a str>, KernelError> {

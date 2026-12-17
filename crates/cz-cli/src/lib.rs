@@ -10,6 +10,7 @@ mod io;
 mod local_files;
 mod mcp;
 mod pid_session;
+mod turn;
 
 use std::path::PathBuf;
 
@@ -24,14 +25,13 @@ use cz_core::{
 
 pub use crate::auto_scope::BindingSource;
 pub use crate::config::{CliOverrides, LaunchBinding, LaunchConfig};
-pub use crate::hooks::{
-    HookEvent, extract_model_from_payload, parse_hook_stdin, run_hook_with_payload,
-};
+pub use crate::hooks::{HookEvent, parse_hook_stdin, run_hook_with_payload};
 pub use crate::init::Harness;
 pub use crate::io::{
     BufferedCliIo, CliIo, OsTtyApproval, ScriptedTtyApproval, TtyApproval, generate_challenge,
     run_challenge_protocol,
 };
+pub use crate::turn::extract_model_from_payload;
 
 /// Top-level `mem` CLI parser.
 #[derive(Debug, Parser)]
@@ -397,7 +397,7 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
         };
         let payload_model = pre_parsed_hook_payload
             .as_ref()
-            .and_then(hooks::extract_model_from_payload);
+            .and_then(turn::extract_model_from_payload);
 
         let config = launch.kernel_config(payload_model.as_deref());
         let kernel = Kernel::open(
