@@ -291,6 +291,7 @@ pub(crate) fn prepare_gate(
             compact: true,
             exclude_session_id: req.ctx.session_id(),
             exclude_pinned_items: true,
+            scoring: &config.scoring_profile,
         },
     )?;
 

@@ -11,7 +11,7 @@ use crate::tokenizer::{
     QueryTokens, extract_citation_tokens, extract_query_tokens, fts5_escape_term,
     fts5_phrase_for_compound, haystack_token_set, jaccard_similarity, lexical_word_set,
 };
-use crate::types::{EpochMs, HitSource, ScopeId, SearchHit, SessionId, TrustTier};
+use crate::types::{EpochMs, HitSource, ScopeId, ScoringProfile, SearchHit, SessionId, TrustTier};
 use crate::verify_invariant;
 
 const MAX_FTS_QUERY_TERMS: usize = 24;
@@ -86,6 +86,7 @@ pub(crate) struct RetrieveOptions<'a> {
     pub compact: bool,
     pub exclude_session_id: Option<&'a SessionId>,
     pub exclude_pinned_items: bool,
+    pub scoring: &'a ScoringProfile,
 }
 
 /// Retrieve, score (`SRC-03`), and root-deduplicate (`SRC-04` step 1) candidates.
@@ -542,8 +543,7 @@ fn build_candidate(
         &haystack,
         qt,
         scope_depth,
-        raw.source,
-        &raw.kind,
+        kind_bonus(opts.scoring, raw.source, &raw.kind),
         trust_tier,
     );
 
@@ -585,14 +585,25 @@ fn build_candidate(
     })
 }
 
+/// Source and `kind` bonus from the configured `ScoringProfile` (`SRC-03`, `PRV-07`): `base + per-kind`.
+fn kind_bonus(profile: &ScoringProfile, source: HitSource, kind: &str) -> f64 {
+    match source {
+        HitSource::Item => {
+            profile.item_base_bonus + profile.item_kind_bonuses.get(kind).copied().unwrap_or(0.0)
+        }
+        HitSource::Event => {
+            profile.event_base_bonus + profile.event_kind_bonuses.get(kind).copied().unwrap_or(0.0)
+        }
+    }
+}
+
 /// Exact positive-is-better `SRC-03` scoring formula.
 fn compute_score(
     raw_bm25: f64,
     haystack: &BTreeSet<String>,
     qt: &QueryTokens,
     scope_depth: usize,
-    source: HitSource,
-    kind: &str,
+    kind_bonus: f64,
     trust_tier: TrustTier,
 ) -> ScoreBreakdown {
     let bm25_mag = (-raw_bm25).max(0.0);
@@ -624,23 +635,6 @@ fn compute_score(
     };
 
     let scope_bonus = 0.15 / (1.0 + scope_depth as f64);
-
-    let kind_bonus = match source {
-        HitSource::Item => {
-            0.10 + if matches!(kind, "anti_pattern" | "warning" | "rule") {
-                0.08
-            } else {
-                0.0
-            }
-        }
-        HitSource::Event => {
-            if matches!(kind, "file_change" | "contract" | "outcome") {
-                0.04
-            } else {
-                0.0
-            }
-        }
-    };
 
     let trust_mult = match trust_tier {
         TrustTier::Trusted => 1.00,

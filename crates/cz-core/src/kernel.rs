@@ -13,6 +13,7 @@ use crate::items;
 use crate::os_adapters::ensure_db_parent_dir;
 use crate::replay;
 use crate::sandbox::SandboxedReadHandle;
+use crate::sanitize::EchoStripper;
 use crate::scopes::{ensure_scope_in_tx, gc_ephemeral_scopes_in_tx};
 use crate::seams::{Clock, Entropy, WorkspaceFs};
 use crate::search::{self, RetrieveOptions, select_mmr};
@@ -81,6 +82,7 @@ const MIGRATIONS: &[(i64, &str)] = &[
 pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> {
     writer: Mutex<Connection>,
     config: KernelConfig,
+    echo: EchoStripper,
     clock: C,
     fs: F,
     entropy: E,
@@ -90,6 +92,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// Open or initialize the SQLite WAL database with verified PRAGMAs (`STO-01`).
     pub fn open(config: KernelConfig, clock: C, fs: F, entropy: E) -> Result<Self, KernelError> {
         config.gate_policy.validate()?;
+        config.scoring_profile.validate()?;
+        let echo = EchoStripper::compile(&config.echo_markers)?;
         ensure_db_parent_dir(&config.db_path)?;
 
         let mut conn = Connection::open_with_flags(
@@ -153,6 +157,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         Ok(Self {
             writer: Mutex::new(conn),
             config,
+            echo,
             clock,
             fs,
             entropy,
@@ -264,7 +269,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     ) -> Result<Vec<IngestReceipt>, KernelError> {
         let mut validated = Vec::with_capacity(reqs.len());
         for req in reqs {
-            validated.push(IngestPipeline::validate(req, &self.config)?);
+            validated.push(IngestPipeline::validate(req, &self.config, &self.echo)?);
         }
         let mut conn = self.lock_writer()?;
         let receipts = persist_envelopes(
@@ -389,6 +394,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             items::SaveItemContext {
                 db_path: &self.config.db_path,
                 config: &self.config,
+                echo: &self.echo,
                 clock: &self.clock,
                 entropy: &self.entropy,
                 start_us,
@@ -480,10 +486,11 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 compact: req.compact,
                 exclude_session_id: None,
                 exclude_pinned_items: false,
+                scoring: &self.config.scoring_profile,
             },
         )?;
         let total_candidates = deduped.len();
-        let selected = select_mmr(&deduped, limit, self.config.gate_policy.mmr_lambda);
+        let selected = select_mmr(&deduped, limit, self.config.scoring_profile.mmr_lambda);
         let trace_candidates: Vec<SearchTraceCandidate> = selected
             .iter()
             .map(|c| SearchTraceCandidate {

@@ -14,8 +14,10 @@ pub use coding::{
     GateResponse, OverflowWarning, ReplayReport, ReplayRequest, SessionTurn, TurnOutcomeReceipt,
     Zone1Packet, Zone1Request,
 };
+pub(crate) use config::MAX_ECHO_MARKERS;
 pub use config::{
-    ChannelTrustPolicy, KernelConfig, KernelFeatures, SynchronousLevel, ToolTaintPolicy,
+    ChannelTrustPolicy, EchoMarker, KernelConfig, KernelFeatures, ScoringProfile, SynchronousLevel,
+    ToolTaintPolicy,
 };
 pub use context::{
     ForgetMode, HumanApproval, RequestContext, ScopeChainRequest, TombstoneTarget, TrustTier,

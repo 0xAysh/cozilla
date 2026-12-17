@@ -4,9 +4,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
 use crate::error::KernelError;
-use crate::sanitize::{
-    redact_secrets_json, redact_secrets_str, strip_echo_json, strip_echo_str, truncate_raw,
-};
+use crate::sanitize::{EchoStripper, redact_secrets_json, redact_secrets_str, truncate_raw};
 use crate::scopes::ensure_scope_in_tx;
 use crate::seams::{Clock, Entropy};
 use crate::sessions::{is_session_tainted_in_tx, mark_session_tainted_in_tx};
@@ -71,6 +69,7 @@ impl IngestPipeline {
     pub(crate) fn validate(
         req: &IngestRequest,
         config: &KernelConfig,
+        echo: &EchoStripper,
     ) -> Result<ValidatedEnvelope, KernelError> {
         // ING-01: Structural validation & size caps.
         if req.event_time.0 < 0 {
@@ -147,11 +146,11 @@ impl IngestPipeline {
         let derived_trust_tier = config.channel_trust.classify(&req.channel, &req.author);
 
         // ING-02: Echo-loop stripping BEFORE indexing and redaction.
-        let stripped_title = strip_echo_str(&req.title)?;
-        let stripped_body = strip_echo_str(&req.body)?;
-        let stripped_raw = strip_echo_str(&req.raw)?;
-        let stripped_entities = strip_echo_str(&req.entities)?;
-        let stripped_meta = strip_echo_json(&req.meta)?;
+        let stripped_title = echo.strip_str(&req.title);
+        let stripped_body = echo.strip_str(&req.body);
+        let stripped_raw = echo.strip_str(&req.raw);
+        let stripped_entities = echo.strip_str(&req.entities);
+        let stripped_meta = echo.strip_json(&req.meta);
 
         if stripped_title.trim().is_empty()
             && stripped_body.trim().is_empty()

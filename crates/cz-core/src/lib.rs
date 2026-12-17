@@ -40,17 +40,18 @@ pub use seams::{
 pub use tokenizer::tokenize_identifiers;
 pub use types::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, ChannelTrustPolicy, DiffReport, DoctorReport,
-    EnsureScopeRequest, EpochMs, EventId, EventRecord, FeedbackReceipt, FinalizeTurnReceipt,
-    FinalizeTurnRequest, ForgetMode, ForgetTargetPreview, GateCandidatesPayload,
-    GateDecisionReason, GatePolicy, GateRequest, GateResponse, GcReport, HitSource, HumanApproval,
-    InboxRequest, IngestReceipt, IngestRequest, ItemId, ItemRecord, ItemStatus, KernelConfig,
-    KernelFeatures, LamportTs, LatencySummary, OverflowWarning, PruneReport, QuarantineReport,
-    ReplayReport, ReplayRequest, RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest,
-    ScopeChainRequest, ScopeId, ScopeRecord, SearchHit, SearchRequest, SearchResponse, SessionId,
-    SessionState, SessionTurn, Sha256Hex, SimilarItemHit, SliceRequest, SliceResponse,
-    SynchronousLevel, TokenCount, TombstoneRecord, TombstoneTarget, ToolTaintPolicy,
-    TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier,
-    TurnOutcomeReceipt, UnboundSessionPolicy, WorkspaceRoot, Zone1Packet, Zone1Request,
+    EchoMarker, EnsureScopeRequest, EpochMs, EventId, EventRecord, FeedbackReceipt,
+    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview,
+    GateCandidatesPayload, GateDecisionReason, GatePolicy, GateRequest, GateResponse, GcReport,
+    HitSource, HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId, ItemRecord,
+    ItemStatus, KernelConfig, KernelFeatures, LamportTs, LatencySummary, OverflowWarning,
+    PruneReport, QuarantineReport, ReplayReport, ReplayRequest, RequestContext, ResourceKey,
+    SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, ScoringProfile,
+    SearchHit, SearchRequest, SearchResponse, SessionId, SessionState, SessionTurn, Sha256Hex,
+    SimilarItemHit, SliceRequest, SliceResponse, SynchronousLevel, TokenCount, TombstoneRecord,
+    TombstoneTarget, ToolTaintPolicy, TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind,
+    TraceRecord, TraceStats, TrustTier, TurnOutcomeReceipt, UnboundSessionPolicy, WorkspaceRoot,
+    Zone1Packet, Zone1Request,
 };
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
 pub use types::{

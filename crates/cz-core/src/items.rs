@@ -9,7 +9,7 @@ use serde_json::{Map, Value};
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
-use crate::sanitize::{redact_secrets_json, redact_secrets_str, strip_echo_json, strip_echo_str};
+use crate::sanitize::{EchoStripper, redact_secrets_json, redact_secrets_str};
 use crate::scopes::validate_scope_in_binding;
 use crate::seams::{Clock, Entropy};
 use crate::sessions::is_session_tainted_in_tx;
@@ -46,6 +46,7 @@ const RESERVED_ITEM_META_KEYS: &[&str] = &[
 pub(crate) struct SaveItemContext<'a> {
     pub db_path: &'a Path,
     pub config: &'a KernelConfig,
+    pub echo: &'a EchoStripper,
     pub clock: &'a dyn Clock,
     pub entropy: &'a dyn Entropy,
     pub start_us: u64,
@@ -60,6 +61,7 @@ pub(crate) fn save_item(
     let SaveItemContext {
         db_path,
         config,
+        echo,
         clock,
         entropy,
         start_us,
@@ -133,10 +135,10 @@ pub(crate) fn save_item(
         .unwrap_or(usize::MAX);
 
     // 2. Sanitize title, body, tags, meta (ING-02 + ING-03) and strip kernel-reserved meta keys (TNT-05).
-    let (clean_title, _) = redact_secrets_str(&strip_echo_str(&req.title)?)?;
-    let (clean_body, _) = redact_secrets_str(&strip_echo_str(&req.body)?)?;
-    let (clean_tags, _) = redact_secrets_str(&strip_echo_str(&req.tags)?)?;
-    let (mut clean_meta, _) = redact_secrets_json(&strip_echo_json(&req.meta)?)?;
+    let (clean_title, _) = redact_secrets_str(&echo.strip_str(&req.title))?;
+    let (clean_body, _) = redact_secrets_str(&echo.strip_str(&req.body))?;
+    let (clean_tags, _) = redact_secrets_str(&echo.strip_str(&req.tags))?;
+    let (mut clean_meta, _) = redact_secrets_json(&echo.strip_json(&req.meta))?;
     if let Some(map) = clean_meta.as_object_mut() {
         for key in RESERVED_ITEM_META_KEYS {
             map.remove(*key);
