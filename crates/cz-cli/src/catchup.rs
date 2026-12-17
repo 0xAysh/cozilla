@@ -137,7 +137,7 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
     let cursor_scope = cursor
         .and_then(|value| value.get("scope"))
         .and_then(Value::as_str);
-    if cursor_scope.is_some_and(|scope| scope != scope_chain.primary.as_str()) {
+    if cursor_scope != Some(scope_chain.primary.as_str()) {
         return Ok(CatchupReport::skipped(
             session_id,
             Some(turn.turn_id),
@@ -159,14 +159,6 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
             CatchupStatus::NoTranscript,
         ));
     };
-
-    if cursor_scope.is_none() {
-        return Ok(CatchupReport::skipped(
-            session_id,
-            Some(turn.turn_id),
-            CatchupStatus::ScopeMismatch,
-        ));
-    }
 
     if let Some(override_path) = transcript_override {
         let trimmed = override_path.trim();

@@ -3587,3 +3587,72 @@ fn catchup_enforces_auto_bound_parent_lineage_and_ingest_rejects_parent_without_
     let ok_cu_json = parse_stdout_json(&ok_cu_io);
     assert_eq!(ok_cu_json["status"], "nothing_to_recover");
 }
+
+#[test]
+fn catchup_missing_cursor_scope_returns_scope_mismatch_before_no_transcript() {
+    let (_dir, launch, kernel) = open_sim_kernel(2304);
+    let scope = ScopeId::parse("repo:catchup_missing_scope").unwrap();
+    kernel
+        .ensure_scope(cz_core::EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // `mem gate` starts an unfinalized turn with `cursor_json = None` (neither `scope` nor transcript).
+    let (gate_code, gate_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--session",
+            "sess_missing_cursor_scope",
+            "gate",
+            "--scope",
+            scope.as_str(),
+        ],
+        "Check migration order",
+        &mut tty,
+    );
+    assert_eq!(
+        gate_code,
+        0,
+        "stdout={} stderr={}",
+        gate_io.stdout_str(),
+        gate_io.stderr_str()
+    );
+    let gate_json = parse_stdout_json(&gate_io);
+    let turn_id = gate_json["turn_id"].as_str().unwrap().to_owned();
+
+    // Missing `cursor.scope` MUST report `scope_mismatch` BEFORE the transcript-presence check.
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--session",
+            "sess_missing_cursor_scope",
+            "catchup",
+            "--scope",
+            scope.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        cu_code,
+        0,
+        "stdout={} stderr={}",
+        cu_io.stdout_str(),
+        cu_io.stderr_str()
+    );
+    let report = parse_stdout_json(&cu_io);
+    assert_eq!(report["turn_id"], turn_id);
+    assert_eq!(report["status"], "scope_mismatch");
+    assert_eq!(report["finalized"], false);
+}
