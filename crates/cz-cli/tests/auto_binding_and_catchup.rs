@@ -3267,3 +3267,147 @@ fn delayed_stop_after_catchup_in_different_repo_fails_closed_without_cross_scope
     assert_eq!(scope_events(&kernel, &scope_a).len(), 1);
     assert!(scope_events(&kernel, &scope_b).is_empty());
 }
+
+#[test]
+fn auto_bound_scope_parent_lineage_mismatch_fails_closed_while_explicit_preserves_lineage() {
+    let (dir, launch, kernel) = open_sim_kernel(2302);
+    let repo_main = init_git_repo(&dir.path().join("repo-main"));
+    let wt_raw = dir.path().join("repo-wt-lineage");
+    run_git(
+        &repo_main,
+        &[
+            "worktree",
+            "add",
+            "-b",
+            "feat/lineage-mismatch",
+            wt_raw.to_str().unwrap(),
+        ],
+    );
+    let wt_dir = fs::canonicalize(&wt_raw).unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Discover the canonical `ws:<h>` primary and expected `repo:<h>` parent for this worktree.
+    let (res_code, res_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "scope",
+            "resolve",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(res_code, 0, "stderr={}", res_io.stderr_str());
+    let resolved = parse_stdout_json(&res_io);
+    let ws_scope = resolved["primary"].as_str().unwrap().to_owned();
+    let expected_repo_parent = resolved["parent_scope"].as_str().unwrap().to_owned();
+    assert!(ws_scope.starts_with("ws:"));
+    assert!(expected_repo_parent.starts_with("repo:"));
+
+    // 2. Pre-create `ws:<h>` with foreign parent `user:other` via an explicit-scope ingest.
+    let mut env_explicit = BTreeMap::new();
+    env_explicit.insert("MEM_PARENT_SCOPE".to_owned(), "user:other".to_owned());
+    let mut explicit_launch = LaunchConfig::from_lookup(
+        &CliOverrides {
+            db: Some(launch.db_path.clone()),
+            ..CliOverrides::default()
+        },
+        Some(&wt_dir),
+        None,
+        |key| env_explicit.get(key).cloned(),
+    )
+    .unwrap();
+    explicit_launch.mem_home = launch.mem_home.clone();
+
+    let (ing_code, ing_io) = run_cli(
+        &kernel,
+        &explicit_launch,
+        &["mem", "--json", "ingest", "--scope", &ws_scope],
+        &json!({
+            "title": "foreign-lineage-event",
+            "body": "Seeded under foreign parent user:other with lineageMismatchToken."
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(
+        ing_code,
+        0,
+        "stdout={} stderr={}",
+        ing_io.stdout_str(),
+        ing_io.stderr_str()
+    );
+
+    // 3. Auto-bound `mem search` in that worktree MUST fail closed with ERR_PRIVILEGE_VIOLATION
+    //    naming the scope, expected parent, and remedy.
+    let (bad_code, bad_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+            "search",
+            "lineageMismatchToken",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        bad_code,
+        3,
+        "stdout={} stderr={}",
+        bad_io.stdout_str(),
+        bad_io.stderr_str()
+    );
+    let err_json = parse_stdout_json(&bad_io);
+    assert_eq!(err_json["code"], "ERR_PRIVILEGE_VIOLATION");
+    let msg = err_json["message"].as_str().unwrap();
+    assert!(
+        msg.contains(&ws_scope),
+        "error message must name scope '{ws_scope}': {msg}"
+    );
+    assert!(
+        msg.contains(&expected_repo_parent),
+        "error message must name expected parent '{expected_repo_parent}': {msg}"
+    );
+    assert!(
+        msg.contains("--scope") || msg.contains("MEM_SCOPE"),
+        "error message must give an actionable remedy: {msg}"
+    );
+
+    // 4. Explicit `--scope ws:<h>` (without `MEM_PARENT_SCOPE`) preserves legacy lenient lineage.
+    let (ok_code, ok_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            wt_dir.to_str().unwrap(),
+            "search",
+            "--scope",
+            &ws_scope,
+            "lineageMismatchToken",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(
+        ok_code,
+        0,
+        "stdout={} stderr={}",
+        ok_io.stdout_str(),
+        ok_io.stderr_str()
+    );
+    let ok_json = parse_stdout_json(&ok_io);
+    assert!(
+        !ok_json["hits"].as_array().unwrap().is_empty(),
+        "explicit scope search should succeed and preserve existing lineage: {ok_json}"
+    );
+}

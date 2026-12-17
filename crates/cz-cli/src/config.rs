@@ -428,24 +428,36 @@ impl LaunchConfig {
         self.build_mcp_binding_and_context().map(|(_, ctx)| ctx)
     }
 
-    /// Ensure launch-bound parent, primary, and extra root scopes exist while preserving
-    /// existing CoW parent lineage (`CLI-06b`).
+    /// Ensure launch-bound parent, primary, and extra root scopes exist (`CLI-06b`).
+    ///
+    /// Preserves existing CoW parent lineage only for [`BindingSource::Explicit`] (legacy
+    /// `MEM_PARENT_SCOPE` behaviour) and explicitly supplied `extra_roots`. Auto-bound scopes
+    /// fail closed with [`KernelError::PrivilegeViolation`] when an existing scope has a
+    /// different parent than expected.
     pub fn ensure_launch_scopes<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
         kernel: &Kernel<C, F, E>,
         binding: &LaunchBinding,
     ) -> Result<(), KernelError> {
+        let allow_lineage_mismatch = binding.source == BindingSource::Explicit;
         if let Some(ref parent_id) = binding.parent {
-            ensure_scope_preserving_existing(kernel, parent_id, None, false)?;
+            ensure_scope_preserving_existing(
+                kernel,
+                parent_id,
+                None,
+                false,
+                allow_lineage_mismatch,
+            )?;
         }
         ensure_scope_preserving_existing(
             kernel,
             &binding.chain.primary,
             binding.parent.as_ref(),
             binding.ephemeral,
+            allow_lineage_mismatch,
         )?;
         for extra in &binding.chain.extra_roots {
-            ensure_scope_preserving_existing(kernel, extra, None, false)?;
+            ensure_scope_preserving_existing(kernel, extra, None, false, true)?;
         }
         Ok(())
     }
@@ -456,6 +468,7 @@ fn ensure_scope_preserving_existing<C: Clock, F: WorkspaceFs, E: Entropy>(
     id: &ScopeId,
     parent_id: Option<&ScopeId>,
     ephemeral: bool,
+    allow_lineage_mismatch: bool,
 ) -> Result<(), KernelError> {
     match kernel.ensure_scope(EnsureScopeRequest {
         id: id.clone(),
@@ -464,8 +477,23 @@ fn ensure_scope_preserving_existing<C: Clock, F: WorkspaceFs, E: Entropy>(
         protected: false,
     }) {
         Ok(_) => Ok(()),
-        // Preserve existing CoW lineage if this scope was previously created with a different parent.
-        Err(KernelError::InvalidInput(_)) => Ok(()),
+        // Preserve existing CoW lineage only for explicit bindings (legacy `MEM_PARENT_SCOPE`)
+        // and explicitly supplied extra roots; auto-bound scopes fail closed (`CLI-06b`).
+        Err(KernelError::InvalidInput(ref msg))
+            if msg.contains("already exists with a different parent_id") =>
+        {
+            if allow_lineage_mismatch {
+                Ok(())
+            } else {
+                let expected_parent = match parent_id {
+                    Some(parent) => format!("'{parent}'"),
+                    None => "none (root scope)".to_owned(),
+                };
+                Err(KernelError::PrivilegeViolation(format!(
+                    "auto-bound scope '{id}' already exists with a different parent than expected ({expected_parent}); pass `--scope {id}` or set `MEM_SCOPE={id}` to opt into its existing lineage explicitly, or use a fresh store"
+                )))
+            }
+        }
         Err(err) => Err(err),
     }
 }
