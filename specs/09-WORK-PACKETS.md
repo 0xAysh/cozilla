@@ -35,9 +35,9 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M1` *(Done & Verified — Baseline `TBD`)* — Zero-Friction Setup, Canonical Auto-Binding & Missing-`Stop` Catch-Up
+## `M1` *(Done & Verified — Baseline `7c5264a`)* — Zero-Friction Setup, Canonical Auto-Binding & Missing-`Stop` Catch-Up
 
-- **Verified Baseline**: `TBD` workspace tests passing (`--locked --offline`), schema `user_version = 3`, `make check-fast` & `make check-boundary` green.
+- **Verified Baseline**: `211/211` workspace tests passing (`--locked --offline`), schema `user_version = 3`, `make check-fast` & `make check-boundary` green.
 - **Depends on**: `M0`
 - **Goal**: Make Cozilla effortless on Day 1 across Claude Code, Codex, and T3 Code with zero manual `MEM_SCOPE` env vars, zero same-name repository collisions, hardened PID session linkage, and automatic recovery when a session exits before `Stop` fires.
 - **Required Reading**:
@@ -46,7 +46,8 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 - **Requirements Covered**: `CLI-05` (PID hardening), `CLI-06a` (`mem init`), `CLI-06b` (canonical Git-hash & scratch auto-binding), `CLI-06c` (missing-`Stop` transcript catch-up), `CON-11` (`mem init`, `mem scope resolve`, `mem catchup`), `RT-42`.
 - **Owned Paths**:
   - `crates/cz-cli/src/{config.rs,commands.rs,hooks.rs,pid_session.rs,init.rs,auto_scope.rs,catchup.rs,lib.rs}`
-  - `crates/cz-cli/tests/{cli_commands.rs,cli_hooks.rs,auto_binding_and_catchup.rs}`
+  - `crates/cz-cli/tests/{cli_commands.rs,cli_hooks.rs,auto_binding_and_catchup.rs,cli_init.rs}`
+  - `crates/cz-core/src/sessions.rs` (review fix: `finalize_turn` retains `cursor_json` so late `Stop`s stay Scope-checked)
   - `examples/hooks/claude-code-hook.sh`
 - **Verification Commands**:
   - `make check-fast`
