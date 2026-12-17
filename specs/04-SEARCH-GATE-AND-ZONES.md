@@ -135,7 +135,7 @@ pub struct GatePolicy {
    - Always-on runtime invariant (`ENG-04`): assert `injected_tokens <= 250` for recall gate cards (up to `400` only when carrying a `[CONFLICT ESCALATION]` + peer alerts) and assert ZERO `tainted`, `quarantined`, `tombstoned`, or `missing`-anchored items appear in the emitted XML.
 5. **Phase 5 — Bounded Commit (`<50 ms` Latency Protection)**:
    - All Gate reads run strictly via `cz-core`'s read-only SDK methods (no writer mutex held across retrieval or Zone 1 compilation, and zero trace-retention purge on the hot path).
-   - Use `commit_recall` under `CON-06` (`RT-36`). Rebuild on conflict within the same total 25 ms contention budget. Never split the Trace, Session update and turn across transactions. The Busy fallback has neither a Trace ID nor a turn ID.
+   - Use `commit_recall` under `CON-06` (`RT-36`). Each `commit_recall` call sets `PRAGMA busy_timeout = min(25, config.busy_timeout_ms)` (restored via RAII on every exit). On `ERR_CONFLICT`, `cz-coding` drops the rejected snapshot and re-plans from fresh reads for at most 4 attempts total (3 replans), returning `Err(Conflict)` without rendering if exhausted. Never split the Trace, Session update, and turn across transactions. The `Busy` fallback renders the current attempt's unrejected snapshot with neither a Trace ID nor a turn ID.
 
 ### Canonical Zone-2 Gate Card Format (`GAT-03`)
 
@@ -153,9 +153,9 @@ pub struct GatePolicy {
 
 ### Zone 1 `L0 TOC` Compilation & Hard `<= 800` Token Cap (`ZON-01`)
 
-`CodingHarness::compile_zone1(req)` builds the epoch-frozen `L0 TOC` for `req.scope_chain` using `cz-core`'s `list_items(pinned = Some(true))` and `scope_stats`:
+`CodingHarness::compile_zone1(req)` inspects warm state via `kernel.inspect_zone1_state` and, on cold compiles or invalidations, builds the epoch-frozen `L0 TOC` for `req.scope_chain` using `cz-core`'s keyset-paginated `list_items(pinned = Some(true))`, `scope_stats`, and `citation_counts_for_items`:
 
-1. Fetch all visible `pinned = 1` items via `kernel.list_items(...)` ordered by `(scope_depth ASC, updated_at DESC, id ASC)`.
+1. On a cold compile, fetch all visible `pinned = 1` items via keyset-paginated `kernel.list_items(pinned = Some(true))` (`limit = 500`, following `next_cursor` until exhausted) ordered by `(scope_depth ASC, updated_at DESC, id ASC)`.
 2. Run opt-in anchor check (`VS-02`) on any anchored pinned items:
    - If a pinned item's anchor is `missing`, exclude it from `Hard Invariants`, flag `critical_invalidation = true`, and append a one-line `[INVALIDATED PIN]` notice for the operator.
 3. Render `## Hard Invariants` (pinned items) and `## Memory Map` (per-scope active item/event counts from `kernel.scope_stats` bucketed per `CON-10` + top 5 frequent tags/entities for Information Scent).
@@ -165,23 +165,23 @@ pub struct GatePolicy {
    - Always-on runtime invariant: emitted `Zone 1` `L0 TOC` MUST satisfy `token_count <= 800`.
    - If pinned items exceed `800` tokens (leaving at least `120` tokens reserved for the `Memory Map` header/lines):
      - Include pinned items greedily in `(scope_depth ASC, updated_at DESC)` order while `tokens <= 680`.
-     - Populate `Zone1Packet.overflow_warning = Some(OverflowWarning { omitted_pinned_ids, suggested_unpin_ids })`, where `suggested_unpin_ids` ranks pinned items by **lowest historical citation count** in `traces` (via `kernel.list_traces`, last 30 days) so the user knows exactly which pinned rules to unpin.
-5. Compute `zone1_hash = sha256(placeholder_toc)` over the deterministic placeholder-header TOC (before substituting the 12-char hash prefix into the `<!-- MEM L0 TOC ... -->` banner) so `zone1_hash` is a pure function of the compiled content. Include the hash, compilation time, Pin IDs, Scope chain hash and last use in the pending Session update. During Gate evaluation persist it only through `commit_recall`.
+     - Populate `Zone1Packet.overflow_warning = Some(OverflowWarning { omitted_pinned_ids, suggested_unpin_ids })`, where `suggested_unpin_ids` ranks pinned items by **lowest historical citation count** via `kernel.citation_counts_for_items` (last 30 days, counting only `Traces` whose `scope_id` is in the caller's resolved `Scope Chain`; up to 5 IDs, tie-broken by `ItemId ASC`) so the user knows which pinned rules to unpin without cross-Scope citation disclosure.
+5. Compute `zone1_hash = sha256(placeholder_toc)` over the deterministic placeholder-header TOC (before substituting the 12-char hash prefix into the `<!-- MEM L0 TOC ... -->` banner) so `zone1_hash` is a pure function of the compiled content. Include the hash, compilation time, Pin IDs, Scope chain hash and `expected_prev_compiled_at` in `Zone1CommitUpdate`. Persist standalone compiles via `commit_zone1` and Gate-triggered recompiles only through `commit_recall`.
 
 ### Cold-Cache Refresh & Pull-Verified Pin Invalidation Policy (`ZON-02`)
 
-`Zone 1` MUST remain byte-identical across turns while the prompt KV cache is warm (`INV-03`). When `req.ctx.session_id` has an existing `zone1_hash` in `session_state.meta_json["coding"]["zone1"]`:
+`Zone 1` MUST remain byte-identical across turns while the prompt KV cache is warm (`INV-03`). In `PV2-A` (v3 storage), `CodingHarness` reads warm state through `kernel.inspect_zone1_state(ctx, scope_chain)` over the v3 `session_state` columns (`zone1_hash`, `zone1_pinned_ids_json`, `scope_chain_hash`, `last_turn_at`, `zone1_compiled_at`); `inspect_zone1_state` pull-verifies only previously rendered Pin IDs and returns only those still visible with `pinned = 1` to the caller (`WarmZone1State.pinned_ids`) alongside `any_rendered_pin_missing`. *(Blocked / post-`PV2-A` v4 design target: storing Zone 1 cache metadata in `session_state.meta_json["coding"]["zone1"]` with CAS.)*
 
 | Condition | Action |
 | :--- | :--- |
-| `zone1_hash` is absent (first turn or post-compaction) | Recompile Zone 1, persist `zone1_hash`, `zone1_compiled_at`, and `zone1_pinned_ids` in `session_state.meta_json["coding"]["zone1"]` (CAS), return `recompiled = true` |
-| **Pull-verified Pin invalidation**: any `ItemId` in `zone1_pinned_ids` is no longer visible with `pinned = 1` in `kernel.list_items(pinned = Some(true))` (due to `forget`, `corrects_id`, `quarantine_item`, or unpinning) OR now verifies as `Missing` anchor for `req.ctx.workspace_root` | Recompile Zone 1 immediately, update `session_state.meta_json` (CAS), return `recompiled = true`, `critical_invalidation = true` |
-| Scope chain changed (`sha256(resolved chain) != scope_chain_hash`) — the whole chain including `extra_roots`, not just the primary scope | Recompile Zone 1, update `session_state.meta_json` (CAS), return `recompiled = true` |
-| `clock.now_ms() - last_turn_at >= cold_cache_ttl_sec * 1000` (KV cache already cold) | Recompile Zone 1, update `session_state.meta_json` (CAS), return `recompiled = true` |
-| `req.force_cold_refresh == true` (harness signals compaction or explicit refresh) | Recompile Zone 1, update `session_state.meta_json` (CAS), return `recompiled = true` |
-| Otherwise (KV cache is **warm**; note that *newly added* Pins wait for the next cold-cache boundary) | Return `recompiled = false` with the frozen `zone1_hash` unchanged (zero KV prefix invalidation) |
+| `zone1_hash` is absent (first turn or post-compaction) | Recompile Zone 1, persist `Zone1CommitUpdate` via `commit_zone1` / `commit_recall` (v3 `session_state` columns), return `recompiled = true` |
+| **Pull-verified Pin invalidation**: `inspect_zone1_state` reports `any_rendered_pin_missing == true` (any previously rendered `ItemId` is no longer visible with `pinned = 1` in `scoped_items` due to `forget`, `corrects_id`, `quarantine_item`, unpinning, or a narrowed chain) OR *(VS-02)* now verifies as `Missing` anchor for `req.ctx.workspace_root` | Recompile Zone 1 immediately, persist via `commit_zone1` / `commit_recall`, return `recompiled = true`, `critical_invalidation = true` |
+| Scope chain changed (`sha256(resolved chain) != scope_chain_hash`) — the whole chain including `extra_roots`, not just the primary scope | Recompile Zone 1, persist via `commit_zone1` / `commit_recall`, return `recompiled = true` |
+| `clock.now_ms() - last_turn_at >= cold_cache_ttl_sec * 1000` (KV cache already cold) | Recompile Zone 1, persist via `commit_zone1` / `commit_recall`, return `recompiled = true` |
+| `req.force_cold_refresh == true` (harness signals compaction or explicit refresh) | Recompile Zone 1, persist via `commit_zone1` / `commit_recall`, return `recompiled = true` |
+| Otherwise (KV cache is **warm**; note that *newly added* Pins wait for the next cold-cache boundary) | Return `recompiled = false` with the frozen `zone1_hash` and caller-visible `pinned_ids` unchanged (zero KV prefix invalidation) |
 
-- **Why pull-verify `zone1_pinned_ids` instead of push-invalidation**: checking the ~5–20 rendered Pin IDs against `kernel.list_items(pinned = Some(true))` takes `<0.2 ms` indexed and makes it impossible for any write path (`forget`, `corrects_id`, `quarantine_item`, unpin, future extensions) or multi-root `extra_roots` binding to keep serving a removed `Pin` in a warm `Zone 1` (`STO-09`, [ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
+- **Why pull-verify rendered Pin IDs instead of push-invalidation**: `kernel.inspect_zone1_state` checks only the ~5–20 previously rendered Pin IDs against `scoped_items (pinned = 1)` (zero full Pin body scan on a warm turn, `<0.2 ms` indexed) and makes it impossible for any write path (`forget`, `corrects_id`, `quarantine_item`, unpin, future extensions) or multi-root `extra_roots` binding to keep serving a removed `Pin` in a warm `Zone 1` (`STO-09`, [ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md)).
 - Every `run_gate` sets `last_turn_at = clock.now_ms()` after deciding. Coldness is measured from the **last use**, not from the last compile, because provider prompt caches refresh their TTL on every hit. Measuring from `zone1_compiled_at` recompiled a busy session every 5 minutes, and with live counts in the Memory Map every recompile busted a warm cache.
 - Comparing only `session_state.scope_id` missed `extra_roots` changes. A session first bound with `user:alice` and then rebound as a pair session kept serving Alice's private pinned items from a "warm" Zone 1, which violates `US-18`.
 - `cold_cache_ttl_sec` is a property of the model provider and harness (e.g. 5-minute vs 1-hour cache tiers), so it belongs in per-harness config, not a global constant.
@@ -198,7 +198,7 @@ A peer has a different Author. Use distinct Author IDs for concurrent agents. Pr
   1. Surface non-expired peer Claims overlapping those resources within the bound chain.
   2. Surface the most recent visible peer `file_change` or `contract` Event touching those resources within the conflict window.
 - **`WCH-02` (Reverse Breakage Watchlist)**:
-  - Whenever an agent reads or edits files/symbols, the harness calls `CodingHarness::record_watched_resources(session_id, scope_id, author_id, resources)` (deduplicated, capped at `256` most recent resources in `session_state.meta_json["coding"]["watchlist"]["resources"]` via `update_session_meta` CAS).
+  - Whenever an agent reads or edits files/symbols, the harness calls `Kernel::record_watched_resources(session_id, scope_id, author_id, resources)` (deduplicated, capped at `256` most recent resources in v3 `session_state.watched_resources_json`). *(Blocked / post-`PV2-A` v4 design target: moving this onto `CodingHarness` over `session_state.meta_json["coding"]["watchlist"]["resources"]` via `update_session_meta` CAS.)*
   - On the next Gate, read visible peer `file_change` and `contract` Events after the causal cursor. Filter by bound Scope, resources and Author before limiting. Order by ascending `(lamport_ts, event_id)`, deduplicate Events touching multiple resources and page without gaps. A wall-clock timestamp cannot substitute for the causal cursor.
   - Advance only through processed Events in the same commit as the resulting Trace and turn (`CON-06`). Preserve the cursor on failed writes.
   - Emit `<mem-recall op="peer_change_alert" scope="...">` citing peer author, resource, what/why, and `memory_slice("<event_id>")`.

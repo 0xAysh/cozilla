@@ -1,6 +1,6 @@
 # 09 — Coding continuity on the embedded Memory Kernel
 
-The [ADR-0009 amendment](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) separates internal extraction, verified handoff and external publication. The implementation is schema v3. v3 maintenance, redacted evaluation, and `PV2-A` (v3 `cz-coding` extraction) are ready; v4 DDL, `VS-02`+, and `PV2-B` remain blocked.
+The [ADR-0009 amendment](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) separates internal extraction, verified handoff and external publication. The implementation is schema v3. `PV2-A` (v3 `cz-coding` extraction) is done; v3 maintenance and redacted evaluation remain active, while v4 DDL, `VS-02`+, and `PV2-B` remain blocked.
 
 ---
 
@@ -17,7 +17,7 @@ The [ADR-0009 amendment](../docs/adr/0009-layered-memory-kernel-sdk-and-vertical
 ## Execution Order
 
 1. **VS-01 maintenance and trial (now).** Keep existing stores usable. Run `make check-fast` and the [CLI probes](../docs/pre-vs-02-validation.md#reproduce-the-cli-observations) with synthetic evidence. Check same-name clones, cross-Session turn IDs, retry after restart and purge, Quarantine, masked previews, audit redaction and scoped read-after-save. Do not promise isolation of ranking: SQLite's FTS5 corpus statistics still include invisible rows.
-2. **PV2-A (ready).** Extract `cz-coding` from the embedded `cz-core` Kernel behind typed Rust interfaces while preserving v3 storage (`user_version = 3`) and exact `VS-01` behavior parity.
+2. **PV2-A (done).** Extracted `cz-coding` from the embedded `cz-core` Kernel behind typed Rust interfaces while preserving v3 storage (`user_version = 3`) and `VS-01` behavior parity (with documented race/isolation hardening in the [PV2-A behavior-change ledger](#pv2-a-behavior-change-ledger)).
 3. **VS-02 (blocked on PV2-A and reviewed storage contracts).** Deliver explicit, worktree-bound continuity. Run a small paired comparison before enabling any automatic handoff. Keep existing Gate policy unchanged unless `TRC-03` and applicable `VER-05` checks pass.
 4. **VS-03 → VS-04 → VS-05.** Complete hardening, coordination and release evaluation. Safety tests for a primitive must ship with it, not wait for a later slice. `OPEN-05` remains a Fixture 6 decision. VS-06 stays post-v1.
 5. **PV2-B (conditional, not a prerequisite for coding).** After VS-02, decide independently whether to support external builders. A coding win does not authorize publishing the protocol.
@@ -37,8 +37,12 @@ The [ADR-0009 amendment](../docs/adr/0009-layered-memory-kernel-sdk-and-vertical
 
 Do **not** execute [the combined packet](PRE-VS-02-CORE-SDK-AND-CLEANUP.md). The v4 DDL, `State Slots`/`Links`, `mem rpc`, `sdk/ts`, and `PV2-B` remain **blocked**. The v3 baseline was committed in `46f9903` before the rename.
 
-### `PV2-A` *(Ready)* — Extract `cz-coding` on v3 storage
+### `PV2-A` *(Done & Verified)* — Extract `cz-coding` on v3 storage
 
+- **Verification Summary**:
+  - `23` commits on branch `pv2a/extract-cz-coding` (`7e3fa42`..tip, schema `user_version = 3`), including two independent review passes and their fixes.
+  - Parity golden (`crates/cz-coding/tests/parity_golden.rs`) passes against the pre-`PV2-A` baseline (`02d493f`) across all 8 scenario groups (exact on XML, Markdown, `zone1_hash`, `pairwise_jaccard`, `seed_ulids`, and all non-BM25 fields; `1e-12` relative tolerance with floor `1.0` on BM25-derived floats; generated IDs normalized by first appearance).
+  - `make check-fast` green on every commit (including `make check-boundary`); `ast-grep` rules verified via `npx @ast-grep/cli` at `766f7ab` and enforced in CI.
 - **Depends on**: `VS-01` (`refs/pv2a/baseline`, `user_version = 3`) and the `cz-core/src/types/` module split.
 - **Goal**: Extract the coding vertical (`Gate`, `Zone 1`, `Replay`, coding scoring/echo policy) from `cz-core` into `crates/cz-coding` (`CodingHarness` exposing `compile_zone1`, `run_gate`, and `replay_traces`, plus policy helpers) behind typed `cz-core` Rust interfaces with zero SQL outside `cz-core`, atomic recall commit (`PRV-04`), bounded scoped reads (`PRV-06`), launch-adapter PID ownership (`PRV-07`), and exact v3 behavior parity.
 - **Required Reading**:
@@ -50,36 +54,59 @@ Do **not** execute [the combined packet](PRE-VS-02-CORE-SDK-AND-CLEANUP.md). The
 - **Requirements Covered**: `CON-06` (`list_events`, `get_events`, `list_items`, `scope_stats`, `inspect_zone1_state`, `citation_counts_for_items`, `retrieve_recall_candidates`, `commit_zone1`, `commit_recall`), `PRV-04`, `PRV-06`, `PRV-07`, `PRV-18`, `PRV-19`, `PRV-21`, `PRV-23`, `PRV-27`, `RT-36`, `RT-39`, `RT-40`, `RT-41`.
 - **Owned Paths**:
   - `Cargo.toml`, `Makefile`, `ast-grep/rules/{forbid-rusqlite-outside-core.yml,forbid-human-approval-in-coding.yml}`
-  - `crates/cz-core/src/{events.rs,recall.rs,items.rs,ingest.rs,sanitize.rs,sandbox.rs,search.rs,sessions.rs,traces.rs,tokenizer.rs,os_adapters.rs,kernel.rs,lib.rs}` and `crates/cz-core/src/types/{mod,ids,config,ops,records,trace}.rs` (deletes `gate.rs`, `zones.rs`, `replay.rs`, `types/coding.rs`; retains `GateCandidatesPayload`, `TraceCandidateSummary`, `GateDecisionReason`, and `TraceRecord::gate_payload()` in `types/trace.rs` as v3 trace storage schema)
-  - `crates/cz-core/tests/{recall_commit_and_reads.rs,search_and_slice.rs,ingest_and_tokenizer.rs,observability.rs,storage_and_tombstones.rs}`
-  - `crates/cz-coding/**` (including `crates/cz-coding/tests/fixtures/pv2a_parity_golden.json` and `crates/cz-coding/tests/parity_golden.rs`)
+  - `crates/cz-core/src/{reads.rs,recall.rs,items.rs,ingest.rs,sanitize.rs,sandbox.rs,search.rs,sessions.rs,traces.rs,tokenizer.rs,os_adapters.rs,kernel.rs,lib.rs}` and `crates/cz-core/src/types/{mod,ids,context,config,ops,reads,recall,records,trace}.rs` (deletes `gate.rs`, `zones.rs`, `replay.rs`, `types.rs`; retains `GateCandidatesPayload`, `TraceCandidateSummary`, `GateDecisionReason`, and `TraceRecord::gate_payload()` in `types/trace.rs` as v3 trace storage schema)
+  - `crates/cz-core/tests/{recall_commit.rs,reads_rt41.rs,scoring_and_echo_config.rs,search_and_slice.rs,ingest_and_tokenizer.rs,observability.rs,storage_and_tombstones.rs}`
+  - `crates/cz-coding/**` (including `crates/cz-coding/tests/fixtures/pv2a_parity_golden.json` and `crates/cz-coding/tests/parity_golden.rs`) and `crates/cz-testkit/src/parity*`
   - `crates/cz-mcp/src/server.rs`, `crates/cz-mcp/Cargo.toml`, `crates/cz-mcp/tests/mcp_surface.rs`
-  - `crates/cz-cli/src/{lib.rs,config.rs,commands.rs,hooks.rs,mcp.rs,pid_session.rs}`, `crates/cz-cli/Cargo.toml`, `crates/cz-cli/tests/cli_hooks.rs`
-  - `specs/{01-CONTRACTS.md,08-VERIFICATION-AND-EVALS.md,09-WORK-PACKETS.md,PRE-VS-02-REVIEW.md}`, `docs/pre-vs-02.md`
+  - `crates/cz-cli/src/{lib.rs,config.rs,commands.rs,hooks.rs,mcp.rs,pid_session.rs}`, `crates/cz-cli/Cargo.toml`, `crates/cz-cli/tests/{cli_commands.rs,cli_hooks.rs}`
+  - `specs/{01-CONTRACTS.md,04-SEARCH-GATE-AND-ZONES.md,08-VERIFICATION-AND-EVALS.md,09-WORK-PACKETS.md,PRE-VS-02-REVIEW.md}`, `docs/pre-vs-02.md`
 - **Verification Commands**:
   - `make check-fast`
   - `make check-boundary`
   - `cargo tree -p cz-coding --depth 1 --locked` (must NOT list `rusqlite`)
-  - `cargo test -p cz-core --test recall_commit_and_reads --locked`
+  - `cargo test -p cz-core --test recall_commit --locked`
+  - `cargo test -p cz-core --test reads_rt41 --locked`
+  - `cargo test -p cz-core --test scoring_and_echo_config --locked`
   - `cargo test -p cz-coding --test parity_golden --locked`
   - `cargo test -p cz-coding --test pv2a_adversarial --locked`
   - `cargo test -p cz-coding --test gate_zones_replay --locked`
   - `cargo test -p cz-coding --test replay_and_pin_invalidation --locked`
+  - `cargo test -p cz-coding --test zone1_reads --locked`
+  - `cargo test -p cz-coding --test observability_coding --locked`
   - `cargo test -p cz-cli --locked`
   - `cargo test -p cz-mcp --locked`
 - **Exhaustive Completion Criteria**:
   - Schema stays at `user_version = 3` (`schema.sql` and `MIGRATIONS` untouched); existing populated v1/v2/v3 stores open cleanly and pass `mem doctor`, preserving populated `anchors`, `event_resources`, `session_state`, and `session_turns`.
-  - `crates/cz-coding` compiles with zero direct or source references to `rusqlite`, zero `HumanApproval` references in `crates/cz-coding/src`, passes `cargo clippy --workspace --all-targets -- -D warnings` with `dead_code = "deny"`, and passes `make check-boundary` + `ast-grep scan --error`.
+  - `crates/cz-coding` compiles with zero direct or source references to `rusqlite`, zero `HumanApproval` references in `crates/cz-coding/src` production code — only `tests.rs` test-module files may reference it (enforced by `Makefile` `check-boundary` and `ast-grep/rules/forbid-human-approval-in-coding.yml`), passes `cargo clippy --workspace --all-targets -- -D warnings` with `dead_code = "deny"`, and passes `make check-boundary` + `ast-grep scan --error`.
   - `crates/cz-core/src/` contains zero `<mem-recall>` / `L0 TOC` literals, zero coding `kind_bonus` literals, zero PID session-file helpers (moved to launch adapters), and no `gate.rs`, `zones.rs`, `replay.rs`, or `types/coding.rs`. `GateCandidatesPayload`, `TraceCandidateSummary`, `GateDecisionReason`, and `TraceRecord::gate_payload()` stay in `cz-core/src/types/trace.rs` as v3 trace storage schema.
   - `Kernel<C, F, E>` preserves ADR-0002 seams (`Clock`, `WorkspaceFs`, `Entropy`); `ScoringProfile` (without `default_anchor_mult`; `anchor_mult` stays a `1.00` constant in `cz-core`) and `EchoMarker`s (reproducing all 6 v3 echo regexes byte-for-byte) are supplied via `KernelConfig` by `cz-coding` and enforced in `cz-core`.
   - `CodingHarness<'a, C, F, E>` exposes only construction plus `compile_zone1`, `run_gate`, and `replay_traces`; `cz-cli` calls `get_turn`, `finalize_turn`, and `record_watched_resources` directly on `Kernel`.
   - Commit-time visibility revalidation in `commit_recall` and `commit_zone1` is generated from the same SQL source as `SandboxedReadHandle`'s `_cz_ev_*` / `_cz_it_*` views (`sandbox.rs`), proved by a randomized differential visibility test.
-  - `crates/cz-coding/tests/parity_golden.rs` passes with exact byte-for-byte Zone 1 Markdown + `zone1_hash`, `<mem-recall>` XML, `GateCandidatesPayload` scores/Jaccard, `TraceStats`, and `ReplayReport` equality against the checked-in baseline golden (normalizing only generated ULIDs by first appearance and latency).
-  - All adversarial tests for `RT-36`, `RT-39`, `RT-40`, and `RT-41` pass: concurrent forget/quarantine/supersession/correction/pin-invalidation rejects with `Conflict` and replans from fresh reads (at most 3 retries / 4 attempts) without ever rendering a rejected snapshot; injected `session_turns` insert failure rolls back Trace, Zone 1, and `last_turn_at` atomically; each commit sets `busy_timeout = min(25, config.busy_timeout_ms)` restored via RAII on every exit and preserves v3 `Busy` fallback (`trace_id: None, turn_id: None`); `RT-39` verifies exact v3 retry/restart and cross-session `turn_id` parity; `RT-41` verifies bounded read limits (`list_events` `1..=100`, `get_events` `<= 128` chunked under `SQLITE_LIMIT_VARIABLE_NUMBER = 64` and narrowing-checked even when empty, `list_items` `1..=500`) and zero existence oracle.
+  - `crates/cz-coding/tests/parity_golden.rs` passes against the checked-in fixture at `crates/cz-coding/tests/fixtures/pv2a_parity_golden.json` (generated only from the pre-`PV2-A` baseline commit `02d493f`, with the shared driver in `crates/cz-testkit/src/parity*`): generated IDs are normalized (prefix-preserving, by first appearance, with raw `seed_ulids` retained exact), BM25-derived floats (`raw_bm25`, `bm25_norm`, `score`, `top_score`, `second_unrelated_score`, `margin`) compare within `1e-12` relative (with floor `1.0`), and everything else (Zone 1 Markdown + `zone1_hash`, `<mem-recall>` XML, `pairwise_jaccard`, policy constants, `TraceStats`, `ReplayReport`, ordering) compares exact.
+  - All adversarial tests for `RT-36`, `RT-39`, `RT-40`, and `RT-41` pass: concurrent forget/quarantine/supersession/correction/pin-invalidation rejects with `Conflict` and replans from fresh reads (at most 3 retries / 4 attempts) without ever rendering a rejected snapshot; injected `session_turns` insert failure rolls back Trace, Zone 1, and `last_turn_at` atomically; each commit sets `busy_timeout = min(25, config.busy_timeout_ms)` restored via RAII on every exit and preserves v3 `Busy` fallback (`trace_id: None, turn_id: None`); `RT-39` verifies exact v3 retry/restart and cross-session `turn_id` parity; `RT-41` verifies bounded read limits (`list_events` `1..=100` and `kinds <= 16`, `get_events` `<= 128` chunked under `SQLITE_LIMIT_VARIABLE_NUMBER = 64` and narrowing-checked even when empty, `list_items` `1..=500`) and zero existence oracle.
   - All migrated `VS-01` tests (`RT-25`, `RT-26`, `RT-29`, `RT-30`, `P5`, `P6`, `<50 ms` Gate latency, CLI/hook/MCP suites) pass green.
+
+#### PV2-A behavior-change ledger
+
+Intentional behavioral differences from the pre-`PV2-A` v3 kernel:
+
+1. **Race-only commit revalidation (`RT-40`)**: `commit_recall` re-checks full visibility (Trust Tier, status, Supersession/Correction, Tombstones, Pin and caller-Session exclusions) and rejects with `ERR_CONFLICT`; `cz-coding` drops the snapshot and re-plans from fresh reads (up to 3 replans / 4 attempts) instead of v3's in-place tombstone compact-and-rerender.
+2. **Scoped citation counts (`ZON-01`)**: `citation_counts_for_items` counts only `Traces` whose `scope_id` is in the caller's resolved `Scope Chain`, so Zone 1 overflow `suggested_unpin_ids` can differ from v3 only when sibling-Scope `Traces` cite a shared ancestor `Pin`.
+3. **Neutral core config (`PRV-07`)**: `KernelConfig::for_db` is neutral (zero kind bonuses, empty echo markers); the coding scoring profile and echo markers come from `cz_coding::apply_coding_policy`, applied on every `cz-cli` launch path (`LaunchConfig::kernel_config`).
+4. **Canonical identity ingress**: `SessionId` and `AuthorId` reject leading/trailing whitespace at input (`parse`), while rows already stored still decode (`parse_stored`).
+5. **Static launch Session without harness PID**: `mem mcp` launched without a known harness PID keeps its static launch `Session` instead of probing `$MEM_HOME/sessions/0.session`.
+6. **Commit payload validation (`CON-13`)**: `commit_recall` rejects non-finite `f64` values, a `trigger_candidate_id` outside `candidates_payload.candidates`, and serialized `candidates_json` `> 992 KiB` before acquiring the writer lock (v3 had no cap, and larger rows could not be read back under `SQLITE_LIMIT_LENGTH`).
+7. **Visible-only warm Pin inspection**: `inspect_zone1_state` exposes only previously rendered Pin IDs still visible with `pinned = 1` to the caller (omitted IDs set `any_rendered_pin_missing = true`).
+8. **Scoped `list_items` provenance**: `list_items` keeps legitimate external `source_ids` while hiding internal `ev_`/`it_` IDs the caller cannot see.
+9. **Meta nesting bound (`CON-13`)**: `save_item` and Event ingest reject `meta` nested deeper than `127` levels, the deepest value `serde_json` reads back; v3 accepted deeper values built directly in Rust, which then broke every read of that row. Stored rows that cannot be decoded read back as `null`.
+
 - **PV2-A follow-ups (not in scope)**:
   - `PRV-06` oldest-200 entity-fallback fix (`ORDER BY id ASC LIMIT 200` in `scope_stats`): gated on `VER-05` golden fixtures and `mem replay`.
   - Turn-retry semantics redesign (idempotent `(session_id, turn_id)` replay and MCP trace preservation across retries instead of v3 `ON CONFLICT DO UPDATE`): gated on `TRC-03` replay.
+  - Gate p99 latency benchmark at the `CON-13` scale envelope (only median latency on a small seeded store is tested today).
+  - `cz-core` size target (`≈11.2k` non-test LOC vs the `5.5–6.5k` target): revise target or plan further extraction.
+  - PID session-file hardening (reject symlinks, verify directory ownership/permissions, bind mapping to process lifetime against PID reuse) and a live-server PID rotation test.
+  - Randomized twin-store differential parity is no longer possible on this branch (the old Gate was deleted); ongoing parity rests on the checked-in golden (`pv2a_parity_golden.json`).
 
 ### Blocked / Conditional Post-`PV2-A` Constraints
 

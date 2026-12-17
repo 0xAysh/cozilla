@@ -9,6 +9,8 @@
 
 **December 16 follow-up (`PV2-A` ready).** `PV2-A` is scoped strictly to extracting `cz-coding` on v3 storage (`user_version = 3`; no v4 DDL, no `state_slots`/`links`, no `mem rpc`/`sdk/ts`). `PV2-A` resolves `PRV-04` (single `BEGIN IMMEDIATE` `commit_recall` with single-source visibility revalidation and render-only-allowed retry loop, without `SessionRevision`, preserving v3 turn-ledger semantics), `PRV-06` (`list_events`, `get_events`, `list_items`, exact `scope_stats`), `PRV-07` (`ScoringProfile` and `EchoMarker` seams on `KernelConfig`, PID helpers moved to launch adapters), `PRV-18` (`cargo tree --depth 1`), `PRV-19` (dropped `5.5–6.5k` LOC alarm for v3 extraction), `PRV-21` (retaining v3 `session_state` and separate `session_turns` eliminates single-blob `meta_json` contention), `PRV-23` (fixed in [docs/pre-vs-02.md](../docs/pre-vs-02.md)), and `PRV-27` (`SearchHit.{raw_bm25, pinned}` already exist). `PRV-08` is rejected per [09](09-WORK-PACKETS.md). `PRV-01`..`PRV-03`, `PRV-05`, `PRV-09`..`PRV-16`, `PRV-20`, `PRV-22`, and `PRV-24`..`PRV-26` remain deferred to `VS-02`, `VS-04`, or conditional `PV2-B` with `RT-31`..`RT-41` assigned in [08](08-VERIFICATION-AND-EVALS.md). [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), v4 DDL, and `PV2-B` remain blocked.
 
+**2026-12-17 follow-up (`PV2-A` done).** `PV2-A` landed; `PRV-04`/`06`/`07`/`18`/`21`/`23`/`27` resolved as recorded in [09](09-WORK-PACKETS.md) (`PRV-19` size-target revision stays tracked as a `PV2-A` follow-up in [09](09-WORK-PACKETS.md)); remaining `PRV` items stay deferred as recorded.
+
 Finding IDs use the prefix `PRV-` (Pre-VS-02 Review). Each carries a severity (`Critical` / `High` / `Medium` / `Low`) and a confidence level (`high` / `moderate` / `low`).
 
 ---
