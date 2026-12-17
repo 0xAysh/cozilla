@@ -457,7 +457,12 @@ fn resolve_canonical_parent(
 /// or harness target whose canonical path (following leaf symlinks) or canonical parent lies
 /// inside the workspace's Git worktree root, regardless of whether the Scope Binding is explicit
 /// or auto-bound.
+///
+/// Discovers the enclosing Git worktree from the raw `launch_cwd` when `binding.workspace_root`
+/// is absent (e.g. a cwd containing characters rejected by `WorkspaceRoot::parse`), and fails
+/// closed with `InvalidInput` when no starting path is available at all.
 fn check_inv03_guard(
+    launch: &LaunchConfig,
     binding: &LaunchBinding,
     mem_home: &Path,
     db_path: &Path,
@@ -477,14 +482,24 @@ fn check_inv03_guard(
     }
 
     let wt_root = match &binding.worktree_root {
-        Some(raw_wt_root) => fs::canonicalize(raw_wt_root).unwrap_or_else(|_| raw_wt_root.clone()),
-        None => match binding.workspace_root.as_deref() {
-            Some(ws) => match crate::auto_scope::discover_git_worktree_root(ws)? {
-                Some(discovered) => discovered,
-                None => return Ok(()),
-            },
-            None => return Ok(()),
-        },
+        Some(raw_wt_root) => {
+            Some(fs::canonicalize(raw_wt_root).unwrap_or_else(|_| raw_wt_root.clone()))
+        }
+        None => {
+            let start_dir = match binding.workspace_root.as_deref() {
+                Some(ws) => launch.resolve_path_against_launch_cwd(ws)?,
+                None => launch.launch_cwd.clone().ok_or_else(|| {
+                    KernelError::InvalidInput(
+                        "cannot verify INV-03 Git worktree guard without a workspace root or launch working directory; pass --workspace-root"
+                            .to_owned(),
+                    )
+                })?,
+            };
+            crate::auto_scope::discover_git_worktree_root(&start_dir)?
+        }
+    };
+    let Some(wt_root) = wt_root else {
+        return Ok(());
     };
 
     if canon_mem_home_parent.starts_with(&wt_root) || canon_mem_home.starts_with(&wt_root) {
@@ -1859,7 +1874,7 @@ fn preflight_init(
     let mem_home = launch.resolve_path_against_launch_cwd(&launch.mem_home)?;
     let db_path = launch.resolve_path_against_launch_cwd(&launch.db_path)?;
     let targets = planned_target_paths(launch, harness)?;
-    check_inv03_guard(&binding, &mem_home, &db_path, &targets)?;
+    check_inv03_guard(launch, &binding, &mem_home, &db_path, &targets)?;
     check_db_path_not_symlink(&db_path)?;
     if !print {
         check_no_symlinked_targets(harness, &targets)?;

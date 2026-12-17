@@ -1797,3 +1797,87 @@ fn missing_dir_with_parent_or_cur_dir_traversal_is_rejected_without_creating_any
     assert_eq!(parse_stdout_json(&io3)["code"], "ERR_INVALID_INPUT");
     assert!(!env.scratch_dir.join("absent").exists());
 }
+
+#[test]
+fn unrepresentable_cwd_still_enforces_inv03_and_missing_start_path_fails_closed() {
+    let env = TestEnv::new(4075);
+
+    // Case 1 (Unix): cwd contains a newline (`WorkspaceRoot::parse` rejects it, leaving
+    // `workspace_root = None`), `MEM_SCOPE` binds explicitly, and `MEM_HOME` lies inside the repo.
+    // The INV-03 guard MUST discover the repo from raw `launch_cwd` and refuse with exit 3.
+    #[cfg(unix)]
+    {
+        let newline_dir_in_repo = env.repo_dir.join("line\nbreak");
+        fs::create_dir_all(&newline_dir_in_repo).unwrap();
+        let bad_mem_home = env.repo_dir.join("bad-place");
+        let launch_in = env.launch_with_env(
+            &newline_dir_in_repo,
+            &[
+                ("MEM_SCOPE", "repo:demo"),
+                ("MEM_HOME", bad_mem_home.to_str().unwrap()),
+            ],
+        );
+        assert!(
+            launch_in.workspace_root.is_none(),
+            "newline cwd must not parse as WorkspaceRoot"
+        );
+        assert!(launch_in.launch_cwd.is_some());
+
+        let (code_in, io_in) = run_cli(&env.dummy_kernel, &launch_in, &["mem", "--json", "init"]);
+        assert_eq!(
+            code_in,
+            3,
+            "stdout={} stderr={}",
+            io_in.stdout_str(),
+            io_in.stderr_str()
+        );
+        assert_eq!(parse_stdout_json(&io_in)["code"], "ERR_PRIVILEGE_VIOLATION");
+        assert!(!bad_mem_home.exists());
+
+        // Case 2: newline cwd OUTSIDE any Git repo + explicit `MEM_SCOPE` + outside `MEM_HOME`
+        // succeeds because the walk completed cleanly and found no `.git`.
+        let newline_dir_outside = env.scratch_dir.join("outside\nbreak");
+        fs::create_dir_all(&newline_dir_outside).unwrap();
+        let ok_mem_home = env.scratch_dir.join("ok-mem-home-newline");
+        let launch_out = env.launch_with_env(
+            &newline_dir_outside,
+            &[
+                ("MEM_SCOPE", "repo:demo"),
+                ("MEM_HOME", ok_mem_home.to_str().unwrap()),
+            ],
+        );
+        let (code_out, io_out) =
+            run_cli(&env.dummy_kernel, &launch_out, &["mem", "--json", "init"]);
+        assert_eq!(
+            code_out,
+            0,
+            "stdout={} stderr={}",
+            io_out.stdout_str(),
+            io_out.stderr_str()
+        );
+        assert!(ok_mem_home.is_dir());
+    }
+
+    // Case 3: No starting path at all (`workspace_root = None`, `launch_cwd = None`) MUST fail
+    // closed with exit 2 (`ERR_INVALID_INPUT`) without creating `$MEM_HOME`.
+    let no_start_mem_home = env.scratch_dir.join("no-start-mem-home");
+    let mut launch_none = LaunchConfig::for_test(
+        no_start_mem_home.clone(),
+        no_start_mem_home.join("store.db"),
+    );
+    launch_none.env_scope = Some(ScopeId::parse("repo:demo").unwrap());
+    launch_none.mem_binary = Some(env.mem_bin.clone());
+    assert!(launch_none.workspace_root.is_none());
+    assert!(launch_none.launch_cwd.is_none());
+
+    let (code_none, io_none) = run_cli(&env.dummy_kernel, &launch_none, &["mem", "--json", "init"]);
+    assert_eq!(
+        code_none,
+        2,
+        "stdout={} stderr={}",
+        io_none.stdout_str(),
+        io_none.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_none)["code"], "ERR_INVALID_INPUT");
+    assert!(!no_start_mem_home.exists());
+}
