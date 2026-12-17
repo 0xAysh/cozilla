@@ -138,13 +138,52 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
         ));
     }
 
-    launch.ensure_launch_scopes(kernel, &binding)?;
-    let scope_chain = binding.chain;
     let author = launch.author_or_default()?;
 
     match event {
         HookEvent::UserPromptSubmit => {
             let payload_turn_id = resolve_payload_turn_id(payload)?;
+
+            // Guard same-id retries BEFORE any write (`CLI-06c`, `RT-42`):
+            // (a) already finalized => never reopen or call `run_gate`;
+            // (b) unfinalized in another Scope => `PrivilegeViolation` before any write;
+            // (c) unfinalized in same Scope => preserve original cursor (`transcript_offset`).
+            let preserved_cursor = if let Some(tid) = payload_turn_id.as_deref()
+                && let Some(existing) = kernel.get_turn(session_id, Some(tid))?
+            {
+                if existing.finalized {
+                    let _ = writeln!(
+                        io.stderr,
+                        "mem hook warning: turn '{tid}' is already finalized; skipping retry"
+                    );
+                    if as_json {
+                        write_stdout_line(
+                            io.stdout,
+                            &serde_json::to_string(&json!({
+                                "skipped": "turn_already_finalized",
+                                "turn_id": existing.turn_id,
+                            }))?,
+                        )?;
+                    }
+                    return Ok(());
+                }
+                let existing_scope = existing
+                    .cursor
+                    .as_ref()
+                    .and_then(|value| value.get("scope"))
+                    .and_then(Value::as_str);
+                if existing_scope != Some(binding.chain.primary.as_str()) {
+                    return Err(KernelError::PrivilegeViolation(
+                        "retry turn_id belongs to a different scope".to_owned(),
+                    ));
+                }
+                existing.cursor
+            } else {
+                None
+            };
+
+            launch.ensure_launch_scopes(kernel, &binding)?;
+            let scope_chain = binding.chain;
 
             // Recover any missed prior Stop BEFORE `run_gate` starts the new turn (`CLI-06c`).
             // Pass the incoming turn id so a harness retry of the same prompt never consumes its
@@ -165,13 +204,21 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 }
             };
 
-            let mut turn_cursor = payload
-                .get("transcript_path")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .and_then(transcript_cursor)
-                .unwrap_or_else(|| json!({}));
-            turn_cursor["scope"] = json!(scope_chain.primary);
+            let turn_cursor = if let Some(cursor) = preserved_cursor {
+                // Preserve the original cursor (`scope`, `transcript_path`, `transcript_offset`)
+                // across a same-id retry (`CLI-06c`). Known kernel limitation: `cz-core`'s turn
+                // upsert still replaces `trace_ids_json` with the retried Gate's trace list.
+                cursor
+            } else {
+                let mut cursor = payload
+                    .get("transcript_path")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.trim().is_empty())
+                    .and_then(transcript_cursor)
+                    .unwrap_or_else(|| json!({}));
+                cursor["scope"] = json!(scope_chain.primary);
+                cursor
+            };
 
             let prompt = payload
                 .get("prompt")
@@ -235,6 +282,8 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(())
         }
         HookEvent::PostToolUse => {
+            launch.ensure_launch_scopes(kernel, &binding)?;
+            let scope_chain = binding.chain;
             let tool_name = payload
                 .get("tool_name")
                 .and_then(Value::as_str)
@@ -286,6 +335,8 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(())
         }
         HookEvent::Stop => {
+            launch.ensure_launch_scopes(kernel, &binding)?;
+            let scope_chain = binding.chain;
             let payload_turn_id = resolve_payload_turn_id(payload)?;
             let explicit_ref = hook_identifier(payload, "external_ref")?;
 

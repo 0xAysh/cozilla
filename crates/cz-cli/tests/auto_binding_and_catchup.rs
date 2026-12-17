@@ -1675,7 +1675,47 @@ fn catchup_tombstoned_event_is_never_resurrected_by_delayed_stop_or_rerun() {
     assert!(scope_events(&kernel, &scope).is_empty());
 
     // 5. Direct catch-up against an unfinalized turn whose `external_ref` is ALREADY tombstoned:
-    //    must return status `tombstoned`, leave the turn unfinalized (mirroring Stop), and never resurrect.
+    //    seed an already-tombstoned Event for `turn_tomb_direct` (without reopening finalized `turn_tomb_1`),
+    //    then submit `turn_tomb_direct`, append the same body, and run `mem catchup`. It must return
+    //    status `tombstoned`, leave the turn unfinalized (mirroring Stop), and never resurrect.
+    let sid_tomb = SessionId::parse("sess_tomb_1").unwrap();
+    let author_tomb = AuthorId::parse("local:human").unwrap();
+    let seeded_ev_id = kernel
+        .ingest(vec![IngestRequest {
+            scope: scope.clone(),
+            parent_scope: None,
+            auto_create_scope: true,
+            channel: ChannelName::parse("claude-code").unwrap(),
+            event_time: EpochMs(10),
+            author: author_tomb.clone(),
+            session_id: Some(sid_tomb.clone()),
+            bound_session_id: Some(sid_tomb.clone()),
+            external_ref: Some(format!(
+                "hook:stop-v2:{}:{}:turn_tomb_direct",
+                sid_tomb.as_str().len(),
+                sid_tomb.as_str()
+            )),
+            entities: String::new(),
+            title: "agent turn".to_owned(),
+            body: secret_body.to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({ "capture": "assistant" }),
+        }])
+        .unwrap()[0]
+        .event_id
+        .clone()
+        .unwrap();
+    kernel
+        .forget(
+            cz_core::TombstoneTarget::Event(seeded_ev_id.clone()),
+            cz_core::ForgetMode::Hide,
+            "pre-tombstoned direct catchup test",
+            HumanApproval::from_explicit_human(author_tomb, "hide pre-seeded turn").unwrap(),
+        )
+        .unwrap();
+
     let transcript2 = dir.path().join("tombstone_direct.jsonl");
     fs::write(&transcript2, "").unwrap();
     let (c2, io2) = run_cli(
@@ -1691,8 +1731,8 @@ fn catchup_tombstoned_event_is_never_resurrected_by_delayed_stop_or_rerun() {
         ],
         &json!({
             "session_id": "sess_tomb_1",
-            "turn_id": "turn_tomb_1",
-            "prompt": "Re-submitted same turn id",
+            "turn_id": "turn_tomb_direct",
+            "prompt": "Fresh turn whose ref is already tombstoned",
             "transcript_path": transcript2.to_str().unwrap(),
         })
         .to_string(),
@@ -1725,14 +1765,11 @@ fn catchup_tombstoned_event_is_never_resurrected_by_delayed_stop_or_rerun() {
     assert_eq!(cu3, 0, "stderr={}", cu3_io.stderr_str());
     let cu3_json = parse_stdout_json(&cu3_io);
     assert_eq!(cu3_json["status"], "tombstoned");
-    assert_eq!(cu3_json["event_id"], ev_id);
+    assert_eq!(cu3_json["event_id"], seeded_ev_id.as_str());
     assert_eq!(cu3_json["finalized"], false);
     assert!(
         !kernel
-            .get_turn(
-                &SessionId::parse("sess_tomb_1").unwrap(),
-                Some("turn_tomb_1")
-            )
+            .get_turn(&sid_tomb, Some("turn_tomb_direct"))
             .unwrap()
             .unwrap()
             .finalized
@@ -3843,4 +3880,237 @@ fn next_prompt_scope_mismatch_finalizes_prior_turn_without_reading_shared_transc
     let events_b = scope_events(&kernel, &scope_b);
     assert_eq!(events_b.len(), 1);
     assert_eq!(events_b[0].body, "B only");
+}
+
+#[test]
+fn same_turn_id_retry_preserves_cursor_rejects_cross_scope_and_never_reopens_finalized() {
+    let (dir, launch, kernel) = open_sim_kernel(2306);
+    let scope_a = ScopeId::parse("repo:retry_guard_a").unwrap();
+    let scope_b = ScopeId::parse("repo:retry_guard_b").unwrap();
+    let transcript = dir.path().join("retry_guard.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid_str = "sess_retry_guard";
+    let sid = SessionId::parse(sid_str).unwrap();
+
+    // 1. Submit turn X in scope A with empty transcript (offset 0).
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_a.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_x",
+            "prompt": "Initial prompt in scope A",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    let orig_cursor = kernel
+        .get_turn(&sid, Some("turn_x"))
+        .unwrap()
+        .unwrap()
+        .cursor
+        .unwrap();
+    assert_eq!(orig_cursor["transcript_offset"], 0);
+    assert_eq!(orig_cursor["scope"], scope_a.as_str());
+
+    // Append assistant output while turn X is in-flight.
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "model": "claude-retry-orig",
+            "content": "Original answer written before retry"
+        }),
+    );
+
+    // 2. Case (b): unfinalized turn X retried from scope B -> ERR_PRIVILEGE_VIOLATION before any write.
+    let traces_before_b = kernel.list_traces(50, None).unwrap().len();
+    let (cb, io_b) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_b.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_x",
+            "prompt": "Cross-scope retry attempt",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cb, 1, "stdout={} stderr={}", io_b.stdout_str(), io_b.stderr_str());
+    assert_eq!(parse_stdout_json(&io_b)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert_eq!(kernel.list_traces(50, None).unwrap().len(), traces_before_b);
+    let turn_after_b = kernel.get_turn(&sid, Some("turn_x")).unwrap().unwrap();
+    assert!(!turn_after_b.finalized);
+    assert_eq!(turn_after_b.cursor.as_ref().unwrap(), &orig_cursor);
+
+    // 3. Case (c): unfinalized turn X retried in same scope A -> preserves original cursor/offset
+    //    so a subsequent transcript-only Stop (no inline text) still recovers the original answer.
+    let (cc, io_c) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_a.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_x",
+            "prompt": "Same-scope retry",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cc, 0, "stderr={}", io_c.stderr_str());
+    let resp_c = parse_stdout_json(&io_c);
+    assert_eq!(resp_c["catchup"]["status"], "current_turn");
+    let turn_after_c = kernel.get_turn(&sid, Some("turn_x")).unwrap().unwrap();
+    assert!(!turn_after_c.finalized);
+    assert_eq!(
+        turn_after_c.cursor.as_ref().unwrap()["transcript_offset"],
+        0,
+        "retry must preserve original transcript_offset rather than advancing to EOF"
+    );
+
+    // Stop WITHOUT inline assistant text MUST still recover the original answer from offset 0.
+    let (sc, sio) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope_a.as_str()],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_x",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(sc, 0, "stderr={}", sio.stderr_str());
+    let stop_json = parse_stdout_json(&sio);
+    assert_eq!(stop_json["capture"], "assistant");
+    assert!(stop_json["event_id"].is_string());
+    let events_a = scope_events(&kernel, &scope_a);
+    assert_eq!(events_a.len(), 1);
+    assert_eq!(events_a[0].body, "Original answer written before retry");
+    assert!(
+        kernel
+            .get_turn(&sid, Some("turn_x"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 4. Case (a): finalized turn X retried in JSON mode -> exit 0, skipped JSON, stderr warning,
+    //    no run_gate call (no new trace, turn remains finalized).
+    let traces_before_fin = kernel.list_traces(50, None).unwrap().len();
+    let (ca_json, io_a_json) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_a.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_x",
+            "prompt": "Retry after finalized (json)",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ca_json, 0, "stderr={}", io_a_json.stderr_str());
+    assert!(
+        io_a_json.stderr_str().contains("already finalized"),
+        "expected stderr warning, got: {}",
+        io_a_json.stderr_str()
+    );
+    let skipped_json = parse_stdout_json(&io_a_json);
+    assert_eq!(skipped_json["skipped"], "turn_already_finalized");
+    assert_eq!(skipped_json["turn_id"], "turn_x");
+    assert_eq!(
+        kernel.list_traces(50, None).unwrap().len(),
+        traces_before_fin,
+        "finalized retry must not invoke run_gate"
+    );
+    assert!(
+        kernel
+            .get_turn(&sid, Some("turn_x"))
+            .unwrap()
+            .unwrap()
+            .finalized,
+        "finalized turn must never reopen"
+    );
+
+    // 5. Case (a) in text mode -> exit 0, empty stdout, stderr warning, still finalized.
+    let (ca_text, io_a_text) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope_a.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": "turn_x",
+            "prompt": "Retry after finalized (text)",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ca_text, 0, "stderr={}", io_a_text.stderr_str());
+    assert!(
+        io_a_text.stdout.is_empty(),
+        "text mode finalized retry must print nothing on stdout, got: {}",
+        io_a_text.stdout_str()
+    );
+    assert!(
+        io_a_text.stderr_str().contains("already finalized"),
+        "expected stderr warning in text mode, got: {}",
+        io_a_text.stderr_str()
+    );
+    assert_eq!(
+        kernel.list_traces(50, None).unwrap().len(),
+        traces_before_fin
+    );
+    assert!(
+        kernel
+            .get_turn(&sid, Some("turn_x"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
 }
