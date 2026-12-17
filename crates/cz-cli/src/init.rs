@@ -1713,7 +1713,22 @@ fn check_db_path_not_symlink(db_path: &Path) -> Result<(), KernelError> {
             "refusing to open symlinked store '{}'",
             db_path.display()
         ))),
-        Ok(_) => Ok(()),
+        Ok(meta) => {
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                if meta.nlink() > 1 {
+                    return Err(KernelError::PrivilegeViolation(format!(
+                        "refusing to open hard-linked store '{}' (link count {} > 1); SQLite modifies the file in place and could mutate another linked path",
+                        db_path.display(),
+                        meta.nlink()
+                    )));
+                }
+            }
+            #[cfg(not(unix))]
+            let _ = meta;
+            Ok(())
+        }
         Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
         Err(err) => Err(KernelError::Storage(format!(
             "failed inspecting store '{}': {err}",

@@ -2033,3 +2033,46 @@ fn mem_home_symlink_with_trailing_slash_or_dot_is_refused_without_modifying_targ
         assert!(!real_dir.join("store.db").exists());
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn hard_linked_store_db_is_refused_with_privilege_violation_and_bytes_unchanged() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let env = TestEnv::new(4077);
+    let in_tree_file = env.repo_dir.join("tracked-target.txt");
+    let orig_bytes = b"tracked worktree sentinel\n";
+    fs::write(&in_tree_file, orig_bytes).unwrap();
+
+    let mem_home = env.scratch_dir.join("mem-home-hardlink");
+    fs::create_dir_all(&mem_home).unwrap();
+    fs::set_permissions(&mem_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let db_path = mem_home.join("store.db");
+    fs::hard_link(&in_tree_file, &db_path).unwrap();
+
+    let launch = env.launch_with_env(&env.repo_dir, &[("MEM_HOME", mem_home.to_str().unwrap())]);
+    let (code, io) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code,
+        3,
+        "stdout={} stderr={}",
+        io.stdout_str(),
+        io.stderr_str()
+    );
+    let err = parse_stdout_json(&io);
+    assert_eq!(err["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(
+        err["message"]
+            .as_str()
+            .unwrap()
+            .to_ascii_lowercase()
+            .contains("hard-link"),
+        "error message must explain hard-link restriction: {err}"
+    );
+    assert_eq!(fs::read(&in_tree_file).unwrap(), orig_bytes);
+    assert!(!env.home_dir.join(".claude").exists());
+}

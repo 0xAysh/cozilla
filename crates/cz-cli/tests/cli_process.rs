@@ -385,3 +385,38 @@ fn init_process_resolves_relative_db_and_harness_against_launch_cwd_not_workspac
     assert!(!repo_dir.join("rel.db").exists());
     assert!(!repo_dir.join("rel-claude").exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn init_process_refuses_hard_linked_store_db_before_opening_sqlite() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&mem_home).unwrap();
+    fs::set_permissions(&mem_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let repo_dir = init_git_repo(&root_canon.join("repo"), &home_dir);
+
+    let in_tree_file = repo_dir.join("empty-worktree-file");
+    fs::write(&in_tree_file, b"").unwrap();
+    let db_path = mem_home.join("store.db");
+    fs::hard_link(&in_tree_file, &db_path).unwrap();
+
+    let out = run_mem_process(&repo_dir, &home_dir, &mem_home, &[], &["--json", "init"]);
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert_eq!(parse_stdout_json(&out)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert_eq!(
+        fs::read(&in_tree_file).unwrap(),
+        b"",
+        "hard-linked worktree file must stay completely unchanged"
+    );
+}
