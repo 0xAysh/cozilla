@@ -604,6 +604,26 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
         })
         .unwrap();
     assert!(after_hide.hits.is_empty());
+    let target = item_hide.item.id.as_str();
+    for args in [
+        &["mem", "forget", target, "--reason", "check"][..],
+        &["mem", "--json", "forget", target, "--reason", "check"],
+        &[
+            "mem", "forget", target, "--reason", "check", "--yes", "--purge",
+        ],
+    ] {
+        let mut tty = ScriptedTtyApproval::interactive("cancel");
+        let (code, io) = run_cli(&hide_kernel, &launch, args, "", &mut tty);
+        let preview = if args.contains(&"--yes") {
+            assert_eq!(code, 3);
+            tty.prompt_log_str()
+        } else {
+            assert_eq!(code, 2);
+            io.stdout_str()
+        };
+        assert!(preview.contains("[withheld]"));
+        assert!(!preview.contains("uniqueTokenHideAlpha"));
+    }
     drop(hide_kernel);
     drop(kernel);
 

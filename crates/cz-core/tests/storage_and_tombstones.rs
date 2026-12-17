@@ -66,6 +66,192 @@ fn save_req(
     }
 }
 
+fn review_scope(kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>) -> RequestContext {
+    let ctx = ctx_for("repo:review", &[], "cli");
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: ctx.binding().primary.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    ctx
+}
+
+#[test]
+fn review_quarantine_cannot_change_forgotten_successor_shadowing() {
+    let (_dir, kernel) = open_test_kernel();
+    let ctx = review_scope(&kernel);
+    let approval = HumanApproval::from_explicit_human(ctx.author_id().clone(), "forget").unwrap();
+    let save = |title| save_req(ctx.clone(), "repo:review", title, None, false, None);
+    let cause = kernel.save_item(save("unreliable")).unwrap().item;
+    let hidden = kernel.save_item(save("old")).unwrap().item;
+    let visible = kernel.save_item(save("valid")).unwrap().item;
+    let mut active = save("successor");
+    active.supersedes_id = Some(hidden.id);
+    active.relies_on.push(cause.id.clone());
+    let mut pending = save("unapproved");
+    pending.supersedes_id = Some(visible.id.clone());
+    pending.root_id = Some(cause.root_id);
+    pending.pinned = true;
+    for request in [active, pending] {
+        let item = kernel.save_item(request).unwrap().item;
+        kernel
+            .forget(
+                TombstoneTarget::Item(item.id.clone()),
+                ForgetMode::Hide,
+                "forget",
+                approval.clone(),
+            )
+            .unwrap();
+        assert!(matches!(
+            kernel.quarantine_item(&item.id, "late action"),
+            Err(KernelError::ItemNotFound(_))
+        ));
+    }
+    let report = kernel.quarantine_item(&cause.id, "cascade").unwrap();
+    assert!(report.retired_copies.is_empty());
+    assert!(report.quarantined_dependents.is_empty());
+    let diff = kernel.diff(&ctx, ctx.binding(), EpochMs(0)).unwrap();
+    assert_eq!(diff.items, [visible]);
+}
+
+#[test]
+fn review_forget_preview_withholds_tainted_and_forgotten_payloads() {
+    let (_dir, kernel) = open_test_kernel();
+    let ctx = review_scope(&kernel);
+    let approval = HumanApproval::from_explicit_human(ctx.author_id().clone(), "forget").unwrap();
+    for channel in ["web", "cli"] {
+        let mut request = save_req(
+            ctx_for("repo:review", &[], channel),
+            "repo:review",
+            "private title",
+            None,
+            false,
+            None,
+        );
+        request.kind = "private_kind".to_owned();
+        let event = kernel
+            .ingest(vec![IngestRequest {
+                scope: request.scope.clone(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: request.ctx.channel().clone(),
+                event_time: EpochMs(1),
+                author: ctx.author_id().clone(),
+                session_id: None,
+                bound_session_id: None,
+                external_ref: None,
+                entities: String::new(),
+                title: request.title.clone(),
+                body: request.body.clone(),
+                raw: String::new(),
+                kind: request.kind.clone(),
+                root_id: None,
+                meta: json!({}),
+            }])
+            .unwrap()[0]
+            .event_id
+            .clone()
+            .unwrap();
+        let item = kernel.save_item(request).unwrap().item;
+        for target in [
+            TombstoneTarget::Item(item.id),
+            TombstoneTarget::Event(event),
+        ] {
+            let preview = || kernel.inspect_forget_target(&target).unwrap();
+            let before = preview();
+            assert_eq!(before.kind.contains("private"), channel == "cli");
+            assert_eq!(before.title.contains("private"), channel == "cli");
+            for mode in [ForgetMode::Hide, ForgetMode::Purge] {
+                kernel
+                    .forget(target.clone(), mode, "forget", approval.clone())
+                    .unwrap();
+                let after = preview();
+                assert!(after.already_tombstoned);
+                assert!(!after.kind.contains("private"));
+                assert!(!after.title.contains("private"));
+            }
+        }
+    }
+}
+
+#[test]
+fn review_redacts_reasons_before_formatting_or_persisting_them() {
+    let (dir, kernel) = open_test_kernel();
+    let ctx = review_scope(&kernel);
+    let session = ctx.session_id().unwrap();
+    let reason = "LOCAL_API_KEY=syntheticCredentialCanary";
+    let approval = HumanApproval::from_explicit_human(ctx.author_id().clone(), reason).unwrap();
+    let state = kernel
+        .mark_session_tainted(session, &ctx.binding().primary, ctx.author_id(), reason)
+        .unwrap();
+    let item = kernel
+        .save_item(save_req(
+            ctx.clone(),
+            "repo:review",
+            "pending",
+            None,
+            false,
+            None,
+        ))
+        .unwrap()
+        .item;
+    kernel
+        .clear_session_taint(session, approval.clone())
+        .unwrap();
+    kernel
+        .approve_item(&item.id, false, approval.clone())
+        .unwrap();
+    kernel.quarantine_item(&item.id, reason).unwrap();
+    kernel
+        .forget(
+            TombstoneTarget::Item(item.id),
+            ForgetMode::Hide,
+            reason,
+            approval,
+        )
+        .unwrap();
+    let diff = kernel.diff(&ctx, ctx.binding(), EpochMs(0)).unwrap();
+    let redacted = "LOCAL_API_KEY=[REDACTED:SECRET]";
+    assert_eq!(state.taint_reason.as_deref(), Some(redacted));
+    assert_eq!(diff.tombstones[0].reason, redacted);
+    assert_eq!(diff.events.len(), 2);
+    for event in diff.events {
+        assert!(event.body.contains(redacted));
+        assert_eq!(event.meta["reason"], redacted);
+    }
+    for file in ["store.db", "store.db-wal"] {
+        let bytes = std::fs::read(dir.path().join(file)).unwrap();
+        assert!(!String::from_utf8_lossy(&bytes).contains("syntheticCredentialCanary"));
+    }
+}
+
+#[test]
+fn review_provenance_limits_preserve_scoped_item_readability() {
+    let (_dir, kernel) = open_test_kernel();
+    let ctx = review_scope(&kernel);
+    let mut request = save_req(ctx.clone(), "repo:review", "evidence", None, false, None);
+    for sources in [
+        vec!["é".repeat(257)],
+        vec!["\\".repeat(512); 128],
+        vec!["x".repeat(1_048_576)],
+    ] {
+        request.source_ids = sources;
+        assert!(matches!(
+            kernel.save_item(request.clone()),
+            Err(KernelError::PayloadTooLarge(_))
+        ));
+    }
+    request.source_ids = vec!["é".repeat(256); 127];
+    request.source_ids.push("external:example".to_owned());
+    request.body = "x".repeat(256 * 1024);
+    let item = kernel.save_item(request).unwrap().item;
+    let diff = kernel.diff(&ctx, ctx.binding(), EpochMs(0)).unwrap();
+    assert_eq!(diff.items, [item]);
+}
+
 #[test]
 fn sto_01_init_doctor_and_scope_cycle_guard() {
     let (_dir, kernel) = open_test_kernel();

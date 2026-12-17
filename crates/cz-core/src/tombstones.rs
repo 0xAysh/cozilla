@@ -6,6 +6,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
+use crate::sanitize::redact_secrets_str;
 use crate::seams::{Clock, Entropy};
 use crate::types::{
     ForgetMode, ForgetTargetPreview, GateCandidatesPayload, HumanApproval, ItemStatus, ScopeId,
@@ -13,7 +14,7 @@ use crate::types::{
     TrustTier,
 };
 
-/// Inspect an `Event` or `Item` before forgetting so CLI dry-run previews display the actual record (`CLI-02`).
+/// Inspect an erasure target before Human Approval without revealing hidden content (`CLI-02`).
 pub(crate) fn inspect_forget_target(
     conn: &Connection,
     target: &TombstoneTarget,
@@ -22,7 +23,10 @@ pub(crate) fn inspect_forget_target(
         TombstoneTarget::Event(event_id) => {
             let row: Option<(String, String, String, String, bool)> = conn
                 .query_row(
-                    "SELECT e.scope_id, e.kind, e.title, e.trust_tier, (t.target_id IS NOT NULL)
+                    "SELECT e.scope_id,
+                            CASE WHEN t.target_id IS NULL AND e.trust_tier != 'tainted' THEN e.kind ELSE '[withheld]' END,
+                            CASE WHEN t.target_id IS NULL AND e.trust_tier != 'tainted' THEN e.title ELSE '[withheld]' END,
+                            e.trust_tier, (t.target_id IS NOT NULL)
                      FROM events e
                      LEFT JOIN tombstones t ON t.target_id = e.id
                      WHERE e.id = ?1",
@@ -47,7 +51,10 @@ pub(crate) fn inspect_forget_target(
         TombstoneTarget::Item(item_id) => {
             let row: Option<(String, String, String, String, i64, String, bool)> = conn
                 .query_row(
-                    "SELECT i.scope_id, i.kind, i.title, i.status, i.pinned, i.trust_tier,
+                    "SELECT i.scope_id,
+                            CASE WHEN t.target_id IS NULL AND i.trust_tier != 'tainted' AND i.status = 'active' THEN i.kind ELSE '[withheld]' END,
+                            CASE WHEN t.target_id IS NULL AND i.trust_tier != 'tainted' AND i.status = 'active' THEN i.title ELSE '[withheld]' END,
+                            i.status, i.pinned, i.trust_tier,
                             (t.target_id IS NOT NULL)
                      FROM items i
                      LEFT JOIN tombstones t ON t.target_id = i.id
@@ -101,12 +108,13 @@ pub(crate) fn forget_target(
         ));
     }
 
+    let (reason, _) = redact_secrets_str(reason)?;
     // Must be applied outside any transaction so freed SQLite pages are zeroed on purge.
     // Always restore `secure_delete = OFF` on EVERY exit path (including EventNotFound/ItemNotFound/Busy).
     if mode == ForgetMode::Purge {
         conn.execute_batch("PRAGMA secure_delete = ON;")?;
     }
-    let result = forget_target_inner(conn, target, mode, reason, approval, clock, entropy);
+    let result = forget_target_inner(conn, target, mode, &reason, approval, clock, entropy);
     if mode == ForgetMode::Purge {
         let _ = conn.execute_batch("PRAGMA secure_delete = OFF;");
     }

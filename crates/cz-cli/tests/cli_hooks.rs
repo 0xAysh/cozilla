@@ -8,9 +8,9 @@ use cz_cli::{
     BufferedCliIo, Cli, LaunchConfig, ScriptedTtyApproval, TtyApproval, run_cli_with_kernel,
 };
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, Kernel, KernelConfig,
-    RequestContext, ResourceKey, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TraceId,
-    WorkspaceRoot,
+    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, ForgetMode, HumanApproval, IngestRequest,
+    Kernel, KernelConfig, RequestContext, ResourceKey, SaveItemRequest, ScopeChainRequest, ScopeId,
+    SessionId, TombstoneTarget, TraceId, WorkspaceRoot,
 };
 use cz_mcp::McpServer;
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -51,6 +51,257 @@ fn run_cli(
 
 fn parse_stdout_json(io: &BufferedCliIo) -> Value {
     serde_json::from_str(io.stdout_str().trim()).expect("valid JSON on stdout")
+}
+
+#[test]
+fn hook_identity_requires_explicit_scope_and_consistent_session() {
+    let (_dir, mut launch, kernel) = open_sim_kernel("unknown", 1007);
+    launch.harness_pid = Some(7700);
+    let payload = r#"{"session_id":"observed","prompt":"verifySession"}"#;
+    let args = ["mem", "hook", "user-prompt-submit"];
+    let mut tty = ScriptedTtyApproval::Unattended;
+    let (code, io) = run_cli(&kernel, &launch, &args, payload, &mut tty);
+    assert_eq!(code, 1);
+    assert!(io.stdout.is_empty());
+    assert!(io.stderr_str().contains("MEM_SCOPE"));
+
+    launch.env_scope = Some(ScopeId::parse("ws:alpha").unwrap());
+    let (code, io) = run_cli(&kernel, &launch, &args, "{}", &mut tty);
+    assert_eq!(code, 1);
+    assert!(io.stdout.is_empty());
+    assert!(launch.resolve_hook_scopes(Some("ws:beta"), &[]).is_err());
+    assert!(
+        launch
+            .resolve_hook_scopes(None, &["user:other".into()])
+            .is_err()
+    );
+    launch.session_id = Some(SessionId::parse("bound").unwrap());
+    let (code, io) = run_cli(&kernel, &launch, &args, payload, &mut tty);
+    assert_eq!(code, 1);
+    assert!(io.stdout.is_empty());
+    assert!(!launch.mem_home.join("sessions/7700.session").exists());
+    assert!(kernel.list_traces(10, None).unwrap().is_empty());
+}
+
+#[test]
+fn hook_identity_does_not_trust_a_payload_workspace_over_the_launch_root() {
+    let (_dir, mut launch, kernel) = open_sim_kernel("unknown", 1011);
+    launch.workspace_root = Some(WorkspaceRoot::parse("/checkout/original").unwrap());
+    let result = run_turn_hook(
+        &kernel,
+        &launch,
+        "post-tool-use",
+        json!({"session_id":"changed", "cwd":"/elsewhere", "tool_name":"Read",
+               "tool_input":{"file_path":"/elsewhere/file"}}),
+    );
+    assert_eq!(result["tainted"], true);
+}
+
+#[test]
+fn hook_identity_allows_subdirectories_but_rejects_a_different_checkout() {
+    let (dir, mut launch, kernel) = open_sim_kernel("unknown", 1012);
+    let root = dir.path().join("one/project");
+    let sibling = dir.path().join("two/project");
+    fs::create_dir_all(root.join("src")).unwrap();
+    fs::create_dir_all(&sibling).unwrap();
+    launch.workspace_root = Some(WorkspaceRoot::parse(root.to_str().unwrap()).unwrap());
+    let mut payload = json!({"session_id":"local", "cwd":root.join("src"), "prompt":"resume"});
+    let submit = run_turn_hook(&kernel, &launch, "user-prompt-submit", payload.clone());
+    assert!(submit["turn_id"].is_string());
+    payload["cwd"] = json!(sibling);
+    for event in ["user-prompt-submit", "stop"] {
+        let result = run_turn_hook(&kernel, &launch, event, payload.clone());
+        assert_eq!(result["code"], "ERR_PRIVILEGE_VIOLATION");
+    }
+}
+
+#[test]
+fn malformed_stop_identity_never_falls_back_to_the_active_turn() {
+    let (_dir, mut launch, kernel) = open_sim_kernel("unknown", 1016);
+    let session = SessionId::parse("bound").unwrap();
+    launch.session_id = Some(session.clone());
+    let submit = run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({"turn_id":"active"}),
+    );
+    assert_eq!(submit["turn_id"], "active");
+    for mut payload in [
+        json!({"session_id":42}),
+        json!({"turn_id":true}),
+        json!({"turn_id":" "}),
+        json!({"turn_id":"x".repeat(129)}),
+        json!({"external_ref":7}),
+    ] {
+        payload["last_assistant_message"] = json!("wrong reply");
+        let result = run_turn_hook(&kernel, &launch, "stop", payload);
+        assert_eq!(result["code"], "ERR_INVALID_INPUT");
+    }
+    assert!(
+        !kernel
+            .get_turn(&session, Some("active"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+}
+
+#[test]
+fn stop_cannot_read_another_scopes_transcript_or_consume_its_turn() {
+    let (dir, launch, kernel) = open_sim_kernel("unknown", 1014);
+    let path = dir.path().join("session.jsonl");
+    fs::write(&path, "").unwrap();
+    let payload = json!({"session_id":"shared", "turn_id":"one", "transcript_path":path});
+    run_turn_hook(&kernel, &launch, "user-prompt-submit", payload.clone());
+    fs::write(&path, r#"{"type":"assistant","content":"private result"}"#).unwrap();
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", "ws:other"],
+        &payload.to_string(),
+        &mut ScriptedTtyApproval::Unattended,
+    );
+    assert_eq!(code, 1);
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_PRIVILEGE_VIOLATION");
+    let stop = run_turn_hook(&kernel, &launch, "stop", payload);
+    assert_eq!(stop["turn_id"], "one");
+    assert_eq!(stop["capture"], "assistant");
+    assert!(stop["event_id"].is_string());
+}
+
+#[test]
+fn stop_reports_prompt_only_without_attributing_an_assistant_response() {
+    let (_dir, launch, kernel) = open_sim_kernel("unknown", 1015);
+    let payload = json!({"session_id":"incomplete", "prompt":"please investigate"});
+    run_turn_hook(&kernel, &launch, "user-prompt-submit", payload.clone());
+    let stop = run_turn_hook(&kernel, &launch, "stop", payload);
+    assert_eq!(stop["capture"], "prompt_only");
+    assert!(stop["event_id"].is_string());
+    assert_eq!(stop["cited"], Value::Null);
+    assert_eq!(stop["updated_traces"], json!([]));
+}
+
+#[test]
+fn hook_identity_never_restarts_at_byte_zero_after_transcript_truncation() {
+    let (dir, launch, kernel) = open_sim_kernel("unknown", 1013);
+    let path = dir.path().join("transcript.jsonl");
+    fs::write(&path, "old".repeat(100)).unwrap();
+    let payload = json!({"session_id":"truncated", "transcript_path":path});
+    let submit = run_turn_hook(&kernel, &launch, "user-prompt-submit", payload.clone());
+    assert!(submit["turn_id"].is_string());
+    fs::write(&path, r#"{"type":"assistant","content":"wrong turn"}"#).unwrap();
+    let stop = run_turn_hook(&kernel, &launch, "stop", payload);
+    assert_eq!(stop["event_id"], Value::Null);
+    assert_eq!(stop["capture"], "none");
+}
+
+fn run_turn_hook(kernel: &SimKernel, launch: &LaunchConfig, event: &str, payload: Value) -> Value {
+    let (code, io) = run_cli(
+        kernel,
+        launch,
+        &["mem", "--json", "hook", event, "--scope", "ws:turns"],
+        &payload.to_string(),
+        &mut ScriptedTtyApproval::Unattended,
+    );
+    let result = parse_stdout_json(&io);
+    assert_eq!(code, u8::from(result.get("code").is_some()), "{result}");
+    result
+}
+
+#[test]
+fn hook_identity_separates_session_local_turns_and_rejects_changed_retries() {
+    let (_dir, launch, kernel) = open_sim_kernel("unknown", 1008);
+    let mut ids = std::collections::BTreeSet::new();
+    for (session, turn, message) in [
+        ("first", "1", "first result"),
+        ("second", "1", "second result"),
+        ("third", "1", "second result"),
+        ("one:two", "three", "same result"),
+        ("one", "two:three", "same result"),
+    ] {
+        let mut payload = json!({"session_id": session, "turn_id": turn, "prompt": "start"});
+        let submit = run_turn_hook(&kernel, &launch, "user-prompt-submit", payload.clone());
+        assert_eq!(submit["turn_id"], turn);
+        payload["last_assistant_message"] = json!(message);
+        let stop = run_turn_hook(&kernel, &launch, "stop", payload.clone());
+        let id = stop["event_id"].as_str().unwrap();
+        assert!(ids.insert(id.to_owned()), "duplicate for {session}");
+        let retry = run_turn_hook(&kernel, &launch, "stop", payload.clone());
+        assert_eq!(retry["event_id"], id);
+        payload["last_assistant_message"] = json!("different");
+        let conflict = run_turn_hook(&kernel, &launch, "stop", payload);
+        assert_eq!(conflict["code"], "ERR_CONFLICT");
+    }
+}
+
+#[test]
+fn hook_identity_retries_previously_recorded_turns_even_after_purge() {
+    let (_dir, launch, kernel) = open_sim_kernel("unknown", 1009);
+    let session = SessionId::parse("original").unwrap();
+    let author = AuthorId::parse("local:human").unwrap();
+    let legacy = kernel
+        .ingest(vec![IngestRequest {
+            scope: ScopeId::parse("ws:turns").unwrap(),
+            parent_scope: None,
+            auto_create_scope: true,
+            channel: ChannelName::parse("claude-code").unwrap(),
+            event_time: EpochMs(1),
+            author: author.clone(),
+            session_id: Some(session.clone()),
+            bound_session_id: Some(session.clone()),
+            external_ref: Some("hook:stop:1".to_owned()),
+            entities: String::new(),
+            title: "agent turn".to_owned(),
+            body: "original answer".to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        }])
+        .unwrap()[0]
+        .event_id
+        .clone()
+        .unwrap();
+    drop(kernel);
+    let kernel = Kernel::open(
+        launch.kernel_config(None),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(1010),
+    )
+    .unwrap();
+    let mut payload = json!({"session_id": "original", "turn_id": "1", "prompt": "continue"});
+    run_turn_hook(&kernel, &launch, "user-prompt-submit", payload.clone());
+    let conflict = run_turn_hook(&kernel, &launch, "stop", payload.clone());
+    assert_eq!(conflict["code"], "ERR_CONFLICT");
+    assert!(
+        !kernel
+            .get_turn(&session, Some("1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    payload["last_assistant_message"] = json!("original answer");
+    let retry = run_turn_hook(&kernel, &launch, "stop", payload.clone());
+    assert_eq!(retry["event_id"], legacy.as_str());
+    kernel
+        .forget(
+            TombstoneTarget::Event(legacy.clone()),
+            ForgetMode::Purge,
+            "erase",
+            HumanApproval::from_explicit_human(author, "erase").unwrap(),
+        )
+        .unwrap();
+    let retry = run_turn_hook(&kernel, &launch, "stop", payload.clone());
+    assert_eq!(retry["event_id"], legacy.as_str());
+    assert_eq!(retry["capture"], "tombstoned");
+    payload["session_id"] = json!("another");
+    let other = run_turn_hook(&kernel, &launch, "stop", payload.clone());
+    assert_ne!(other["event_id"].as_str().unwrap(), legacy.as_str());
+    payload["external_ref"] = json!("hook:stop:1");
+    let collision = run_turn_hook(&kernel, &launch, "stop", payload);
+    assert_eq!(collision["code"], "ERR_CONFLICT");
 }
 
 fn seed_item(
@@ -173,6 +424,7 @@ fn hook_user_prompt_submit_writes_pid_session_runs_gate_and_sets_cursor() {
     assert_eq!(
         turn.cursor,
         Some(json!({
+            "scope": "repo:hook_ups",
             "transcript_path": transcript_path.to_str().unwrap(),
             "transcript_offset": prior_len,
         }))

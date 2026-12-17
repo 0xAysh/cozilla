@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
+use crate::sanitize::redact_secrets_str;
 use crate::seams::{Clock, Entropy};
 use crate::traces::{record_turn_outcome_in_tx, update_trace_model_if_unknown_in_tx};
 use crate::types::{
@@ -59,6 +60,7 @@ pub(crate) fn mark_session_tainted_in_tx(
             "taint reason must not be empty".to_owned(),
         ));
     }
+    let (reason, _) = redact_secrets_str(reason)?;
     tx.execute(
         "INSERT INTO session_state(
            session_id, scope_id, author_id, tainted, taint_reason, tainted_at, updated_at

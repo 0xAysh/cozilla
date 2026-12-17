@@ -259,22 +259,34 @@ impl LaunchConfig {
         ))
     }
 
-    /// Resolve the `ScopeChainRequest` for `mem hook` from CLI flags, `MEM_SCOPE`/`MEM_EXTRA_ROOTS`, or `"repo:default"`.
+    /// Resolve an explicit hook Scope Binding without widening the launch configuration.
     pub fn resolve_hook_scopes(
         &self,
         cli_scope: Option<&str>,
         cli_extra_roots: &[String],
     ) -> Result<ScopeChainRequest, KernelError> {
-        let primary = match cli_scope {
-            Some(raw) => ScopeId::parse(raw.trim())?,
-            None => match &self.env_scope {
-                Some(env) => env.clone(),
-                None => ScopeId::parse("repo:default")?,
-            },
-        };
+        let primary = cli_scope
+            .map(|raw| ScopeId::parse(raw.trim()))
+            .transpose()?
+            .or_else(|| self.env_scope.clone())
+            .ok_or_else(|| {
+                KernelError::InvalidInput(
+                    "set MEM_SCOPE for this checkout or pass --scope to mem hook".to_owned(),
+                )
+            })?;
         let mut extra_roots = parse_scope_slice(cli_extra_roots)?;
         if extra_roots.is_empty() {
             extra_roots = self.env_extra_roots.clone();
+        }
+        if let Some(bound) = &self.env_scope
+            && (bound != &primary
+                || extra_roots
+                    .iter()
+                    .any(|id| !self.env_extra_roots.contains(id)))
+        {
+            return Err(KernelError::PrivilegeViolation(
+                "hook scope conflicts with MEM_SCOPE or MEM_EXTRA_ROOTS".to_owned(),
+            ));
         }
         Ok(ScopeChainRequest {
             primary,

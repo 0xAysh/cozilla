@@ -753,6 +753,7 @@ impl HumanApproval {
                 "human approval reason must not be empty".to_owned(),
             ));
         }
+        let (reason, _) = crate::sanitize::redact_secrets_str(&reason)?;
         Ok(Self {
             approver,
             reason,
@@ -1417,9 +1418,9 @@ pub struct ForgetTargetPreview {
     pub target_id: TombstoneTarget,
     /// Scope owning the target record.
     pub scope_id: ScopeId,
-    /// Record kind (`fact`, `rule`, `turn`, etc.).
+    /// Record kind, withheld for hidden records.
     pub kind: String,
-    /// Record title (or sanitized placeholder if already purged).
+    /// Record title, withheld for hidden records.
     pub title: String,
     /// Lifecycle status (`Some` for items, `None` for events).
     pub status: Option<ItemStatus>,

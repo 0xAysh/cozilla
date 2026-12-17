@@ -9,6 +9,10 @@ pub enum KernelError {
     #[error("invalid input: {0}")]
     InvalidInput(String),
 
+    /// An immutable reference is already owned by a different source or payload.
+    #[error("conflict: {0}")]
+    Conflict(String),
+
     /// Referenced scope does not exist.
     #[error("scope not found: {0}")]
     ScopeNotFound(String),
@@ -75,6 +79,7 @@ impl KernelError {
     pub const fn wire_code(&self) -> &'static str {
         match self {
             Self::InvalidInput(_) => "ERR_INVALID_INPUT",
+            Self::Conflict(_) => "ERR_CONFLICT",
             Self::ScopeNotFound(_)
             | Self::ItemNotFound(_)
             | Self::EventNotFound(_)
@@ -100,7 +105,7 @@ impl KernelError {
             | Self::ItemNotFound(_)
             | Self::EventNotFound(_)
             | Self::TraceNotFound(_) => 404,
-            Self::ScopeCycle(_) | Self::LineageCycle(_) => 409,
+            Self::Conflict(_) | Self::ScopeCycle(_) | Self::LineageCycle(_) => 409,
             Self::PrivilegeViolation(_) | Self::SandboxDenied(_) => 403,
             Self::Unauthorized(_) => 401,
             Self::QueryTimeout(_) => 408,
@@ -120,7 +125,7 @@ impl KernelError {
             | Self::ItemNotFound(_)
             | Self::EventNotFound(_)
             | Self::TraceNotFound(_) => 4,
-            Self::ScopeCycle(_) | Self::LineageCycle(_) => 5,
+            Self::Conflict(_) | Self::ScopeCycle(_) | Self::LineageCycle(_) => 5,
             Self::QueryTimeout(_) | Self::BudgetExceeded(_) => 6,
             Self::Busy(_) | Self::InvariantViolation(_) | Self::Storage(_) => 10,
         }

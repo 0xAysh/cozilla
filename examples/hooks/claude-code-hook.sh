@@ -62,9 +62,6 @@ if [ -z "$EVENT" ]; then
 fi
 
 MEM_BIN="${MEM_BIN:-mem}"
-RAW_REPO="$(basename "${PWD}" | tr -c 'A-Za-z0-9:._-' '-' | sed 's/^-*//;s/-*$//')"
-SAFE_REPO="${RAW_REPO:-default}"
-SCOPE="${MEM_SCOPE:-repo:${SAFE_REPO}}"
 export MEM_HARNESS_PID="${MEM_HARNESS_PID:-$PPID}"
 
-exec "$MEM_BIN" hook "$EVENT" --scope "$SCOPE"
+exec "$MEM_BIN" hook "$EVENT"

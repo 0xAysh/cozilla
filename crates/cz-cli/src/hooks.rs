@@ -7,8 +7,7 @@ use serde_json::{Value, json};
 
 use cz_core::{
     ChannelName, Clock, Entropy, FinalizeTurnRequest, GateRequest, IngestRequest, Kernel,
-    KernelError, ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs, WorkspaceRoot,
-    write_pid_session_file,
+    KernelError, ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs, write_pid_session_file,
 };
 
 use crate::config::LaunchConfig;
@@ -53,6 +52,16 @@ pub fn extract_model_from_payload(payload: &Value) -> Option<String> {
         .map(str::to_owned)
 }
 
+fn hook_identifier<'a>(payload: &'a Value, field: &str) -> Result<Option<&'a str>, KernelError> {
+    match payload.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) if !value.trim().is_empty() => Ok(Some(value)),
+        _ => Err(KernelError::InvalidInput(format!(
+            "hook {field} must be a nonblank string"
+        ))),
+    }
+}
+
 /// Execute a harness hook against an already-opened `Kernel` using injected `LaunchConfig` and `CliIo`.
 pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
@@ -63,50 +72,53 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
     payload: &Value,
     io: &mut CliIo<'_>,
 ) -> Result<(), KernelError> {
-    let payload_session = payload
-        .get("session_id")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
+    let payload_session = hook_identifier(payload, "session_id")?
         .map(SessionId::parse)
         .transpose()?;
-    let session_id = payload_session
-        .clone()
-        .or_else(|| launch.session_id.clone());
-
-    let payload_root = payload
-        .get("cwd")
-        .and_then(Value::as_str)
-        .filter(|s| !s.trim().is_empty())
-        .map(WorkspaceRoot::parse)
-        .transpose()?;
-    let effective_root = payload_root
-        .clone()
-        .or_else(|| launch.workspace_root.clone());
+    if let (Some(bound), Some(observed)) = (&launch.session_id, &payload_session)
+        && bound != observed
+    {
+        return Err(KernelError::PrivilegeViolation(
+            "hook session_id conflicts with the launch session".to_owned(),
+        ));
+    }
+    let session_id = launch
+        .session_id
+        .as_ref()
+        .or(payload_session.as_ref())
+        .ok_or_else(|| {
+            KernelError::InvalidInput(
+                "mem hook requires MEM_SESSION_ID or a harness session_id".to_owned(),
+            )
+        })?;
+    let outside_workspace = payload.get("cwd").is_some_and(|cwd| {
+        let observed = cwd.as_str().and_then(|path| fs::canonicalize(path).ok());
+        let bound = launch
+            .workspace_root
+            .as_ref()
+            .and_then(|root| fs::canonicalize(root.as_str()).ok());
+        observed
+            .zip(bound)
+            .is_none_or(|(path, root)| !path.starts_with(root))
+    });
+    if outside_workspace && event != HookEvent::PostToolUse {
+        return Err(KernelError::PrivilegeViolation(
+            "cannot verify hook cwd under the launch root; check MEM_WORKSPACE_ROOT".to_owned(),
+        ));
+    }
 
     launch.ensure_launch_scopes(kernel, &scope_chain)?;
     let author = launch.author_or_default()?;
 
     match event {
         HookEvent::UserPromptSubmit => {
-            // Record $MEM_HOME/sessions/<harness_pid>.session for OPEN-06 MCP fallback.
-            if let (Some(sid), Some(pid)) = (session_id.as_ref(), launch.harness_pid)
-                && let Err(e) = write_pid_session_file(&launch.mem_home, pid, sid)
-            {
-                let _ = writeln!(
-                    io.stderr,
-                    "mem hook warning: failed writing PID session map: {e}"
-                );
-            }
-
-            let transcript_path = payload
+            let mut turn_cursor = payload
                 .get("transcript_path")
                 .and_then(Value::as_str)
                 .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let transcript_offset = transcript_path
-                .as_deref()
-                .map(transcript_file_len)
-                .unwrap_or(0);
+                .and_then(transcript_cursor)
+                .unwrap_or_else(|| json!({}));
+            turn_cursor["scope"] = json!(scope_chain.primary);
 
             let prompt = payload
                 .get("prompt")
@@ -125,25 +137,15 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 })
                 .unwrap_or_default();
 
-            let payload_turn_id = payload
-                .get("turn_id")
-                .and_then(Value::as_str)
+            let payload_turn_id = hook_identifier(payload, "turn_id")?
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
-
-            let turn_cursor = transcript_path.as_deref().map(|tp| {
-                json!({
-                    "transcript_path": tp,
-                    "transcript_offset": transcript_offset,
-                })
-            });
 
             let ctx = launch.build_request_context(
                 scope_chain.clone(),
                 ChannelName::parse("claude-code")?,
-                payload_session,
-                payload_root,
+                Some(session_id.clone()),
+                None,
             )?;
 
             // `run_gate` atomically starts `session_turns` AND persists `turn_cursor` in one tx.
@@ -155,8 +157,17 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 active_resources: Vec::new(),
                 force_cold_refresh: false,
                 turn_id: payload_turn_id,
-                turn_cursor,
+                turn_cursor: Some(turn_cursor),
             })?;
+
+            if let Some(pid) = launch.harness_pid
+                && let Err(error) = write_pid_session_file(&launch.mem_home, pid, session_id)
+            {
+                let _ = writeln!(
+                    io.stderr,
+                    "mem hook warning: failed writing PID session map: {error}"
+                );
+            }
 
             if as_json {
                 write_stdout(io.stdout, &serde_json::to_string(&resp)?)?;
@@ -180,32 +191,34 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let should_taint = kernel.config().tool_taint_policy.should_taint(
-                tool_name,
-                &tool_input,
-                effective_root.as_ref(),
-            );
+            let should_taint = outside_workspace
+                || kernel.config().tool_taint_policy.should_taint(
+                    tool_name,
+                    &tool_input,
+                    launch.workspace_root.as_ref(),
+                );
 
-            let mut tainted_now = false;
-            if let Some(ref sid) = session_id {
-                if should_taint {
-                    kernel.mark_session_tainted(
-                        sid,
-                        &scope_chain.primary,
-                        &author,
-                        &format!("untrusted_tool:{tool_name}"),
-                    )?;
-                    tainted_now = true;
-                }
-                if let Some(path) = tool_input
+            if should_taint {
+                kernel.mark_session_tainted(
+                    session_id,
+                    &scope_chain.primary,
+                    &author,
+                    &format!("untrusted_tool:{tool_name}"),
+                )?;
+            }
+            if !outside_workspace
+                && let Some(path) = tool_input
                     .get("file_path")
                     .or_else(|| tool_input.get("path"))
                     .and_then(Value::as_str)
-                    && let Ok(rk) = ResourceKey::parse(format!("file:{path}"))
-                {
-                    let _ =
-                        kernel.record_watched_resources(sid, &scope_chain.primary, &author, &[rk]);
-                }
+                && let Ok(resource) = ResourceKey::parse(format!("file:{path}"))
+            {
+                let _ = kernel.record_watched_resources(
+                    session_id,
+                    &scope_chain.primary,
+                    &author,
+                    &[resource],
+                );
             }
 
             if as_json {
@@ -213,45 +226,28 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                     io.stdout,
                     &serde_json::to_string(&json!({
                         "tool_name": tool_name,
-                        "tainted": tainted_now
+                        "tainted": should_taint
                     }))?,
                 )?;
             }
             Ok(())
         }
         HookEvent::Stop => {
-            let payload_turn_id = payload
-                .get("turn_id")
-                .and_then(Value::as_str)
+            let payload_turn_id = hook_identifier(payload, "turn_id")?
                 .map(str::trim)
-                .filter(|s| !s.is_empty())
                 .map(str::to_owned);
+            let explicit_ref = hook_identifier(payload, "external_ref")?;
 
             // Inspect target turn (or newest active/finalized turn) keyed by `(session_id, turn_id)`.
-            let turn = match session_id.as_ref() {
-                Some(sid) => match kernel.get_turn(sid, payload_turn_id.as_deref()) {
-                    Ok(t) => t,
-                    Err(e) => {
-                        let _ = writeln!(
-                            io.stderr,
-                            "mem hook warning: failed reading session turn: {e}"
-                        );
-                        None
-                    }
-                },
-                None => None,
-            };
+            let turn = kernel.get_turn(session_id, payload_turn_id.as_deref())?;
             let active_turn = turn.as_ref().filter(|t| !t.finalized);
-            let cursor_path = active_turn
-                .and_then(|t| t.cursor.as_ref())
-                .and_then(|c| c.get("transcript_path"))
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-            let cursor_offset = active_turn
-                .and_then(|t| t.cursor.as_ref())
-                .and_then(|c| c.get("transcript_offset"))
-                .and_then(Value::as_u64);
+            let cursor = active_turn.and_then(|turn| turn.cursor.as_ref());
+            let cursor_scope = cursor.and_then(|value| value["scope"].as_str());
+            if cursor_scope.is_some_and(|scope| scope != scope_chain.primary.as_str()) {
+                return Err(KernelError::PrivilegeViolation(
+                    "Stop scope conflicts with the submitted turn".to_owned(),
+                ));
+            }
 
             let inline_assistant = payload
                 .get("assistant_message")
@@ -268,24 +264,17 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             let payload_transcript_path = payload
                 .get("transcript_path")
                 .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned);
-
-            let (transcript_path, transcript_offset) = if session_id.is_none() {
-                (payload_transcript_path, 0)
-            } else if let (Some(cp), Some(off)) = (&cursor_path, cursor_offset) {
-                match &payload_transcript_path {
-                    Some(tp) if tp == cp => (Some(tp.clone()), off),
-                    None => (Some(cp.clone()), off),
-                    Some(_) => (None, 0),
-                }
-            } else {
-                (None, 0)
-            };
-
-            let (transcript_text, transcript_model) = transcript_path
-                .as_deref()
-                .map(|p| extract_last_assistant_from_transcript_since(p, transcript_offset))
+                .filter(|path| !path.trim().is_empty());
+            let (transcript_text, transcript_model) = cursor
+                .filter(|_| cursor_scope.is_some())
+                .and_then(|value| {
+                    let path = value["transcript_path"].as_str()?;
+                    let offset = value["transcript_offset"].as_u64()?;
+                    payload_transcript_path
+                        .is_none_or(|given| given == path)
+                        .then_some((path, offset))
+                })
+                .map(|(path, offset)| extract_last_assistant_from_transcript_since(path, offset))
                 .unwrap_or((None, None));
 
             if observed_model.is_none() {
@@ -295,46 +284,54 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             let assistant_text = inline_assistant.or(transcript_text).unwrap_or_default();
             let user_prompt = payload.get("prompt").and_then(Value::as_str).unwrap_or("");
 
-            let body = if !assistant_text.trim().is_empty() {
-                assistant_text.clone()
+            let (body, mut capture) = if !assistant_text.trim().is_empty() {
+                (assistant_text.clone(), "assistant")
+            } else if !user_prompt.trim().is_empty() {
+                (user_prompt.to_owned(), "prompt_only")
             } else {
-                user_prompt.to_owned()
+                (String::new(), "none")
             };
+            if capture != "assistant" && active_turn.is_some() {
+                let _ = writeln!(
+                    io.stderr,
+                    "mem hook warning: no assistant text captured for this turn"
+                );
+            }
 
             // Preserve the deterministic dedup key across finalized-turn retries so an inline Stop
             // replay never inserts a duplicate Event (`ING-05`).
-            let resolved_turn_id = payload_turn_id
-                .clone()
-                .or_else(|| turn.as_ref().map(|t| t.turn_id.clone()));
-            let external_ref = payload
-                .get("external_ref")
-                .and_then(Value::as_str)
-                .filter(|s| !s.trim().is_empty())
-                .map(str::to_owned)
-                .or_else(|| {
-                    resolved_turn_id
-                        .as_ref()
-                        .map(|tid| format!("hook:stop:{tid}"))
-                });
+            let resolved_turn_id = payload_turn_id.or_else(|| turn.map(|turn| turn.turn_id));
+            let (external_ref, previous_ref) = match (explicit_ref, &resolved_turn_id) {
+                (Some(key), _) => (Some(key.to_owned()), None),
+                (None, Some(turn_id)) => (
+                    Some(format!(
+                        "hook:stop-v2:{}:{session_id}:{turn_id}",
+                        session_id.as_str().len()
+                    )),
+                    Some(format!("hook:stop:{turn_id}")),
+                ),
+                (None, None) => (None, None),
+            };
 
-            let mut ingested_id: Option<String> = None;
-            if !body.trim().is_empty() {
+            let mut ingested_id = None;
+            let mut tombstoned = false;
+            if !body.is_empty() {
                 let now_ms = kernel.clock().now_ms();
-                let mut meta = json!({});
+                let mut meta = json!({ "capture": capture });
                 if let Some(resources) = payload.get("resources")
                     && resources.is_array()
                 {
-                    meta = json!({ "resources": resources });
+                    meta["resources"] = resources.clone();
                 }
-                let receipts = kernel.ingest(vec![IngestRequest {
+                let request = IngestRequest {
                     scope: scope_chain.primary,
                     parent_scope: None,
                     auto_create_scope: true,
                     channel: ChannelName::parse("claude-code")?,
                     event_time: now_ms,
                     author,
-                    session_id: session_id.clone(),
-                    bound_session_id: session_id.clone(),
+                    session_id: Some(session_id.clone()),
+                    bound_session_id: Some(session_id.clone()),
                     external_ref,
                     entities: String::new(),
                     title: payload
@@ -347,18 +344,27 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                     kind: "turn".to_owned(),
                     root_id: None,
                     meta,
-                }])?;
-                if let Some(r) = receipts.first() {
-                    ingested_id = r.event_id.as_ref().map(|id| id.as_str().to_owned());
+                };
+                let receipt = kernel.ingest_session_event(request, previous_ref.as_deref())?;
+                tombstoned = receipt.tombstoned;
+                if tombstoned {
+                    capture = "tombstoned";
+                } else if receipt.content_mismatch {
+                    return Err(KernelError::Conflict(
+                        "Stop already recorded different content for this reference".to_owned(),
+                    ));
+                } else if receipt.event_id.is_none() {
+                    capture = "none";
                 }
+                ingested_id = receipt.event_id;
             }
 
             let mut outcome_cited: Option<bool> = None;
             let mut updated_trace_ids: Vec<String> = Vec::new();
             let mut finalized_turn_id: Option<String> = None;
-            if let Some(ref sid) = session_id {
+            if !tombstoned && resolved_turn_id.is_some() {
                 match kernel.finalize_turn(FinalizeTurnRequest {
-                    session_id: sid.clone(),
+                    session_id: session_id.clone(),
                     turn_id: resolved_turn_id,
                     assistant_text,
                     observed_model: observed_model.clone(),
@@ -384,6 +390,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                     io.stdout,
                     &serde_json::to_string(&json!({
                         "event_id": ingested_id,
+                        "capture": capture,
                         "turn_id": finalized_turn_id,
                         "cited": outcome_cited,
                         "updated_traces": updated_trace_ids,
@@ -401,8 +408,14 @@ fn write_stdout(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
 }
 
 #[allow(clippy::disallowed_methods)]
-fn transcript_file_len(path: &str) -> u64 {
-    fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+fn transcript_cursor(path: &str) -> Option<Value> {
+    let file = fs::metadata(path).ok()?;
+    file.is_file().then(|| {
+        json!({
+            "transcript_path": path,
+            "transcript_offset": file.len(),
+        })
+    })
 }
 
 #[allow(clippy::disallowed_methods)]
@@ -413,9 +426,7 @@ fn extract_last_assistant_from_transcript_since(
     let Ok(mut file) = File::open(path) else {
         return (None, None);
     };
-    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-    let start_pos = if offset <= file_len { offset } else { 0 };
-    if file.seek(SeekFrom::Start(start_pos)).is_err() {
+    if file.seek(SeekFrom::Start(offset)).is_err() {
         return (None, None);
     }
     let mut content = String::new();

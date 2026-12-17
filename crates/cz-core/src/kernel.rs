@@ -8,7 +8,7 @@ use crate::diff;
 use crate::doctor;
 use crate::error::KernelError;
 use crate::gate;
-use crate::ingest::{IngestPipeline, persist_envelopes};
+use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
 use crate::os_adapters::ensure_db_parent_dir;
 use crate::replay;
@@ -228,14 +228,52 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     // Ingest & Session State (ING-01..ING-06, TNT-02, STO-07)
     // ------------------------------------------------------------------------
 
-    /// Single batch-only ingest entry point (`CON-06`, `ING-01`..`ING-06`).
+    /// Batch ingest with Scope-wide external references (`ING-05`).
     pub fn ingest(&self, reqs: Vec<IngestRequest>) -> Result<Vec<IngestReceipt>, KernelError> {
+        self.ingest_batch(&reqs, Deduplication::Scope)
+    }
+
+    /// Ingest a Session-bound Event, optionally recognizing a former reference from the same source.
+    pub fn ingest_session_event(
+        &self,
+        req: IngestRequest,
+        previous_ref: Option<&str>,
+    ) -> Result<IngestReceipt, KernelError> {
+        if req.bound_session_id.is_none() {
+            return Err(KernelError::PrivilegeViolation(
+                "session event requires a bound session".to_owned(),
+            ));
+        }
+        if let Some(previous) = previous_ref {
+            if req.external_ref.is_none() {
+                return Err(KernelError::InvalidInput(
+                    "previous_ref requires an external_ref".to_owned(),
+                ));
+            }
+            IngestPipeline::validate_external_ref(previous)?;
+        }
+        self.ingest_batch(&[req], Deduplication::Session { previous_ref })?
+            .pop()
+            .ok_or_else(|| KernelError::InvariantViolation("missing ingest receipt".to_owned()))
+    }
+
+    fn ingest_batch(
+        &self,
+        reqs: &[IngestRequest],
+        deduplication: Deduplication<'_>,
+    ) -> Result<Vec<IngestReceipt>, KernelError> {
         let mut validated = Vec::with_capacity(reqs.len());
-        for req in &reqs {
+        for req in reqs {
             validated.push(IngestPipeline::validate(req, &self.config)?);
         }
         let mut conn = self.lock_writer()?;
-        let receipts = persist_envelopes(&mut conn, validated, &self.clock, &self.entropy)?;
+        let receipts = persist_envelopes(
+            &mut conn,
+            validated,
+            deduplication,
+            &self.clock,
+            &self.entropy,
+        )?;
         traces::purge_expired_traces(
             &mut conn,
             self.config.trace_retention_days,

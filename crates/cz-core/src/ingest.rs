@@ -53,6 +53,20 @@ pub(crate) struct ValidatedEnvelope {
 pub(crate) struct IngestPipeline;
 
 impl IngestPipeline {
+    pub(crate) fn validate_external_ref(reference: &str) -> Result<(), KernelError> {
+        if reference.trim().is_empty() {
+            return Err(KernelError::InvalidInput(
+                "external_ref must not be empty when supplied".to_owned(),
+            ));
+        }
+        if reference.len() > EXTREF_MAX_BYTES {
+            return Err(KernelError::PayloadTooLarge(format!(
+                "external_ref exceeds {EXTREF_MAX_BYTES} bytes"
+            )));
+        }
+        Ok(())
+    }
+
     /// Validate, strip echo, redact secrets, truncate `raw`, tokenize `entities`, and derive channel `TrustTier`.
     pub(crate) fn validate(
         req: &IngestRequest,
@@ -91,16 +105,7 @@ impl IngestPipeline {
             )));
         }
         if let Some(ref ext) = req.external_ref {
-            if ext.trim().is_empty() {
-                return Err(KernelError::InvalidInput(
-                    "external_ref must not be empty when supplied".to_owned(),
-                ));
-            }
-            if ext.len() > EXTREF_MAX_BYTES {
-                return Err(KernelError::PayloadTooLarge(format!(
-                    "external_ref exceeds {EXTREF_MAX_BYTES} bytes"
-                )));
-            }
+            Self::validate_external_ref(ext)?;
         }
         if let Some(ref rid) = req.root_id {
             if rid.trim().is_empty() {
@@ -252,10 +257,16 @@ impl IngestPipeline {
     }
 }
 
+pub(crate) enum Deduplication<'a> {
+    Scope,
+    Session { previous_ref: Option<&'a str> },
+}
+
 /// Persist a validated batch of envelopes inside a single `BEGIN IMMEDIATE` transaction (`ING-05`, `ING-06`).
 pub(crate) fn persist_envelopes(
     conn: &mut Connection,
     envelopes: Vec<ValidatedEnvelope>,
+    deduplication: Deduplication<'_>,
     clock: &dyn Clock,
     entropy: &dyn Entropy,
 ) -> Result<Vec<IngestReceipt>, KernelError> {
@@ -317,15 +328,48 @@ pub(crate) fn persist_envelopes(
         // ING-05 + ING-06: Idempotent external_ref deduplication & tombstone immunity.
         // Even on a deduplication hit, a tainted-channel envelope MUST taint the active session (ING-06).
         if let Some(ref ext_ref) = env.external_ref {
-            let existing: Option<(String, String, String, String, String)> = tx
-                .query_row(
-                    "SELECT id, title, body, raw, trust_tier FROM events WHERE scope_id = ?1 AND external_ref = ?2",
-                    params![env.scope.as_str(), ext_ref],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+            let lookup = |key: &str| {
+                tx.query_row(
+                    "SELECT id, trust_tier,
+                            title != ?3 OR body != ?4 OR raw != ?5,
+                            session_id IS ?6 AND channel = ?7 AND kind = ?8
+                     FROM events WHERE scope_id = ?1 AND external_ref = ?2",
+                    params![
+                        env.scope.as_str(),
+                        key,
+                        env.title,
+                        env.body,
+                        env.raw,
+                        env.session_id.as_ref().map(SessionId::as_str),
+                        env.channel.as_str(),
+                        env.kind
+                    ],
+                    |row| {
+                        Ok((
+                            row.get::<_, String>(0)?,
+                            row.get::<_, String>(1)?,
+                            row.get::<_, bool>(2)?,
+                            row.get::<_, bool>(3)?,
+                        ))
+                    },
                 )
-                .optional()?;
+                .optional()
+            };
+            let mut existing = lookup(ext_ref)?;
+            if let Deduplication::Session { previous_ref } = deduplication {
+                if matches!(existing, Some((.., false))) {
+                    return Err(KernelError::Conflict(
+                        "external_ref belongs to a different event source".to_owned(),
+                    ));
+                }
+                if existing.is_none()
+                    && let Some(previous) = previous_ref
+                {
+                    existing = lookup(previous)?.filter(|(.., same_source)| *same_source);
+                }
+            }
 
-            if let Some((existing_id, ex_title, ex_body, ex_raw, ex_trust)) = existing {
+            if let Some((existing_id, ex_trust, content_mismatch, _)) = existing {
                 if env.derived_trust_tier == TrustTier::Tainted
                     && let Some(ref sid) = env.session_id
                 {
@@ -346,8 +390,6 @@ pub(crate) fn persist_envelopes(
                     )
                     .optional()?
                     .unwrap_or(false);
-                let content_mismatch =
-                    ex_title != env.title || ex_body != env.body || ex_raw != env.raw;
                 receipts.push(IngestReceipt {
                     event_id: Some(EventId::parse(existing_id)?),
                     lamport_ts: None,

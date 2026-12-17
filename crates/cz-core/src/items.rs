@@ -29,6 +29,8 @@ const ITEM_TAGS_MAX_BYTES: usize = 8 * 1024;
 const ITEM_META_MAX_BYTES: usize = 64 * 1024;
 const ITEM_ROOT_ID_MAX_BYTES: usize = 512;
 const ITEM_MAX_SOURCE_IDS: usize = 128;
+const SOURCE_ID_MAX_BYTES: usize = 512;
+const SOURCE_IDS_JSON_MAX_BYTES: usize = 64 * 1024;
 
 const RESERVED_ITEM_META_KEYS: &[&str] = &[
     "pending_approval",
@@ -94,6 +96,21 @@ pub(crate) fn save_item(
     if req.source_ids.len() > ITEM_MAX_SOURCE_IDS {
         return Err(KernelError::PayloadTooLarge(format!(
             "item source_ids exceeds {ITEM_MAX_SOURCE_IDS} entries"
+        )));
+    }
+    if req
+        .source_ids
+        .iter()
+        .any(|id| id.len() > SOURCE_ID_MAX_BYTES)
+    {
+        return Err(KernelError::PayloadTooLarge(format!(
+            "item source ID exceeds {SOURCE_ID_MAX_BYTES} bytes"
+        )));
+    }
+    let source_ids_json = serde_json::to_string(&req.source_ids)?;
+    if source_ids_json.len() > SOURCE_IDS_JSON_MAX_BYTES {
+        return Err(KernelError::PayloadTooLarge(format!(
+            "item source_ids JSON exceeds {SOURCE_IDS_JSON_MAX_BYTES} bytes"
         )));
     }
     if req.supersedes_id.is_some() && req.corrects_id.is_some() {
@@ -278,7 +295,6 @@ pub(crate) fn save_item(
         .filter(|r| !r.is_empty())
         .unwrap_or_else(|| item_id.as_str().to_owned());
 
-    let source_ids_json = serde_json::to_string(&req.source_ids)?;
     let meta_json = serde_json::to_string(&clean_meta)?;
     if meta_json.len() > ITEM_META_MAX_BYTES {
         return Err(KernelError::PayloadTooLarge(format!(
@@ -705,12 +721,14 @@ pub(crate) fn quarantine_item(
         ));
     }
 
+    let (reason, _) = redact_secrets_str(reason)?;
     let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
     let target_row: Option<(String, String, String)> = tx
         .query_row(
-            "SELECT root_id, source_ids, meta_json FROM items WHERE id = ?1",
+            "SELECT root_id, source_ids, meta_json FROM items WHERE id = ?1
+               AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)",
             params![item_id.as_str()],
             |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
@@ -728,10 +746,7 @@ pub(crate) fn quarantine_item(
     let mut target_meta: Value =
         serde_json::from_str(&target_meta_raw).unwrap_or_else(|_| Value::Object(Map::new()));
     if let Some(map) = target_meta.as_object_mut() {
-        map.insert(
-            "quarantine_reason".to_owned(),
-            Value::String(reason.to_owned()),
-        );
+        map.insert("quarantine_reason".to_owned(), Value::String(reason));
     }
     tx.execute(
         "UPDATE items SET status = 'quarantined', pinned = 0, meta_json = ?2, updated_at = ?3
@@ -749,6 +764,7 @@ pub(crate) fn quarantine_item(
             "SELECT id FROM items
              WHERE root_id = ?1
                AND id != ?2
+               AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)
                AND status != 'retired'
                AND (supersedes_id IS NULL OR supersedes_id != ?2)
              ORDER BY id ASC",
@@ -775,7 +791,9 @@ pub(crate) fn quarantine_item(
     // Load remaining candidate items for BFS relying-dependent discovery and evidence sibling flagging.
     let all_items: Vec<(String, Option<String>, String, String)> = {
         let mut stmt = tx.prepare(
-            "SELECT id, supersedes_id, source_ids, meta_json FROM items WHERE id != ?1 ORDER BY id ASC",
+            "SELECT id, supersedes_id, source_ids, meta_json FROM items WHERE id != ?1
+               AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)
+             ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![item_id.as_str()], |r| {
             Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))

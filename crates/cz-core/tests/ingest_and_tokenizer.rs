@@ -49,6 +49,30 @@ fn ing_01_rejects_caller_trust_tier_and_unknown_fields() {
 }
 
 #[test]
+fn session_ingest_rejects_unbound_or_invalid_retry_references() {
+    let (_dir, kernel) = open_test_kernel();
+    let mut request = parse_ingest_envelope_json(
+        r#"{"scope":"repo:test","channel":"cli","event_time":1,"author":"a","body":"hello","external_ref":"new"}"#,
+        &IngestEnvelopeDefaults { auto_create_scope: true, ..Default::default() },
+    )
+    .unwrap();
+    let reject = |request, previous: Option<&str>, expected: &str| {
+        let error = kernel.ingest_session_event(request, previous).unwrap_err();
+        assert_eq!(error.wire_code(), expected);
+    };
+    reject(request.clone(), None, "ERR_PRIVILEGE_VIOLATION");
+    request.bound_session_id = Some(SessionId::parse("bound").unwrap());
+    reject(request.clone(), Some(" "), "ERR_INVALID_INPUT");
+    reject(
+        request.clone(),
+        Some(&"é".repeat(257)),
+        "ERR_PAYLOAD_TOO_LARGE",
+    );
+    request.external_ref = None;
+    reject(request, Some("old"), "ERR_INVALID_INPUT");
+}
+
+#[test]
 fn p2_secret_redaction_completeness_and_p2b_redaction_precision() {
     let (dir, kernel) = open_test_kernel();
     let scope = ScopeId::parse("repo:sec").unwrap();
