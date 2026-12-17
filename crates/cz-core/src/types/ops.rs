@@ -1,0 +1,350 @@
+//! Core request, receipt, and report types for Kernel operations.
+
+use super::context::{HumanApproval, RequestContext, ScopeChainRequest, TrustTier};
+use super::ids::{
+    AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ScopeId, SessionId, Sha256Hex,
+    TraceId,
+};
+use super::records::{AnchorStatus, EventRecord, ItemRecord, SimilarItemHit, TombstoneRecord};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+/// Request to create or verify an existing Scope (`STO-05`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EnsureScopeRequest {
+    /// Scope identifier.
+    pub id: ScopeId,
+    /// Optional parent Scope identifier.
+    pub parent_id: Option<ScopeId>,
+    /// Whether this scope is disposable ephemeral scratch.
+    pub ephemeral: bool,
+    /// Whether `rule`/`principle` saves on this scope require `HumanApproval`.
+    pub protected: bool,
+}
+
+/// Report returned by `Kernel::gc_ephemeral_scopes` (`STO-07`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GcReport {
+    /// Ephemeral scopes processed.
+    pub scopes_collected: Vec<ScopeId>,
+    /// Events tombstoned by GC.
+    pub tombstoned_events: usize,
+    /// Items tombstoned by GC.
+    pub tombstoned_items: usize,
+}
+
+/// Report returned by `Kernel::prune_sessions` (`STO-07`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PruneReport {
+    /// Number of `session_state` rows deleted.
+    pub pruned_sessions: usize,
+    /// Number of tainted sessions skipped because `include_tainted == false`.
+    pub skipped_tainted: usize,
+}
+
+/// Single event ingest request (`ING-01`..`ING-06`).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IngestRequest {
+    /// Target scope.
+    pub scope: ScopeId,
+    /// Optional parent scope used when auto-creating a missing scope.
+    pub parent_scope: Option<ScopeId>,
+    /// Auto-create scope if missing (default `true` for CLI/HTTP ingest).
+    pub auto_create_scope: bool,
+    /// Channel name (drives deterministic `TrustTier`).
+    pub channel: ChannelName,
+    /// Event occurrence time in epoch ms.
+    pub event_time: EpochMs,
+    /// Author ID.
+    pub author: AuthorId,
+    /// Optional session ID (must match transport-bound session if both present).
+    pub session_id: Option<SessionId>,
+    /// Optional transport-bound session ID enforced by edge adapters.
+    pub bound_session_id: Option<SessionId>,
+    /// Optional idempotency key unique within `(scope, external_ref)`.
+    pub external_ref: Option<String>,
+    /// Explicit entities slot (FTS weight 5.0).
+    pub entities: String,
+    /// Title slot (FTS weight 3.0).
+    pub title: String,
+    /// Body slot (FTS weight 2.0).
+    pub body: String,
+    /// Raw payload slot (FTS weight 0.5).
+    pub raw: String,
+    /// Open string event kind (default `"turn"`).
+    pub kind: String,
+    /// Optional Origin Root identifier.
+    pub root_id: Option<String>,
+    /// Structured JSON metadata object.
+    pub meta: Value,
+}
+
+/// Receipt returned per `IngestRequest` (`ING-01`..`ING-06`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IngestReceipt {
+    /// Persisted or deduplicated Event ID (`None` if `skipped_echo_only`).
+    pub event_id: Option<EventId>,
+    /// Assigned Lamport timestamp (`None` if deduplicated or skipped).
+    pub lamport_ts: Option<LamportTs>,
+    /// True if `external_ref` matched an existing row.
+    pub deduplicated: bool,
+    /// True if the deduplicated existing row is tombstoned.
+    pub tombstoned: bool,
+    /// True if `external_ref` matched an existing row with different sanitized content.
+    pub content_mismatch: bool,
+    /// True if echo stripping left no non-empty text.
+    pub skipped_echo_only: bool,
+    /// Number of secret matches redacted.
+    pub redaction_count: usize,
+    /// Number of invalid `meta.resources` entries dropped.
+    pub dropped_invalid_resources: usize,
+    /// Derived trust tier applied by the kernel.
+    pub trust_tier: TrustTier,
+}
+
+/// Optional ground-truth anchor specification supplied with `SaveItemRequest`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AnchorInput {
+    /// Open-string verifier name (e.g., `file_exists`, `code_span`, `markdown_section`).
+    pub verifier: String,
+    /// JSON reference object for the verifier.
+    pub ref_json: Value,
+    /// Optional precomputed SHA-256 hex digest.
+    pub fingerprint: Option<Sha256Hex>,
+}
+
+/// Request to save a curated L0/L1 `Item` (`TNT-03`..`TNT-06`).
+#[derive(Clone, Debug)]
+pub struct SaveItemRequest {
+    /// Transport-bound caller identity.
+    pub ctx: RequestContext,
+    /// Target scope (must lie within `ctx.binding`).
+    pub scope: ScopeId,
+    /// Open string item kind (e.g., `fact`, `rule`, `principle`, `anti_pattern`, `checkpoint`).
+    pub kind: String,
+    /// Concise title (non-empty after sanitization).
+    pub title: String,
+    /// Item body text.
+    pub body: String,
+    /// Space/comma-separated tags.
+    pub tags: String,
+    /// Whether caller requested pinning into Zone 1 `L0 TOC`.
+    pub pinned: bool,
+    /// Optional Item superseded by this Item.
+    pub supersedes_id: Option<ItemId>,
+    /// Optional erroneous Item corrected by this Item.
+    pub corrects_id: Option<ItemId>,
+    /// Supporting L2 Event IDs (or provenance references).
+    pub source_ids: Vec<String>,
+    /// Item IDs this Item semantically depends on (`TNT-06`).
+    pub relies_on: Vec<ItemId>,
+    /// Optional explicit `Origin Root` (defaults to the newly generated `ItemId`).
+    pub root_id: Option<String>,
+    /// Optional initial anchors.
+    pub anchors: Vec<AnchorInput>,
+    /// Extra JSON metadata object.
+    pub meta: Value,
+    /// Explicit local human approval token (never constructible by `cz-mcp`).
+    pub approval: Option<HumanApproval>,
+}
+
+/// Receipt returned by `Kernel::save_item`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SaveItemReceipt {
+    /// Persisted Item record.
+    pub item: ItemRecord,
+    /// Near-duplicate active items in the caller's scope chain (`TNT-04`).
+    pub similar_active: Vec<SimilarItemHit>,
+    /// Visibility-filtered dependent item IDs discovered on `corrects_id` (`TNT-06`).
+    pub dependent_item_ids: Vec<ItemId>,
+    /// True if quarantined because the session or channel was tainted (`TNT-05` Case A).
+    pub quarantined_by_taint: bool,
+    /// True if quarantined awaiting human approval (`TNT-05` Case B).
+    pub requires_human_approval: bool,
+    /// True if `supersedes_id`/`corrects_id` target has higher trust and cannot be shadowed (`TNT-03`).
+    pub shadowing_blocked: bool,
+}
+
+/// Report returned by `Kernel::quarantine_item` (`TNT-07`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QuarantineReport {
+    /// Target item quarantined.
+    pub target_id: ItemId,
+    /// Echo copies sharing `root_id` set to `retired`.
+    pub retired_copies: Vec<ItemId>,
+    /// Relying dependents transitively quarantined.
+    pub quarantined_dependents: Vec<ItemId>,
+    /// Evidence siblings sharing `source_ids` flagged for review (not quarantined).
+    pub flagged_for_review: Vec<ItemId>,
+}
+
+/// Query for `Kernel::list_quarantined` (`TNT-07`).
+#[derive(Clone, Debug, Default)]
+pub struct InboxRequest {
+    /// Optional scope filter.
+    pub scope_id: Option<ScopeId>,
+    /// Maximum number of quarantined items to return (`0` defaults to `50`).
+    pub limit: usize,
+    /// When `true`, also include `trust_tier = 'tainted'` quarantined items (requires `approval`).
+    pub include_tainted: bool,
+    /// Required when `include_tainted == true` (`TNT-02`, `CLI-02`).
+    pub approval: Option<HumanApproval>,
+}
+
+/// Whether a search/gate hit originated from an L0/L1 Item or L2 Event.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HitSource {
+    /// Curated L0/L1 Item.
+    Item,
+    /// Raw L2 Event.
+    Event,
+}
+
+/// Scoped FTS5 + MMR search request (`CON-08`, `SRC-01`..`SRC-04`).
+#[derive(Clone, Debug)]
+pub struct SearchRequest {
+    /// Transport-bound caller identity.
+    pub ctx: RequestContext,
+    /// Scope chain to search (must narrow `ctx.binding`).
+    pub scope_chain: ScopeChainRequest,
+    /// User/agent search query.
+    pub query: String,
+    /// Optional `kind` filter.
+    pub kind: Option<String>,
+    /// Max hits to return (`1..=25`, default `8`).
+    pub limit: usize,
+    /// Include L2 Events in results.
+    pub include_events: bool,
+    /// Include L0/L1 Items in results.
+    pub include_items: bool,
+    /// Verify anchors on top candidates (active in `VS-02+`).
+    pub verify_anchors: bool,
+    /// Compact output flag.
+    pub compact: bool,
+}
+
+/// Scored candidate returned by `Kernel::search`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchHit {
+    /// `ItemId` or `EventId` string.
+    pub id: String,
+    /// Whether this hit is an Item or Event.
+    pub source: HitSource,
+    /// Owning scope.
+    pub scope_id: ScopeId,
+    /// Depth in the resolved scope chain (`0` = primary).
+    pub scope_depth: usize,
+    /// Trust tier (`trusted` or `provisional`; never `tainted`).
+    pub trust_tier: TrustTier,
+    /// Origin Root identifier.
+    pub root_id: String,
+    /// Open string kind.
+    pub kind: String,
+    /// True if this is a pinned Item.
+    pub pinned: bool,
+    /// Title text.
+    pub title: String,
+    /// Body text (compact or full).
+    pub body: String,
+    /// Supporting source IDs (for Items).
+    pub source_ids: Vec<String>,
+    /// Timestamp (`updated_at` for Item, `event_time` for Event).
+    pub timestamp_ms: EpochMs,
+    /// Final positive-is-better score (`SRC-03`).
+    pub score: f64,
+    /// Raw negative SQLite FTS5 `bm25()` value.
+    pub raw_bm25: f64,
+    /// Saturating normalized BM25 in `[0.0, 1.0)`.
+    pub bm25_norm: f64,
+    /// Cold-start / exact-entity boost.
+    pub entity_boost: f64,
+    /// Scope proximity bonus.
+    pub scope_bonus: f64,
+    /// Source & kind bonus.
+    pub kind_bonus: f64,
+    /// Trust multiplier (`1.00` or `0.85`).
+    pub trust_mult: f64,
+    /// Anchor freshness multiplier (`1.00` when unanchored).
+    pub anchor_mult: f64,
+    /// True if exact code token or all raw terms matched haystack.
+    pub has_exact_entity_hit: bool,
+    /// Number of distinct `root_id`s sharing normalized title.
+    pub independent_roots: usize,
+    /// Optional read-time anchor freshness status (`VS-02+`).
+    pub anchor_status: Option<AnchorStatus>,
+    /// Optional staleness badge (e.g. `[STALE · MISSING]`).
+    pub stale_badge: Option<String>,
+}
+
+/// Response from `Kernel::search`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SearchResponse {
+    /// Ranked, deduplicated, MMR-diversified hits.
+    pub hits: Vec<SearchHit>,
+    /// Total candidate count prior to final `limit` truncation.
+    pub total_candidates: usize,
+    /// Recorded Trace ID.
+    pub trace_id: TraceId,
+}
+
+/// Request for `Kernel::slice_events` (`CON-08`).
+#[derive(Clone, Debug)]
+pub struct SliceRequest {
+    /// Transport-bound caller identity.
+    pub ctx: RequestContext,
+    /// Scope chain (must narrow `ctx.binding`).
+    pub scope_chain: ScopeChainRequest,
+    /// Center Event ID.
+    pub event_id: EventId,
+    /// Number of events before and after center (`0..=20`, default `6`).
+    pub window: usize,
+}
+
+/// Response from `Kernel::slice_events`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SliceResponse {
+    /// Center Event ID.
+    pub center_event_id: EventId,
+    /// Ordered causal slice of Events in scope.
+    pub events: Vec<EventRecord>,
+    /// Recorded Trace ID.
+    pub trace_id: TraceId,
+}
+
+/// Report returned by `Kernel::diff` (`CON-11`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DiffReport {
+    /// Cutoff timestamp.
+    pub since_ms: EpochMs,
+    /// Visible items updated at or after `since_ms`.
+    pub items: Vec<ItemRecord>,
+    /// Visible events ingested at or after `since_ms`.
+    pub events: Vec<EventRecord>,
+    /// Tombstones recorded at or after `since_ms` for targets in scope.
+    pub tombstones: Vec<TombstoneRecord>,
+}
+
+/// Report returned by `Kernel::doctor` (`STO-04`, `CON-11`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DoctorReport {
+    /// True if all integrity checks passed.
+    pub ok: bool,
+    /// Active SQLite journal mode (must be `wal`).
+    pub journal_mode: String,
+    /// Active SQLite `user_version`.
+    pub user_version: i64,
+    /// `PRAGMA quick_check` result (`ok` when healthy).
+    pub quick_check: String,
+    /// Count of `PRAGMA foreign_key_check` violations (`0` when healthy).
+    pub foreign_key_violations: usize,
+    /// `events_fts` integrity check passed.
+    pub events_fts_ok: bool,
+    /// `items_fts` integrity check passed.
+    pub items_fts_ok: bool,
+    /// Scoped read-view self-test passed.
+    pub view_self_test_ok: bool,
+    /// Diagnostic messages if any check failed.
+    pub errors: Vec<String>,
+}
