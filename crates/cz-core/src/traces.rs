@@ -570,7 +570,15 @@ pub(crate) fn citation_counts_last_30_days(
     handle: &SandboxedReadHandle,
     now_ms: EpochMs,
 ) -> Result<BTreeMap<String, usize>, KernelError> {
-    let cutoff = now_ms.0.saturating_sub(30 * MS_PER_DAY);
+    citation_counts_since(handle, EpochMs(now_ms.0.saturating_sub(30 * MS_PER_DAY)))
+}
+
+/// Count historical citations per ItemId in `traces` with `created_at >= since` (`ZON-01`).
+pub(crate) fn citation_counts_since(
+    handle: &SandboxedReadHandle,
+    since: EpochMs,
+) -> Result<BTreeMap<String, usize>, KernelError> {
+    let cutoff = since.0;
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     let mut stmt = handle.prepare_trusted(TrustedSql(
         "SELECT cited_ids_json FROM traces WHERE created_at >= ?1 AND cited_ids_json IS NOT NULL",

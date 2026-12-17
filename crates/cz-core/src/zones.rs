@@ -1,17 +1,15 @@
 //! Two-Zone KV-cache Zone 1 `L0 TOC` compiler with pull-verified Pin invalidation (`ZON-01`, `ZON-02`, `CON-10`).
 
-use std::collections::BTreeMap;
-
 use rusqlite::{OptionalExtension, params};
 use sha2::{Digest, Sha256};
 
 use crate::error::KernelError;
+use crate::reads::collect_scope_stats;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::scopes::scope_chain_hash;
 use crate::seams::Clock;
 use crate::search::compact_snippet;
 use crate::sessions::{WarmZone1Row, Zone1WriteUpdate, read_warm_zone1};
-use crate::tokenizer::tokenize_identifiers;
 use crate::traces::citation_counts_last_30_days;
 use crate::types::{
     GatePolicy, ItemId, OverflowWarning, RequestContext, ScopeId, Sha256Hex, TokenCount,
@@ -346,66 +344,18 @@ fn build_memory_map(
     resolved_scopes: &[(ScopeId, usize)],
 ) -> Result<Vec<String>, KernelError> {
     let mut lines = Vec::with_capacity(resolved_scopes.len());
-    for (scope_id, _) in resolved_scopes {
-        let item_count: i64 = handle
-            .prepare_trusted(TrustedSql(
-                "SELECT COUNT(*) FROM scoped_items WHERE scope_id = ?1",
-            ))?
-            .query_row(params![scope_id.as_str()], |r| r.get(0))?;
-        let event_count: i64 = handle
-            .prepare_trusted(TrustedSql(
-                "SELECT COUNT(*) FROM scoped_events WHERE scope_id = ?1",
-            ))?
-            .query_row(params![scope_id.as_str()], |r| r.get(0))?;
-
-        let mut freq: BTreeMap<String, usize> = BTreeMap::new();
-        {
-            let mut stmt = handle.prepare_trusted(TrustedSql(
-                "SELECT tags FROM scoped_items WHERE scope_id = ?1 AND tags != ''",
-            ))?;
-            let rows = stmt.query_map(params![scope_id.as_str()], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                let tags = row?;
-                for tok in tokenize_identifiers(&tags) {
-                    let lower = tok.to_lowercase();
-                    if lower.len() >= 2 {
-                        *freq.entry(lower).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-        if freq.is_empty() {
-            let mut stmt = handle.prepare_trusted(TrustedSql(
-                "SELECT entities FROM scoped_events WHERE scope_id = ?1 AND entities != '' ORDER BY id ASC LIMIT 200",
-            ))?;
-            let rows = stmt.query_map(params![scope_id.as_str()], |r| r.get::<_, String>(0))?;
-            for row in rows {
-                let ent = row?;
-                for tok in tokenize_identifiers(&ent).into_iter().take(5) {
-                    let lower = tok.to_lowercase();
-                    if lower.len() >= 2 {
-                        *freq.entry(lower).or_insert(0) += 1;
-                    }
-                }
-            }
-        }
-
-        let mut top_tags: Vec<(usize, String)> =
-            freq.into_iter().map(|(tok, c)| (c, tok)).collect();
-        top_tags.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        let top_5: Vec<String> = top_tags.into_iter().take(5).map(|(_, t)| t).collect();
-
-        let item_bucket = bucket_count(usize::try_from(item_count.max(0)).unwrap_or(0));
-        let event_bucket = bucket_count(usize::try_from(event_count.max(0)).unwrap_or(0));
-        let scope_disp = compact_snippet(scope_id.as_str(), 48);
-        if top_5.is_empty() {
+    for stats in collect_scope_stats(handle, resolved_scopes)? {
+        let item_bucket = bucket_count(stats.item_count);
+        let event_bucket = bucket_count(stats.event_count);
+        let scope_disp = compact_snippet(stats.scope_id.as_str(), 48);
+        if stats.top_tokens.is_empty() {
             lines.push(format!(
                 "- {scope_disp}: {item_bucket} items, {event_bucket} events"
             ));
         } else {
             lines.push(format!(
                 "- {scope_disp}: {item_bucket} items, {event_bucket} events ({})",
-                top_5.join(", ")
+                stats.top_tokens.join(", ")
             ));
         }
     }

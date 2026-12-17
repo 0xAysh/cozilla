@@ -10,6 +10,7 @@ mod invariants;
 mod items;
 mod kernel;
 mod os_adapters;
+mod reads;
 mod replay;
 pub(crate) mod sandbox;
 pub(crate) mod sanitize;
@@ -50,4 +51,9 @@ pub use types::{
     SynchronousLevel, TokenCount, TombstoneRecord, TombstoneTarget, ToolTaintPolicy,
     TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier,
     TurnOutcomeReceipt, UnboundSessionPolicy, WorkspaceRoot, Zone1Packet, Zone1Request,
+};
+// Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
+pub use types::{
+    EventCursor, EventPage, GetEventsRequest, ListEventsRequest, ListItemsRequest, ScopeStats,
+    ScopeStatsReport,
 };

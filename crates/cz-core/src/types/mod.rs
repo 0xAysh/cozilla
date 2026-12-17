@@ -5,6 +5,7 @@ mod config;
 mod context;
 mod ids;
 mod ops;
+mod reads;
 mod records;
 mod trace;
 
@@ -29,6 +30,10 @@ pub use ops::{
     AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, GcReport, HitSource, InboxRequest,
     IngestReceipt, IngestRequest, PruneReport, QuarantineReport, SaveItemReceipt, SaveItemRequest,
     SearchHit, SearchRequest, SearchResponse, SliceRequest, SliceResponse,
+};
+pub use reads::{
+    EventCursor, EventPage, GetEventsRequest, ListEventsRequest, ListItemsRequest, ScopeStats,
+    ScopeStatsReport,
 };
 pub use records::{
     AnchorStatus, EventRecord, ForgetTargetPreview, ItemRecord, ItemStatus, ScopeRecord,
