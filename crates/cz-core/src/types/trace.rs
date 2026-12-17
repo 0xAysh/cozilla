@@ -113,6 +113,39 @@ pub enum GateDecisionReason {
 }
 
 impl GateDecisionReason {
+    /// True if every `f64` carried by this reason is finite.
+    pub(crate) fn has_finite_floats(&self) -> bool {
+        match self {
+            Self::DisabledByPolicy | Self::NoCandidates | Self::TokenBudgetExceeded { .. } => true,
+            Self::BelowThreshold {
+                top_score,
+                threshold,
+            }
+            | Self::FiredExactEntity {
+                top_score,
+                threshold,
+            }
+            | Self::FiredUncontested {
+                top_score,
+                threshold,
+            } => top_score.is_finite() && threshold.is_finite(),
+            Self::MarginTooSmall {
+                top_score,
+                second_unrelated_score,
+                margin,
+                margin_threshold,
+            }
+            | Self::FiredMarginCleared {
+                top_score,
+                second_unrelated_score,
+                margin,
+                margin_threshold,
+            } => [top_score, second_unrelated_score, margin, margin_threshold]
+                .iter()
+                .all(|f| f.is_finite()),
+        }
+    }
+
     /// Stable snake_case label for telemetry aggregation (`TraceStats.gate_decision_counts`).
     pub const fn label(&self) -> &'static str {
         match self {
@@ -373,6 +406,30 @@ impl GateCandidatesPayload {
     /// True if `pairwise_jaccard` has the exact upper-triangular length for `candidates.len()`.
     pub(crate) fn has_valid_pairwise_matrix(&self) -> bool {
         self.pairwise_jaccard.len() == Self::expected_pair_count(self.candidates.len())
+    }
+
+    /// True if every float the payload serializes is finite. JSON has no NaN/Infinity, so a
+    /// non-finite value would be stored as `null` and make `TraceRecord::gate_payload()` unreadable.
+    pub(crate) fn has_finite_floats(&self) -> bool {
+        self.pairwise_jaccard.iter().all(|f| f.is_finite())
+            && self.candidates.iter().all(|c| {
+                [
+                    c.score,
+                    c.raw_bm25,
+                    c.bm25_norm,
+                    c.entity_boost,
+                    c.scope_bonus,
+                    c.kind_bonus,
+                    c.trust_mult,
+                    c.anchor_mult,
+                ]
+                .iter()
+                .all(|f| f.is_finite())
+            })
+            && self
+                .decision_reason
+                .as_ref()
+                .is_none_or(GateDecisionReason::has_finite_floats)
     }
 
     /// Look up pairwise Jaccard similarity between candidate indices `i` and `j`.

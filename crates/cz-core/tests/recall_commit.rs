@@ -12,11 +12,11 @@ use std::time::{Duration, Instant};
 
 use cz_core::{
     AuthorId, ChannelName, Clock, CommitRecallRequest, CommitZone1Request, EnsureScopeRequest,
-    EventId, FinalizeTurnRequest, ForgetMode, GateCandidatesPayload, HitSource, HumanApproval,
-    IngestRequest, ItemId, Kernel, KernelConfig, KernelError, RecallCandidatesRequest,
-    RecallCandidatesResponse, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SearchRequest, SessionId, Sha256Hex, TokenCount, TombstoneTarget, TraceOpKind,
-    Zone1CommitUpdate,
+    EventId, FinalizeTurnRequest, ForgetMode, GateCandidatesPayload, GateDecisionReason, HitSource,
+    HumanApproval, IngestRequest, ItemId, Kernel, KernelConfig, KernelError,
+    RecallCandidatesRequest, RecallCandidatesResponse, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, SearchRequest, SessionId, Sha256Hex, TokenCount, TombstoneTarget,
+    TraceOpKind, Zone1CommitUpdate,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
@@ -930,6 +930,27 @@ fn commit_recall_rejects_inconsistent_inputs_before_locking() {
     let mut r = base.clone();
     r.ctx = ctx_with(None);
     cases.push(("zone1 update without session", r));
+    let mut r = base.clone();
+    r.candidates_payload.candidates[0].score = f64::NAN;
+    cases.push(("NaN candidate score", r));
+    let mut r = base.clone();
+    r.candidates_payload.candidates[0].raw_bm25 = f64::NEG_INFINITY;
+    cases.push(("infinite candidate bm25", r));
+    let mut r = base.clone();
+    r.candidates_payload.pairwise_jaccard[0] = f64::INFINITY;
+    cases.push(("infinite pairwise jaccard", r));
+    let mut r = base.clone();
+    r.candidates_payload.decision_reason = Some(GateDecisionReason::BelowThreshold {
+        top_score: f64::NAN,
+        threshold: 0.5,
+    });
+    cases.push(("NaN decision reason score", r));
+    let mut r = base.clone();
+    r.candidates_payload.trigger_candidate_id = Some(s.pin_a.as_str().to_owned());
+    cases.push(("trigger is not a candidate", r));
+    let mut r = base.clone();
+    r.candidates_payload.candidates[0].citation_tokens = vec!["x".repeat(1024 * 1024)];
+    cases.push(("1 MiB citation token", r));
 
     let mut holder = Connection::open(&kernel.config().db_path).unwrap();
     let _lock = holder
@@ -942,6 +963,30 @@ fn commit_recall_rejects_inconsistent_inputs_before_locking() {
             "{what}: {err:?}"
         );
     }
+}
+
+/// The validation added for finite floats, trigger membership, and payload size must not reject a
+/// well-formed payload: a trigger naming a candidate and a large-but-bounded citation token commit
+/// and read back through `gate_payload()`.
+#[test]
+fn commit_recall_accepts_valid_trigger_and_large_but_bounded_payload() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open_at(dir.path(), 2_000);
+    let s = seed(&kernel, 0);
+    let mut req = firing_request(&kernel, &s, "t_valid");
+    req.candidates_payload.trigger_candidate_id = Some(s.top.as_str().to_owned());
+    req.candidates_payload.candidates[0].citation_tokens = vec!["y".repeat(100 * 1024)];
+    kernel.commit_recall(req).unwrap();
+
+    let traces = kernel
+        .list_traces_filtered(10, None, Some(TraceOpKind::Gate))
+        .unwrap();
+    let payload = traces[0].gate_payload().expect("payload reads back");
+    assert_eq!(
+        payload.trigger_candidate_id.as_deref(),
+        Some(s.top.as_str())
+    );
+    assert_eq!(payload.candidates[0].citation_tokens[0].len(), 100 * 1024);
 }
 
 // ============================================================================

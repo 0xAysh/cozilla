@@ -28,6 +28,11 @@ use crate::types::{
 const COMMIT_BUSY_TIMEOUT_MS: u32 = 25;
 /// Upper bound on candidates retrieved or revalidated per call (`CON-06` limits).
 const MAX_RECALL_CANDIDATES: usize = 50;
+/// Upper bound on the serialized `candidates_json` of one Gate Trace: the 1 MiB `SQLITE_LIMIT_LENGTH`
+/// row bound that read handles enforce (`CON-13`) minus 32 KiB for the rest of the `traces` row.
+/// v3 had no cap, so any payload under this still commits as before; anything larger could never
+/// be read back. Typical payloads are ~1 KiB per candidate.
+const MAX_CANDIDATES_JSON_BYTES: usize = 1024 * 1024 - 32 * 1024;
 /// Upper bound on rendered Zone 1 Pin IDs revalidated per commit.
 const MAX_RENDERED_PINS: usize = 256;
 /// Upper bound on referenced provenance source IDs revalidated per commit.
@@ -154,7 +159,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         &self,
         req: CommitRecallRequest,
     ) -> Result<CommitRecallReceipt, KernelError> {
-        let validated_cursor_json = validate_commit_recall(&req)?;
+        let (validated_cursor_json, candidates_json) = validate_commit_recall(&req)?;
         let now_ms = self.clock().now_ms();
 
         let mut writer = self.lock_writer()?;
@@ -180,7 +185,6 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .unwrap_or_else(|| req.scope_chain.primary.clone());
         touch_last_turn_at_in_tx(&tx, &req.ctx, &primary_scope, now_ms)?;
 
-        let candidates_json = serde_json::to_string(&req.candidates_payload)?;
         let elapsed_ms = self.clock().monotonic_us().saturating_sub(req.start_us) as f64 / 1000.0;
         let trace_id = insert_trace(
             &tx,
@@ -306,8 +310,11 @@ fn validate_zone1_update_bounds(update: &Zone1CommitUpdate) -> Result<(), Kernel
     Ok(())
 }
 
-/// Lock-free input validation for `commit_recall`; returns the serialized turn cursor (`CON-06`).
-fn validate_commit_recall(req: &CommitRecallRequest) -> Result<Option<String>, KernelError> {
+/// Lock-free input validation for `commit_recall`; returns the serialized turn cursor and the
+/// serialized candidates payload (`CON-06`, `CON-13`).
+fn validate_commit_recall(
+    req: &CommitRecallRequest,
+) -> Result<(Option<String>, String), KernelError> {
     if let Some(ref tid) = req.turn_id {
         validate_turn_id(tid)?;
     }
@@ -328,6 +335,17 @@ fn validate_commit_recall(req: &CommitRecallRequest) -> Result<Option<String>, K
             "candidates payload pairwise_jaccard must be upper-triangular n*(n-1)/2".to_owned(),
         ));
     }
+    if !payload.has_finite_floats() {
+        return Err(KernelError::InvalidInput(
+            "candidates payload floats must be finite".to_owned(),
+        ));
+    }
+    let candidates_json = serde_json::to_string(payload)?;
+    if candidates_json.len() > MAX_CANDIDATES_JSON_BYTES {
+        return Err(KernelError::InvalidInput(format!(
+            "candidates payload exceeds {MAX_CANDIDATES_JSON_BYTES} serialized bytes"
+        )));
+    }
     let mut candidate_ids: BTreeSet<&str> = BTreeSet::new();
     for cand in &payload.candidates {
         if !candidate_ids.insert(cand.id.as_str()) {
@@ -336,6 +354,13 @@ fn validate_commit_recall(req: &CommitRecallRequest) -> Result<Option<String>, K
                 cand.id
             )));
         }
+    }
+    if let Some(trigger) = payload.trigger_candidate_id.as_deref()
+        && !candidate_ids.contains(trigger)
+    {
+        return Err(KernelError::InvalidInput(format!(
+            "trigger candidate id '{trigger}' is not a payload candidate"
+        )));
     }
     let mut emitted: BTreeSet<&str> = BTreeSet::new();
     for id in &req.emitted_ids {
@@ -392,7 +417,7 @@ fn validate_commit_recall(req: &CommitRecallRequest) -> Result<Option<String>, K
         }
         validate_zone1_update_bounds(update)?;
     }
-    Ok(cursor_json)
+    Ok((cursor_json, candidates_json))
 }
 
 fn conflict(what: &str, id: &str) -> KernelError {

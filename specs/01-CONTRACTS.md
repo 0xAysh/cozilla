@@ -754,6 +754,7 @@ Single source of truth for every number the behavioral specs enforce. If a numbe
 | Ingest fields | `title <= 4 KiB`, `body <= 256 KiB`, `raw` accepted `<= 1 MiB`, stored `raw <= 65,536` bytes incl. marker | `ING-01`, `ING-03` |
 | Item provenance | `source_ids`: at most 128 Event IDs or external references, each at most 512 UTF-8 bytes, at most 64 KiB for the serialized JSON array | `TNT-03`, `P7` |
 | Item `meta` | JSON object, `meta_json <= 64 KiB`, nesting `<= 64` levels (`ERR_INVALID_INPUT` beyond); a stored row whose `meta_json` cannot be decoded reads back as `null` instead of failing the scoped read | `ING-03`, `ZON-01` |
+| Gate Trace `candidates_json` (`commit_recall`) | `<= 50` candidates; serialized payload `<= 992 KiB` (the 1 MiB row-length bound above minus 32 KiB for the rest of the Trace row; v3 had no cap); every `f64` finite; `trigger_candidate_id`, when set, is a payload candidate (`ERR_INVALID_INPUT`, checked before the writer lock) | `CON-06`, `TRC-01` |
 | Scoped Event, Item & Recall reads (`PV2-A`) | `list_events`: `1..=100`; `get_events`: `<= 128` (chunked under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`); `list_items`: `1..=500`; `retrieve_recall_candidates`: `1..=50` | `CON-06`, `PRV-06` |
 | `memd` request *(if built in `VS-04`)* | body `<= 4 MiB`, NDJSON `<= 500` lines | `DAE-01` |
 | `memd` batcher *(conditional, `OPEN-05`)* | `25 ms` / `64` ops / queue `512` (only if embedded WAL fails `Fixture 6`) | `DAE-02` |
