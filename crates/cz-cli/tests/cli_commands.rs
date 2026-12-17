@@ -1115,6 +1115,8 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
     env_map.insert("MEM_MODEL_ID", "claude-sonnet-4");
     env_map.insert("MEM_HARNESS_PID", "4242");
     env_map.insert("MEM_DEBUG", "1");
+    env_map.insert("MEM_STRICT_SCOPE", "1");
+    env_map.insert("MEM_THREAD_ID", "env-thread-1");
 
     let lookup = |k: &str| env_map.get(k).map(|s| (*s).to_owned());
 
@@ -1124,8 +1126,8 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
         author: Some("flag:author".to_owned()),
         session: Some("flag_sess_9".to_owned()),
         workspace_root: Some("/workspace/from_flag".to_owned()),
-        strict_scope: false,
-        thread_id: None,
+        strict_scope: true,
+        thread_id: Some("flag-thread-9".to_owned()),
     };
     let cfg_flag = LaunchConfig::from_lookup(
         &cli_overrides,
@@ -1166,6 +1168,8 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
     );
     assert_eq!(cfg_flag.harness_pid, Some(4242));
     assert!(cfg_flag.debug);
+    assert!(cfg_flag.strict_scope);
+    assert_eq!(cfg_flag.thread_id.as_deref(), Some("flag-thread-9"));
 
     // Model override beats MEM_MODEL_ID in kernel_config.
     assert_eq!(
@@ -1196,6 +1200,8 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
         cfg_env.workspace_root.as_ref().map(WorkspaceRoot::as_str),
         Some("/workspace/from_env")
     );
+    assert!(cfg_env.strict_scope);
+    assert_eq!(cfg_env.thread_id.as_deref(), Some("env-thread-1"));
 
     // 3. Default $MEM_HOME/store.db and cwd fallback when DB/workspace env vars are unset.
     let mut minimal_env = BTreeMap::new();
@@ -1220,8 +1226,10 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
     );
     assert_eq!(cfg_default.harness_pid, Some(7777));
     assert!(!cfg_default.debug);
+    assert!(!cfg_default.strict_scope);
+    assert_eq!(cfg_default.thread_id, None);
 
-    // 4. build_mcp_context() fails with ERR_INVALID_INPUT if MEM_AUTHOR or MEM_SCOPE is missing.
+    // 4. build_mcp_context() fails with ERR_INVALID_INPUT if MEM_AUTHOR is missing, or if MEM_SCOPE is missing in strict mode.
     let mut missing_author_cfg = cfg_env.clone();
     missing_author_cfg.explicit_author = None;
     let err_author = missing_author_cfg.build_mcp_context().unwrap_err();
@@ -1233,6 +1241,20 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
     let err_scope = missing_scope_cfg.build_mcp_context().unwrap_err();
     assert!(matches!(err_scope, KernelError::InvalidInput(_)));
     assert_eq!(err_scope.wire_code(), "ERR_INVALID_INPUT");
+
+    // Without strict mode and on a real non-Git workspace, build_mcp_context() auto-binds using thread_id.
+    let auto_dir = TempDir::new().unwrap();
+    let mut auto_mcp_cfg = cfg_env.clone();
+    auto_mcp_cfg.env_scope = None;
+    auto_mcp_cfg.strict_scope = false;
+    auto_mcp_cfg.thread_id = Some("some-thread-id".to_owned());
+    auto_mcp_cfg.workspace_root =
+        Some(WorkspaceRoot::parse(auto_dir.path().to_str().unwrap()).unwrap());
+    let auto_mcp_ctx = auto_mcp_cfg.build_mcp_context().unwrap();
+    assert_eq!(
+        auto_mcp_ctx.binding().primary.as_str(),
+        "scratch:fc3b64840421"
+    );
 
     // When both are set, build_mcp_context succeeds with channel forced to mcp-tool.
     let mcp_ctx = cfg_env.build_mcp_context().unwrap();
