@@ -19,7 +19,7 @@ const ZONE1_SCOPE_LABEL_MAX_BYTES: usize = 96;
 const CITATION_WINDOW_MS: i64 = 30 * 86_400_000;
 /// Page size for loading visible Pins (the `list_items` maximum).
 const PIN_PAGE_LIMIT: usize = 500;
-/// Conflict retries after the first attempt (`O-10`: at most 4 attempts in total).
+/// Conflict retries after the first attempt (`CON-06`: at most 4 attempts in total).
 pub(crate) const MAX_CONFLICT_RETRIES: usize = 3;
 
 /// Format raw count to leading power-of-ten bucket (`CON-10`, `P6`).
@@ -231,15 +231,57 @@ pub(crate) fn prepare_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
     })
 }
 
-/// Standalone Zone 1 compile: Phase A reads, then `commit_zone1` with the `O-10` retry loop.
+/// Standalone Zone 1 compile: Phase A reads, then `commit_zone1` with the `CON-06` retry loop.
 ///
 /// On `Conflict` (a rendered Pin vanished before commit) the plan is discarded and rebuilt from
-/// fresh reads; on `Busy` the read-consistent packet is returned without persisting it.
+/// fresh reads (at most `MAX_CONFLICT_RETRIES` retries, then `Conflict`); on `Busy` the
+/// read-consistent packet is returned without persisting it.
 pub(crate) fn compile_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     policy: &GatePolicy,
     req: Zone1Request,
 ) -> Result<Zone1Packet, KernelError> {
+    compile_zone1_attempts(kernel, policy, req, |_, commit_req| {
+        kernel.commit_zone1(commit_req)
+    })
+}
+
+/// Test-only seam between Phase A and commit: `hook(attempt, &request)` may mutate the store
+/// (racing writer) and/or return an error that replaces the real commit result.
+#[cfg(test)]
+fn compile_zone1_with_hooks<C, F, E, Hook>(
+    kernel: &Kernel<C, F, E>,
+    policy: &GatePolicy,
+    req: Zone1Request,
+    mut hook: Hook,
+) -> Result<Zone1Packet, KernelError>
+where
+    C: Clock,
+    F: WorkspaceFs,
+    E: Entropy,
+    Hook: FnMut(usize, &CommitZone1Request) -> Option<KernelError>,
+{
+    compile_zone1_attempts(kernel, policy, req, |attempt, commit_req| {
+        match hook(attempt, &commit_req) {
+            Some(err) => Err(err),
+            None => kernel.commit_zone1(commit_req),
+        }
+    })
+}
+
+/// Retry loop over Phase A + one commit attempt (`commit(attempt, request)`).
+fn compile_zone1_attempts<C, F, E, Commit>(
+    kernel: &Kernel<C, F, E>,
+    policy: &GatePolicy,
+    req: Zone1Request,
+    mut commit: Commit,
+) -> Result<Zone1Packet, KernelError>
+where
+    C: Clock,
+    F: WorkspaceFs,
+    E: Entropy,
+    Commit: FnMut(usize, CommitZone1Request) -> Result<(), KernelError>,
+{
     let mut attempt = 0;
     loop {
         let plan = prepare_zone1(
@@ -252,11 +294,14 @@ pub(crate) fn compile_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
         let Some(update) = plan.update else {
             return Ok(plan.packet);
         };
-        match kernel.commit_zone1(CommitZone1Request {
-            ctx: req.ctx.clone(),
-            scope_chain: req.scope_chain.clone(),
-            update,
-        }) {
+        match commit(
+            attempt,
+            CommitZone1Request {
+                ctx: req.ctx.clone(),
+                scope_chain: req.scope_chain.clone(),
+                update,
+            },
+        ) {
             Ok(()) | Err(KernelError::Busy(_)) => return Ok(plan.packet),
             Err(KernelError::Conflict(_)) if attempt < MAX_CONFLICT_RETRIES => attempt += 1,
             Err(err) => return Err(err),
@@ -346,42 +391,4 @@ fn sha256_hex(bytes: &[u8]) -> Sha256Hex {
 }
 
 #[cfg(test)]
-mod tests {
-    #![allow(clippy::unwrap_used)]
-
-    use super::*;
-
-    #[test]
-    fn bucket_count_matches_leading_power_of_ten() {
-        let cases = [
-            (0, "0"),
-            (1, "1+"),
-            (9, "1+"),
-            (10, "10+"),
-            (999, "100+"),
-            (1_000, "1k+"),
-            (99_999, "10k+"),
-            (100_000, "100k+"),
-            (1_000_000, "1m+"),
-        ];
-        for (n, want) in cases {
-            assert_eq!(bucket_count(n), want, "n = {n}");
-        }
-    }
-
-    #[test]
-    fn scope_label_is_bounded() {
-        let short = vec![(ScopeId::parse("ws:a").unwrap(), 0)];
-        assert_eq!(format_bounded_scope_label(&short), "ws:a");
-        let long: Vec<(ScopeId, usize)> = (0..12)
-            .map(|i| {
-                let id = ScopeId::parse(format!("repo:very-long-scope-name-{i:02}")).unwrap();
-                (id, i)
-            })
-            .collect();
-        assert_eq!(
-            format_bounded_scope_label(&long),
-            "repo:very-long-scope-name-00 (+11 scopes)"
-        );
-    }
-}
+mod tests;
