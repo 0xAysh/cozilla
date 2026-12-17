@@ -434,7 +434,9 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
 
     match cli.command {
-        Commands::Init { harness, print } => init::cmd_init(&mut env, harness, print),
+        Commands::Init { harness, print } => {
+            init::cmd_init(env.launch, harness, print, env.as_json, env.io)
+        }
         Commands::Scope { command } => match command {
             ScopeCommands::Resolve { scope, extra_roots } => {
                 let binding =

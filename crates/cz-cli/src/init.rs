@@ -14,11 +14,9 @@ use clap::ValueEnum;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 
-use cz_core::{
-    Clock, Entropy, Kernel, KernelError, OsClock, OsEntropy, OsWorkspaceFs, WorkspaceFs,
-};
+use cz_core::{Entropy, KernelError, OsEntropy};
 
-use crate::commands::{CommandEnv, binding_to_json};
+use crate::commands::binding_to_json;
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::CliIo;
 
@@ -1637,6 +1635,7 @@ fn atomic_write_file(path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelE
     {
         let _ = mode;
         let tmp_path = parent.join(&tmp_name);
+        #[allow(clippy::disallowed_methods)]
         let mut file = fs::OpenOptions::new()
             .write(true)
             .create_new(true)
@@ -1789,26 +1788,6 @@ pub(crate) fn plan_init(
     })
 }
 
-#[allow(clippy::disallowed_methods)]
-fn ensure_store_db_exists<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    launch: &LaunchConfig,
-) -> Result<(), KernelError> {
-    if kernel.config().db_path == launch.db_path && fs::metadata(&launch.db_path).is_ok() {
-        return Ok(());
-    }
-    if fs::metadata(&launch.db_path).is_ok() {
-        return Ok(());
-    }
-    let _opened = Kernel::open(
-        launch.kernel_config(None),
-        OsClock::new(),
-        OsWorkspaceFs::new(),
-        OsEntropy::new(),
-    )?;
-    Ok(())
-}
-
 fn write_line(out: &mut dyn Write, line: &str) -> Result<(), KernelError> {
     writeln!(out, "{line}").map_err(|e| KernelError::Storage(format!("stdout write error: {e}")))
 }
@@ -1878,15 +1857,19 @@ pub(crate) fn commit_and_report_init(
 }
 
 /// Execute `mem init [--harness claude|codex|t3] [--print]` (`CLI-06a`, `CNN-01`, `INV-03`).
-pub(crate) fn cmd_init<C: Clock, F: WorkspaceFs, E: Entropy>(
-    env: &mut CommandEnv<'_, '_, C, F, E>,
+///
+/// The caller is responsible for opening the SQLite store (production `execute_process_cli` opens
+/// `Kernel` after `plan_init` and `ensure_mem_home`; in-process tests inject an open `Kernel`).
+pub(crate) fn cmd_init(
+    launch: &LaunchConfig,
     harness: Option<Harness>,
     print: bool,
+    as_json: bool,
+    io: &mut CliIo<'_>,
 ) -> Result<i32, KernelError> {
-    let plan = plan_init(env.launch, harness, print)?;
-    ensure_mem_home(&env.launch.mem_home)?;
-    ensure_store_db_exists(env.kernel, env.launch)?;
-    commit_and_report_init(env.launch, plan, harness, print, env.as_json, env.io)
+    let plan = plan_init(launch, harness, print)?;
+    ensure_mem_home(&launch.mem_home)?;
+    commit_and_report_init(launch, plan, harness, print, as_json, io)
 }
 
 #[cfg(test)]

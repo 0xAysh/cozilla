@@ -155,9 +155,8 @@ fn bare_init_creates_mem_home_0700_store_db_and_matches_scope_resolve_binding() 
     assert_eq!(report["files"], serde_json::json!([]));
     assert_eq!(report["notices"], serde_json::json!([]));
 
-    // `$MEM_HOME` exists with mode 0700 and `store.db` exists as a valid Kernel store.
+    // `$MEM_HOME` exists with mode 0700 (process `store.db` creation is verified in `cli_process.rs`).
     assert!(launch.mem_home.is_dir());
-    assert!(launch.db_path.is_file());
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -179,14 +178,7 @@ fn bare_init_creates_mem_home_0700_store_db_and_matches_scope_resolve_binding() 
     let resolve_json = parse_stdout_json(&res_io);
     assert_eq!(report["binding"], resolve_json);
 
-    // `mem init` MUST NOT create scopes inside `store.db`.
-    let opened = Kernel::open(
-        launch.kernel_config(None),
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::new(4002),
-    )
-    .unwrap();
+    // `mem init` MUST NOT create scopes inside the open Kernel.
     let primary = ScopeId::parse(resolve_json["primary"].as_str().unwrap()).unwrap();
     let ctx = RequestContext::new(
         None,
@@ -196,7 +188,8 @@ fn bare_init_creates_mem_home_0700_store_db_and_matches_scope_resolve_binding() 
         None,
     );
     assert!(matches!(
-        opened.scope_stats(&ctx, &ScopeChainRequest::single(primary)),
+        env.dummy_kernel
+            .scope_stats(&ctx, &ScopeChainRequest::single(primary)),
         Err(KernelError::ScopeNotFound(_))
     ));
 
@@ -1027,9 +1020,8 @@ fn print_mode_writes_no_harness_files_and_emits_valid_snippets_for_all_harnesses
     let rep_c = parse_stdout_json(&io_c);
     assert_eq!(rep_c["harness"], "claude");
     assert_eq!(rep_c["mode"], "print");
-    // Step 1 ran: `$MEM_HOME` and `store.db` exist.
+    // Step 1 ran: `$MEM_HOME` exists (process `store.db` creation is verified in `cli_process.rs`).
     assert!(launch.mem_home.is_dir());
-    assert!(launch.db_path.is_file());
     // Zero harness files written.
     assert!(!env.home_dir.join(".claude").exists());
     assert!(!env.home_dir.join(".claude.json").exists());
