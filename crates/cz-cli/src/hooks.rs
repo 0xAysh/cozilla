@@ -14,8 +14,8 @@ use cz_core::{
 
 use crate::catchup::{
     CatchupTrigger, TranscriptReadOutcome, TurnEventInput, build_turn_ingest_request,
-    catch_up_missed_turn, open_regular_file_nonblocking, read_last_assistant_from_transcript_since,
-    turn_event_refs,
+    canonicalize_transcript_path, catch_up_missed_turn, open_regular_file_nonblocking,
+    read_last_assistant_from_transcript_since, transcript_paths_match, turn_event_refs,
 };
 use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::{CliIo, write_stdout_line};
@@ -212,11 +212,12 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 // upsert still replaces `trace_ids_json` with the retried Gate's trace list.
                 cursor
             } else {
+                let base_dir = hook_base_dir(payload, launch);
                 let mut cursor = payload
                     .get("transcript_path")
                     .and_then(Value::as_str)
-                    .filter(|s| !s.trim().is_empty())
-                    .and_then(transcript_cursor)
+                    .filter(|s| !s.is_empty())
+                    .and_then(|raw| transcript_cursor(raw, base_dir))
                     .unwrap_or_else(|| json!({}));
                 cursor["scope"] = json!(scope_chain.primary);
                 cursor
@@ -371,17 +372,18 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
 
             // Only read transcript entries appended AFTER UserPromptSubmit's atomically persisted
             // byte offset so prior turns can never be misattributed or re-ingested on retry (`TRC-02`).
+            let stop_base_dir = hook_base_dir(payload, launch);
             let payload_transcript_path = payload
                 .get("transcript_path")
                 .and_then(Value::as_str)
-                .filter(|path| !path.trim().is_empty());
+                .filter(|path| !path.is_empty());
             let (transcript_text, transcript_model) = cursor
                 .filter(|_| cursor_scope.is_some())
                 .and_then(|value| {
                     let path = value["transcript_path"].as_str()?;
                     let offset = value["transcript_offset"].as_u64()?;
                     payload_transcript_path
-                        .is_none_or(|given| given == path)
+                        .is_none_or(|given| transcript_paths_match(given, stop_base_dir, path))
                         .then_some((path, offset))
                 })
                 .map(|(path, offset)| {
@@ -516,10 +518,26 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 }
 
-fn transcript_cursor(path: &str) -> Option<Value> {
-    let (_file, meta) = open_regular_file_nonblocking(Path::new(path))?;
+fn hook_base_dir<'a>(payload: &'a Value, launch: &'a LaunchConfig) -> Option<&'a Path> {
+    payload
+        .get("cwd")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .map(Path::new)
+        .or_else(|| {
+            launch
+                .workspace_root
+                .as_ref()
+                .map(|root| Path::new(root.as_str()))
+        })
+}
+
+fn transcript_cursor(raw_path: &str, base_dir: Option<&Path>) -> Option<Value> {
+    let canonical = canonicalize_transcript_path(raw_path, base_dir)?;
+    let canonical_str = canonical.to_str()?;
+    let (_file, meta) = open_regular_file_nonblocking(&canonical)?;
     Some(json!({
-        "transcript_path": path,
+        "transcript_path": canonical_str,
         "transcript_offset": meta.len(),
     }))
 }

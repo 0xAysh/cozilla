@@ -1,18 +1,20 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 
 use serde_json::Value;
 use tempfile::TempDir;
 
-fn run_mem_process(
+fn run_mem_process_with_stdin(
     cwd: &Path,
     home_dir: &Path,
     mem_home: &Path,
     extra_env: &[(&str, &str)],
     args: &[&str],
+    stdin_bytes: Option<&[u8]>,
 ) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_mem"));
     cmd.env_clear();
@@ -26,7 +28,31 @@ fn run_mem_process(
     }
     cmd.current_dir(cwd);
     cmd.args(args);
-    cmd.output().expect("mem binary must execute")
+    if let Some(bytes) = stdin_bytes {
+        cmd.stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let mut child = cmd.spawn().expect("mem binary must spawn");
+        child
+            .stdin
+            .as_mut()
+            .expect("piped stdin")
+            .write_all(bytes)
+            .expect("write stdin");
+        child.wait_with_output().expect("mem binary must finish")
+    } else {
+        cmd.output().expect("mem binary must execute")
+    }
+}
+
+fn run_mem_process(
+    cwd: &Path,
+    home_dir: &Path,
+    mem_home: &Path,
+    extra_env: &[(&str, &str)],
+    args: &[&str],
+) -> Output {
+    run_mem_process_with_stdin(cwd, home_dir, mem_home, extra_env, args, None)
 }
 
 fn run_git(dir: &Path, home_dir: &Path, args: &[&str]) {
@@ -418,5 +444,194 @@ fn init_process_refuses_hard_linked_store_db_before_opening_sqlite() {
         fs::read(&in_tree_file).unwrap(),
         b"",
         "hard-linked worktree file must stay completely unchanged"
+    );
+}
+#[test]
+fn relative_transcript_path_canonicalizes_at_submit_and_recovers_from_nested_cwd() {
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let repo_dir = init_git_repo(&root_canon.join("repo"), &home_dir);
+    let nested_dir = repo_dir.join("nested");
+    fs::create_dir_all(&nested_dir).unwrap();
+
+    // Create empty `t` at repo root and a decoy `nested/t` with different assistant text.
+    fs::write(repo_dir.join("t"), "").unwrap();
+    fs::write(
+        nested_dir.join("t"),
+        "{\"type\":\"assistant\",\"content\":\"other reply\"}\n",
+    )
+    .unwrap();
+
+    // 1. Submit from repo root with relative `transcript_path: "t"`.
+    let submit_payload = serde_json::json!({
+        "session_id": "sess_rel_tr",
+        "turn_id": "turn_rel_1",
+        "prompt": "Start from repo root",
+        "transcript_path": "t",
+    })
+    .to_string();
+    let sub_out = run_mem_process_with_stdin(
+        &repo_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "hook", "user-prompt-submit"],
+        Some(submit_payload.as_bytes()),
+    );
+    assert_eq!(
+        sub_out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&sub_out.stdout),
+        String::from_utf8_lossy(&sub_out.stderr),
+    );
+
+    // Append real answer to `<repo>/t`.
+    fs::write(
+        repo_dir.join("t"),
+        "{\"type\":\"assistant\",\"content\":\"real answer\"}\n",
+    )
+    .unwrap();
+
+    // 2. From `nested/`, passing `--transcript t` points to `nested/t` (different canonical path)
+    //    and MUST fail with exit 3 / ERR_PRIVILEGE_VIOLATION.
+    let bad_override = run_mem_process(
+        &nested_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &[
+            "--json",
+            "--session",
+            "sess_rel_tr",
+            "catchup",
+            "--transcript",
+            "t",
+        ],
+    );
+    assert_eq!(
+        bad_override.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&bad_override.stdout),
+        String::from_utf8_lossy(&bad_override.stderr),
+    );
+    assert_eq!(parse_stdout_json(&bad_override)["code"], "ERR_PRIVILEGE_VIOLATION");
+
+    // 3. From `nested/`, passing `--transcript ../t` canonicalizes to `<repo>/t` and recovers
+    //    "real answer" (never "other reply").
+    let ok_cu = run_mem_process(
+        &nested_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &[
+            "--json",
+            "--session",
+            "sess_rel_tr",
+            "catchup",
+            "--transcript",
+            "../t",
+        ],
+    );
+    assert_eq!(
+        ok_cu.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&ok_cu.stdout),
+        String::from_utf8_lossy(&ok_cu.stderr),
+    );
+    let cu_json = parse_stdout_json(&ok_cu);
+    assert_eq!(cu_json["status"], "recovered");
+
+    let diff_out = run_mem_process(
+        &repo_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "diff", "--since", "0"],
+    );
+    assert_eq!(diff_out.status.code(), Some(0));
+    let diff_json = parse_stdout_json(&diff_out);
+    let events = diff_json["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["body"], "real answer");
+
+    // 4. Transcript filenames with leading/trailing whitespace must NEVER be trimmed.
+    let spaced_name = " spaced transcript .jsonl ";
+    fs::write(repo_dir.join(spaced_name), "").unwrap();
+    let sub_spaced = run_mem_process_with_stdin(
+        &repo_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "hook", "user-prompt-submit"],
+        Some(
+            serde_json::json!({
+                "session_id": "sess_rel_tr_space",
+                "turn_id": "turn_space_1",
+                "prompt": "Whitespace filename",
+                "transcript_path": spaced_name,
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+    );
+    assert_eq!(sub_spaced.status.code(), Some(0));
+    fs::write(
+        repo_dir.join(spaced_name),
+        "{\"type\":\"assistant\",\"content\":\"spaced answer\"}\n",
+    )
+    .unwrap();
+
+    // Recover from `nested/` with NO `--transcript` override -> must still read the canonicalized
+    // spaced file at `<repo>/ spaced transcript .jsonl `.
+    let spaced_cu = run_mem_process(
+        &nested_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "--session", "sess_rel_tr_space", "catchup"],
+    );
+    assert_eq!(
+        spaced_cu.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&spaced_cu.stdout),
+        String::from_utf8_lossy(&spaced_cu.stderr),
+    );
+    assert_eq!(parse_stdout_json(&spaced_cu)["status"], "recovered");
+
+    // Stop from `nested/` with relative `../ spaced transcript .jsonl ` must match cleanly.
+    let spaced_stop = run_mem_process_with_stdin(
+        &nested_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "hook", "stop"],
+        Some(
+            serde_json::json!({
+                "session_id": "sess_rel_tr_space",
+                "turn_id": "turn_space_1",
+                "transcript_path": format!("../{spaced_name}"),
+                "last_assistant_message": "spaced answer",
+            })
+            .to_string()
+            .as_bytes(),
+        ),
+    );
+    assert_eq!(
+        spaced_stop.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&spaced_stop.stdout),
+        String::from_utf8_lossy(&spaced_stop.stderr),
+    );
+    assert_eq!(
+        parse_stdout_json(&spaced_stop)["event_id"],
+        parse_stdout_json(&spaced_cu)["event_id"]
     );
 }

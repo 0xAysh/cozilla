@@ -1,9 +1,9 @@
 //! Missing-`Stop` transcript catch-up and shared bounded transcript/Event helpers
 //! (`CLI-05`, `CLI-06c`, `CON-11`, `CON-13`, `RT-42`).
 
-use std::fs::{File, Metadata};
+use std::fs::{self, File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::Serialize;
 use serde_json::{Value, json};
@@ -167,7 +167,7 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 
     let Some((recorded_path, recorded_offset)) = cursor.and_then(|value| {
-        let path = value.get("transcript_path")?.as_str()?.trim();
+        let path = value.get("transcript_path")?.as_str()?;
         if path.is_empty() {
             return None;
         }
@@ -182,13 +182,16 @@ pub(crate) fn catch_up_missed_turn<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
 
     if let Some(override_path) = transcript_override {
-        let trimmed = override_path.trim();
-        if trimmed.is_empty() {
+        if override_path.is_empty() {
             return Err(KernelError::InvalidInput(
                 "--transcript must not be empty".to_owned(),
             ));
         }
-        if trimmed != recorded_path {
+        let base_dir = launch
+            .workspace_root
+            .as_ref()
+            .map(|root| Path::new(root.as_str()));
+        if !transcript_paths_match(override_path, base_dir, recorded_path) {
             return Err(KernelError::PrivilegeViolation(
                 "transcript override does not match the recorded turn transcript".to_owned(),
             ));
@@ -450,6 +453,54 @@ pub(crate) fn build_turn_ingest_request(
         root_id: None,
         meta,
     })
+}
+
+/// Resolve `raw` against `base_dir` (when relative) and canonicalize without trimming whitespace
+/// (`CLI-06c`).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn canonicalize_transcript_path(raw: &str, base_dir: Option<&Path>) -> Option<PathBuf> {
+    if raw.is_empty() {
+        return None;
+    }
+    let path = Path::new(raw);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir {
+        base.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    fs::canonicalize(&candidate).ok()
+}
+
+/// Compare a caller-supplied transcript path (`Stop` payload or `mem catchup --transcript`) against
+/// the recorded cursor path after canonicalization, preserving all path whitespace (`CLI-06c`).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn transcript_paths_match(
+    candidate: &str,
+    base_dir: Option<&Path>,
+    recorded: &str,
+) -> bool {
+    if candidate.is_empty() || recorded.is_empty() {
+        return false;
+    }
+    if let Some(canon_cand) = canonicalize_transcript_path(candidate, base_dir) {
+        let canon_rec = fs::canonicalize(recorded).unwrap_or_else(|_| PathBuf::from(recorded));
+        return canon_cand == canon_rec;
+    }
+    // Candidate does not currently exist on disk (e.g. transiently removed): allow only an exact
+    // non-trimmed path match so unreadable handling can proceed without widening to another file.
+    if candidate == recorded {
+        return true;
+    }
+    let cand_path = Path::new(candidate);
+    if cand_path.is_relative()
+        && let Some(base) = base_dir
+        && let Ok(canon_base) = fs::canonicalize(base)
+    {
+        return canon_base.join(cand_path) == Path::new(recorded);
+    }
+    false
 }
 
 /// Open `path` nonblocking on Unix and verify the opened handle is a regular file before reading
