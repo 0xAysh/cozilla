@@ -287,15 +287,21 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             let explicit_ref = hook_identifier(payload, "external_ref")?;
 
             // Inspect target turn (or newest active/finalized turn) keyed by `(session_id, turn_id)`.
+            // Enforce the recorded cursor scope whether the turn is still active or already finalized
+            // so a delayed Stop after catch-up cannot bleed into another Scope (`RT-42`, `CLI-06c`).
             let turn = kernel.get_turn(session_id, payload_turn_id.as_deref())?;
-            let active_turn = turn.as_ref().filter(|t| !t.finalized);
-            let cursor = active_turn.and_then(|turn| turn.cursor.as_ref());
-            let cursor_scope = cursor.and_then(|value| value["scope"].as_str());
-            if cursor_scope.is_some_and(|scope| scope != scope_chain.primary.as_str()) {
+            let turn_cursor_scope = turn
+                .as_ref()
+                .and_then(|t| t.cursor.as_ref())
+                .and_then(|value| value["scope"].as_str());
+            if turn_cursor_scope.is_some_and(|scope| scope != scope_chain.primary.as_str()) {
                 return Err(KernelError::PrivilegeViolation(
                     "Stop scope conflicts with the submitted turn".to_owned(),
                 ));
             }
+            let active_turn = turn.as_ref().filter(|t| !t.finalized);
+            let cursor = active_turn.and_then(|turn| turn.cursor.as_ref());
+            let cursor_scope = cursor.and_then(|value| value["scope"].as_str());
 
             let inline_assistant = payload
                 .get("assistant_message")

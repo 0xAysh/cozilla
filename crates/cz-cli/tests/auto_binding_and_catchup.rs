@@ -3089,3 +3089,181 @@ fn manual_catchup_leaves_live_inflight_turn_open_for_subsequent_stop() {
     assert_eq!(events.len(), 2);
     assert!(events.iter().any(|e| e.body == p2_reply));
 }
+
+#[test]
+fn delayed_stop_after_catchup_in_different_repo_fails_closed_without_cross_scope_bleed() {
+    let (dir, launch, kernel) = open_sim_kernel(2301);
+    let repo_a = init_git_repo(&dir.path().join("repo-a"));
+    let repo_b = init_git_repo(&dir.path().join("repo-b"));
+    let transcript = dir.path().join("cross_repo_delayed_stop.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // Resolve canonical auto-bound scopes for A and B.
+    let (ra, io_ra) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "scope",
+            "resolve",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(ra, 0, "stderr={}", io_ra.stderr_str());
+    let scope_a = ScopeId::parse(parse_stdout_json(&io_ra)["primary"].as_str().unwrap()).unwrap();
+
+    let (rb, io_rb) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "scope",
+            "resolve",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(rb, 0, "stderr={}", io_rb.stderr_str());
+    let scope_b = ScopeId::parse(parse_stdout_json(&io_rb)["primary"].as_str().unwrap()).unwrap();
+    assert_ne!(scope_a, scope_b);
+
+    let sid = SessionId::parse("sess_cross_repo_stop").unwrap();
+    let p1_reply = "Implemented auth rotation strictly in repo A.";
+
+    // 1. Submit p1 under repo A, append assistant reply, skip Stop.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "hook",
+            "user-prompt-submit",
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt_id": "p1",
+            "prompt": "Rotate keys in repo A",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-sonnet-4",
+                "content": p1_reply
+            }
+        }),
+    );
+
+    // 2. Catch-up under repo A recovers and finalizes p1.
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "--session",
+            sid.as_str(),
+            "catchup",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu_code, 0, "stderr={}", cu_io.stderr_str());
+    let cu_json = parse_stdout_json(&cu_io);
+    assert_eq!(cu_json["status"], "recovered");
+    assert_eq!(cu_json["turn_id"], "p1");
+    assert_eq!(cu_json["finalized"], true);
+    let caught_up_id = cu_json["event_id"].as_str().unwrap().to_owned();
+    assert!(
+        kernel
+            .get_turn(&sid, Some("p1"))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 3. Delayed Stop for p1 bound to repo B must fail closed with ERR_PRIVILEGE_VIOLATION
+    //    and write zero turn Events into repo B.
+    let (bad_code, bad_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "hook",
+            "stop",
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt_id": "p1",
+            "last_assistant_message": p1_reply,
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(
+        bad_code,
+        1,
+        "stdout={} stderr={}",
+        bad_io.stdout_str(),
+        bad_io.stderr_str()
+    );
+    assert_eq!(
+        parse_stdout_json(&bad_io)["code"],
+        "ERR_PRIVILEGE_VIOLATION"
+    );
+    assert!(
+        scope_events(&kernel, &scope_b).is_empty(),
+        "repo B must have zero Events after rejected cross-scope delayed Stop"
+    );
+
+    // 4. Delayed Stop for p1 bound to repo A still deduplicates to the exact same event_id.
+    let (ok_code, ok_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "hook",
+            "stop",
+        ],
+        &json!({
+            "session_id": sid.as_str(),
+            "prompt_id": "p1",
+            "last_assistant_message": p1_reply,
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ok_code, 0, "stderr={}", ok_io.stderr_str());
+    let ok_json = parse_stdout_json(&ok_io);
+    assert_eq!(ok_json["event_id"], caught_up_id);
+    assert_eq!(scope_events(&kernel, &scope_a).len(), 1);
+    assert!(scope_events(&kernel, &scope_b).is_empty());
+}
