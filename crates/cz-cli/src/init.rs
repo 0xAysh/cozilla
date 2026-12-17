@@ -121,10 +121,46 @@ fn current_uid() -> u32 {
     rustix::process::getuid().as_raw()
 }
 
+/// Strip trailing path separators and terminal `.` components so leaf symlink inspection
+/// inspects the real leaf entry rather than letting the OS traverse a symlinked directory prefix.
+/// Preserves meaningful `..` parent traversal and the root directory `/`.
+fn normalize_trailing_slashes_and_dots(path: &Path) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::{OsStrExt, OsStringExt};
+
+        let mut bytes = path.as_os_str().as_bytes();
+        loop {
+            while bytes.len() > 1 && bytes.ends_with(b"/") {
+                bytes = &bytes[..bytes.len() - 1];
+            }
+            if bytes.len() > 2 && bytes.ends_with(b"/.") {
+                bytes = &bytes[..bytes.len() - 2];
+                continue;
+            }
+            if bytes == b"/." {
+                bytes = b"/";
+                break;
+            }
+            break;
+        }
+        PathBuf::from(OsString::from_vec(bytes.to_vec()))
+    }
+    #[cfg(not(unix))]
+    {
+        let mut out = PathBuf::new();
+        for comp in path.components() {
+            out.push(comp.as_os_str());
+        }
+        out
+    }
+}
+
 /// Ensure `$MEM_HOME` exists as a real `0700` directory owned by the current UID (`CLI-06a`).
 ///
 /// Tightens looser permissions on an owned directory to `0700` without following symlinks.
-/// Rejects symlinks, non-directories, and foreign-owned directories with `PrivilegeViolation`.
+/// Rejects symlinks (including trailing `/` or `/.`), non-directories, and foreign-owned
+/// directories with `PrivilegeViolation`.
 pub(crate) fn ensure_mem_home(mem_home: &Path) -> Result<(), KernelError> {
     #[cfg(unix)]
     {
@@ -132,7 +168,8 @@ pub(crate) fn ensure_mem_home(mem_home: &Path) -> Result<(), KernelError> {
     }
     #[cfg(not(unix))]
     {
-        match fs::symlink_metadata(mem_home) {
+        let normalized = normalize_trailing_slashes_and_dots(mem_home);
+        match fs::symlink_metadata(&normalized) {
             Ok(meta) => {
                 if meta.file_type().is_symlink() || !meta.is_dir() {
                     return Err(KernelError::PrivilegeViolation(format!(
@@ -142,14 +179,13 @@ pub(crate) fn ensure_mem_home(mem_home: &Path) -> Result<(), KernelError> {
                 }
                 Ok(())
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => {
-                fs::create_dir_all(mem_home).map_err(|e| {
+            Err(err) if err.kind() == ErrorKind::NotFound => fs::create_dir_all(&normalized)
+                .map_err(|e| {
                     KernelError::Storage(format!(
                         "failed creating MEM_HOME '{}': {e}",
                         mem_home.display()
                     ))
-                })
-            }
+                }),
             Err(err) => Err(KernelError::Storage(format!(
                 "failed inspecting MEM_HOME '{}': {err}",
                 mem_home.display()
@@ -164,7 +200,9 @@ fn ensure_mem_home_for_uid(mem_home: &Path, expected_uid: u32) -> Result<(), Ker
 
     use rustix::fs::{Mode, OFlags};
 
-    match fs::symlink_metadata(mem_home) {
+    let normalized = normalize_trailing_slashes_and_dots(mem_home);
+
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) => {
             if meta.file_type().is_symlink() || !meta.is_dir() {
                 return Err(KernelError::PrivilegeViolation(format!(
@@ -174,7 +212,7 @@ fn ensure_mem_home_for_uid(mem_home: &Path, expected_uid: u32) -> Result<(), Ker
             }
         }
         Err(err) if err.kind() == ErrorKind::NotFound => {
-            if let Some(parent) = mem_home.parent()
+            if let Some(parent) = normalized.parent()
                 && !parent.as_os_str().is_empty()
             {
                 fs::create_dir_all(parent).map_err(|e| {
@@ -186,7 +224,7 @@ fn ensure_mem_home_for_uid(mem_home: &Path, expected_uid: u32) -> Result<(), Ker
             }
             let mut builder = fs::DirBuilder::new();
             builder.mode(0o700);
-            if let Err(err) = builder.create(mem_home)
+            if let Err(err) = builder.create(&normalized)
                 && err.kind() != ErrorKind::AlreadyExists
             {
                 return Err(KernelError::Storage(format!(
@@ -203,11 +241,25 @@ fn ensure_mem_home_for_uid(mem_home: &Path, expected_uid: u32) -> Result<(), Ker
         }
     }
 
-    let fd = rustix::fs::open(
-        mem_home,
-        OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-        Mode::empty(),
-    )
+    let open_flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let fd = match (normalized.parent(), normalized.file_name()) {
+        (Some(parent), Some(leaf)) if !parent.as_os_str().is_empty() => {
+            let parent_fd = rustix::fs::open(
+                parent,
+                OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|e| {
+                KernelError::PrivilegeViolation(format!(
+                    "failed opening parent directory of MEM_HOME '{}': {e}",
+                    mem_home.display()
+                ))
+            })?;
+            let parent_file = File::from(parent_fd);
+            rustix::fs::openat(&parent_file, leaf, open_flags, Mode::empty())
+        }
+        _ => rustix::fs::open(&normalized, open_flags, Mode::empty()),
+    }
     .map_err(|e| {
         KernelError::PrivilegeViolation(format!(
             "failed opening MEM_HOME '{}' securely without following symlinks: {e}",
@@ -1636,8 +1688,27 @@ fn check_no_symlinked_targets(
     Ok(())
 }
 
+fn check_mem_home_not_symlink(mem_home: &Path) -> Result<(), KernelError> {
+    let normalized = normalize_trailing_slashes_and_dots(mem_home);
+    match fs::symlink_metadata(&normalized) {
+        Ok(meta) if meta.file_type().is_symlink() || !meta.is_dir() => {
+            Err(KernelError::PrivilegeViolation(format!(
+                "MEM_HOME '{}' must be a real directory, not a symlink",
+                mem_home.display()
+            )))
+        }
+        Ok(_) => Ok(()),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(KernelError::Storage(format!(
+            "failed inspecting MEM_HOME '{}': {err}",
+            mem_home.display()
+        ))),
+    }
+}
+
 fn check_db_path_not_symlink(db_path: &Path) -> Result<(), KernelError> {
-    match fs::symlink_metadata(db_path) {
+    let normalized = normalize_trailing_slashes_and_dots(db_path);
+    match fs::symlink_metadata(&normalized) {
         Ok(meta) if meta.file_type().is_symlink() => Err(KernelError::PrivilegeViolation(format!(
             "refusing to open symlinked store '{}'",
             db_path.display()
@@ -1662,6 +1733,7 @@ fn preflight_init(
     let db_path = launch.resolve_path_against_launch_cwd(&launch.db_path)?;
     let targets = planned_target_paths(launch, harness)?;
     check_inv03_guard(launch, &binding, &mem_home, &db_path, &targets)?;
+    check_mem_home_not_symlink(&mem_home)?;
     check_db_path_not_symlink(&db_path)?;
     if !print {
         check_no_symlinked_targets(harness, &targets)?;
@@ -1825,6 +1897,43 @@ mod tests {
             "'/usr/local/bin/mem'"
         );
         assert_eq!(posix_single_quote("/tmp/a'b/mem"), "'/tmp/a'\\''b/mem'");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn normalize_trailing_slashes_and_dots_strips_terminal_only() {
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/")),
+            Path::new("/tmp/link")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/.")),
+            Path::new("/tmp/link")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/././")),
+            Path::new("/tmp/link")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/tmp/a/../link/.")),
+            Path::new("/tmp/a/../link")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/..")),
+            Path::new("/tmp/link/..")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/tmp/link/.hidden")),
+            Path::new("/tmp/link/.hidden")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/")),
+            Path::new("/")
+        );
+        assert_eq!(
+            normalize_trailing_slashes_and_dots(Path::new("/.")),
+            Path::new("/")
+        );
     }
 
     #[test]

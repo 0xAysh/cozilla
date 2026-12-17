@@ -1984,3 +1984,52 @@ fn unrepresentable_cwd_still_enforces_inv03_and_missing_start_path_fails_closed(
     assert_eq!(parse_stdout_json(&io_none)["code"], "ERR_INVALID_INPUT");
     assert!(!no_start_mem_home.exists());
 }
+
+#[cfg(unix)]
+#[test]
+fn mem_home_symlink_with_trailing_slash_or_dot_is_refused_without_modifying_target() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let env = TestEnv::new(4076);
+    let real_dir = env.scratch_dir.join("real-0755-dir");
+    fs::create_dir_all(&real_dir).unwrap();
+    fs::set_permissions(&real_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    let sentinel_file = real_dir.join("keep.txt");
+    fs::write(&sentinel_file, "unchanged\n").unwrap();
+
+    let sym_link = env.scratch_dir.join("sym-mem-home");
+    symlink(&real_dir, &sym_link).unwrap();
+
+    for (label, raw_mem_home) in [
+        ("trailing_slash", format!("{}/", sym_link.display())),
+        ("trailing_dot", format!("{}/.", sym_link.display())),
+        ("trailing_dot_slash", format!("{}/./", sym_link.display())),
+    ] {
+        let launch = env.launch_with_env(&env.scratch_dir, &[("MEM_HOME", &raw_mem_home)]);
+        let (code, io) = run_cli(&env.dummy_kernel, &launch, &["mem", "--json", "init"]);
+        assert_eq!(
+            code,
+            3,
+            "{label}: stdout={} stderr={}",
+            io.stdout_str(),
+            io.stderr_str()
+        );
+        assert_eq!(
+            parse_stdout_json(&io)["code"],
+            "ERR_PRIVILEGE_VIOLATION",
+            "{label}"
+        );
+
+        let mode = fs::symlink_metadata(&real_dir)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(
+            mode, 0o755,
+            "{label}: destination directory mode must remain 0755"
+        );
+        assert_eq!(fs::read_to_string(&sentinel_file).unwrap(), "unchanged\n");
+        assert!(!real_dir.join("store.db").exists());
+    }
+}
