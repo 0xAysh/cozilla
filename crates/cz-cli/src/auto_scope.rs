@@ -242,31 +242,93 @@ fn resolve_git_dir(
     })
 }
 
+fn bytes_to_path(bytes: &[u8], context: &str) -> Result<PathBuf, KernelError> {
+    if bytes.is_empty() || bytes.contains(&0) {
+        return Err(KernelError::InvalidInput(format!("malformed {context}")));
+    }
+    #[cfg(unix)]
+    {
+        use std::ffi::OsStr;
+        use std::os::unix::ffi::OsStrExt;
+        Ok(PathBuf::from(OsStr::from_bytes(bytes)))
+    }
+    #[cfg(not(unix))]
+    {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|err| KernelError::InvalidInput(format!("non-UTF-8 {context}: {err}")))?;
+        Ok(PathBuf::from(text))
+    }
+}
+
+/// Extract a single path line from raw bytes: strip only a trailing `\n` or `\r\n`, preserve all
+/// other whitespace in the path, and reject any additional non-empty line (`CLI-06b`, `RT-42`).
+fn parse_single_line_path_bytes(bytes: &[u8]) -> Option<&[u8]> {
+    let first = if let Some(nl) = bytes.iter().position(|&b| b == b'\n') {
+        let head = &bytes[..nl];
+        let head = head.strip_suffix(b"\r").unwrap_or(head);
+        let tail = &bytes[nl + 1..];
+        if tail
+            .split(|&b| b == b'\n')
+            .any(|line| !line.strip_suffix(b"\r").unwrap_or(line).is_empty())
+        {
+            return None;
+        }
+        head
+    } else {
+        bytes
+    };
+    if first.is_empty() || first.contains(&0) {
+        return None;
+    }
+    Some(first)
+}
+
+/// Parse a Git `.git` pointer file matching Git's exact `gitdir: ` prefix and line-ending rules.
+fn parse_gitdir_pointer_bytes(bytes: &[u8], dot_git: &Path) -> Result<PathBuf, KernelError> {
+    let rest = bytes.strip_prefix(b"gitdir: ").ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "malformed .git file '{}': expected 'gitdir: <path>'",
+            dot_git.display()
+        ))
+    })?;
+    let path_bytes = parse_single_line_path_bytes(rest).ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "malformed .git file '{}': expected single-line 'gitdir: <path>'",
+            dot_git.display()
+        ))
+    })?;
+    bytes_to_path(path_bytes, &format!(".git file '{}'", dot_git.display()))
+}
+
+/// Parse a Git `commondir` file matching strict trailing-newline rules and preserving whitespace.
+fn parse_commondir_bytes(bytes: &[u8], commondir_path: &Path) -> Result<PathBuf, KernelError> {
+    let path_bytes = parse_single_line_path_bytes(bytes).ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "malformed git commondir '{}'",
+            commondir_path.display()
+        ))
+    })?;
+    bytes_to_path(
+        path_bytes,
+        &format!("git commondir '{}'", commondir_path.display()),
+    )
+}
+
 #[allow(clippy::disallowed_methods)]
 fn resolve_git_file(
     canonical_workspace: &Path,
     checkout_root: &Path,
     dot_git: &Path,
 ) -> Result<AutoScopeResolution, KernelError> {
-    let content = fs::read_to_string(dot_git).map_err(|err| {
+    let bytes = fs::read(dot_git).map_err(|err| {
         KernelError::InvalidInput(format!(
             "cannot read .git file '{}': {err}",
             dot_git.display()
         ))
     })?;
-    let first_line = content.lines().next().unwrap_or("");
-    let raw_gitdir = first_line
-        .strip_prefix("gitdir:")
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .ok_or_else(|| {
-            KernelError::InvalidInput(format!(
-                "malformed .git file '{}': expected first line 'gitdir: <path>'",
-                dot_git.display()
-            ))
-        })?;
+    let raw_gitdir = parse_gitdir_pointer_bytes(&bytes, dot_git)?;
 
-    let joined_gitdir = checkout_root.join(raw_gitdir);
+    let joined_gitdir = checkout_root.join(&raw_gitdir);
     let gitdir = fs::canonicalize(&joined_gitdir).map_err(|err| {
         KernelError::InvalidInput(format!(
             "unreadable gitdir '{}' referenced by '{}': {err}",
@@ -325,20 +387,14 @@ fn read_commondir(git_dir: &Path) -> Result<Option<PathBuf>, KernelError> {
             commondir_path.display()
         ))),
         Ok(_) => {
-            let raw = fs::read_to_string(&commondir_path).map_err(|err| {
+            let bytes = fs::read(&commondir_path).map_err(|err| {
                 KernelError::InvalidInput(format!(
                     "cannot read git commondir '{}': {err}",
                     commondir_path.display()
                 ))
             })?;
-            let trimmed = raw.trim();
-            if trimmed.is_empty() {
-                return Err(KernelError::InvalidInput(format!(
-                    "malformed empty git commondir '{}'",
-                    commondir_path.display()
-                )));
-            }
-            let joined = git_dir.join(trimmed);
+            let rel_common = parse_commondir_bytes(&bytes, &commondir_path)?;
+            let joined = git_dir.join(&rel_common);
             let canonical = fs::canonicalize(&joined).map_err(|err| {
                 KernelError::InvalidInput(format!(
                     "unreadable git commondir target '{}' referenced by '{}': {err}",
@@ -392,5 +448,111 @@ mod tests {
             format_scratch_scope("some-thread-id").unwrap().as_str(),
             "scratch:fc3b64840421"
         );
+    }
+
+    #[test]
+    #[allow(clippy::disallowed_methods)]
+    fn gitdir_and_commondir_parsing_matches_strict_git_rules() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+
+        // Sibling dirs `metadata` and `metadata ` (trailing space): pointer `gitdir: metadata \n`
+        // MUST select `metadata `, never `metadata`.
+        let checkout = root.join("checkout");
+        let meta_no_space = checkout.join("metadata");
+        let meta_with_space = checkout.join("metadata ");
+        fs::create_dir_all(&meta_no_space).unwrap();
+        fs::create_dir_all(&meta_with_space).unwrap();
+
+        fs::write(checkout.join(".git"), "gitdir: metadata \n").unwrap();
+        let resolved = resolve_workspace_scope(&checkout, None).unwrap();
+        assert_eq!(resolved.source, BindingSource::Repo);
+        assert_eq!(
+            resolved.git_common_dir.as_deref(),
+            Some(meta_with_space.as_path()),
+            "trailing space in gitdir path must be preserved"
+        );
+
+        // CRLF line ending also strips only `\r\n` and preserves trailing space.
+        fs::write(checkout.join(".git"), "gitdir: metadata \r\n").unwrap();
+        let resolved_crlf = resolve_workspace_scope(&checkout, None).unwrap();
+        assert_eq!(
+            resolved_crlf.git_common_dir.as_deref(),
+            Some(meta_with_space.as_path())
+        );
+
+        // Missing space after `gitdir:` is invalid.
+        fs::write(checkout.join(".git"), "gitdir:metadata\n").unwrap();
+        assert!(matches!(
+            resolve_workspace_scope(&checkout, None),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // Additional non-empty line in `.git` is invalid.
+        fs::write(checkout.join(".git"), "gitdir: metadata\nbad\n").unwrap();
+        assert!(matches!(
+            resolve_workspace_scope(&checkout, None),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // `commondir` preserves trailing space and rejects additional non-empty lines.
+        let common_no_space = root.join("common");
+        let common_with_space = root.join("common ");
+        fs::create_dir_all(&common_no_space).unwrap();
+        fs::create_dir_all(&common_with_space).unwrap();
+        fs::write(checkout.join(".git"), "gitdir: metadata \n").unwrap();
+        fs::write(meta_with_space.join("commondir"), "../../common \n").unwrap();
+        let wt_resolved = resolve_workspace_scope(&checkout, None).unwrap();
+        assert_eq!(wt_resolved.source, BindingSource::Worktree);
+        assert_eq!(
+            wt_resolved.git_common_dir.as_deref(),
+            Some(common_with_space.as_path()),
+            "trailing space in commondir path must be preserved"
+        );
+
+        fs::write(meta_with_space.join("commondir"), "../../common\nextra\n").unwrap();
+        assert!(matches!(
+            resolve_workspace_scope(&checkout, None),
+            Err(KernelError::InvalidInput(_))
+        ));
+    }
+
+    #[test]
+    fn parse_gitdir_and_commondir_byte_unit_cases() {
+        let p = Path::new(".git");
+        assert_eq!(
+            parse_gitdir_pointer_bytes(b"gitdir: metadata \n", p).unwrap(),
+            PathBuf::from("metadata ")
+        );
+        assert_eq!(
+            parse_gitdir_pointer_bytes(b"gitdir:  metadata \r\n", p).unwrap(),
+            PathBuf::from(" metadata ")
+        );
+        assert!(matches!(
+            parse_gitdir_pointer_bytes(b"gitdir:metadata\n", p),
+            Err(KernelError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_gitdir_pointer_bytes(b"gitdir: metadata\nbad\n", p),
+            Err(KernelError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_gitdir_pointer_bytes(b"gitdir: \n", p),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        let c = Path::new("commondir");
+        assert_eq!(
+            parse_commondir_bytes(b"../.. \n", c).unwrap(),
+            PathBuf::from("../.. ")
+        );
+        assert!(matches!(
+            parse_commondir_bytes(b"../..\nextra\n", c),
+            Err(KernelError::InvalidInput(_))
+        ));
+        assert!(matches!(
+            parse_commondir_bytes(b"\n", c),
+            Err(KernelError::InvalidInput(_))
+        ));
     }
 }
