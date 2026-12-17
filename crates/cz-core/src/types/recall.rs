@@ -15,7 +15,9 @@ use super::{
 pub struct WarmZone1State {
     /// Previously compiled Zone 1 SHA-256 hex digest.
     pub zone1_hash: Sha256Hex,
-    /// Previously rendered pinned Item IDs (unparseable stored IDs are dropped, as in v3).
+    /// Previously rendered pinned Item IDs that are still visible with `pinned = 1` to the caller
+    /// (unparseable stored IDs are dropped, as in v3; IDs outside the caller's chain or since
+    /// forgotten are omitted and reported via `Zone1Status::any_rendered_pin_missing`).
     pub pinned_ids: Vec<ItemId>,
     /// Full scope-chain SHA-256 digest when Zone 1 was last compiled (`None` if absent or invalid).
     pub scope_chain_hash: Option<Sha256Hex>,
@@ -37,7 +39,7 @@ pub struct Zone1Status {
     pub observed_zone1_compiled_at: Option<EpochMs>,
     /// Warm Zone 1 state when the Session has a stored `zone1_hash`.
     pub warm: Option<WarmZone1State>,
-    /// True if any ID in `warm.pinned_ids` is no longer visible with `pinned = 1`.
+    /// True if any stored rendered Pin ID is no longer visible with `pinned = 1` to the caller.
     pub any_rendered_pin_missing: bool,
 }
 

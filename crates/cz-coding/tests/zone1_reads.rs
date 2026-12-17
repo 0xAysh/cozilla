@@ -512,3 +512,86 @@ fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
     assert_eq!(zone1.pinned_ids, vec![pin]);
     assert!(zone1.toc_markdown.contains("Deeply annotated pin"));
 }
+
+/// `warm.pinned_ids` only ever names Pins the caller can see right now: a narrower-bound caller in
+/// the same Session must not learn Pin IDs from a wider chain (`PRV-06`), and a forgotten Pin drops
+/// out of the list while `any_rendered_pin_missing` still reports it (`ZON-02`).
+#[test]
+fn inspect_zone1_state_returns_only_pins_visible_to_the_caller() {
+    let (_dir, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    ensure(&kernel, "user:x", None);
+    let pin_a = save_item(&kernel, "ws:a", "rule", "Alpha rule", "alpha", true);
+    let pin_x = save_item(&kernel, "user:x", "rule", "Private rule", "private", true);
+    let pin_gone = save_item(&kernel, "ws:a", "rule", "Doomed rule", "doomed", true);
+
+    let wide_chain = ScopeChainRequest {
+        primary: scope("ws:a"),
+        extra_roots: vec![scope("user:x")],
+    };
+    let sid = Some(SessionId::parse("sess_pins").unwrap());
+    let bound = |binding: ScopeChainRequest| {
+        RequestContext::new(
+            sid.clone(),
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("cli").unwrap(),
+            binding,
+            None,
+        )
+    };
+    let wide_ctx = bound(wide_chain.clone());
+    let narrow_ctx = bound(chain("ws:a"));
+
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let zone1 = harness
+        .compile_zone1(Zone1Request {
+            ctx: wide_ctx.clone(),
+            scope_chain: wide_chain.clone(),
+            force_cold_refresh: true,
+        })
+        .unwrap();
+    assert!(
+        zone1.pinned_ids.contains(&pin_x),
+        "wide chain renders the user pin"
+    );
+
+    // (a) Narrower chain, same Session: the foreign Pin ID is neither listed nor trusted as rendered.
+    let narrow = kernel
+        .inspect_zone1_state(&narrow_ctx, &chain("ws:a"))
+        .unwrap();
+    let warm = narrow
+        .warm
+        .expect("warm state exists for the bound Session");
+    assert!(
+        !warm.pinned_ids.contains(&pin_x),
+        "leaked {pin_x}: {:?}",
+        warm.pinned_ids
+    );
+    assert!(warm.pinned_ids.contains(&pin_a));
+    assert!(
+        narrow.any_rendered_pin_missing,
+        "a stored pin is not visible to this caller"
+    );
+
+    // The caller that compiled it still sees everything and nothing is missing.
+    let wide = kernel.inspect_zone1_state(&wide_ctx, &wide_chain).unwrap();
+    assert!(!wide.any_rendered_pin_missing);
+    assert_eq!(wide.warm.unwrap().pinned_ids, zone1.pinned_ids);
+
+    // (b) A forgotten Pin disappears from the list but still flags the cache as stale.
+    for mode in [ForgetMode::Hide, ForgetMode::Purge] {
+        kernel
+            .forget(
+                TombstoneTarget::Item(pin_gone.clone()),
+                mode,
+                "obsolete",
+                approval(),
+            )
+            .unwrap();
+        let after = kernel.inspect_zone1_state(&wide_ctx, &wide_chain).unwrap();
+        let ids = after.warm.unwrap().pinned_ids;
+        assert!(!ids.contains(&pin_gone), "{mode:?} left {pin_gone} listed");
+        assert!(ids.contains(&pin_a) && ids.contains(&pin_x));
+        assert!(after.any_rendered_pin_missing, "{mode:?}");
+    }
+}

@@ -50,8 +50,11 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         {
             observed_zone1_compiled_at = row.zone1_compiled_at.map(EpochMs);
             if let Some(hash_raw) = row.zone1_hash {
-                let pinned_ids = parse_rendered_pins(&row.pins_json);
-                any_missing = any_rendered_pin_missing(&handle, &pinned_ids)?;
+                // Expose only Pins this caller can see now: stored IDs may come from a wider chain
+                // than the caller's, or name Items forgotten since (`PRV-06`, `ZON-02`).
+                let stored_pins = parse_rendered_pins(&row.pins_json);
+                let pinned_ids = visible_rendered_pins(&handle, &stored_pins)?;
+                any_missing = pinned_ids.len() != stored_pins.len();
                 warm = Some(WarmZone1State {
                     zone1_hash: Sha256Hex::parse(hash_raw)?,
                     pinned_ids,
@@ -260,27 +263,29 @@ impl Drop for CommitBusyTimeout<'_> {
     }
 }
 
-/// Pull-verify ONLY the previously rendered Zone 1 Pin IDs (`ZON-02`, `RT-29`).
-pub(crate) fn any_rendered_pin_missing(
+/// Pull-verify ONLY the previously rendered Zone 1 Pin IDs (`ZON-02`, `RT-29`): returns those still
+/// visible with `pinned = 1` through the caller's scoped view, in stored order.
+fn visible_rendered_pins(
     handle: &SandboxedReadHandle,
     rendered_pins: &[ItemId],
-) -> Result<bool, KernelError> {
+) -> Result<Vec<ItemId>, KernelError> {
     if rendered_pins.is_empty() {
-        return Ok(false);
+        return Ok(Vec::new());
     }
     let mut stmt = handle.prepare_trusted(TrustedSql(
         "SELECT 1 FROM scoped_items WHERE id = ?1 AND pinned = 1",
     ))?;
+    let mut visible = Vec::with_capacity(rendered_pins.len());
     for pid in rendered_pins {
         let present: bool = stmt
             .query_row(params![pid.as_str()], |_| Ok(true))
             .optional()?
             .unwrap_or(false);
-        if !present {
-            return Ok(true);
+        if present {
+            visible.push(pid.clone());
         }
     }
-    Ok(false)
+    Ok(visible)
 }
 
 /// Parse stored `zone1_pinned_ids_json` exactly as v3 does (invalid JSON or IDs are dropped).
