@@ -44,7 +44,7 @@ check-boundary:
 	  fi; \
 	  if command -v ast-grep >/dev/null 2>&1; then \
 	    ast-grep scan --error; \
-	  elif command -v sg >/dev/null 2>&1; then \
+	  elif command -v sg >/dev/null 2>&1 && sg --version 2>/dev/null | grep -qi "ast-grep"; then \
 	    sg scan --error; \
 	  else \
 	    echo "note: ast-grep binary not installed locally (enforced in CI via .github/workflows/ci.yml)"; \
