@@ -5,6 +5,7 @@ mod config;
 mod hooks;
 mod io;
 mod mcp;
+mod pid_session;
 
 use std::path::PathBuf;
 

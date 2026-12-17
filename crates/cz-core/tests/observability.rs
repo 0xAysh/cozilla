@@ -5,8 +5,7 @@ use cz_core::{
     GateCandidatesPayload, GateDecisionReason, GatePolicy, GateRequest, HumanApproval,
     IngestRequest, Kernel, KernelConfig, KernelError, OsClock, ReplayRequest, RequestContext,
     SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
-    TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, read_pid_session_file,
-    resolve_harness_pid_from, resolve_mem_home_from, write_pid_session_file,
+    TombstoneTarget, TraceFeedback, TraceId, TraceOpKind,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -1003,48 +1002,4 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
         kernel.record_feedback(&missing_id, TraceFeedback::Helped),
         Err(KernelError::TraceNotFound(_))
     ));
-}
-
-#[test]
-fn os_home_and_atomic_pid_session_file_helpers() {
-    assert_eq!(
-        resolve_mem_home_from(Some("/custom/mem"), Some("/home/alice")),
-        std::path::PathBuf::from("/custom/mem")
-    );
-    assert_eq!(
-        resolve_mem_home_from(Some("  "), Some("/home/alice")),
-        std::path::PathBuf::from("/home/alice/.cozilla")
-    );
-    assert_eq!(
-        resolve_mem_home_from(None, None),
-        std::path::PathBuf::from(".cozilla")
-    );
-    assert_eq!(resolve_harness_pid_from(Some(" 4242 ")), Some(4242));
-
-    let dir = TempDir::new().unwrap();
-    let sid1 = SessionId::parse("sess_pid_1").unwrap();
-    let sid2 = SessionId::parse("sess_pid_2").unwrap();
-    write_pid_session_file(dir.path(), 12345, &sid1).unwrap();
-    assert_eq!(read_pid_session_file(dir.path(), 12345), Some(sid1));
-
-    // Overwriting atomically replaces with the new session ID.
-    write_pid_session_file(dir.path(), 12345, &sid2).unwrap();
-    assert_eq!(read_pid_session_file(dir.path(), 12345), Some(sid2));
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let dir_mode = std::fs::metadata(dir.path().join("sessions"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        let file_mode = std::fs::metadata(dir.path().join("sessions/12345.session"))
-            .unwrap()
-            .permissions()
-            .mode()
-            & 0o777;
-        assert_eq!(dir_mode, 0o700);
-        assert_eq!(file_mode, 0o600);
-    }
 }

@@ -1211,3 +1211,100 @@ fn retried_finalized_inline_stop_deduplicates_event_and_missing_cursor_never_rea
     );
     assert_eq!(s3["cited"], Value::Null);
 }
+
+fn mcp_save_status(kernel: &SimKernel, launch: &LaunchConfig, scope: &str) -> String {
+    let frame = json!({
+        "jsonrpc": "2.0",
+        "id": 1,
+        "method": "tools/call",
+        "params": {
+            "name": "memory_save",
+            "arguments": {
+                "scope": scope,
+                "kind": "fact",
+                "title": "PID resolved session save",
+                "body": "Saved through the real PID-file resolver path"
+            }
+        }
+    });
+    let mut tty = ScriptedTtyApproval::Unattended;
+    let (code, io) = run_cli(
+        kernel,
+        launch,
+        &["mem", "mcp"],
+        &format!("{frame}\n"),
+        &mut tty,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let resp: Value = serde_json::from_str(io.stdout_str().trim()).unwrap();
+    assert_eq!(resp["result"]["isError"], false, "resp={resp}");
+    let body: Value =
+        serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    body["item"]["status"].as_str().unwrap().to_owned()
+}
+
+#[test]
+fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
+    let (_dir, mut launch, kernel) = open_sim_kernel("unknown", 1313);
+    let scope = ScopeId::parse("repo:pid_e2e").unwrap();
+    launch.harness_pid = Some(31337);
+    launch.env_scope = Some(scope.clone());
+    launch.explicit_author = Some(AuthorId::parse("alice:agent").unwrap());
+
+    // 1. The hook writes `$MEM_HOME/sessions/31337.session` (real file path, no mocks).
+    let payload = json!({ "session_id": "sess_pid_e2e", "prompt": "hello pid session" });
+    let mut tty = ScriptedTtyApproval::Unattended;
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "user-prompt-submit"],
+        &payload.to_string(),
+        &mut tty,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let session_file = launch.mem_home.join("sessions").join("31337.session");
+    assert_eq!(fs::read_to_string(&session_file).unwrap(), "sess_pid_e2e");
+
+    // 2. Taint that session; `mem mcp` (no static MEM_SESSION_ID) must pick it up via the PID file
+    //    and quarantine the save.
+    let sid = SessionId::parse("sess_pid_e2e").unwrap();
+    kernel
+        .mark_session_tainted(
+            &sid,
+            &scope,
+            &AuthorId::parse("alice:agent").unwrap(),
+            "fetched untrusted page",
+        )
+        .unwrap();
+    assert_eq!(
+        mcp_save_status(&kernel, &launch, "repo:pid_e2e"),
+        "quarantined"
+    );
+
+    // 3. A different harness PID with a clean (untainted) session file saves as active; one with
+    //    no file stays unbound, and unbound sessions fail closed to quarantine.
+    let sessions_dir = launch.mem_home.join("sessions");
+    fs::write(sessions_dir.join("31338.session"), "sess_pid_clean").unwrap();
+    let mut clean_pid = launch.clone();
+    clean_pid.harness_pid = Some(31338);
+    assert_eq!(
+        mcp_save_status(&kernel, &clean_pid, "repo:pid_e2e"),
+        "active"
+    );
+    let mut missing_pid = launch.clone();
+    missing_pid.harness_pid = Some(31339);
+    assert_eq!(
+        mcp_save_status(&kernel, &missing_pid, "repo:pid_e2e"),
+        "quarantined"
+    );
+
+    // 4. With no known harness PID the server must NOT probe a bogus `0.session` file, even when
+    //    one holds a clean session (regression for the former `harness_pid.unwrap_or(0)` lookup).
+    fs::write(sessions_dir.join("0.session"), "sess_pid_clean").unwrap();
+    let mut no_pid = launch.clone();
+    no_pid.harness_pid = None;
+    assert_eq!(
+        mcp_save_status(&kernel, &no_pid, "repo:pid_e2e"),
+        "quarantined"
+    );
+}

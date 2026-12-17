@@ -1,27 +1,27 @@
 //! JSON-RPC 2.0 MCP stdio server (`MCP-01`..`MCP-05`, `OPEN-06`).
 
-use std::io::{BufRead, Write};
-use std::path::PathBuf;
-
 use serde_json::{Value, json};
+use std::io::{BufRead, Write};
 
 use cz_core::{
     ChannelName, Clock, Entropy, Kernel, KernelError, RequestContext, SessionId, WorkspaceFs,
-    read_pid_session_file,
 };
 
 use crate::tools::{dispatch_tool_call, list_tools_json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
+/// Injected launch-adapter callback returning the live active `SessionId` (`OPEN-06`).
+type SessionResolverFn = Box<dyn Fn() -> Option<SessionId> + Send + Sync>;
+
 /// Dynamic session resolution strategy (`OPEN-06`).
-#[derive(Clone, Debug)]
 enum SessionResolver {
     /// Static session ID fixed at launch (e.g. `MEM_SESSION_ID` or test context).
     Fixed(Option<SessionId>),
-    /// Live `$MEM_HOME/sessions/<parent_pid>.session` lookup on every tool call so first-launch
-    /// timing and `/clear` session rotations always observe the active session and its taint state.
-    PidMap { mem_home: PathBuf, parent_pid: u32 },
+    /// Launch-adapter closure invoked on every tool call so first-launch timing and `/clear`
+    /// session rotations always observe the active session and its taint state. `cz-mcp` itself
+    /// performs no PID or file lookups.
+    Dynamic(SessionResolverFn),
 }
 
 /// Pure JSON-RPC 2.0 MCP server bound to one `Kernel` and one immutable `RequestContext` identity.
@@ -45,22 +45,18 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
         })
     }
 
-    /// Create a new `McpServer` that dynamically reloads `$MEM_HOME/sessions/<parent_pid>.session`
-    /// on every `tools/call` when `MEM_SESSION_ID` was not statically bound (`OPEN-06`).
-    pub fn new_with_pid_fallback(
+    /// Create a new `McpServer` that invokes the injected `resolver` on every `tools/call` when
+    /// `ctx` was not statically bound to a session (`OPEN-06`).
+    pub fn new_with_session_resolver(
         kernel: &'a Kernel<C, F, E>,
         ctx: RequestContext,
-        mem_home: PathBuf,
-        parent_pid: u32,
+        resolver: SessionResolverFn,
     ) -> Result<Self, KernelError> {
         let base_ctx = ctx.with_channel(ChannelName::parse("mcp-tool")?);
         let resolver = if base_ctx.session_id().is_some() {
             SessionResolver::Fixed(base_ctx.session_id().cloned())
         } else {
-            SessionResolver::PidMap {
-                mem_home,
-                parent_pid,
-            }
+            SessionResolver::Dynamic(resolver)
         };
         Ok(Self {
             kernel,
@@ -76,14 +72,11 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
         self
     }
 
-    /// Resolve the current `RequestContext` (re-reading PID-map session file when dynamic).
+    /// Resolve the current `RequestContext` (invoking the injected session resolver when dynamic).
     pub fn current_context(&self) -> RequestContext {
         let session_id = match &self.session_resolver {
             SessionResolver::Fixed(sid) => sid.clone(),
-            SessionResolver::PidMap {
-                mem_home,
-                parent_pid,
-            } => read_pid_session_file(mem_home, *parent_pid),
+            SessionResolver::Dynamic(resolve) => resolve(),
         };
         self.base_ctx.clone().with_session_id(session_id)
     }

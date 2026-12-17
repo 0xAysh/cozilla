@@ -7,11 +7,12 @@ use serde_json::{Value, json};
 
 use cz_core::{
     ChannelName, Clock, Entropy, FinalizeTurnRequest, GateRequest, IngestRequest, Kernel,
-    KernelError, ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs, write_pid_session_file,
+    KernelError, ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs,
 };
 
 use crate::config::LaunchConfig;
 use crate::io::CliIo;
+use crate::pid_session::write_pid_session_file;
 
 /// Hook lifecycle event name.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]

@@ -148,7 +148,7 @@ impl RequestContext {
         self.workspace_root.as_ref()
     }
 
-    /// Return a copy of this context with an updated session ID (used by `OPEN-06` PID-map reload).
+    /// Return a copy of this context with an updated session ID (used by the `OPEN-06` launch-adapter session reload).
     pub fn with_session_id(mut self, session_id: Option<SessionId>) -> Self {
         self.session_id = session_id;
         self

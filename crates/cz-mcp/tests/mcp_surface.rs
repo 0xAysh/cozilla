@@ -1,12 +1,12 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 use std::io::Cursor;
+use std::sync::{Arc, Mutex};
 
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest, GateRequest,
     HumanApproval, IngestRequest, ItemStatus, Kernel, KernelConfig, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TraceId, read_pid_session_file,
-    write_pid_session_file,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TraceId,
 };
 use cz_mcp::McpServer;
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -406,7 +406,7 @@ fn rt_25_pair_session_mcp_blocks_scope_widening_into_private_user_scopes() {
 }
 
 #[test]
-fn open_06_pid_session_fallback_reloads_dynamically_on_hook_start_and_rotation() {
+fn open_06_injected_session_resolver_reloads_dynamically_on_hook_start_and_rotation() {
     let (_kdir, kernel) = open_test_kernel();
     let scope = ScopeId::parse("repo:dyn").unwrap();
     kernel
@@ -418,7 +418,8 @@ fn open_06_pid_session_fallback_reloads_dynamically_on_hook_start_and_rotation()
         })
         .unwrap();
 
-    let mem_home = TempDir::new().unwrap();
+    // Stand-in for the launch adapter's PID-file resolver: a shared cell the "hook" updates.
+    let active: Arc<Mutex<Option<SessionId>>> = Arc::new(Mutex::new(None));
 
     // Server launches BEFORE first prompt (no session file yet -> unbound).
     let ctx = RequestContext::new(
@@ -428,19 +429,20 @@ fn open_06_pid_session_fallback_reloads_dynamically_on_hook_start_and_rotation()
         ScopeChainRequest::single(scope.clone()),
         None,
     );
-    let server =
-        McpServer::new_with_pid_fallback(&kernel, ctx, mem_home.path().to_path_buf(), 42424)
-            .unwrap();
+    let resolver_cell = Arc::clone(&active);
+    let server = McpServer::new_with_session_resolver(
+        &kernel,
+        ctx,
+        Box::new(move || resolver_cell.lock().unwrap().clone()),
+    )
+    .unwrap();
 
-    assert_eq!(read_pid_session_file(mem_home.path(), 42424), None);
+    assert_eq!(server.current_context().session_id(), None);
 
     // Hook writes session_1 on first UserPromptSubmit -> MCP picks it up on next tool call!
     let sid1 = SessionId::parse("sess_clean_1").unwrap();
-    write_pid_session_file(mem_home.path(), 42424, &sid1).unwrap();
-    assert_eq!(
-        read_pid_session_file(mem_home.path(), 42424),
-        Some(sid1.clone())
-    );
+    *active.lock().unwrap() = Some(sid1.clone());
+    assert_eq!(server.current_context().session_id(), Some(&sid1));
     let r1 = call_rpc(
         &server,
         json!({
@@ -464,11 +466,8 @@ fn open_06_pid_session_fallback_reloads_dynamically_on_hook_start_and_rotation()
 
     // `/clear` rotates session to sess_tainted_2, which becomes tainted -> MCP immediately quarantines saves!
     let sid2 = SessionId::parse("sess_tainted_2").unwrap();
-    write_pid_session_file(mem_home.path(), 42424, &sid2).unwrap();
-    assert_eq!(
-        read_pid_session_file(mem_home.path(), 42424),
-        Some(sid2.clone())
-    );
+    *active.lock().unwrap() = Some(sid2.clone());
+    assert_eq!(server.current_context().session_id(), Some(&sid2));
     kernel
         .mark_session_tainted(
             &sid2,

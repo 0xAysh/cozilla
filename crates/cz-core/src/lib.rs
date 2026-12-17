@@ -29,10 +29,7 @@ pub use brand::BrandConfig;
 pub use error::KernelError;
 pub use ingest::{IngestEnvelopeDefaults, parse_ingest_envelope_json};
 pub use kernel::Kernel;
-pub use os_adapters::{
-    OsClock, OsEntropy, OsWorkspaceFs, current_parent_pid, read_pid_session_file,
-    resolve_harness_pid_from, resolve_mem_home_from, write_pid_session_file,
-};
+pub use os_adapters::{OsClock, OsEntropy, OsWorkspaceFs};
 pub use seams::{
     Clock, Entropy, FileMeta, ReadOutcome, WorkspaceFs, WorkspaceSnapshot, is_safe_relative_path,
     is_secret_path,

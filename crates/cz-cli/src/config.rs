@@ -5,6 +5,9 @@ use std::path::{Path, PathBuf};
 use cz_core::{
     AuthorId, BrandConfig, ChannelName, Clock, EnsureScopeRequest, Entropy, Kernel, KernelConfig,
     KernelError, RequestContext, ScopeChainRequest, ScopeId, SessionId, WorkspaceFs, WorkspaceRoot,
+};
+
+use crate::pid_session::{
     current_parent_pid, read_pid_session_file, resolve_harness_pid_from, resolve_mem_home_from,
 };
 
