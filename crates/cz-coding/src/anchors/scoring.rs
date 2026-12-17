@@ -6,13 +6,16 @@ use std::collections::BTreeMap;
 
 use cz_core::{
     AnchorStatus, Clock, Entropy, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
-    RequestContext, ScopeChainRequest, SearchHit, WorkspaceFs,
+    RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse, WorkspaceFs,
 };
 
 use super::verify_freshness;
 
 /// Maximum number of Item candidates verified per Gate, Zone 1, or Search call (`ANC-01`).
 pub(crate) const MAX_CANDIDATE_ANCHOR_VERIFY: usize = 12;
+
+/// Staleness badge attached to `Missing`-anchored search hits (`SRC-03`, `CON-08`).
+pub(crate) const STALE_MISSING_BADGE: &str = "[STALE · MISSING]";
 
 /// `SRC-03` item 5 anchor freshness multiplier for `run_gate`.
 pub(crate) const fn gate_anchor_mult(status: AnchorStatus) -> f64 {
@@ -21,6 +24,16 @@ pub(crate) const fn gate_anchor_mult(status: AnchorStatus) -> f64 {
         AnchorStatus::Unknown => 0.90,
         AnchorStatus::Drifted => 0.55,
         AnchorStatus::Missing => 0.00,
+    }
+}
+
+/// `SRC-03` item 5 anchor freshness multiplier for `CodingHarness::search` / `memory_search`.
+pub(crate) const fn search_anchor_mult(status: AnchorStatus) -> f64 {
+    match status {
+        AnchorStatus::Current => 1.00,
+        AnchorStatus::Unknown => 0.90,
+        AnchorStatus::Drifted => 0.55,
+        AnchorStatus::Missing => 0.25,
     }
 }
 
@@ -110,4 +123,60 @@ pub(crate) fn verify_pin_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
         .into_iter()
         .map(|(id, item)| (id, item.status))
         .collect())
+}
+
+/// Execute `Kernel::search` and, when `req.verify_anchors` is `true`, apply live per-worktree
+/// anchor verification to the top `<= 12` `HitSource::Item` hits (`SRC-03` item 5, `CON-06`, `CON-08`).
+pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    req: SearchRequest,
+) -> Result<SearchResponse, KernelError> {
+    let verify = req.verify_anchors;
+    let verify_ctx = verify.then(|| (req.ctx.clone(), req.scope_chain.clone()));
+
+    let mut resp = kernel.search(req)?;
+    let Some((ctx, scope_chain)) = verify_ctx else {
+        return Ok(resp);
+    };
+    if resp.hits.is_empty() {
+        return Ok(resp);
+    }
+
+    let top_item_ids: Vec<ItemId> = resp
+        .hits
+        .iter()
+        .filter(|h| h.source == HitSource::Item)
+        .take(MAX_CANDIDATE_ANCHOR_VERIFY)
+        .filter_map(|h| ItemId::parse(h.id.clone()).ok())
+        .collect();
+    if top_item_ids.is_empty() {
+        return Ok(resp);
+    }
+
+    let listed = kernel.list_anchors_for_items(&ctx, &scope_chain, &top_item_ids)?;
+    let freshness = verify_freshness(kernel, &ctx, listed)?;
+    if freshness.is_empty() {
+        return Ok(resp);
+    }
+
+    for hit in &mut resp.hits {
+        if hit.source == HitSource::Item
+            && let Ok(item_id) = ItemId::parse(hit.id.clone())
+            && let Some(item_fresh) = freshness.get(&item_id)
+        {
+            let status = item_fresh.status;
+            let mult = search_anchor_mult(status);
+            hit.anchor_status = Some(status);
+            hit.anchor_mult = mult;
+            if mult != 1.0 {
+                hit.score *= mult;
+            }
+            if status == AnchorStatus::Missing {
+                hit.stale_badge = Some(STALE_MISSING_BADGE.to_owned());
+            }
+        }
+    }
+
+    resp.hits.sort_by(cmp_hit_rank);
+    Ok(resp)
 }

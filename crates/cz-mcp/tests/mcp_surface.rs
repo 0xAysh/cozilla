@@ -5,9 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest, HumanApproval,
-    IngestRequest, ItemStatus, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SessionId, TraceId,
+    AnchorInput, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest,
+    HumanApproval, IngestRequest, ItemStatus, Kernel, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, SessionId, TraceId, WorkspaceRoot,
 };
 use cz_mcp::McpServer;
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -644,4 +644,167 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
     assert!(second.outcomes.is_empty());
     let done = kernel.get_turn(&sid, Some(&gate_turn_id)).unwrap().unwrap();
     assert!(done.finalized);
+}
+
+#[test]
+fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:anchors").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+
+    let root = WorkspaceRoot::parse("/work/mcp-anchors").unwrap();
+    kernel.fs().write_file(
+        &root,
+        "src/present.ts",
+        b"export const ok = 1;\n",
+        1_765_000_000_000,
+    );
+
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_mcp_anchors").unwrap()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        Some(root),
+    );
+    let approval =
+        HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "seed")
+            .unwrap();
+
+    // Missing anchored anti_pattern (higher pre-anchor score) + Current anchored fact.
+    let missing_id = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: scope.clone(),
+            kind: "anti_pattern".to_owned(),
+            title: "mcpAnchorToken deleted rule".to_owned(),
+            body: "Points at a deleted file.".to_owned(),
+            tags: "mcpAnchorToken".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({ "path": "src/deleted.ts" }),
+                fingerprint: None,
+            }],
+            meta: json!({}),
+            approval: Some(approval.clone()),
+        })
+        .unwrap()
+        .item
+        .id;
+    let current_id = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx.clone(),
+            scope,
+            kind: "fact".to_owned(),
+            title: "mcpAnchorToken live rule".to_owned(),
+            body: "Points at an existing file.".to_owned(),
+            tags: "mcpAnchorToken".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({ "path": "src/present.ts" }),
+                fingerprint: None,
+            }],
+            meta: json!({}),
+            approval: Some(approval),
+        })
+        .unwrap()
+        .item
+        .id;
+
+    let server = McpServer::new(&kernel, ctx).unwrap();
+
+    // 1. verify_anchors = false -> 0 FS calls, unprefixed title, unpenalized score.
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let raw_rpc = call_rpc(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {
+                    "scope": "repo:anchors",
+                    "query": "mcpAnchorToken",
+                    "verify_anchors": false
+                }
+            }
+        }),
+    );
+    assert_eq!(raw_rpc["result"]["isError"], json!(false));
+    assert_eq!(kernel.fs().stat_calls(), stats_before);
+    assert_eq!(kernel.fs().read_calls(), reads_before);
+    let raw_body: Value =
+        serde_json::from_str(raw_rpc["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    let raw_hits = raw_body["hits"].as_array().unwrap();
+    let raw_missing = raw_hits
+        .iter()
+        .find(|h| h["id"] == missing_id.as_str())
+        .unwrap();
+    let raw_missing_score = raw_missing["score"].as_f64().unwrap();
+    assert_eq!(raw_missing["title"], "mcpAnchorToken deleted rule");
+    assert_eq!(raw_missing["anchor_mult"], json!(1.0));
+    assert!(raw_missing["anchor_status"].is_null());
+    assert!(raw_missing["stale_badge"].is_null());
+
+    // 2. Default verify_anchors = true -> Missing gets 0.25 mult, [STALE · MISSING] badge & title prefix, re-sorted below Current.
+    let verified_rpc = call_rpc(
+        &server,
+        json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {
+                    "scope": "repo:anchors",
+                    "query": "mcpAnchorToken"
+                }
+            }
+        }),
+    );
+    assert_eq!(verified_rpc["result"]["isError"], json!(false));
+    let verified_body: Value = serde_json::from_str(
+        verified_rpc["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap(),
+    )
+    .unwrap();
+    let hits = verified_body["hits"].as_array().unwrap();
+    assert_eq!(hits.len(), 2);
+    assert_eq!(hits[0]["id"], current_id.as_str());
+    assert_eq!(hits[0]["anchor_status"], "current");
+    assert_eq!(hits[0]["anchor_mult"], json!(1.0));
+    assert!(hits[0]["stale_badge"].is_null());
+    assert_eq!(hits[0]["title"], "mcpAnchorToken live rule");
+
+    assert_eq!(hits[1]["id"], missing_id.as_str());
+    assert_eq!(hits[1]["anchor_status"], "missing");
+    assert_eq!(hits[1]["anchor_mult"], json!(0.25));
+    assert_eq!(hits[1]["stale_badge"], "[STALE · MISSING]");
+    assert_eq!(
+        hits[1]["title"],
+        "[STALE · MISSING] mcpAnchorToken deleted rule"
+    );
+    assert!((hits[1]["score"].as_f64().unwrap() - raw_missing_score * 0.25).abs() < 1e-12);
 }

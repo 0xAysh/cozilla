@@ -10,7 +10,7 @@ use cz_coding::{
 use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval,
     IngestRequest, ItemId, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SessionId, TraceFeedback, WorkspaceRoot,
+    SearchRequest, SessionId, TraceFeedback, WorkspaceRoot,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -978,4 +978,260 @@ fn zone1_caps_pin_anchor_verification_at_12_in_render_order() {
         "Zone 1 must cap anchor verification at 12 pins in render order"
     );
     assert_eq!(kernel.fs().read_calls() - reads_before, 0);
+}
+
+// ============================================================================
+// CodingHarness::search live anchor integration (SRC-03 item 5, CON-06, CON-08)
+// ============================================================================
+
+#[test]
+fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 301);
+    ensure_scope(&kernel, "ws:search");
+
+    let root = WorkspaceRoot::parse("/work/repo-search").unwrap();
+    let sc = chain("ws:search");
+    let ctx = ctx_with_root(Some("sess_search"), sc.clone(), Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    kernel
+        .fs()
+        .write_file(&root, "src/current.rs", b"pub fn cur() {}\n", START_MS);
+    kernel
+        .fs()
+        .write_file(&root, "src/drifted.rs", b"pub fn orig() {}\n", START_MS);
+
+    let missing_id = save_item(
+        &kernel,
+        &ctx,
+        "ws:search",
+        "anti_pattern",
+        "searchAnchorKey rule alpha",
+        "Notes about alpha.",
+        "searchAnchorKey",
+        false,
+        vec![file_exists_anchor("src/gone.rs")],
+    );
+    let drifted_anchors = harness
+        .fingerprint_anchors(&ctx, vec![code_span_anchor("src/drifted.rs", 1, 1)])
+        .unwrap();
+    let drifted_id = save_item(
+        &kernel,
+        &ctx,
+        "ws:search",
+        "fact",
+        "searchAnchorKey rule beta",
+        "Notes about beta.",
+        "searchAnchorKey",
+        false,
+        drifted_anchors,
+    );
+    let current_id = save_item(
+        &kernel,
+        &ctx,
+        "ws:search",
+        "fact",
+        "searchAnchorKey rule gamma",
+        "Notes about gamma.",
+        "searchAnchorKey",
+        false,
+        vec![file_exists_anchor("src/current.rs")],
+    );
+    let unanchored_id = save_item(
+        &kernel,
+        &ctx,
+        "ws:search",
+        "fact",
+        "searchAnchorKey rule delta",
+        "Notes about delta.",
+        "searchAnchorKey",
+        false,
+        Vec::new(),
+    );
+
+    // Drift src/drifted.rs.
+    kernel.clock().advance_ms(3_000);
+    kernel.fs().write_file(
+        &root,
+        "src/drifted.rs",
+        b"pub fn mutated() {}\n",
+        START_MS + 3_000,
+    );
+
+    // 1. verify_anchors = false -> 0 FS calls, unpenalized scores, missing_id ranks first.
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let raw = harness
+        .search(SearchRequest {
+            ctx: ctx.clone(),
+            scope_chain: sc.clone(),
+            query: "searchAnchorKey".to_owned(),
+            kind: None,
+            limit: 10,
+            include_events: true,
+            include_items: true,
+            verify_anchors: false,
+            compact: true,
+        })
+        .unwrap();
+    assert_eq!(kernel.fs().stat_calls(), stats_before);
+    assert_eq!(kernel.fs().read_calls(), reads_before);
+    assert_eq!(raw.hits.len(), 4);
+    assert_eq!(raw.hits[0].id, missing_id.as_str());
+    let base_score =
+        |id: &ItemId| -> f64 { raw.hits.iter().find(|h| h.id == id.as_str()).unwrap().score };
+    for h in &raw.hits {
+        assert_eq!(h.anchor_mult, 1.0);
+        assert_eq!(h.anchor_status, None);
+        assert_eq!(h.stale_badge, None);
+    }
+
+    // 2. verify_anchors = true -> Missing * 0.25 + [STALE · MISSING], Drifted * 0.55, Current * 1.00, re-sorted.
+    let verified = harness
+        .search(SearchRequest {
+            ctx,
+            scope_chain: sc.clone(),
+            query: "searchAnchorKey".to_owned(),
+            kind: None,
+            limit: 10,
+            include_events: true,
+            include_items: true,
+            verify_anchors: true,
+            compact: true,
+        })
+        .unwrap();
+    assert_eq!(verified.hits.len(), 4);
+    let hit_of = |id: &ItemId| verified.hits.iter().find(|h| h.id == id.as_str()).unwrap();
+
+    let h_cur = hit_of(&current_id);
+    assert_eq!(h_cur.anchor_status, Some(AnchorStatus::Current));
+    assert_eq!(h_cur.anchor_mult, 1.0);
+    assert_eq!(h_cur.stale_badge, None);
+    assert!((h_cur.score - base_score(&current_id)).abs() < 1e-12);
+
+    let h_unanch = hit_of(&unanchored_id);
+    assert_eq!(h_unanch.anchor_status, None);
+    assert_eq!(h_unanch.anchor_mult, 1.0);
+    assert_eq!(h_unanch.stale_badge, None);
+
+    let h_drift = hit_of(&drifted_id);
+    assert_eq!(h_drift.anchor_status, Some(AnchorStatus::Drifted));
+    assert_eq!(h_drift.anchor_mult, 0.55);
+    assert_eq!(h_drift.stale_badge, None);
+    assert!((h_drift.score - base_score(&drifted_id) * 0.55).abs() < 1e-12);
+
+    let h_miss = hit_of(&missing_id);
+    assert_eq!(h_miss.anchor_status, Some(AnchorStatus::Missing));
+    assert_eq!(h_miss.anchor_mult, 0.25);
+    assert_eq!(h_miss.stale_badge.as_deref(), Some("[STALE · MISSING]"));
+    assert_eq!(h_miss.title, "searchAnchorKey rule alpha");
+    assert!((h_miss.score - base_score(&missing_id) * 0.25).abs() < 1e-12);
+
+    // Re-sorted in score descending order; Missing hit dropped to last place.
+    for pair in verified.hits.windows(2) {
+        assert!(pair[0].score >= pair[1].score);
+    }
+    assert_eq!(verified.hits.last().unwrap().id, missing_id.as_str());
+
+    // 3. Without workspace_root -> anchored items get Unknown * 0.90 with 0 FS calls.
+    let stats_u = kernel.fs().stat_calls();
+    let reads_u = kernel.fs().read_calls();
+    let ctx_no_root = ctx_with_root(Some("sess_search_noroot"), sc.clone(), None);
+    let unknown_resp = harness
+        .search(SearchRequest {
+            ctx: ctx_no_root,
+            scope_chain: sc,
+            query: "searchAnchorKey".to_owned(),
+            kind: None,
+            limit: 10,
+            include_events: true,
+            include_items: true,
+            verify_anchors: true,
+            compact: true,
+        })
+        .unwrap();
+    assert_eq!(kernel.fs().stat_calls(), stats_u);
+    assert_eq!(kernel.fs().read_calls(), reads_u);
+    let u_miss = unknown_resp
+        .hits
+        .iter()
+        .find(|h| h.id == missing_id.as_str())
+        .unwrap();
+    assert_eq!(u_miss.anchor_status, Some(AnchorStatus::Unknown));
+    assert_eq!(u_miss.anchor_mult, 0.90);
+    assert_eq!(u_miss.stale_badge, None);
+    assert!((u_miss.score - base_score(&missing_id) * 0.90).abs() < 1e-12);
+}
+
+#[test]
+fn search_verifies_only_top_12_item_hits_and_skips_13th() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 302);
+    ensure_scope(&kernel, "ws:searchcap");
+
+    let root = WorkspaceRoot::parse("/work/repo-searchcap").unwrap();
+    let sc = chain("ws:searchcap");
+    let ctx = ctx_with_root(Some("sess_searchcap"), sc.clone(), Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    for i in 1..=14 {
+        let rel = format!("src/s_{i:02}.rs");
+        kernel
+            .fs()
+            .write_file(&root, &rel, format!("// s {i}\n").as_bytes(), START_MS);
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:searchcap",
+            "fact",
+            &format!("searchCapToken item {i:02}"),
+            &format!("Distinct body alpha_{i:02} beta_{i:02}"),
+            "searchCapToken",
+            false,
+            vec![file_exists_anchor(&rel)],
+        );
+    }
+    for i in 1..=16 {
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:searchcap",
+            "fact",
+            &format!("Unrelated background doc {i:02}"),
+            &format!("Filler text {i:02}"),
+            "filler",
+            false,
+            Vec::new(),
+        );
+    }
+
+    let stats_before = kernel.fs().stat_calls();
+    let reads_before = kernel.fs().read_calls();
+    let resp = harness
+        .search(SearchRequest {
+            ctx,
+            scope_chain: sc,
+            query: "searchCapToken".to_owned(),
+            kind: None,
+            limit: 20,
+            include_events: false,
+            include_items: true,
+            verify_anchors: true,
+            compact: true,
+        })
+        .unwrap();
+    assert_eq!(resp.hits.len(), 14);
+    assert_eq!(
+        kernel.fs().stat_calls() - stats_before,
+        12,
+        "CodingHarness::search must verify at most top 12 Item hits"
+    );
+    assert_eq!(kernel.fs().read_calls() - reads_before, 0);
+    let verified_count = resp
+        .hits
+        .iter()
+        .filter(|h| h.anchor_status == Some(AnchorStatus::Current))
+        .count();
+    assert_eq!(verified_count, 12);
 }

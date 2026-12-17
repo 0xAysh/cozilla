@@ -1,6 +1,9 @@
 //! `CodingHarness`: the coding vertical's deep entry module over one `Kernel` (`CON-06`, ADR-0009).
 
-use cz_core::{AnchorInput, Clock, Entropy, Kernel, KernelError, RequestContext, WorkspaceFs};
+use cz_core::{
+    AnchorInput, Clock, Entropy, Kernel, KernelError, RequestContext, SearchRequest,
+    SearchResponse, WorkspaceFs,
+};
 
 use crate::types::{
     GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, VerifyRequest,
@@ -52,6 +55,20 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// Run offline non-regression replay over logged `gate` traces (`TRC-03`, `RT-30`).
     pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError> {
         replay::replay_traces(self.kernel, &req)
+    }
+
+    /// Execute scoped FTS5 + MMR search with optional live per-worktree anchor verification
+    /// (`CON-06`, `CON-08`, `SRC-03` item 5, `ANC-01`).
+    ///
+    /// When `req.verify_anchors` is `true`, verifies the top `<= 12` `Item` hits via
+    /// `Kernel::list_anchors_for_items` and applies `anchor_mult` (`Current = 1.00`,
+    /// `Unknown = 0.90`, `Drifted = 0.55`, `Missing = 0.25` with `stale_badge = "[STALE · MISSING]"`),
+    /// re-sorting by `(score DESC, scope_depth ASC, id ASC)`. Unanchored items, Events, and
+    /// `verify_anchors = false` incur zero filesystem calls.
+    ///
+    /// Note: the `Search` trace persisted by `Kernel::search` records pre-anchor scores.
+    pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError> {
+        anchors::search_with_anchors(self.kernel, req)
     }
 
     /// Populate save-time `fingerprint` (and `"rolling"` for `code_span`) on `AnchorInput`s lacking

@@ -5,6 +5,7 @@
 use serde::Deserialize;
 use serde_json::{Value, json};
 
+use cz_coding::CodingHarness;
 use cz_core::{
     AnchorInput, Clock, Entropy, EventId, ItemId, Kernel, KernelError, RequestContext,
     SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SliceRequest, WorkspaceFs,
@@ -175,7 +176,8 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 return Err(KernelError::InvalidInput("limit must be 1..=25".to_owned()));
             }
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
-            let resp = kernel.search(SearchRequest {
+            let harness = CodingHarness::with_default_policy(kernel)?;
+            let mut resp = harness.search(SearchRequest {
                 ctx: ctx.clone(),
                 scope_chain,
                 query: args.query,
@@ -186,6 +188,15 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 verify_anchors: args.verify_anchors,
                 compact: args.compact,
             })?;
+            // Prefix Missing hit titles with `[STALE · MISSING] ` only in the MCP output layer (`CON-08`).
+            for hit in &mut resp.hits {
+                if let Some(ref badge) = hit.stale_badge {
+                    let prefix = format!("{badge} ");
+                    if !hit.title.starts_with(&prefix) {
+                        hit.title = format!("{prefix}{}", hit.title);
+                    }
+                }
+            }
             Ok(serde_json::to_value(resp)?)
         }
         "memory_slice" => {

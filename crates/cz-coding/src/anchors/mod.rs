@@ -9,7 +9,7 @@ mod scoring;
 mod verifiers;
 
 pub(crate) use self::scoring::{
-    MAX_CANDIDATE_ANCHOR_VERIFY, apply_gate_anchors, verify_pin_anchors,
+    MAX_CANDIDATE_ANCHOR_VERIFY, apply_gate_anchors, search_with_anchors, verify_pin_anchors,
 };
 
 use std::collections::{BTreeMap, BTreeSet};

@@ -9,11 +9,11 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+cz-coding.workspace = true
 cz-core.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 
 [dev-dependencies]
-cz-coding.workspace = true
 cz-testkit.workspace = true
 tempfile.workspace = true
