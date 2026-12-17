@@ -22,6 +22,8 @@ use crate::commands::{CommandEnv, binding_to_json};
 use crate::config::{LaunchBinding, LaunchConfig};
 
 const AUTHOR_CLAUDE: &str = "claude-code:agent";
+const AUTHOR_CODEX: &str = "codex:agent";
+const CODEX_TRUST_NOTICE: &str = "Run /hooks inside Codex to trust the new hooks (Codex keeps new hooks Untrusted until approved).";
 
 /// Supported coding-agent harnesses for `mem init --harness <name>` (`CLI-06a`, `CNN-01`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq, ValueEnum)]
@@ -833,6 +835,316 @@ fn plan_claude_mcp(
     })
 }
 
+fn escape_double_quoted_string(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 || c as u32 == 0x7f => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn parse_toml_table_header_segments(line: &str) -> Option<Vec<String>> {
+    let trimmed = line.trim_start();
+    if !trimmed.starts_with('[') || trimmed.starts_with("[[") {
+        return None;
+    }
+    let rest = &trimmed[1..];
+    let mut in_double = false;
+    let mut in_single = false;
+    let mut escaped = false;
+    let mut close_idx = None;
+    for (idx, ch) in rest.char_indices() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '"' => in_double = true,
+                '\'' => in_single = true,
+                ']' => {
+                    close_idx = Some(idx);
+                    break;
+                }
+                _ => {}
+            }
+        }
+    }
+    let idx = close_idx?;
+    let after = rest[idx + 1..].trim_start();
+    if !after.is_empty() && !after.starts_with('#') {
+        return None;
+    }
+    let inner = rest[..idx].trim();
+    if inner.is_empty() {
+        return None;
+    }
+
+    let mut segments = Vec::new();
+    let mut current = String::new();
+    let mut seg_double = false;
+    let mut seg_single = false;
+    let mut seg_escaped = false;
+    for ch in inner.chars() {
+        if seg_double {
+            if seg_escaped {
+                current.push(ch);
+                seg_escaped = false;
+            } else if ch == '\\' {
+                seg_escaped = true;
+            } else if ch == '"' {
+                seg_double = false;
+            } else {
+                current.push(ch);
+            }
+        } else if seg_single {
+            if ch == '\'' {
+                seg_single = false;
+            } else {
+                current.push(ch);
+            }
+        } else {
+            match ch {
+                '"' => seg_double = true,
+                '\'' => seg_single = true,
+                '.' => {
+                    segments.push(current.trim().to_owned());
+                    current.clear();
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+    if seg_double || seg_single {
+        return None;
+    }
+    segments.push(current.trim().to_owned());
+    Some(segments)
+}
+
+fn codex_has_mem_mcp_header(toml_text: &str) -> bool {
+    toml_text.lines().any(|line| {
+        parse_toml_table_header_segments(line)
+            .is_some_and(|segs| segs.len() == 2 && segs[0] == "mcp_servers" && segs[1] == "mem")
+    })
+}
+
+fn codex_mcp_toml_block(mem_binary: &str) -> String {
+    let escaped_bin = escape_double_quoted_string(mem_binary);
+    format!(
+        "[mcp_servers.mem]\n\
+         command = \"{escaped_bin}\"\n\
+         args = [\"mcp\"]\n\
+         startup_timeout_sec = 10\n\
+         tool_timeout_sec = 30\n\
+         \n\
+         [mcp_servers.mem.env]\n\
+         MEM_AUTHOR = \"{AUTHOR_CODEX}\"\n"
+    )
+}
+
+fn codex_rules_content(mem_binary: &str) -> String {
+    let escaped_bin = escape_double_quoted_string(mem_binary);
+    format!(
+        "# Managed by `mem init --harness codex`\n\
+         prefix_rule(\n\
+         \x20   pattern = [\"mem\", [\"approve\", \"forget\"]],\n\
+         \x20   decision = \"forbidden\",\n\
+         \x20   justification = \"Human-only memory governance command; cannot be executed by the agent.\",\n\
+         )\n\
+         prefix_rule(\n\
+         \x20   pattern = [\"{escaped_bin}\", [\"approve\", \"forget\"]],\n\
+         \x20   decision = \"forbidden\",\n\
+         \x20   justification = \"Human-only memory governance command; cannot be executed by the agent.\",\n\
+         )\n\
+         prefix_rule(\n\
+         \x20   pattern = [\"mem\", \"session\", \"prune\"],\n\
+         \x20   decision = \"forbidden\",\n\
+         \x20   justification = \"Human-only session prune command; cannot be executed by the agent.\",\n\
+         )\n\
+         prefix_rule(\n\
+         \x20   pattern = [\"{escaped_bin}\", \"session\", \"prune\"],\n\
+         \x20   decision = \"forbidden\",\n\
+         \x20   justification = \"Human-only session prune command; cannot be executed by the agent.\",\n\
+         )\n\
+         prefix_rule(\n\
+         \x20   pattern = [\"mem\", [\"inbox\", \"save\"]],\n\
+         \x20   decision = \"forbidden\",\n\
+         \x20   justification = \"Use the `mem` MCP tools instead of shell `mem inbox`/`mem save` (prefix_rule cannot match mid-command --include-tainted/--pin/--approve flags).\",\n\
+         )\n\
+         prefix_rule(\n\
+         \x20   pattern = [\"{escaped_bin}\", [\"inbox\", \"save\"]],\n\
+         \x20   decision = \"forbidden\",\n\
+         \x20   justification = \"Use the `mem` MCP tools instead of shell `mem inbox`/`mem save` (prefix_rule cannot match mid-command --include-tainted/--pin/--approve flags).\",\n\
+         )\n"
+    )
+}
+
+fn plan_codex_config_toml(
+    path: PathBuf,
+    mem_binary: &str,
+    print: bool,
+) -> Result<PlannedFile, KernelError> {
+    let block = codex_mcp_toml_block(mem_binary);
+    if print {
+        return Ok(PlannedFile {
+            path,
+            kind: "codex_mcp",
+            action: FileAction::Printed,
+            snippet: Some(block),
+            write_op: None,
+        });
+    }
+
+    match read_existing_file(&path)? {
+        None => Ok(PlannedFile {
+            path,
+            kind: "codex_mcp",
+            action: FileAction::Created,
+            snippet: None,
+            write_op: Some(PendingWrite {
+                new_bytes: block.into_bytes(),
+                mode: 0o600,
+                existing_backup: None,
+            }),
+        }),
+        Some((orig_bytes, mode)) => {
+            let text = std::str::from_utf8(&orig_bytes).map_err(|err| {
+                KernelError::InvalidInput(format!(
+                    "existing TOML file '{}' is not valid UTF-8: {err}",
+                    path.display()
+                ))
+            })?;
+            if codex_has_mem_mcp_header(text) {
+                return Ok(PlannedFile {
+                    path,
+                    kind: "codex_mcp",
+                    action: FileAction::Unchanged,
+                    snippet: None,
+                    write_op: None,
+                });
+            }
+            let mut new_bytes = orig_bytes.clone();
+            if !new_bytes.is_empty() {
+                if new_bytes.ends_with(b"\n\n") {
+                    // Already separated by a blank line.
+                } else if new_bytes.ends_with(b"\n") {
+                    new_bytes.push(b'\n');
+                } else {
+                    new_bytes.extend_from_slice(b"\n\n");
+                }
+            }
+            new_bytes.extend_from_slice(block.as_bytes());
+            Ok(PlannedFile {
+                path,
+                kind: "codex_mcp",
+                action: FileAction::Updated,
+                snippet: None,
+                write_op: Some(PendingWrite {
+                    new_bytes,
+                    mode,
+                    existing_backup: Some(ExistingBackup {
+                        bytes: orig_bytes,
+                        mode,
+                    }),
+                }),
+            })
+        }
+    }
+}
+
+fn plan_codex_hooks(
+    path: PathBuf,
+    mem_binary: &str,
+    print: bool,
+) -> Result<PlannedFile, KernelError> {
+    plan_json_merge(path, "codex_hooks", print, |root, p| {
+        merge_hooks_into_object(root, p, AUTHOR_CODEX, mem_binary)
+    })
+}
+
+fn plan_owned_text_file(
+    path: PathBuf,
+    kind: &'static str,
+    content: String,
+    print: bool,
+) -> Result<PlannedFile, KernelError> {
+    if print {
+        return Ok(PlannedFile {
+            path,
+            kind,
+            action: FileAction::Printed,
+            snippet: Some(content),
+            write_op: None,
+        });
+    }
+    let desired_bytes = content.into_bytes();
+    match read_existing_file(&path)? {
+        None => Ok(PlannedFile {
+            path,
+            kind,
+            action: FileAction::Created,
+            snippet: None,
+            write_op: Some(PendingWrite {
+                new_bytes: desired_bytes,
+                mode: 0o600,
+                existing_backup: None,
+            }),
+        }),
+        Some((orig_bytes, mode)) => {
+            if orig_bytes == desired_bytes {
+                return Ok(PlannedFile {
+                    path,
+                    kind,
+                    action: FileAction::Unchanged,
+                    snippet: None,
+                    write_op: None,
+                });
+            }
+            Ok(PlannedFile {
+                path,
+                kind,
+                action: FileAction::Updated,
+                snippet: None,
+                write_op: Some(PendingWrite {
+                    new_bytes: desired_bytes,
+                    mode,
+                    existing_backup: Some(ExistingBackup {
+                        bytes: orig_bytes,
+                        mode,
+                    }),
+                }),
+            })
+        }
+    }
+}
+
+fn plan_codex_rules(
+    path: PathBuf,
+    mem_binary: &str,
+    print: bool,
+) -> Result<PlannedFile, KernelError> {
+    plan_owned_text_file(path, "codex_rules", codex_rules_content(mem_binary), print)
+}
+
 fn plan_harness(
     launch: &LaunchConfig,
     harness: Harness,
@@ -845,7 +1157,20 @@ fn plan_harness(
             plan_claude_settings(claude_settings_path(launch)?, mem_binary, print)?,
             plan_claude_mcp(claude_json_path(launch)?, mem_binary, print, notices)?,
         ]),
-        Harness::Codex | Harness::T3 => Ok(Vec::new()),
+        Harness::Codex => {
+            let codex_dir = codex_home_dir(launch)?;
+            notices.push(CODEX_TRUST_NOTICE.to_owned());
+            Ok(vec![
+                plan_codex_config_toml(codex_dir.join("config.toml"), mem_binary, print)?,
+                plan_codex_hooks(codex_dir.join("hooks.json"), mem_binary, print)?,
+                plan_codex_rules(
+                    codex_dir.join("rules").join("cozilla-mem.rules"),
+                    mem_binary,
+                    print,
+                )?,
+            ])
+        }
+        Harness::T3 => Ok(Vec::new()),
     }
 }
 
@@ -1200,5 +1525,20 @@ mod tests {
             "'/usr/local/bin/mem'"
         );
         assert_eq!(posix_single_quote("/tmp/a'b/mem"), "'/tmp/a'\\''b/mem'");
+    }
+
+    #[test]
+    fn codex_toml_header_detection_matches_only_mcp_servers_mem() {
+        assert!(codex_has_mem_mcp_header(
+            "[mcp_servers.mem]\ncommand = \"x\""
+        ));
+        assert!(codex_has_mem_mcp_header(
+            "  [ mcp_servers . \"mem\" ] # comment\n"
+        ));
+        assert!(codex_has_mem_mcp_header("[mcp_servers.'mem']\n"));
+        assert!(!codex_has_mem_mcp_header("# [mcp_servers.mem]\n"));
+        assert!(!codex_has_mem_mcp_header("[mcp_servers.mem_other]\n"));
+        assert!(!codex_has_mem_mcp_header("[[mcp_servers.mem]]\n"));
+        assert!(!codex_has_mem_mcp_header("[mcp_servers.mem.env]\n"));
     }
 }

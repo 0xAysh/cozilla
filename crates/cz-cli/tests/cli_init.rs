@@ -677,3 +677,186 @@ fn claude_init_merges_existing_config_creates_one_time_backup_and_rejects_invali
         "earlier target must remain untouched when a later target has invalid JSON"
     );
 }
+
+#[test]
+fn codex_init_appends_toml_merges_hooks_writes_rules_and_is_idempotent() {
+    let env = TestEnv::new(4020);
+    let codex_dir = env.home_dir.join(".codex");
+    fs::create_dir_all(&codex_dir).unwrap();
+
+    // Existing config.toml with custom comments, a similar-prefix table, a commented header,
+    // and intentionally NO trailing newline.
+    let config_toml_path = codex_dir.join("config.toml");
+    let orig_toml = "# User Codex config\nmodel = \"gpt-5\"\n# [mcp_servers.mem]\n\n[mcp_servers.mem_other]\ncommand = \"other\"";
+    fs::write(&config_toml_path, orig_toml).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&config_toml_path, fs::Permissions::from_mode(0o644)).unwrap();
+    }
+
+    // Existing hooks.json with a foreign Stop hook and an unknown key.
+    let hooks_path = codex_dir.join("hooks.json");
+    let orig_hooks = r#"{
+  "version": 1,
+  "hooks": {
+    "Stop": [
+      { "hooks": [{ "type": "command", "command": "echo existing-stop" }] }
+    ]
+  }
+}
+"#;
+    fs::write(&hooks_path, orig_hooks).unwrap();
+
+    let launch = env.launch_with_env(&env.repo_dir, &[]);
+    let (code, io) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(
+        code,
+        0,
+        "stdout={} stderr={}",
+        io.stdout_str(),
+        io.stderr_str()
+    );
+    let report = parse_stdout_json(&io);
+    assert_eq!(report["harness"], "codex");
+    assert_eq!(report["mode"], "write");
+
+    let files = report["files"].as_array().unwrap();
+    assert_eq!(files.len(), 3);
+    assert_eq!(files[0]["path"], config_toml_path.to_str().unwrap());
+    assert_eq!(files[0]["action"], "updated");
+    assert_eq!(files[1]["path"], hooks_path.to_str().unwrap());
+    assert_eq!(files[1]["action"], "updated");
+    let rules_path = codex_dir.join("rules/cozilla-mem.rules");
+    assert_eq!(files[2]["path"], rules_path.to_str().unwrap());
+    assert_eq!(files[2]["action"], "created");
+
+    // Trust notice is always present for Codex.
+    let notices: Vec<&str> = report["notices"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v.as_str().unwrap())
+        .collect();
+    assert!(
+        notices.contains(
+            &"Run /hooks inside Codex to trust the new hooks (Codex keeps new hooks Untrusted until approved)."
+        ),
+        "missing Codex trust notice: {notices:?}"
+    );
+
+    // `config.toml` preserves exact original bytes as prefix and appends one `[mcp_servers.mem]` block.
+    let bin = env.mem_bin.to_str().unwrap();
+    let new_toml = fs::read_to_string(&config_toml_path).unwrap();
+    assert!(
+        new_toml.starts_with(orig_toml),
+        "config.toml must preserve original bytes as exact prefix:\n{new_toml}"
+    );
+    assert_eq!(new_toml.matches("\n[mcp_servers.mem]\n").count(), 1);
+    assert!(new_toml.contains(&format!("command = \"{bin}\"")));
+    assert!(new_toml.contains("args = [\"mcp\"]"));
+    assert!(new_toml.contains("startup_timeout_sec = 10"));
+    assert!(new_toml.contains("tool_timeout_sec = 30"));
+    assert!(new_toml.contains("[mcp_servers.mem.env]\nMEM_AUTHOR = \"codex:agent\""));
+    assert!(new_toml.ends_with('\n'));
+
+    // Backup created with original bytes and preserved mode 0644.
+    let toml_bak = codex_dir.join("config.toml.mem-init.bak");
+    assert_eq!(fs::read_to_string(&toml_bak).unwrap(), orig_toml);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::symlink_metadata(&config_toml_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::symlink_metadata(&toml_bak)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o644
+        );
+        assert_eq!(
+            fs::symlink_metadata(&rules_path)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777,
+            0o600
+        );
+    }
+
+    // `hooks.json` preserved unknown key + foreign Stop hook and appended all 3 Codex hook groups (no `args`).
+    let hooks_raw = fs::read_to_string(&hooks_path).unwrap();
+    let hooks_json: Value = serde_json::from_str(&hooks_raw).unwrap();
+    assert_eq!(hooks_json["version"], 1);
+    assert_eq!(
+        hooks_json["hooks"]["UserPromptSubmit"][0]["hooks"][0]["command"],
+        format!("MEM_AUTHOR=codex:agent '{bin}' hook user-prompt-submit")
+    );
+    assert_eq!(hooks_json["hooks"]["PostToolUse"][0]["matcher"], "*");
+    assert_eq!(
+        hooks_json["hooks"]["PostToolUse"][0]["hooks"][0]["command"],
+        format!("MEM_AUTHOR=codex:agent '{bin}' hook post-tool-use")
+    );
+    let stop_groups = hooks_json["hooks"]["Stop"].as_array().unwrap();
+    assert_eq!(stop_groups.len(), 2);
+    assert_eq!(stop_groups[0]["hooks"][0]["command"], "echo existing-stop");
+    assert_eq!(
+        stop_groups[1]["hooks"][0]["command"],
+        format!("MEM_AUTHOR=codex:agent '{bin}' hook stop")
+    );
+    assert!(stop_groups[1]["hooks"][0].get("args").is_none());
+
+    // `rules/cozilla-mem.rules` forbids bare `mem` and abs-path variants for approve|forget, session prune, inbox|save.
+    let rules_raw = fs::read_to_string(&rules_path).unwrap();
+    assert_eq!(rules_raw.matches("prefix_rule(").count(), 6);
+    assert!(rules_raw.contains("pattern = [\"mem\", [\"approve\", \"forget\"]]"));
+    assert!(rules_raw.contains(&format!("pattern = [\"{bin}\", [\"approve\", \"forget\"]]")));
+    assert!(rules_raw.contains("pattern = [\"mem\", \"session\", \"prune\"]"));
+    assert!(rules_raw.contains(&format!("pattern = [\"{bin}\", \"session\", \"prune\"]")));
+    assert!(rules_raw.contains("pattern = [\"mem\", [\"inbox\", \"save\"]]"));
+    assert!(rules_raw.contains(&format!("pattern = [\"{bin}\", [\"inbox\", \"save\"]]")));
+    assert_eq!(rules_raw.matches("decision = \"forbidden\"").count(), 6);
+
+    // Repeated run: all 3 files `unchanged`, byte-identical, still exactly one `[mcp_servers.mem]` block.
+    let (code2, io2) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code2, 0, "stderr={}", io2.stderr_str());
+    let report2 = parse_stdout_json(&io2);
+    for entry in report2["files"].as_array().unwrap() {
+        assert_eq!(entry["action"], "unchanged", "entry={entry}");
+    }
+    assert_eq!(fs::read_to_string(&config_toml_path).unwrap(), new_toml);
+    assert_eq!(fs::read_to_string(&hooks_path).unwrap(), hooks_raw);
+    assert_eq!(fs::read_to_string(&rules_path).unwrap(), rules_raw);
+
+    // `CODEX_HOME` env override installs into custom directory instead of `$HOME/.codex`.
+    let custom_codex = env.scratch_dir.join("custom-codex");
+    let custom_launch = env.launch_with_env(
+        &env.repo_dir,
+        &[("CODEX_HOME", custom_codex.to_str().unwrap())],
+    );
+    let (code3, io3) = run_cli(
+        &env.dummy_kernel,
+        &custom_launch,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code3, 0, "stderr={}", io3.stderr_str());
+    assert!(custom_codex.join("config.toml").is_file());
+    assert!(custom_codex.join("hooks.json").is_file());
+    assert!(custom_codex.join("rules/cozilla-mem.rules").is_file());
+}
