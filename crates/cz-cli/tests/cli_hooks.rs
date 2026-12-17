@@ -66,10 +66,10 @@ fn hook_identity_requires_explicit_scope_and_consistent_session() {
     let (code, io) = run_cli(&kernel, &launch, &args, "{}", &mut tty);
     assert_eq!(code, 1);
     assert!(io.stdout.is_empty());
-    assert!(launch.resolve_hook_scopes(Some("ws:beta"), &[]).is_err());
+    assert!(launch.resolve_binding(Some("ws:beta"), &[], None).is_err());
     assert!(
         launch
-            .resolve_hook_scopes(None, &["user:other".into()])
+            .resolve_binding(None, &["user:other".into()], None)
             .is_err()
     );
     launch.session_id = Some(SessionId::parse("bound").unwrap());

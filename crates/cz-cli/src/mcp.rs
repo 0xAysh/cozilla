@@ -15,8 +15,8 @@ pub(crate) fn run_mcp_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     launch: &LaunchConfig,
     io: &mut CliIo<'_>,
 ) -> Result<(), KernelError> {
-    let ctx = launch.build_mcp_context()?;
-    launch.ensure_launch_scopes(kernel, ctx.binding())?;
+    let (binding, ctx) = launch.build_mcp_binding_and_context()?;
+    launch.ensure_launch_scopes(kernel, &binding)?;
     // Only a known harness PID (when no static MEM_SESSION_ID is set) probes
     // `$MEM_HOME/sessions/<pid>.session`. Probe the harness PID's live start token ONCE at
     // startup so per-tool-call resolution stays off `ps` while still defending against PID reuse

@@ -8,10 +8,10 @@ use serde_json::{Value, json};
 use cz_coding::{CodingHarness, GateRequest};
 use cz_core::{
     ChannelName, Clock, Entropy, FinalizeTurnRequest, IngestRequest, Kernel, KernelError,
-    ResourceKey, ScopeChainRequest, SessionId, WorkspaceFs,
+    ResourceKey, SessionId, WorkspaceFs,
 };
 
-use crate::config::LaunchConfig;
+use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::CliIo;
 use crate::pid_session::write_pid_session_file;
 
@@ -64,19 +64,24 @@ fn hook_identifier<'a>(payload: &'a Value, field: &str) -> Result<Option<&'a str
     }
 }
 
+/// Extract the optional validated harness `session_id` from a hook payload for scratch auto-binding.
+pub(crate) fn extract_session_hint(payload: &Value) -> Result<Option<SessionId>, KernelError> {
+    hook_identifier(payload, "session_id")?
+        .map(SessionId::parse)
+        .transpose()
+}
+
 /// Execute a harness hook against an already-opened `Kernel` using injected `LaunchConfig` and `CliIo`.
 pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     event: HookEvent,
     launch: &LaunchConfig,
-    scope_chain: ScopeChainRequest,
+    binding: LaunchBinding,
     as_json: bool,
     payload: &Value,
     io: &mut CliIo<'_>,
 ) -> Result<(), KernelError> {
-    let payload_session = hook_identifier(payload, "session_id")?
-        .map(SessionId::parse)
-        .transpose()?;
+    let payload_session = extract_session_hint(payload)?;
     if let (Some(bound), Some(observed)) = (&launch.session_id, &payload_session)
         && bound != observed
     {
@@ -109,7 +114,8 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
         ));
     }
 
-    launch.ensure_launch_scopes(kernel, &scope_chain)?;
+    launch.ensure_launch_scopes(kernel, &binding)?;
+    let scope_chain = binding.chain;
     let author = launch.author_or_default()?;
 
     match event {

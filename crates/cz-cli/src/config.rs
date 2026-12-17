@@ -7,6 +7,7 @@ use cz_core::{
     KernelError, RequestContext, ScopeChainRequest, ScopeId, SessionId, WorkspaceFs, WorkspaceRoot,
 };
 
+use crate::auto_scope::{BindingSource, resolve_workspace_scope};
 use crate::pid_session::{
     current_parent_pid, read_pid_session_file, resolve_harness_pid_from, resolve_mem_home_from,
 };
@@ -22,6 +23,29 @@ pub struct CliOverrides {
     pub session: Option<String>,
     /// Explicit workspace root path (`--workspace-root`).
     pub workspace_root: Option<String>,
+    /// Require explicit scope (`--strict-scope`); disables canonical auto-binding.
+    pub strict_scope: bool,
+    /// Explicit thread identifier for non-Git scratch auto-binding (`--thread-id`).
+    pub thread_id: Option<String>,
+}
+
+/// Resolved launch `Scope Binding` produced by [`LaunchConfig::resolve_binding`] (`CLI-06b`, `RT-42`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LaunchBinding {
+    /// Bound `Scope Chain` (`primary` + `extra_roots`).
+    pub chain: ScopeChainRequest,
+    /// CoW parent `Scope` attached when ensuring `chain.primary`, if any.
+    pub parent: Option<ScopeId>,
+    /// Whether `chain.primary` is ephemeral (`true` for non-Git `scratch:*` scopes).
+    pub ephemeral: bool,
+    /// Provenance of the resolved binding (`explicit`, `repo`, `worktree`, `scratch`, `user_local`).
+    pub source: BindingSource,
+    /// Canonical workspace root inspected for auto-binding (or configured root for explicit bindings).
+    pub workspace_root: Option<PathBuf>,
+    /// Canonical Git common directory when resolved inside a repository or linked worktree.
+    pub git_common_dir: Option<PathBuf>,
+    /// Canonical checkout or linked worktree root containing `.git`.
+    pub worktree_root: Option<PathBuf>,
 }
 
 /// Unified launch configuration parsed once at the process edge or constructed deterministically in tests.
@@ -52,6 +76,10 @@ pub struct LaunchConfig {
     pub harness_pid: Option<u32>,
     /// Structured stderr debug diagnostics flag (`MEM_DEBUG=1`).
     pub debug: bool,
+    /// Require an explicit scope (`--strict-scope` or `MEM_STRICT_SCOPE=1`).
+    pub strict_scope: bool,
+    /// Explicit thread ID (`--thread-id` or `MEM_THREAD_ID`) for non-Git scratch auto-binding.
+    pub thread_id: Option<String>,
 }
 
 impl LaunchConfig {
@@ -132,6 +160,10 @@ impl LaunchConfig {
         };
 
         let debug = get_env("MEM_DEBUG").as_deref().map(str::trim) == Some("1");
+        let strict_scope = overrides.strict_scope
+            || get_env("MEM_STRICT_SCOPE").as_deref().map(str::trim) == Some("1");
+        let thread_id =
+            non_empty(overrides.thread_id.clone()).or_else(|| non_empty(get_env("MEM_THREAD_ID")));
 
         Ok(Self {
             mem_home,
@@ -145,6 +177,8 @@ impl LaunchConfig {
             model_id,
             harness_pid,
             debug,
+            strict_scope,
+            thread_id,
         })
     }
 
@@ -162,6 +196,8 @@ impl LaunchConfig {
             model_id: None,
             harness_pid: None,
             debug: false,
+            strict_scope: false,
+            thread_id: None,
         }
     }
 
@@ -179,6 +215,12 @@ impl LaunchConfig {
         }
         if let Some(raw_root) = non_empty(overrides.workspace_root.clone()) {
             next.workspace_root = Some(WorkspaceRoot::parse(raw_root)?);
+        }
+        if overrides.strict_scope {
+            next.strict_scope = true;
+        }
+        if let Some(raw_thread) = non_empty(overrides.thread_id.clone()) {
+            next.thread_id = Some(raw_thread);
         }
         Ok(next)
     }
@@ -235,81 +277,152 @@ impl LaunchConfig {
         ))
     }
 
-    /// Build the transport-bound `RequestContext` for `mem mcp` (`MCP-05`, `OPEN-06`).
+    /// Resolve the effective `Scope Binding` using unified precedence (`CLI-06b`, `RT-42`):
     ///
-    /// Requires both `explicit_author` (`MEM_AUTHOR` / `--author`) and `env_scope` (`MEM_SCOPE`),
-    /// and forces `channel = "mcp-tool"`.
-    pub fn build_mcp_context(&self) -> Result<RequestContext, KernelError> {
+    /// 1. Explicit `--scope` and/or `MEM_SCOPE` (conflicting primary or widened `extra_roots`
+    ///    returns `PrivilegeViolation`; uses `MEM_PARENT_SCOPE` as CoW parent).
+    /// 2. Strict mode (`--strict-scope` or `MEM_STRICT_SCOPE=1`) without explicit scope returns
+    ///    `InvalidInput`.
+    /// 3. Canonical auto-binding from `workspace_root` (zero `git` subprocesses; `MEM_PARENT_SCOPE`
+    ///    is ignored; `MEM_EXTRA_ROOTS` / `--extra-roots` still apply).
+    pub fn resolve_binding(
+        &self,
+        cli_scope: Option<&str>,
+        cli_extra_roots: &[String],
+        thread_hint: Option<&str>,
+    ) -> Result<LaunchBinding, KernelError> {
+        let cli_primary = cli_scope
+            .map(|raw| ScopeId::parse(raw.trim()))
+            .transpose()?;
+        let mut extra_roots = parse_scope_slice(cli_extra_roots)?;
+        if extra_roots.is_empty() {
+            extra_roots = self.env_extra_roots.clone();
+        }
+
+        let explicit_primary = match (cli_primary, self.env_scope.as_ref()) {
+            (Some(cli_id), Some(env_id)) => {
+                if &cli_id != env_id {
+                    return Err(KernelError::PrivilegeViolation(
+                        "scope conflicts with MEM_SCOPE".to_owned(),
+                    ));
+                }
+                Some(cli_id)
+            }
+            (Some(cli_id), None) => Some(cli_id),
+            (None, Some(env_id)) => Some(env_id.clone()),
+            (None, None) => None,
+        };
+
+        if let Some(primary) = explicit_primary {
+            if self.env_scope.is_some()
+                && extra_roots
+                    .iter()
+                    .any(|id| !self.env_extra_roots.contains(id))
+            {
+                return Err(KernelError::PrivilegeViolation(
+                    "scope conflicts with MEM_SCOPE or MEM_EXTRA_ROOTS".to_owned(),
+                ));
+            }
+            return Ok(LaunchBinding {
+                chain: ScopeChainRequest {
+                    primary,
+                    extra_roots,
+                },
+                parent: self.parent_scope.clone(),
+                ephemeral: false,
+                source: BindingSource::Explicit,
+                workspace_root: self
+                    .workspace_root
+                    .as_ref()
+                    .map(|root| PathBuf::from(root.as_str())),
+                git_common_dir: None,
+                worktree_root: None,
+            });
+        }
+
+        if self.strict_scope {
+            return Err(KernelError::InvalidInput(
+                "explicit scope required (--scope or MEM_SCOPE) when strict scope mode is enabled"
+                    .to_owned(),
+            ));
+        }
+
+        let workspace_root = self.workspace_root.as_ref().ok_or_else(|| {
+            KernelError::InvalidInput(
+                "cannot auto-bind scope without a workspace root; set MEM_SCOPE, pass --scope, or pass --workspace-root"
+                    .to_owned(),
+            )
+        })?;
+
+        let effective_thread = self
+            .thread_id
+            .as_deref()
+            .or_else(|| self.session_id.as_ref().map(SessionId::as_str))
+            .or_else(|| thread_hint.map(str::trim).filter(|s| !s.is_empty()));
+
+        let resolved =
+            resolve_workspace_scope(Path::new(workspace_root.as_str()), effective_thread)?;
+        Ok(LaunchBinding {
+            chain: ScopeChainRequest {
+                primary: resolved.primary,
+                extra_roots,
+            },
+            parent: resolved.parent,
+            ephemeral: resolved.ephemeral,
+            source: resolved.source,
+            workspace_root: Some(resolved.workspace_root),
+            git_common_dir: resolved.git_common_dir,
+            worktree_root: resolved.worktree_root,
+        })
+    }
+
+    /// Build both the resolved [`LaunchBinding`] and transport-bound [`RequestContext`] for `mem mcp` (`MCP-05`).
+    pub(crate) fn build_mcp_binding_and_context(
+        &self,
+    ) -> Result<(LaunchBinding, RequestContext), KernelError> {
         let author_id = self.explicit_author.clone().ok_or_else(|| {
             KernelError::InvalidInput(
                 "MEM_AUTHOR environment variable is required to launch mem mcp (MCP-05)".to_owned(),
             )
         })?;
-        let primary = self.env_scope.clone().ok_or_else(|| {
-            KernelError::InvalidInput(
-                "MEM_SCOPE environment variable is required to launch mem mcp (MCP-05)".to_owned(),
-            )
-        })?;
-        Ok(RequestContext::new(
+        let binding = self.resolve_binding(None, &[], None)?;
+        let ctx = RequestContext::new(
             self.session_id.clone(),
             author_id,
             ChannelName::parse("mcp-tool")?,
-            ScopeChainRequest {
-                primary,
-                extra_roots: self.env_extra_roots.clone(),
-            },
+            binding.chain.clone(),
             self.workspace_root.clone(),
-        ))
+        );
+        Ok((binding, ctx))
     }
 
-    /// Resolve an explicit hook Scope Binding without widening the launch configuration.
-    pub fn resolve_hook_scopes(
-        &self,
-        cli_scope: Option<&str>,
-        cli_extra_roots: &[String],
-    ) -> Result<ScopeChainRequest, KernelError> {
-        let primary = cli_scope
-            .map(|raw| ScopeId::parse(raw.trim()))
-            .transpose()?
-            .or_else(|| self.env_scope.clone())
-            .ok_or_else(|| {
-                KernelError::InvalidInput(
-                    "set MEM_SCOPE for this checkout or pass --scope to mem hook".to_owned(),
-                )
-            })?;
-        let mut extra_roots = parse_scope_slice(cli_extra_roots)?;
-        if extra_roots.is_empty() {
-            extra_roots = self.env_extra_roots.clone();
-        }
-        if let Some(bound) = &self.env_scope
-            && (bound != &primary
-                || extra_roots
-                    .iter()
-                    .any(|id| !self.env_extra_roots.contains(id)))
-        {
-            return Err(KernelError::PrivilegeViolation(
-                "hook scope conflicts with MEM_SCOPE or MEM_EXTRA_ROOTS".to_owned(),
-            ));
-        }
-        Ok(ScopeChainRequest {
-            primary,
-            extra_roots,
-        })
+    /// Build the transport-bound `RequestContext` for `mem mcp` (`MCP-05`, `OPEN-06`).
+    ///
+    /// Requires `explicit_author` (`MEM_AUTHOR` / `--author`), resolves the binding via
+    /// [`Self::resolve_binding`] (explicit `MEM_SCOPE`, else strict error, else canonical
+    /// auto-binding), and forces `channel = "mcp-tool"`.
+    pub fn build_mcp_context(&self) -> Result<RequestContext, KernelError> {
+        self.build_mcp_binding_and_context().map(|(_, ctx)| ctx)
     }
 
-    /// Ensure launch-bound parent, primary, and extra root scopes exist so Day-1 operations succeed
-    /// while preserving existing CoW parent lineage (`MEM_PARENT_SCOPE`).
+    /// Ensure launch-bound parent, primary, and extra root scopes exist while preserving
+    /// existing CoW parent lineage (`CLI-06b`).
     pub fn ensure_launch_scopes<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
         kernel: &Kernel<C, F, E>,
-        scope_chain: &ScopeChainRequest,
+        binding: &LaunchBinding,
     ) -> Result<(), KernelError> {
-        if let Some(ref parent_id) = self.parent_scope {
-            ensure_scope_preserving_existing(kernel, parent_id, None)?;
+        if let Some(ref parent_id) = binding.parent {
+            ensure_scope_preserving_existing(kernel, parent_id, None, false)?;
         }
-        ensure_scope_preserving_existing(kernel, &scope_chain.primary, self.parent_scope.as_ref())?;
-        for extra in &scope_chain.extra_roots {
-            ensure_scope_preserving_existing(kernel, extra, None)?;
+        ensure_scope_preserving_existing(
+            kernel,
+            &binding.chain.primary,
+            binding.parent.as_ref(),
+            binding.ephemeral,
+        )?;
+        for extra in &binding.chain.extra_roots {
+            ensure_scope_preserving_existing(kernel, extra, None, false)?;
         }
         Ok(())
     }
@@ -319,11 +432,12 @@ fn ensure_scope_preserving_existing<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     id: &ScopeId,
     parent_id: Option<&ScopeId>,
+    ephemeral: bool,
 ) -> Result<(), KernelError> {
     match kernel.ensure_scope(EnsureScopeRequest {
         id: id.clone(),
         parent_id: parent_id.cloned(),
-        ephemeral: false,
+        ephemeral,
         protected: false,
     }) {
         Ok(_) => Ok(()),

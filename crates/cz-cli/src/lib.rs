@@ -1,5 +1,6 @@
-//! `cz-cli` — generic, testable `mem` CLI edge adapter (`CON-11`, `CLI-01`..`CLI-05`).
+//! `cz-cli` — generic, testable `mem` CLI edge adapter (`CON-11`, `CLI-01`..`CLI-06`).
 
+mod auto_scope;
 mod commands;
 mod config;
 mod hooks;
@@ -17,7 +18,8 @@ use cz_core::{
     ScopeId, SessionId, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, WorkspaceFs,
 };
 
-pub use crate::config::{CliOverrides, LaunchConfig};
+pub use crate::auto_scope::BindingSource;
+pub use crate::config::{CliOverrides, LaunchBinding, LaunchConfig};
 pub use crate::hooks::{
     HookEvent, extract_model_from_payload, parse_hook_stdin, run_hook_with_payload,
 };
@@ -25,8 +27,6 @@ pub use crate::io::{
     BufferedCliIo, CliIo, OsTtyApproval, ScriptedTtyApproval, TtyApproval, generate_challenge,
     run_challenge_protocol,
 };
-
-use crate::config::parse_scope_slice;
 
 /// Top-level `mem` CLI parser.
 #[derive(Debug, Parser)]
@@ -56,18 +56,43 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub workspace_root: Option<String>,
 
+    /// Require an explicit scope (`--scope` or `MEM_SCOPE`); disables canonical auto-binding.
+    #[arg(long, global = true)]
+    pub strict_scope: bool,
+
+    /// Thread identifier for non-Git scratch auto-binding (defaults to MEM_THREAD_ID).
+    #[arg(long, global = true)]
+    pub thread_id: Option<String>,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Commands,
 }
 
+/// Subcommands under `mem scope`.
+#[derive(Debug, Subcommand)]
+pub enum ScopeCommands {
+    /// Print the deterministic canonical Scope Binding without mutating SQLite (`CON-11`, `CLI-06b`).
+    Resolve {
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        extra_roots: Vec<String>,
+    },
+}
+
 /// Supported `mem` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Inspect canonical Scope resolution (`CON-11`, `CLI-06b`).
+    Scope {
+        #[command(subcommand)]
+        command: ScopeCommands,
+    },
     /// Stream JSONL events from stdin (or --file) into the Ingest Pipeline.
     Ingest {
         #[arg(long)]
-        scope: String,
+        scope: Option<String>,
         #[arg(long)]
         channel: Option<String>,
         #[arg(long)]
@@ -80,7 +105,7 @@ pub enum Commands {
     /// Run the <50 ms pre-turn Gate + Zone 1/2 check (reads prompt from stdin).
     Gate {
         #[arg(long)]
-        scope: String,
+        scope: Option<String>,
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
         #[arg(long)]
@@ -100,7 +125,7 @@ pub enum Commands {
     Search {
         query: String,
         #[arg(long)]
-        scope: String,
+        scope: Option<String>,
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
         #[arg(long)]
@@ -118,7 +143,7 @@ pub enum Commands {
     Slice {
         event_id: String,
         #[arg(long)]
-        scope: String,
+        scope: Option<String>,
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
         #[arg(long, default_value_t = 6)]
@@ -127,7 +152,7 @@ pub enum Commands {
     /// Save a curated L0/L1 Item.
     Save {
         #[arg(long)]
-        scope: String,
+        scope: Option<String>,
         #[arg(long)]
         kind: String,
         #[arg(long)]
@@ -206,7 +231,7 @@ pub enum Commands {
     /// Show items, events, and tombstones changed since a timestamp or duration.
     Diff {
         #[arg(long)]
-        scope: String,
+        scope: Option<String>,
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
         #[arg(long)]
@@ -301,6 +326,8 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
         author: cli.author.clone(),
         session: cli.session.clone(),
         workspace_root: cli.workspace_root.clone(),
+        strict_scope: cli.strict_scope,
+        thread_id: cli.thread_id.clone(),
     };
 
     let result = (|| -> Result<i32, KernelError> {
@@ -349,6 +376,8 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         author: cli.author,
         session: cli.session,
         workspace_root: cli.workspace_root,
+        strict_scope: cli.strict_scope,
+        thread_id: cli.thread_id,
     };
     let effective_launch = launch.with_cli_overrides(&overrides)?;
     let mut env = commands::CommandEnv {
@@ -360,6 +389,13 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
 
     match cli.command {
+        Commands::Scope { command } => match command {
+            ScopeCommands::Resolve { scope, extra_roots } => {
+                let binding =
+                    effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
+                commands::cmd_scope_resolve(&binding, env.as_json, env.io)
+            }
+        },
         Commands::Ingest {
             scope,
             channel,
@@ -367,12 +403,12 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             file,
             strict,
         } => {
-            let scope_id = ScopeId::parse(scope)?;
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &[], None)?;
             let parent_id = parent.map(ScopeId::parse).transpose()?;
             commands::cmd_ingest(
                 &mut env,
                 commands::IngestArgs {
-                    scope: scope_id,
+                    binding,
                     channel,
                     parent: parent_id,
                     file,
@@ -386,13 +422,11 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             files,
             force_cold,
         } => {
-            let scope_id = ScopeId::parse(scope)?;
-            let extras = parse_scope_slice(&extra_roots)?;
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
             commands::cmd_gate(
                 &mut env,
                 commands::GateArgs {
-                    scope: scope_id,
-                    extra_roots: extras,
+                    binding,
                     files_csv: files,
                     force_cold,
                 },
@@ -403,17 +437,21 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             scope,
             extra_roots,
         } => {
-            let scope_chain =
-                effective_launch.resolve_hook_scopes(scope.as_deref(), &extra_roots)?;
             let payload = match pre_parsed_hook_payload {
                 Some(p) => p,
                 None => hooks::parse_hook_stdin(env.io.stdin)?,
             };
+            let payload_session_hint = hooks::extract_session_hint(&payload)?;
+            let binding = effective_launch.resolve_binding(
+                scope.as_deref(),
+                &extra_roots,
+                payload_session_hint.as_ref().map(SessionId::as_str),
+            )?;
             hooks::run_hook_with_payload(
                 env.kernel,
                 event,
                 env.launch,
-                scope_chain,
+                binding,
                 env.as_json,
                 &payload,
                 env.io,
@@ -430,14 +468,12 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             no_items,
             full,
         } => {
-            let scope_id = ScopeId::parse(scope)?;
-            let extras = parse_scope_slice(&extra_roots)?;
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
             commands::cmd_search(
                 &mut env,
                 commands::SearchArgs {
                     query,
-                    scope: scope_id,
-                    extra_roots: extras,
+                    binding,
                     kind,
                     limit,
                     include_events: !no_events,
@@ -453,14 +489,12 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             window,
         } => {
             let ev_id = EventId::parse(event_id)?;
-            let scope_id = ScopeId::parse(scope)?;
-            let extras = parse_scope_slice(&extra_roots)?;
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
             commands::cmd_slice(
                 &mut env,
                 commands::SliceArgs {
                     event_id: ev_id,
-                    scope: scope_id,
-                    extra_roots: extras,
+                    binding,
                     window,
                 },
             )
@@ -478,13 +512,13 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             approve,
             reason,
         } => {
-            let scope_id = ScopeId::parse(scope)?;
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &[], None)?;
             let sup_id = supersedes.map(ItemId::parse).transpose()?;
             let cor_id = corrects.map(ItemId::parse).transpose()?;
             commands::cmd_save(
                 &mut env,
                 commands::SaveArgs {
-                    scope: scope_id,
+                    binding,
                     kind,
                     title,
                     body,
@@ -585,16 +619,8 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             extra_roots,
             since,
         } => {
-            let scope_id = ScopeId::parse(scope)?;
-            let extras = parse_scope_slice(&extra_roots)?;
-            commands::cmd_diff(
-                &mut env,
-                commands::DiffArgs {
-                    scope: scope_id,
-                    extra_roots: extras,
-                    since,
-                },
-            )
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
+            commands::cmd_diff(&mut env, commands::DiffArgs { binding, since })
         }
         Commands::Replay {
             last,

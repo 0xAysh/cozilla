@@ -9,12 +9,13 @@ use serde_json::{Value, json};
 use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest};
 use cz_core::{
     AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode, InboxRequest,
-    IngestEnvelopeDefaults, ItemId, Kernel, KernelError, SaveItemRequest, ScopeChainRequest,
-    ScopeId, SearchRequest, SessionId, SliceRequest, TombstoneTarget, TraceFeedback, TraceId,
-    TraceOpKind, TraceRecord, TraceStats, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
+    IngestEnvelopeDefaults, ItemId, Kernel, KernelError, SaveItemRequest, ScopeId, SearchRequest,
+    SessionId, SliceRequest, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, TraceRecord,
+    TraceStats, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
 };
 
-use crate::config::LaunchConfig;
+use crate::auto_scope::BindingSource;
+use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::{CliIo, TtyApproval};
 
 const INGEST_BATCH_SIZE: usize = 64;
@@ -30,7 +31,7 @@ pub(crate) struct CommandEnv<'a, 'b, C: Clock, F: WorkspaceFs, E: Entropy> {
 
 /// Parsed arguments for `mem ingest`.
 pub(crate) struct IngestArgs {
-    pub scope: ScopeId,
+    pub binding: LaunchBinding,
     pub channel: Option<String>,
     pub parent: Option<ScopeId>,
     pub file: Option<PathBuf>,
@@ -39,8 +40,7 @@ pub(crate) struct IngestArgs {
 
 /// Parsed arguments for `mem gate`.
 pub(crate) struct GateArgs {
-    pub scope: ScopeId,
-    pub extra_roots: Vec<ScopeId>,
+    pub binding: LaunchBinding,
     pub files_csv: Option<String>,
     pub force_cold: bool,
 }
@@ -48,8 +48,7 @@ pub(crate) struct GateArgs {
 /// Parsed arguments for `mem search`.
 pub(crate) struct SearchArgs {
     pub query: String,
-    pub scope: ScopeId,
-    pub extra_roots: Vec<ScopeId>,
+    pub binding: LaunchBinding,
     pub kind: Option<String>,
     pub limit: usize,
     pub include_events: bool,
@@ -60,14 +59,13 @@ pub(crate) struct SearchArgs {
 /// Parsed arguments for `mem slice`.
 pub(crate) struct SliceArgs {
     pub event_id: EventId,
-    pub scope: ScopeId,
-    pub extra_roots: Vec<ScopeId>,
+    pub binding: LaunchBinding,
     pub window: usize,
 }
 
 /// Parsed arguments for `mem save`.
 pub(crate) struct SaveArgs {
-    pub scope: ScopeId,
+    pub binding: LaunchBinding,
     pub kind: String,
     pub title: String,
     pub body: String,
@@ -114,8 +112,7 @@ pub(crate) struct TraceArgs {
 
 /// Parsed arguments for `mem diff`.
 pub(crate) struct DiffArgs {
-    pub scope: ScopeId,
-    pub extra_roots: Vec<ScopeId>,
+    pub binding: LaunchBinding,
     pub since: String,
 }
 
@@ -158,6 +155,10 @@ pub(crate) fn cmd_ingest<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: IngestArgs,
 ) -> Result<i32, KernelError> {
+    if args.parent.is_none() {
+        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
+    }
+
     let author = env.launch.author_or_default()?;
     let has_tty = env.tty.has_controlling_tty();
     let raw_channel = args.channel.unwrap_or_else(|| "cli".to_owned());
@@ -169,8 +170,8 @@ pub(crate) fn cmd_ingest<C: Clock, F: WorkspaceFs, E: Entropy>(
     )?;
 
     let defaults = IngestEnvelopeDefaults {
-        scope: Some(args.scope),
-        parent_scope: args.parent,
+        scope: Some(args.binding.chain.primary),
+        parent_scope: args.parent.or(args.binding.parent),
         channel: Some(effective_channel),
         author: Some(author),
         event_time: Some(env.kernel.clock().now_ms()),
@@ -369,10 +370,10 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         })
         .unwrap_or_default();
 
-    let scope_chain = ScopeChainRequest {
-        primary: args.scope,
-        extra_roots: args.extra_roots,
-    };
+    if args.binding.source != BindingSource::Explicit {
+        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
+    }
+    let scope_chain = args.binding.chain;
     let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
@@ -408,10 +409,10 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SearchArgs,
 ) -> Result<i32, KernelError> {
-    let scope_chain = ScopeChainRequest {
-        primary: args.scope,
-        extra_roots: args.extra_roots,
-    };
+    if args.binding.source != BindingSource::Explicit {
+        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
+    }
+    let scope_chain = args.binding.chain;
     let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
@@ -456,10 +457,10 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SliceArgs,
 ) -> Result<i32, KernelError> {
-    let scope_chain = ScopeChainRequest {
-        primary: args.scope,
-        extra_roots: args.extra_roots,
-    };
+    if args.binding.source != BindingSource::Explicit {
+        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
+    }
+    let scope_chain = args.binding.chain;
     let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
@@ -510,7 +511,7 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
             .unwrap_or("explicit CLI save approval");
         let summary = format!(
             "Approve save_item: scope={}, kind={}, pinned={}, title=\"{}\"",
-            args.scope, args.kind, args.pinned, args.title
+            args.binding.chain.primary, args.kind, args.pinned, args.title
         );
         Some(env.tty.require_human_approval(
             env.kernel.entropy(),
@@ -522,8 +523,9 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
         None
     };
 
-    let scope_chain = ScopeChainRequest::single(args.scope.clone());
-    env.launch.ensure_launch_scopes(env.kernel, &scope_chain)?;
+    env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
+    let scope = args.binding.chain.primary.clone();
+    let scope_chain = args.binding.chain;
 
     let channel = effective_cli_channel(
         env.kernel,
@@ -540,7 +542,7 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     let receipt = env.kernel.save_item(SaveItemRequest {
         ctx,
-        scope: args.scope,
+        scope,
         kind: args.kind,
         title: args.title,
         body: args.body,
@@ -1089,10 +1091,10 @@ pub(crate) fn cmd_diff<C: Clock, F: WorkspaceFs, E: Entropy>(
     args: DiffArgs,
 ) -> Result<i32, KernelError> {
     let since_ms = parse_since_arg(&args.since, env.kernel.clock().now_ms())?;
-    let scope_chain = ScopeChainRequest {
-        primary: args.scope,
-        extra_roots: args.extra_roots,
-    };
+    if args.binding.source != BindingSource::Explicit {
+        env.launch.ensure_launch_scopes(env.kernel, &args.binding)?;
+    }
+    let scope_chain = args.binding.chain;
     let ctx = env.launch.build_request_context(
         scope_chain.clone(),
         ChannelName::parse("cli")?,
@@ -1163,6 +1165,59 @@ pub(crate) fn cmd_replay<C: Clock, F: WorkspaceFs, E: Entropy>(
     } else {
         Ok(6)
     }
+}
+
+/// Run `mem scope resolve` (`CON-11`, `CLI-06b`): print the resolved Scope Binding without mutating SQLite.
+pub(crate) fn cmd_scope_resolve(
+    binding: &LaunchBinding,
+    as_json: bool,
+    io: &mut CliIo<'_>,
+) -> Result<i32, KernelError> {
+    if as_json {
+        let extra_roots: Vec<&str> = binding
+            .chain
+            .extra_roots
+            .iter()
+            .map(ScopeId::as_str)
+            .collect();
+        let payload = json!({
+            "primary": binding.chain.primary.as_str(),
+            "parent_scope": binding.parent.as_ref().map(ScopeId::as_str),
+            "extra_roots": extra_roots,
+            "ephemeral": binding.ephemeral,
+            "source": binding.source.as_str(),
+            "workspace_root": binding
+                .workspace_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            "git_common_dir": binding
+                .git_common_dir
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            "worktree_root": binding
+                .worktree_root
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+        });
+        write_line(io.stdout, &serde_json::to_string(&payload)?)?;
+    } else {
+        write_line(io.stdout, &format!("source: {}", binding.source.as_str()))?;
+        if binding.ephemeral {
+            write_line(
+                io.stdout,
+                &format!("primary: {} (ephemeral)", binding.chain.primary),
+            )?;
+        } else {
+            write_line(io.stdout, &format!("primary: {}", binding.chain.primary))?;
+        }
+        if let Some(ref parent) = binding.parent {
+            write_line(io.stdout, &format!("parent: {parent}"))?;
+        }
+        for extra in &binding.chain.extra_roots {
+            write_line(io.stdout, &format!("extra_root: {extra}"))?;
+        }
+    }
+    Ok(0)
 }
 
 /// Run `mem doctor` (`CON-11`, `STO-04`).
