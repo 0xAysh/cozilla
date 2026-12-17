@@ -12,8 +12,8 @@ use cz_cli::{
     generate_challenge, run_cli_with_kernel,
 };
 use cz_core::{
-    AuthorId, ChannelName, EpochMs, IngestRequest, Kernel, RequestContext, ScopeChainRequest,
-    ScopeId, SessionId, TraceId,
+    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, IngestRequest, Kernel,
+    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TraceId,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
@@ -2270,4 +2270,272 @@ fn mem_catchup_standalone_autobind_human_output_missing_session_and_conflict() {
             .unwrap()
             .finalized
     );
+}
+
+#[test]
+fn prompt_id_acts_as_turn_id_so_delayed_stop_dedups_a_without_touching_b() {
+    let dir = TempDir::new().unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let launch = LaunchConfig::for_test(mem_home, dir.path().join("store.db"));
+    let kernel = Kernel::open(
+        launch.kernel_config(Some("unknown")),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(2208),
+    )
+    .unwrap();
+
+    let scope = ScopeId::parse("repo:catchup_prompt_id").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let author = AuthorId::parse("local:human").unwrap();
+    let approval =
+        HumanApproval::from_explicit_human(author.clone(), "seed prompt_id test").unwrap();
+    let seed_ctx = RequestContext::new(
+        None,
+        author,
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let item_a = kernel
+        .save_item(SaveItemRequest {
+            ctx: seed_ctx.clone(),
+            scope: scope.clone(),
+            kind: "decision".to_owned(),
+            title: "Use alphaPromptGuard in src/alpha_prompt.rs".to_owned(),
+            body: "Always verify alphaPromptGuard on incoming tokens.".to_owned(),
+            tags: "alphaPromptGuard src/alpha_prompt.rs".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval.clone()),
+        })
+        .unwrap()
+        .item
+        .id;
+    let item_b = kernel
+        .save_item(SaveItemRequest {
+            ctx: seed_ctx,
+            scope: scope.clone(),
+            kind: "decision".to_owned(),
+            title: "Use betaPromptLatch in src/beta_prompt.rs".to_owned(),
+            body: "Always acquire betaPromptLatch before flushing cache.".to_owned(),
+            tags: "betaPromptLatch src/beta_prompt.rs".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval),
+        })
+        .unwrap()
+        .item
+        .id;
+
+    let transcript = dir.path().join("prompt_id.jsonl");
+    fs::write(&transcript, "").unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    let sid_str = "sess_prompt_id_1";
+    let sid = SessionId::parse(sid_str).unwrap();
+    let prompt_id_a = "11111111-1111-4111-8111-111111111111";
+    let prompt_id_b = "22222222-2222-4222-8222-222222222222";
+    let reply_a = "Verified alphaPromptGuard in src/alpha_prompt.rs.";
+
+    // 1. Submit with `prompt_id` A (no `turn_id`); Stop is missed.
+    let (ca, ioa) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": prompt_id_a,
+            "prompt": "How does alphaPromptGuard work in src/alpha_prompt.rs?",
+            "open_files": ["src/alpha_prompt.rs"],
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ca, 0, "stderr={}", ioa.stderr_str());
+    let resp_a = parse_stdout_json(&ioa);
+    assert_eq!(resp_a["turn_id"], prompt_id_a);
+    assert_eq!(resp_a["gate_fired"], true);
+    let trace_a = TraceId::parse(resp_a["trace_id"].as_str().unwrap()).unwrap();
+
+    append_transcript_line(
+        &transcript,
+        &json!({
+            "type": "assistant",
+            "message": {
+                "role": "assistant",
+                "model": "claude-prompt-a",
+                "content": reply_a
+            }
+        }),
+    );
+
+    // 2. Submit with `prompt_id` B -> catch-up recovers A and starts B.
+    let (cb, iob) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": prompt_id_b,
+            "prompt": "How does betaPromptLatch work in src/beta_prompt.rs?",
+            "open_files": ["src/beta_prompt.rs"],
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(cb, 0, "stderr={}", iob.stderr_str());
+    let resp_b = parse_stdout_json(&iob);
+    assert_eq!(resp_b["turn_id"], prompt_id_b);
+    assert_eq!(resp_b["gate_fired"], true);
+    assert_eq!(resp_b["catchup"]["status"], "recovered");
+    assert_eq!(resp_b["catchup"]["turn_id"], prompt_id_a);
+    assert_eq!(resp_b["catchup"]["finalized"], true);
+    let event_a_id = resp_b["catchup"]["event_id"].as_str().unwrap().to_owned();
+    let trace_b = TraceId::parse(resp_b["trace_id"].as_str().unwrap()).unwrap();
+
+    let tr_a = kernel.get_trace(&trace_a).unwrap();
+    assert_eq!(tr_a.cited, Some(true));
+    assert!(tr_a.cited_ids.contains(&item_a.as_str().to_owned()));
+    assert_eq!(tr_a.model_id, "claude-prompt-a");
+
+    // 3. Delayed Stop with `prompt_id` A -> dedups to A's Event and NEVER touches B's turn or trace.
+    let (ds_code, ds_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": prompt_id_a,
+            "last_assistant_message": reply_a,
+            "model": "claude-prompt-a-late",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(ds_code, 0, "stderr={}", ds_io.stderr_str());
+    let ds_json = parse_stdout_json(&ds_io);
+    assert_eq!(ds_json["event_id"], event_a_id);
+    assert_eq!(ds_json["updated_traces"], json!([]));
+    assert_eq!(scope_events(&kernel, &scope).len(), 1);
+
+    // B's turn MUST remain unfinalized and B's trace MUST remain untouched (`cited: None`, `model_id: "unknown"`).
+    assert!(
+        !kernel
+            .get_turn(&sid, Some(prompt_id_b))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+    let tr_b_untouched = kernel.get_trace(&trace_b).unwrap();
+    assert_eq!(tr_b_untouched.cited, None);
+    assert_eq!(tr_b_untouched.model_id, "unknown");
+
+    // 4. Malformed `prompt_id` fails closed (exit 1 / ERR_INVALID_INPUT) and never touches active turn B.
+    for bad_prompt_id in [json!(true), json!(" "), json!("p".repeat(129))] {
+        let (bad_code, bad_io) = run_cli(
+            &kernel,
+            &launch,
+            &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+            &json!({
+                "session_id": sid_str,
+                "prompt_id": bad_prompt_id,
+                "last_assistant_message": "must not apply to B",
+            })
+            .to_string(),
+            &mut tty,
+        );
+        assert_eq!(bad_code, 1, "stdout={}", bad_io.stdout_str());
+        assert_eq!(parse_stdout_json(&bad_io)["code"], "ERR_INVALID_INPUT");
+    }
+    assert!(
+        !kernel
+            .get_turn(&sid, Some(prompt_id_b))
+            .unwrap()
+            .unwrap()
+            .finalized
+    );
+
+    // 5. Real Stop for B finalizes B cleanly; also verify `turn_id` takes precedence over `prompt_id`.
+    let (sb_code, sb_io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": sid_str,
+            "prompt_id": prompt_id_b,
+            "last_assistant_message": "Acquired betaPromptLatch in src/beta_prompt.rs.",
+            "model": "claude-prompt-b",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(sb_code, 0, "stderr={}", sb_io.stderr_str());
+    let sb_json = parse_stdout_json(&sb_io);
+    assert_eq!(sb_json["turn_id"], prompt_id_b);
+    assert_eq!(sb_json["cited"], true);
+    let tr_b_final = kernel.get_trace(&trace_b).unwrap();
+    assert_eq!(tr_b_final.cited, Some(true));
+    assert!(tr_b_final.cited_ids.contains(&item_b.as_str().to_owned()));
+    assert_eq!(tr_b_final.model_id, "claude-prompt-b");
+
+    // Precedence: explicit `turn_id` beats `prompt_id` when both are provided.
+    let (prec_code, prec_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid_str,
+            "turn_id": "codex-turn-wins",
+            "prompt_id": "claude-prompt-secondary",
+            "prompt": "Precedence check",
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(prec_code, 0, "stderr={}", prec_io.stderr_str());
+    assert_eq!(parse_stdout_json(&prec_io)["turn_id"], "codex-turn-wins");
 }

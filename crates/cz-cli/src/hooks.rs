@@ -68,6 +68,23 @@ fn hook_identifier<'a>(payload: &'a Value, field: &str) -> Result<Option<&'a str
     }
 }
 
+/// Resolve the harness per-turn identifier: `turn_id` (Codex) else `prompt_id` (Claude Code),
+/// validating both with identical rules (`CLI-05`, `CLI-06c`).
+fn resolve_payload_turn_id(payload: &Value) -> Result<Option<String>, KernelError> {
+    let turn_id = hook_identifier(payload, "turn_id")?;
+    let prompt_id = hook_identifier(payload, "prompt_id")?;
+    let Some(raw) = turn_id.or(prompt_id) else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.len() > 128 || trimmed.chars().any(|c| c == '\0' || c.is_control()) {
+        return Err(KernelError::InvalidInput(
+            "turn_id must be 1..=128 non-control bytes".to_owned(),
+        ));
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
 /// Extract the optional validated harness `session_id` from a hook payload for scratch auto-binding.
 pub(crate) fn extract_session_hint(payload: &Value) -> Result<Option<SessionId>, KernelError> {
     hook_identifier(payload, "session_id")?
@@ -124,6 +141,8 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     match event {
         HookEvent::UserPromptSubmit => {
+            let payload_turn_id = resolve_payload_turn_id(payload)?;
+
             // Recover any missed prior Stop BEFORE `run_gate` starts the new turn (`CLI-06c`).
             // Catch-up failures must never block prompt submission.
             let catchup_report =
@@ -159,10 +178,6 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                         .collect()
                 })
                 .unwrap_or_default();
-
-            let payload_turn_id = hook_identifier(payload, "turn_id")?
-                .map(str::trim)
-                .map(str::to_owned);
 
             let ctx = launch.build_request_context(
                 scope_chain.clone(),
@@ -260,9 +275,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(())
         }
         HookEvent::Stop => {
-            let payload_turn_id = hook_identifier(payload, "turn_id")?
-                .map(str::trim)
-                .map(str::to_owned);
+            let payload_turn_id = resolve_payload_turn_id(payload)?;
             let explicit_ref = hook_identifier(payload, "external_ref")?;
 
             // Inspect target turn (or newest active/finalized turn) keyed by `(session_id, turn_id)`.
