@@ -2076,3 +2076,65 @@ fn hard_linked_store_db_is_refused_with_privilege_violation_and_bytes_unchanged(
     assert_eq!(fs::read(&in_tree_file).unwrap(), orig_bytes);
     assert!(!env.home_dir.join(".claude").exists());
 }
+
+#[test]
+fn invalid_backup_destination_is_rejected_during_planning_without_mutating_target() {
+    let env = TestEnv::new(4078);
+    let claude_dir = env.home_dir.join(".claude");
+    fs::create_dir_all(&claude_dir).unwrap();
+    let settings_path = claude_dir.join("settings.json");
+    let orig_settings = "{\n  \"theme\": \"keep-me\"\n}\n";
+    fs::write(&settings_path, orig_settings).unwrap();
+    let bak_path = claude_dir.join("settings.json.mem-init.bak");
+
+    // Case 1: Directory at the backup path -> fails with exit 2 (`ERR_INVALID_INPUT`),
+    // leaving `settings.json`, `.claude.json`, and `$MEM_HOME` completely untouched.
+    fs::create_dir_all(&bak_path).unwrap();
+    let launch = env.launch_with_env(&env.repo_dir, &[]);
+    let (code_dir, io_dir) = run_cli(
+        &env.dummy_kernel,
+        &launch,
+        &["mem", "--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        code_dir,
+        2,
+        "stdout={} stderr={}",
+        io_dir.stdout_str(),
+        io_dir.stderr_str()
+    );
+    assert_eq!(parse_stdout_json(&io_dir)["code"], "ERR_INVALID_INPUT");
+    assert_eq!(fs::read_to_string(&settings_path).unwrap(), orig_settings);
+    assert!(!env.home_dir.join(".claude.json").exists());
+    assert!(!launch.mem_home.exists());
+    fs::remove_dir(&bak_path).unwrap();
+
+    // Case 2 (Unix): Dangling symlink at the backup path -> fails with exit 3
+    // (`ERR_PRIVILEGE_VIOLATION`), leaving `settings.json` and `$MEM_HOME` untouched.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let dangling_target = env.scratch_dir.join("nonexistent-backup-target");
+        symlink(&dangling_target, &bak_path).unwrap();
+        let (code_sym, io_sym) = run_cli(
+            &env.dummy_kernel,
+            &launch,
+            &["mem", "--json", "init", "--harness", "claude"],
+        );
+        assert_eq!(
+            code_sym,
+            3,
+            "stdout={} stderr={}",
+            io_sym.stdout_str(),
+            io_sym.stderr_str()
+        );
+        assert_eq!(
+            parse_stdout_json(&io_sym)["code"],
+            "ERR_PRIVILEGE_VIOLATION"
+        );
+        assert_eq!(fs::read_to_string(&settings_path).unwrap(), orig_settings);
+        assert!(!dangling_target.exists());
+        assert!(!env.home_dir.join(".claude.json").exists());
+        assert!(!launch.mem_home.exists());
+    }
+}

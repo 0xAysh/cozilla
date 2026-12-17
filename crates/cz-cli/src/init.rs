@@ -1508,6 +1508,211 @@ fn backup_path_for(path: &Path) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Inspect a backup destination without following symlinks.
+///
+/// Returns `Ok(false)` when absent, `Ok(true)` when an existing regular file (preserved as-is),
+/// `Err(PrivilegeViolation)` when a symlink, `Err(InvalidInput)` when a directory or special file,
+/// and `Err(Storage)` for any other metadata error.
+fn validate_backup_destination(bak_path: &Path) -> Result<bool, KernelError> {
+    match fs::symlink_metadata(bak_path) {
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(KernelError::Storage(format!(
+            "failed inspecting backup destination '{}': {err}",
+            bak_path.display()
+        ))),
+        Ok(meta) => {
+            if meta.file_type().is_symlink() {
+                return Err(KernelError::PrivilegeViolation(format!(
+                    "refusing to use symlinked backup destination '{}'",
+                    bak_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(KernelError::InvalidInput(format!(
+                    "backup destination '{}' exists and is not a regular file",
+                    bak_path.display()
+                )));
+            }
+            Ok(true)
+        }
+    }
+}
+
+/// Publish a one-time backup with exclusive no-replace semantics (`CLI-06a`).
+///
+/// If a regular backup file already exists (or wins a concurrent race), keeps it as-is.
+/// Rejects symlinks, directories, and non-regular entries.
+fn write_backup_no_replace(bak_path: &Path, bytes: &[u8], mode: u32) -> Result<(), KernelError> {
+    if validate_backup_destination(bak_path)? {
+        return Ok(());
+    }
+
+    let parent = bak_path.parent().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "backup path '{}' has no parent directory",
+            bak_path.display()
+        ))
+    })?;
+    let file_name = bak_path.file_name().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "backup path '{}' has no file name",
+            bak_path.display()
+        ))
+    })?;
+    create_dir_all_0700(parent)?;
+
+    let mut rand_bytes = [0u8; 8];
+    OsEntropy::new().fill(&mut rand_bytes);
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        file_name.to_string_lossy(),
+        std::process::id(),
+        hex_lower(&rand_bytes)
+    );
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        use rustix::fs::{AtFlags, Mode, OFlags};
+        use rustix::io::Errno;
+
+        let dir_fd = rustix::fs::open(
+            parent,
+            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|e| {
+            KernelError::Storage(format!(
+                "failed opening backup directory '{}': {e}",
+                parent.display()
+            ))
+        })?;
+        let dir_file = File::from(dir_fd);
+
+        let create_mode = Mode::from_raw_mode((mode & 0o777) as _);
+        let fd = rustix::fs::openat(
+            &dir_file,
+            &tmp_name,
+            OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+            create_mode,
+        )
+        .map_err(|e| {
+            KernelError::Storage(format!(
+                "failed creating temp backup file for '{}': {e}",
+                bak_path.display()
+            ))
+        })?;
+        let mut file = File::from(fd);
+
+        let write_result = file
+            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+            .and_then(|()| file.write_all(bytes))
+            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_data());
+        if let Err(e) = write_result {
+            drop(file);
+            let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+            return Err(KernelError::Storage(format!(
+                "failed writing temp backup file for '{}': {e}",
+                bak_path.display()
+            )));
+        }
+        drop(file);
+
+        let link_res =
+            rustix::fs::linkat(&dir_file, &tmp_name, &dir_file, file_name, AtFlags::empty());
+        let _ = rustix::fs::unlinkat(&dir_file, &tmp_name, AtFlags::empty());
+
+        match link_res {
+            Ok(()) => Ok(()),
+            Err(Errno::EXIST) => {
+                // Another entry exists (or won a concurrent race); validate it is a regular file.
+                let _ = validate_backup_destination(bak_path)?;
+                Ok(())
+            }
+            Err(Errno::PERM | Errno::OPNOTSUPP) => {
+                // Fallback for filesystems that disallow hard links: create exclusively in place.
+                match rustix::fs::openat(
+                    &dir_file,
+                    file_name,
+                    OFlags::WRONLY
+                        | OFlags::CREATE
+                        | OFlags::EXCL
+                        | OFlags::NOFOLLOW
+                        | OFlags::CLOEXEC,
+                    create_mode,
+                ) {
+                    Ok(direct_fd) => {
+                        let mut direct = File::from(direct_fd);
+                        let res = direct
+                            .set_permissions(fs::Permissions::from_mode(mode & 0o777))
+                            .and_then(|()| direct.write_all(bytes))
+                            .and_then(|()| direct.flush())
+                            .and_then(|()| direct.sync_data());
+                        if let Err(e) = res {
+                            drop(direct);
+                            let _ = rustix::fs::unlinkat(&dir_file, file_name, AtFlags::empty());
+                            return Err(KernelError::Storage(format!(
+                                "failed writing backup file '{}': {e}",
+                                bak_path.display()
+                            )));
+                        }
+                        Ok(())
+                    }
+                    Err(Errno::EXIST) => {
+                        let _ = validate_backup_destination(bak_path)?;
+                        Ok(())
+                    }
+                    Err(e) => Err(KernelError::Storage(format!(
+                        "failed creating backup file '{}': {e}",
+                        bak_path.display()
+                    ))),
+                }
+            }
+            Err(e) => Err(KernelError::Storage(format!(
+                "failed publishing backup file '{}': {e}",
+                bak_path.display()
+            ))),
+        }
+    }
+
+    #[cfg(not(unix))]
+    {
+        let _ = (mode, tmp_name);
+        #[allow(clippy::disallowed_methods)]
+        match fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(bak_path)
+        {
+            Ok(mut file) => {
+                let res = file
+                    .write_all(bytes)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| file.sync_data());
+                if let Err(e) = res {
+                    drop(file);
+                    let _ = fs::remove_file(bak_path);
+                    return Err(KernelError::Storage(format!(
+                        "failed writing backup file '{}': {e}",
+                        bak_path.display()
+                    )));
+                }
+                Ok(())
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                let _ = validate_backup_destination(bak_path)?;
+                Ok(())
+            }
+            Err(e) => Err(KernelError::Storage(format!(
+                "failed creating backup file '{}': {e}",
+                bak_path.display()
+            ))),
+        }
+    }
+}
+
 fn hex_lower(bytes: &[u8]) -> String {
     bytes.iter().fold(String::new(), |mut out, b| {
         let _ = write!(out, "{b:02x}");
@@ -1640,12 +1845,7 @@ fn commit_planned_files(planned: Vec<PlannedFile>) -> Result<Vec<InitFileReport>
         if let Some(write_op) = file.write_op {
             if let Some(backup) = write_op.existing_backup {
                 let bak_path = backup_path_for(&file.path);
-                if matches!(
-                    fs::symlink_metadata(&bak_path),
-                    Err(ref e) if e.kind() == ErrorKind::NotFound
-                ) {
-                    atomic_write_file(&bak_path, &backup.bytes, backup.mode)?;
-                }
+                write_backup_no_replace(&bak_path, &backup.bytes, backup.mode)?;
             }
             atomic_write_file(&file.path, &write_op.new_bytes, write_op.mode)?;
         }
@@ -1797,6 +1997,16 @@ pub(crate) fn plan_init(
         Some(h) => plan_harness(launch, h, &mem_binary, print, &mut notices)?,
         None => Vec::new(),
     };
+    for planned in &planned_files {
+        if planned
+            .write_op
+            .as_ref()
+            .and_then(|w| w.existing_backup.as_ref())
+            .is_some()
+        {
+            let _ = validate_backup_destination(&backup_path_for(&planned.path))?;
+        }
+    }
     Ok(InitPlan {
         binding: preflight.binding,
         mem_home: preflight.mem_home,
@@ -1912,6 +2122,37 @@ mod tests {
             "'/usr/local/bin/mem'"
         );
         assert_eq!(posix_single_quote("/tmp/a'b/mem"), "'/tmp/a'\\''b/mem'");
+    }
+
+    #[test]
+    fn write_backup_no_replace_keeps_first_backup_and_rejects_dir_or_symlink() {
+        let dir = TempDir::new().unwrap();
+        let bak = dir.path().join("settings.json.mem-init.bak");
+
+        // First write succeeds; second write leaves the first backup untouched.
+        write_backup_no_replace(&bak, b"first-backup", 0o600).unwrap();
+        write_backup_no_replace(&bak, b"second-backup", 0o600).unwrap();
+        assert_eq!(fs::read(&bak).unwrap(), b"first-backup");
+
+        // Directory at backup path fails with InvalidInput.
+        let dir_bak = dir.path().join("dir.mem-init.bak");
+        fs::create_dir_all(&dir_bak).unwrap();
+        assert!(matches!(
+            write_backup_no_replace(&dir_bak, b"data", 0o600),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // Dangling symlink at backup path fails with PrivilegeViolation.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let sym_bak = dir.path().join("sym.mem-init.bak");
+            symlink(dir.path().join("missing"), &sym_bak).unwrap();
+            assert!(matches!(
+                write_backup_no_replace(&sym_bak, b"data", 0o600),
+                Err(KernelError::PrivilegeViolation(_))
+            ));
+        }
     }
 
     #[cfg(unix)]
