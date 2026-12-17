@@ -1,8 +1,9 @@
-# Pre-`VS-02` — Universal Memory Kernel SDK, Cleanup & Vertical Split
+# Pre-`VS-02` — Universal Memory Kernel SDK Proposal *(Archived — Historical Record)*
 
-- **Status**: **Blocked.** The [review](PRE-VS-02-REVIEW.md) and [ADR-0009 amendment](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md#product-and-sequencing-amendment-2026-12-14-prv-00) supersede this bundled execution plan. Sections 3–7 are design inputs, not permission to migrate data, extract modules or publish an SDK. See [09](09-WORK-PACKETS.md) for prerequisites.
-- **Depends on**: `VS-01` (verified clean baseline: 73/73 tests, `user_version = 3`)
-- **Replacement path** — PV2-A covers parity on v3. VS-02 needs reviewed storage for its own evidence. PV2-B is conditional on independent builder demand.
+- **Status**: **Superseded & Archived.** Do **not** execute this document.
+  - The `cz-coding` vertical split (`PV2-A`) is **already shipped** on relational schema `v3` (`M0`, commit `08d0ec7`).
+  - The active v1 product roadmap (`M1` → `M5`) lives in [09-WORK-PACKETS.md](09-WORK-PACKETS.md) and [01-CONTRACTS.md](01-CONTRACTS.md), using native relational tables (`anchors`, `anchor_cache`, `claims`, `event_resources`, `change_log`) rather than speculative `state_slots`/`links` mappings.
+  - External non-Rust SDK ideas (`mem rpc`, `sdk/ts`, `state_slots`, `links`, bi-temporal `as_of`) are deferred to conditional **Post-v1 `PV2-B`** and preserved below strictly as historical design input.
 - **Canonical ADR**: [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)
 
 ---

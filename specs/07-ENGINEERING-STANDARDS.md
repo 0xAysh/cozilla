@@ -1,129 +1,91 @@
 # 07 — Engineering Standards (6 Active Pillars)
 
-This spec codifies the non-negotiable engineering walls enforced across `cozilla`. Formal proof assistants (TLA+/Lean/Z3) are explicitly deferred; all six remaining pillars apply from Vertical Slice 1 (`VS-01`).
+Non-negotiable engineering walls enforced continuously across the workspace via Rust types, `clippy.toml`, `Makefile check-boundary`, `ast-grep`, and hermetic CI.
 
 ---
 
-## Pillar 1 — Codebase Shape (`ENG-01`)
+## Pillar 1 — Codebase Shape & Physical Crate Seams (`ENG-01`)
 
-*Make the right thing the easy thing.*
+```text
+cozilla/
+├── Cargo.toml                 # Workspace root + shared lints table
+├── clippy.toml                # Disallowed OS clock/FS/RNG/env methods in cz-core & cz-coding
+├── Makefile                   # check-fast, check-deep, check-release, check-boundary
+├── ast-grep/rules/            # Structural invariant enforcement rules
+├── examples/                  # Harness hooks + thin channel connectors (Obsidian, Slack, Discord, GitHub, JSONL)
+└── crates/
+    ├── cz-core/               # Layer 1: Embedded Memory Kernel (ALL rusqlite lives ONLY here; zero net/async/LLM/vectors)
+    ├── cz-coding/             # Layer 2: Coding Vertical (depends ONLY on cz-core; ZERO rusqlite, ZERO HumanApproval in prod)
+    ├── cz-mcp/                # Layer 3: 6-tool Coding MCP adapter (depends on cz-core + cz-coding; ZERO HumanApproval)
+    ├── cz-cli/                # Layer 3: `mem` binary (`mem init`, auto-binding, hooks, catchup, inbox, replay, mcp)
+    ├── cz-embed/              # Optional M3 sidecar: local whole-record vector index (`change_log` → RRF)
+    ├── cz-daemon/             # M4b sidecar: `memd` UDS + token-HTTP + Streamable HTTP MCP (`/v1/mcp`)
+    ├── cz-sync/               # Optional M5 sidecar: AEAD-encrypted `replica_id` delta sync
+    └── cz-testkit/            # Dev/test harness: SimClock, SimWorkspaceFs, SimEntropy, ReferenceOracle, parity, DST, evals
+```
 
-- **Workspace Crate Graph (Physical 3-Layer Seam Enforcement, [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md))**:
-  ```text
-  cozilla/
-  ├── Cargo.toml                 # Workspace root + shared lints table
-  ├── clippy.toml                # Disallowed OS clock/FS/RNG/env methods in cz-core & cz-coding
-  ├── ast-grep/                  # Structural codemod & invariant rules
-  ├── sdk/ts/                    # Layer 2: zero-dep TypeScript SDK wrapping `mem rpc`
-  ├── examples/                  # Coding hooks, external connectors, and SDK vertical recipes
-  └── crates/
-      ├── cz-core/               # Layer 1: Universal Memory Kernel ONLY (SQLite WAL + 8 Core tables, target 5.5–6.5k LOC)
-      ├── cz-coding/             # Layer 3: Flagship Coding-Agent Vertical (depends ONLY on cz-core; ZERO rusqlite!)
-      ├── cz-mcp/                # Layer 3: MCP stdio adapter (depends on: cz-core, cz-coding)
-      ├── cz-cli/                # Layer 2+3: `mem` binary (`mem rpc`, Core CLI, Coding CLI/hooks, `mem mcp`)
-      ├── cz-daemon/             # Layer 3 (conditional VS-04): `memd` binary
-      └── cz-testkit/            # dev/test harness: ReferenceOracle, SimClock, SimFs, SimEntropy, DST, evals
-  ```
-- **Forbidden Reverse Dependencies & Size Discipline**:
-  - `cz-core` MUST NOT depend on `cz-coding`, `cz-daemon`, `cz-mcp`, `cz-cli`, any HTTP/web/async-runtime crate (`tokio`, `hyper`, `axum`, `reqwest`), or any external channel SDK. `cz-core` is synchronous, pure Rust + bundled `rusqlite`, and targets `5,500–6,500` production LOC (`CLN-02`, review alarm `> 7,000 LOC`).
-  - `cz-coding` MUST depend ONLY on `cz-core` (plus pure value/serialization crates `serde`, `serde_json`, `sha2`) — zero `rusqlite`, zero async/network crates, and zero direct OS clock/FS/RNG calls (all time/FS/entropy reads flow through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()` so DST stays deterministic).
-  - Only `cz-core` imports `rusqlite` directly. Every outer crate (`cz-coding`, `cz-daemon`, `cz-mcp`, `cz-cli`) MUST interact with storage exclusively through `cz_core::Kernel` / `ScopeHandle` (zero raw SQL outside `cz-core`).
-- **Make Illegal States Unrepresentable**:
-  - Domain IDs and scalars use validated newtypes (`CON-04`, modularized under `cz-core/src/types/`); raw `String`s never cross internal invariants unvalidated.
-  - `SandboxedReadHandle` and `ValidatedEnvelope` are `pub(crate)` with private fields—only constructible via their security-enforcing constructors.
-  - `HumanApproval` has a private `_sealed: ()` field and is unconstructible from `cz-mcp` (`MCP-02`) and `cz-cli/src/rpc.rs` (`RPC-02`, enforced by `ast-grep`).
-- **AST Codemods & Zero Dead Code**:
-  - Repo-wide structural refactors MUST use `ast-grep` rules stored in `ast-grep/rules/` rather than blind find-and-replace.
-  - Zero compatibility shims, zero commented-out code, zero `#[allow(dead_code)]` on unused functions or legacy APIs.
+- **Forbidden Reverse Dependencies (enforced by `make check-boundary` using `cargo tree --depth 1`)**:
+  - `cz-core` MUST NOT depend on `cz-coding`, `cz-mcp`, `cz-cli`, `cz-embed`, `cz-daemon`, `cz-sync`, any async/HTTP runtime (`tokio`, `hyper`, `axum`, `reqwest`), any embedding/ML runtime, or any external channel SDK.
+  - `cz-coding` MUST depend ONLY on `cz-core` (plus pure value/crypto crates `serde`, `serde_json`, `sha2`) — zero `rusqlite`, zero async/network crates, zero direct OS clock/FS/RNG calls (all time/FS/entropy reads flow through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()`).
+  - Only `cz-core` may import `rusqlite` directly (except `cz-embed`'s own isolated local sidecar vector store `$MEM_HOME/vectors.db`, which NEVER opens `store.db` directly and reads Cozilla data strictly through `cz_core::Kernel`).
+  - `cz-mcp`, `cz-coding/src` (non-test), and `cz-daemon` MUST NEVER reference or construct `HumanApproval` (enforced by `Makefile` + `ast-grep/rules/forbid-human-approval-*.yml`).
+  - `cz-core/src` MUST contain zero coding-vertical formatting markers (`<mem-recall>`, `L0 TOC`, `anti_pattern`, enforced by `make check-boundary`).
+- **Modularity & Zero Dead Code**:
+  - Keep `cz-core/src/types/` partitioned by concern (`ids`, `context`, `config`, `records`, `ops`, `reads`, `recall`, `trace`); avoid monolithic files (`> 1,000 LOC` triggers splitting review).
+  - Zero compatibility shims, zero dead code (`dead_code = "deny"`), zero `#[allow(dead_code)]` on unused APIs.
 
 ---
 
-## Pillar 2 — Static Analysis (`ENG-02`)
+## Pillar 2 — Static Analysis & Seam Enforcement (`ENG-02`)
 
-*Catch bugs and seam violations before any test runs.*
-
-- **Workspace Rustc & Clippy Lints** (`Cargo.toml` `[workspace.lints]`):
-  - `unsafe_code = "forbid"` across the entire workspace, with no exceptions. `rusqlite` 0.43 exposes every sandbox primitive as a safe method: `Statement::is_explain`, `Statement::readonly`, `Connection::set_db_config` (`DEFENSIVE`, `TRUSTED_SCHEMA`, `ENABLE_TRIGGER`, `ENABLE_FTS3_TOKENIZER`), `set_limit` (feature `limits`), and `authorizer` / `progress_handler` (feature `hooks`). Verified on docs.rs.
+- **Workspace Rustc & Clippy Lints (`Cargo.toml`)**:
+  - `unsafe_code = "forbid"` across the entire workspace (zero exceptions; `rusqlite` exposes all required sandbox/WAL primitives safely).
   - `dead_code = "deny"`, `unused_imports = "deny"`, `unused_must_use = "deny"`, `unreachable_pub = "warn"`.
   - `clippy::unwrap_used = "deny"`, `clippy::expect_used = "deny"`, `clippy::panic = "deny"` in non-test library code (`#[cfg(not(test))]`).
-- **Seam Enforcement via `clippy.toml` (`disallowed-methods` & `disallowed-types`)**:
-  - Inside `cz-core` (outside the `OsClock`, `OsWorkspaceFs`, and `OsEntropy` adapter module, which carries `#[allow(clippy::disallowed_methods)]` at module level), `clippy.toml` MUST forbid:
-    - `std::time::SystemTime::now`
-    - `std::time::Instant::now`
-    - `std::fs::read`, `std::fs::read_to_string`, `std::fs::metadata`, `std::fs::File::open`, `std::fs::OpenOptions::open`
-    - `std::process::Command::new`
-    - `std::net::TcpStream::connect`, `std::net::UdpSocket::bind`
-    - `std::env::var`, `std::env::var_os` (configuration arrives in `KernelConfig`)
-    - `std::thread::sleep`
-    - Hidden clocks and RNGs in dependencies: `ulid::Ulid::new`, `ulid::Generator::generate` (both read the system clock), `uuid::Uuid::new_v4`, `rand::thread_rng`, `rand::rng`, `getrandom::getrandom`, `getrandom::fill`. Build ULIDs from `Clock::now_ms()` plus `Entropy::fill()`.
-  - All core timestamps, timeouts, randomness, and workspace file reads MUST flow through the injected `Clock`, `Entropy`, and `WorkspaceFs` adapters so DST is deterministic. `clippy` catches only *direct* calls, so `cargo tree -p cz-core` (below) must also reject crates that read the clock or OS RNG internally unless they are behind one of these seams.
-- **Formatting & Dependency Hygiene**:
-  - `cargo fmt --all -- --check` MUST pass with zero diffs.
-  - `cargo clippy --workspace --all-targets -- -D warnings` MUST pass with zero warnings.
-  - CI runs an explicit workspace import-graph check (`make check-boundary`: `cargo tree -p cz-core` asserting zero `cz-coding`, `cz-daemon`, `cz-mcp`, `cz-cli`, `tokio`, `reqwest`, `hyper`, `axum`; and `cargo tree -p cz-coding` asserting zero `rusqlite`, `tokio`, `reqwest`, `hyper`, `axum`).
+- **`clippy.toml` Seam Walls (`cz-core` & `cz-coding`)**:
+  - Outside `cz-core/src/os_adapters.rs` (`OsClock`, `OsWorkspaceFs`, `OsEntropy`), forbid `SystemTime::now`, `Instant::now`, `std::fs::*`, `std::process::Command::new`, `std::net::*`, `std::env::var*`, `std::thread::sleep`, `ulid::Ulid::new`, `ulid::Generator::generate`, `uuid::Uuid::new_v4`, `rand::thread_rng`, `rand::rng`, `getrandom::*`.
+- **Format, Lint & Boundary Gate**: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `make check-boundary`, and `ast-grep scan --error` MUST all pass with zero warnings.
 
 ---
 
 ## Pillar 3 — Interface-First Testing Pyramid (`ENG-03`)
 
-*Replace, don't layer. The `Kernel` interface is the test surface.*
-
-1. **Integration & E2E Tests (Primary Layer)**:
-   - Test through `Kernel<C, F, E>` against real SQLite WAL files (in tempdir) and through real `memd` UDS sockets / `mem mcp` stdio pipes / `mem` CLI subprocesses.
-   - Do NOT write brittle unit tests mocking private helpers inside `cz-core`. If an internal module is refactored without changing `Kernel` behavior, zero tests should break.
-2. **Differential / Model-Based Testing (`ReferenceOracle`)**:
-   - `cz-testkit` maintains a pure in-memory `ReferenceOracle` implementing exact `scopes`, `events`, `items` (including bi-temporal `valid_from`/`valid_to` + `as_of`), `tombstones`, `state_slots` (CoW + CAS + TTL + taint), `links` (CoW + tombstone + taint), and `session_state` visibility rules. It must stay obviously simpler than the SQL it checks: plain loops over `BTreeMap`s, no indexes, no caching. An oracle as clever as the system under test is a second bug source, not a check.
-   - `proptest` generates random sequences of operations and asserts SQLite matches `ReferenceOracle` identically at every step (`VER-01`).
-3. **Property-Based Testing & Fuzzing**:
-   - `proptest` properties on SQLite `Sandbox` (arbitrary SQL / adversarial grammars), `IngestPipeline` (idempotency, redaction, echo-strip, tokenizer), scoring monotonicity, and Zone-1 token budgets (`VER-02`).
-   - `cargo-fuzz` targets for `memory_query` SQL inputs and `IngestEnvelope` JSONL parser.
-4. **Snapshot / Golden Tests (`insta`)**:
-   - Byte-exact golden snapshots for Zone 1 `L0 TOC`, Zone 2 `<mem-recall>` cards, `memory_resume` packets, `peer_change_alert`, `[CONFLICT ESCALATION]`, and `mem replay` diff reports (`VER-05`).
-5. **Mutation Testing (`cargo-mutants`)**:
-   - Mandatory CI/release gate on security and correctness hotspots across `cz-core` (`taint`/`ingest`/`items`/`state`/`links`/`sandbox`) and `cz-coding` (`gate`/`anchors`/`claims`) (`>= 85%` mutation score, `0` surviving mutants on security predicates).
+1. **Integration & E2E Tests (Primary)**: Test directly through `Kernel<C, F, E>`, `CodingHarness`, real SQLite WAL files, real `mem mcp` stdio pipes, real `mem` CLI invocations, and real `memd` UDS/HTTP listeners. Avoid brittle unit tests mocking internal helpers.
+2. **Differential Model Testing (`ReferenceOracle`, `VER-01`)**: Pure in-memory `BTreeMap`/`BTreeSet` oracle checked step-by-step against SQLite across random `proptest` sequences (`>= 256` cases × `40..120` ops).
+3. **Property-Based & Fuzz Testing (`VER-02`)**: `proptest` invariants (`P1`–`P7`) + `cargo-fuzz` (`fuzz_ingest_jsonl`, plus `fuzz_memory_query` in Post-v1).
+4. **Golden Snapshots (`insta`, `VER-05`)**: Byte-exact snapshots across 7 canonical fixtures + `pv2a_parity_golden.json`.
+5. **Mutation Testing (`cargo-mutants`, `VER-06`)**: `>= 85%` caught ratio on security and ranking hotspots with `0` surviving security mutants.
 
 ---
 
-## Pillar 4 — Runtime Verification, DST & Record/Replay (`ENG-04`)
+## Pillar 4 — Runtime Verification, DST & Feature Flags (`ENG-04`)
 
-*Catch what actually happens at runtime and reproduce every race deterministically.*
-
-- **Always-On Security & Budget Invariants**:
-  - Define a `verify_invariant!(cond, "...")` macro in `cz-core` that is never compiled out in `--release` and **fails closed without panicking**: on violation it logs the invariant name and returns `Err(KernelError::InvariantViolation)` (`ERR_INTERNAL_INVARIANT`), so the offending output is never emitted. Under `cfg(test)` and in DST it additionally panics, so violations fail tests loudly. A release-mode `assert!` would crash `memd` for every connected agent and kill the MCP stdio transport (contradicting `MCP-04`). A panic inside a `rusqlite` authorizer or progress-handler callback is also unwinding across an FFI boundary. Invariants checked:
-    1. `Zone 1` `L0 TOC` `token_count <= 800`.
-    2. Zero `tainted`, `quarantined`, `retired`, or `tombstoned` IDs emitted by `search`, `run_gate`, `resume`, `compile_zone1`, or `slice_events`.
-    3. `memory_query` output satisfies `rows.len() <= 50 && byte_count <= 16_384` and error messages contain zero `<nonce>` bytes.
-    4. `lamport_ts` strictly increases on every persisted `Event`.
-    5. `session_state.tainted` never transitions `1 -> 0` outside `clear_session_taint(HumanApproval)`.
-- **Deterministic Simulation Testing (DST)**:
-  - Driven by `SIM_SEED` (u64) using `SimClock` + `SimWorkspaceFs` + `SimEntropy` (seeded PRNG).
-  - Simulates 20–50 virtual agents across worktrees, shared `run:` scopes, and ephemeral subagents with interleaved ingests, CoW overrides, `session_taint` events, file edits/deletes/line-shifts, claim expirations, and simulated mid-batch `memd` / hook crashes (`VER-03`).
-  - "Concurrent" means *interleaved by a seeded single-threaded scheduler*, never OS threads. Real threads over a real WAL file are not reproducible from a seed. Real-thread contention is the job of the non-deterministic `Fixture 6` stress test, which DST does not replace.
-  - Any failure prints `SIM_SEED=<n>` so reproducing the exact failing trace is a 1-command replay.
-- **Record/Replay & Feature Flags**:
-  - Every turn's `traces` row powers `mem replay` offline evaluation (`TRC-03`).
-  - Experimental knobs (e.g., future sidecar hooks or non-default `GatePolicy` presets) sit behind explicit typed fields in `KernelFeatures` (all off by default on Day 1).
+- **Always-On Fail-Closed Invariants (`verify_invariant!`)**:
+  Never compiled out in `--release`; returns `Err(KernelError::InvariantViolation)` (`ERR_INTERNAL_INVARIANT`) instead of panicking in release builds (panics under `cfg(test)`/DST so tests fail loudly):
+  1. `Zone 1` `L0 TOC` `token_count <= 800`; `Resume Packet` `<= 650`; `Gate` card `<= 250` (`<= 400` with alerts).
+  2. Zero `tainted`, `quarantined`, `retired`, or `tombstoned` IDs emitted by `search`, `run_gate`, `resume`, `compile_zone1`, or `slice_events` (including after `SRC-05` hybrid fusion!).
+  3. `lamport_ts` strictly increases on every persisted `Event`.
+  4. `session_state.tainted` never transitions `1 -> 0` outside `clear_session_taint(HumanApproval)`.
+  5. *(Post-v1 `VS-06`)* `memory_query` `rows <= 50 && byte_count <= 16_384` and zero `<nonce>` bytes in error strings.
+- **Deterministic Simulation Testing (DST, `VER-03`)**:
+  Single-threaded seeded scheduler (`SIM_SEED=<u64>`) over `SimClock`, `SimWorkspaceFs`, `SimEntropy` proving exact byte-identical reproducibility. Multi-thread WAL contention is tested separately by `Fixture 6`.
+- **Typed Feature Flags (`KernelFeatures`)**: Opt-in capabilities (`hybrid_embed_enabled`, `idle_curator_enabled`, `sync_enabled`) default to `false` until explicitly enabled by the operator.
 
 ---
 
-## Pillar 5 — Agent-Ergonomic Hermetic CI Feedback Loop (`ENG-05`)
+## Pillar 5 — Agent-Ergonomic Hermetic CI Tiers (`ENG-05`)
 
-*Zero network access, deterministic builds, tiered speed so agents iterate in seconds.*
+All `cz-core`, `cz-coding`, `cz-mcp`, `cz-cli`, and `cz-testkit` tests run 100% offline with `--locked` (and `--offline` whenever `vendor/` is present).
 
-- **Hermetic Network Ban**: Test runner sets/asserts zero outbound network sockets; `cz-core` has zero network dependencies. `Cargo.lock` is tracked in git and CI enforces `--locked` on every Cargo command (`.github/workflows/ci.yml`), while `vendor/` and `.cargo/config.toml` remain gitignored local offline-cache artifacts populated on demand via `make vendor` (when `vendor/` is present locally, `Makefile` automatically appends `--offline` alongside `--locked`).
-- **Tiered Verification Commands** (wired via a root `Makefile` and enforced in `.github/workflows/ci.yml`):
-
-| Tier | Target Time (warm incremental build) | Exact Commands | When Run |
+| Tier | Warm Target | Exact Commands | When Run |
 | :--- | :--- | :--- | :--- |
-| **Fast (`check-fast`)** | `< 30 s` | `cargo fmt --all -- --check` && `cargo clippy --workspace --all-targets --locked [--offline] -- -D warnings` && `cargo test --workspace --lib --tests --locked [--offline] -- --skip slow_` && `make check-boundary` | Every agent edit & CI |
-| **Deep (`check-deep`)** | `< 3 min` | `check-fast` && `PROPTEST_CASES=256 cargo test --workspace --all-targets --locked [--offline]` (+ DST, red-team, 50-writer WAL stress as `VS-03`..`VS-05` land) | Before finishing `VS-04`/`VS-05` |
-| **Release (`check-release`)** | `< 15 min` | `check-deep` && `cargo build --release --workspace --locked [--offline]` (+ `cargo mutants` & eval suite in `VS-05`) | Pre-merge / release gate |
-
-The earlier targets (`< 5 s` fast, `< 60 s` deep) were not achievable for a Rust workspace that compiles bundled SQLite and runs clippy across five crates. A budget agents always miss teaches them to skip the tier. Cold builds are excluded from every target; post-review `VS-01` measured warm `check-fast` (including `check-boundary` and 3 property tests) at **`3.35 s` wall clock** (`rustc 1.95.0`, Apple Silicon macOS, 4 crates + 73 tests, `--locked --offline`), and `VS-05` will record warm `check-deep` timing once the deep suites exist.
+| **Fast (`make check-fast`)** | `< 30 s` | `cargo fmt --all -- --check` && `cargo clippy --workspace --all-targets --locked [--offline] -- -D warnings` && `cargo test --workspace --lib --tests --locked [--offline] -- --skip slow_` && `make check-boundary` | Every edit & PR CI |
+| **Deep (`make check-deep`)** | `< 3 min` | `check-fast` && `PROPTEST_CASES=256 cargo test --workspace --all-targets --locked [--offline]` (includes DST, red-team, `slow_50_writers_wal`) | End of `M4b` / `M5` |
+| **Release (`make check-release`)** | `< 15 min` | `check-deep` && `cargo build --release --workspace --locked [--offline]` (+ `cargo mutants` & 4-arm evals in `M5`) | Release gate |
 
 ---
 
 ## Pillar 6 — Minimal Agent Judgment (`ENG-06`)
 
 - Keep [AGENTS.md](../AGENTS.md) short and pointer-driven.
-- Never duplicate a rule in prose once a compiler type, `clippy.toml` entry, `ast-grep` rule, or CI test enforces it automatically.
+- Whenever an architectural rule can be enforced by a Rust newtype, `clippy.toml`, `Makefile check-boundary`, `ast-grep`, or an integration test, enforce it mechanically instead of repeating prose.

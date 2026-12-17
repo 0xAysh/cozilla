@@ -1,7 +1,10 @@
-# Pre-`VS-02` Review — Spec, Vision & Codebase Findings
+# Pre-`VS-02` Review — Spec, Vision & Codebase Findings *(Archived Historical Record)*
 
-- **Status**: Review record (non-normative). **Blocks** execution of [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md) until every `Critical` and `High` finding is resolved in the normative spec, [01-CONTRACTS.md](01-CONTRACTS.md), or an ADR.
-- **Date**: 2026-12-11
+- **Status**: **Archived historical audit trail (non-normative).** All Critical and High findings from this review have been resolved or dispositioned in the active product-first specs ([01-CONTRACTS.md](01-CONTRACTS.md)–[09-WORK-PACKETS.md](09-WORK-PACKETS.md)):
+  - `PV2-A` (`cz-coding` extraction on schema `v3`) shipped in `M0` (`08d0ec7`), resolving `PRV-04`, `PRV-06`, `PRV-07`, `PRV-18`, `PRV-19`, `PRV-21`, `PRV-23`, and `PRV-27`.
+  - Keeping native relational tables (`anchors` + `anchor_cache` in `M2`, `change_log` `v4` in `M3`, `claims.generation` `v5` + `event_resources` in `M4b`) resolves `PRV-09`..`PRV-15` directly without speculative `state_slots`/`links` mappings.
+  - Speculative v4 `state_slots`/`links`, bi-temporal `as_of`, and `mem rpc` (`PRV-01`..`PRV-03`, `PRV-05`) are deferred to conditional **Post-v1 `PV2-B`** and do **not** block `M1`–`M5`.
+- **Date**: 2026-12-11 (reconciled 2026-12-17)
 - **Reviewed**: [PRE-VS-02-CORE-SDK-AND-CLEANUP.md](PRE-VS-02-CORE-SDK-AND-CLEANUP.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md), [docs/pre-vs-02.md](../docs/pre-vs-02.md), [CONTEXT.md](../CONTEXT.md), specs `00`, `01`, `03`, `06`, `09`, `README.md`, and the working-tree `cz-core` implementation (`schema.sql`, `kernel.rs`, `gate.rs`, `sessions.rs`, `zones.rs`, `search.rs`, `ingest.rs`), `Makefile`, and `ast-grep/rules/*.yml`.
 - **Baseline observed**: working tree passes `73/73` workspace tests (`cargo test --workspace --locked`), schema `user_version = 3`. `HEAD` (`448f5c0`) is still `user_version = 2` with `60` tests — the baseline the spec depends on is **uncommitted**.
 

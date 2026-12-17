@@ -1,141 +1,128 @@
-# 05 — Cross-Model Resume, Coding Vertical Sidecars (`Anchors`, `Claims`), Traces/Replay, and Extension Seams
+# 05 — Resume, Anchors, Claims, Replay, Idle Curator & Encrypted Sync
 
-See [01](01-CONTRACTS.md) for shared contracts and [09](09-WORK-PACKETS.md) for sequencing. Sections 1–3 describe proposed behavior. The storage mapping is blocked. Preserve the existing Trace and replay requirements during extraction.
-
----
-
-## 1. Cross-Model `memory_resume(scope)` (`RES-*`, `cz-coding`, `VS-02`)
-
-On explicit request, `CodingHarness::resume(req)` compiles a worktree-specific Zone 2 Resume Packet. The target is `<25 ms` with a supplied workspace snapshot.
-
-### Compilation Algorithm (`RES-01`)
-
-1. **Worktree Checkpoint**: Select the latest visible Checkpoint in the requested primary Scope. Never substitute an ancestor's or sibling's unfinished task. Shared repository guidance is separate from task state. Verify Anchors; withhold instructions based on missing evidence and label drift or uncertainty. If there is no Checkpoint, return `checkpoint: null` and label the latest eligible local Event as **last recorded turn**, not a verified outcome. If neither exists, say so on explicit resume. Do not infer a goal, a passed test or a replacement file.
-2. **Live Workspace Reality (App-Blind via `kernel.fs()`)**:
-   - Use the snapshot reported for the bound worktree, or `kernel.fs().workspace_snapshot(root)` if a root is bound. The OS adapter must handle both a Git directory and a linked worktree's `.git` file without spawning Git. Missing status, an empty fallback and absent test results mean **unknown**, never clean or passed. Without a root, skip filesystem access.
-   - Label caller-supplied status `[WORKSPACE (reported)]`, not `[LIVE WORKSPACE]`: the kernel did not observe it.
-3. **Recent Dead-Ends / Anti-Patterns**:
-   - Fetch up to `3` active items with `kind IN ('anti_pattern', 'warning')` via `kernel.list_items` (excluding any `missing`-anchored items and any already listed verbatim inside the checkpoint body).
-4. **Active Peer Claims** (`VS-04` onward; return `active_claims: []` and omit the section in `VS-02`):
-   - Fetch non-expired `Claims` via `kernel.list_state(prefix = Some("coding:claim:"))` across `scope_chain` (up to `5`, prioritizing `author_id != ctx.author_id`).
-5. **L2 Drill-Down Pointers**:
-   - Recheck the Checkpoint's source Event IDs through scoped reads. Add up to `3` recent primary-Scope Events of kind `diff`, `file_change`, `outcome` or `turn` in descending Lamport order. Return `(event_id, title, author_id, event_time)` for on-demand `memory_slice`. Do not materialize unbounded history. Use the proposed bounded reads in `CON-06`. Label prompt-only evidence as such.
-6. **Token Budget (`RES-02`)**:
-   - Target `400–600` tokens; hard cap `<= 650` tokens (always-on runtime assertion).
-   - Packing priority (never drop earlier tiers for later ones):
-     1. `[CHECKPOINT]` (truncate body with `"...[cut by kernel]"` only if > 320 tokens)
-     2. `[LIVE WORKSPACE]` (up to 12 status lines + last test summary)
-     3. `[ACTIVE CLAIMS]`
-     4. `[RULED OUT / ANTI-PATTERNS]`
-     5. `[L2 POINTERS]`
-7. **Canonical Packet Format (`RES-03`, example with reported status and a `VS-04` Claim)**:
-   ```xml
-   <mem-recall op="resume" scope="ws:feat-jwt">
-   [CHECKPOINT · it_01J8... · author: alice:sol · 4m ago]
-     Title: Fix JWT refresh mutex
-     Body: ...
-   [WORKSPACE (reported)] branch: feat-jwt | M src/auth/session.ts (+38/-11) | tests: PASS
-   [ACTIVE CLAIM] alice:codex editing file:src/auth/middleware.ts (4m left — "rate limit")
-   [ANTI-PATTERNS]
-     - [it_01J7...] Never add >2 auto-retries on JWT refresh (ev_01J6...)
-   [L2 POINTERS]
-     - memory_slice("ev_01J8...") — Added JWT refresh mutex in session.ts
-   </mem-recall>
-   ```
-8. **Mechanical vs. Semantic Checkpoint Updates (`RES-04`)**:
-   - Post-turn hooks MAY refresh mechanical pointers (live workspace status + latest L2 `event_id`s) at `$0` LLM cost, while semantic Goal / Ruled-Out / Next prose is written ONLY when the active agent or user calls `memory_save(kind = "checkpoint")`.
+Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02`, `CON-06`, `CON-08`, `CON-13`). Sections 1–3 (`RES-*`, `ANC-*`, `CLM-*`) and `TRC-03` live in `cz-coding` over `cz-core`'s typed interfaces; Sections 5–6 (`CUR-*`, `SYN-*`) are strictly opt-in out-of-core sidecars (`INV-05`).
 
 ---
 
-## 2. Opt-In Per-Worktree Ground-Truth `Anchors` (`ANC-*`, `cz-coding`, `VS-02`)
+## 1. Cross-Model `memory_resume(scope)` (`RES-01`..`RES-04`, `cz-coding`, `M2`)
 
-Each Anchor must identify a specific reference independently of its file path. Two spans or headings in the same file must survive save, approval and restart. Commit the Item and its complete Anchor set together. Keep a pending set in Quarantine until Human Approval covers the entire reviewed set. Any attachment or approval failure must roll back together (`RT-37`).
+Compiles a worktree-specific Zone-2 `<mem-recall op="resume">` packet targeting `<25 ms` (snapshot supplied), `400–600` tokens, hard cap `<= 650` tokens.
 
-Cache Freshness separately by Anchor and worktree, including fingerprint revision. Never write it to `items.status`. With no workspace root, return Unknown without filesystem access. On Hide, prevent reuse. On Purge, erase dependent cache entries. A Link keyed only by Item, path and relation loses multiple references and cannot implement this contract.
-
-### Zero-Cost Opt-In Rule (`ANC-01`)
-
-- An Item with no declared Anchors incurs zero filesystem calls. An incomplete or inaccessible evidence set is never treated as unanchored.
-- Verify only on explicit requests or for the top `<= 12` candidates during search, Gate, resume or Zone 1 compilation. Batch the scoped evidence lookup and use only the bound workspace root.
-
-### Secret & Size Guardrails (`ANC-02`)
-
-Before reading any file via `WorkspaceFs`:
-1. **Path Traversal Guard**: `ref_json.path` MUST be a normalized relative workspace path containing no `..` traversal components and no leading `/` or drive prefix; invalid paths immediately resolve to `AnchorStatus::Unknown`.
-2. **Secret Path Exclusion**: Any path matching `.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `*credentials*`, `*secrets*.json`, `*secrets*.yaml`, `.netrc`, `.npmrc`, or `.aws/*` MUST NOT be read by `WorkspaceFs` (`ReadOutcome::SecretWithheld`) and MUST ALWAYS resolve to `AnchorStatus::Unknown` so guesses about secrets can never be confirmed or falsified.
-3. **1 MiB Cap**: Files with `size_bytes > 1_048_576` MUST NOT be read into memory (`ReadOutcome::TooLarge`) and MUST resolve to `AnchorStatus::Unknown`.
-
-### Day-1 Verifiers (`ANC-03`)
-
-`anchors.verifier` is an open string. Day-1 Core ships three built-in verifiers; any unknown future verifier string resolves gracefully to `AnchorStatus::Unknown` without erroring.
-
-- **Racy stat fast path**: an `mtime+size` match in `anchor_cache` for `(anchor_id, workspace_root)` is trusted only when the cached `mtime` is at least `2 s` older than the `checked_at` that recorded it. Otherwise read the file. This is Git's "racy clean" rule: a same-size edit within the filesystem's mtime granularity is otherwise reported `Current`.
-- **Relocation cost**: hash each line once, then slide a rolling hash over the per-line hashes (O(lines), not O(lines × span)). Twelve anchors × 5,000 lines × a 30-line span, rehashed per window, does not fit the Gate's `50 ms`. If several positions match, report the one nearest the original `start_line` (ties: lower line).
-
-| Verifier | `ref_json` Schema | Fingerprint | Fast Path & Verification Algorithm |
-| :--- | :--- | :--- | :--- |
-| `file_exists` | `{ "path": "src/a.ts" }` | `""` | `fs.stat(root, path)`: if `is_secret_path` → `Unknown`; if `exists` → `Current`; else → `Missing`. Zero file reads! |
-| `code_span` | `{ "path": "src/a.ts", "start_line": 12, "end_line": 40 }` | SHA-256 of canonicalized cited lines (`\r\n`→`\n`, joined by `\n`) | 1. `fs.stat(root, path)`: secret → `Unknown`; `!exists` → `Missing`; `size > 1 MiB` → `Unknown`.<br>2. **Stat fast-path**: check `anchor_cache(anchor_id, root)`: if `status == 'current'` AND `cached_mtime_ms == meta.mtime_ms` AND `cached_size == meta.size_bytes` AND `checked_at - cached_mtime_ms >= 2000` → return `Current` (`0` file reads!).<br>3. Read file (`read_capped(root, path, 1 MiB)`), hash lines `[start_line..=end_line]` (1-indexed, using `shifted_ref_json` lines first if cached for this worktree). If hash matches `fingerprint` → `Current` (update `anchor_cache`).<br>4. **Line-shift relocation**: scan sliding window of width `(end_line - start_line + 1)` lines across file (up to 5,000 lines). If an exact hash match is found at `[new_start..=new_end]`, return `Current` AND report `shifted_to: Some((new_start, new_end))` (storing shifted lines in `anchor_cache.shifted_ref_json` for this worktree)!<br>5. Otherwise → `Drifted`. |
-| `markdown_section` | `{ "path": "notes/maya.md", "heading": "## Diet" }` | SHA-256 of normalized section body under `heading` up to next heading of same or higher level (`#..######`) | Same per-worktree stat fast-path (`Secret → Unknown`, `!exists → Missing`, `>1 MiB → Unknown`, racy-safe `mtime+size` match → `Current`). On read: find exact heading line (trimmed), hash body until next heading of level `<= heading_level` or EOF. Match → `Current`; heading missing or body changed → `Drifted`. |
-
-### Multi-Anchor Aggregation & Per-Worktree Cache Sync (`ANC-04`)
-
-- When an `Item` has multiple `Anchor` rows, its aggregate freshness for `workspace_root` follows worst-wins precedence:
-  `Missing > Drifted > Unknown > Current`.
-- Persist updated `anchor_cache(anchor_id, workspace_root, status, cached_mtime_ms, cached_size, shifted_ref_json, checked_at)` on the writer connection when status, cached stat, or shifted lines change.
-- **Never mutate `items.status` on drift.** Freshness is returned on read (`SearchHit.anchor_status`, `ItemVerificationResult`, Gate `anchor_mult`) and automatically reverts to `Current` if the worktree switches branches or reverts the file.
+- **`RES-01` (Compilation Algorithm)**:
+  1. **Worktree Checkpoint**: Select latest visible `kind = "checkpoint"` Item strictly in the requested **primary Scope** (never substitute an ancestor's or sibling's task state!). Verify its `Anchors` (`ANC-01..04`); withhold instructions anchored to `Missing` evidence and label `Drifted`/`Unknown`. If no Checkpoint exists, set `checkpoint = None` and surface the latest eligible primary-Scope Event labeled **last recorded turn** (never a verified outcome). If neither exists, state explicit absence—never infer a goal, passed test, or replacement file.
+  2. **Workspace Reality (via `kernel.fs()`)**: Use caller-supplied `workspace_snapshot` labeled `[WORKSPACE (reported)]`, else call `kernel.fs().workspace_snapshot(root)` when `ctx.workspace_root` is bound. `OsWorkspaceFs` MUST handle both standard `<root>/.git/` directories and linked worktree `.git` (`gitdir: ...`) files without spawning `git` (`INV-05`). Missing status or absent tests mean **unknown**, never clean/passed. Without `workspace_root`, perform `0` FS calls.
+  3. **Recent Anti-Patterns / Warnings**: Fetch up to `3` active items with `kind IN ('anti_pattern', 'warning')` across `scope_chain` via `list_items`, verifying anchors and excluding `Missing`-anchored items and duplicates already in the checkpoint body.
+  4. **Active Peer Claims**: Empty (`[]`, section omitted) in `M2`; in `M4b`, fetch up to `5` non-expired `Claims` across `scope_chain` via `kernel.list_active_claims` prioritizing `author_id != ctx.author_id`.
+  5. **L2 Drill-Down Pointers**: Recheck Checkpoint `source_ids` through `get_events`, plus up to `3` recent primary-Scope Events (`diff`, `file_change`, `outcome`, `turn`) via `list_events`, returning `(event_id, title, author_id, event_time)` for on-demand `memory_slice`. Label prompt-only events as such.
+- **`RES-02` (Hard `<= 650` Token Budget & Packing Order)**:
+  Always-on runtime invariant (`ENG-04`): `token_count <= 650`. Pack in strict priority (never drop earlier tiers for later ones): (1) `[CHECKPOINT]` (truncate body with `"...[cut by kernel]"` only if `> 320` tokens), (2) `[WORKSPACE ...]`, (3) `[ACTIVE CLAIMS]`, (4) `[ANTI-PATTERNS]`, (5) `[L2 POINTERS]`.
+- **`RES-03` (Canonical Packet Format)**:
+  ```xml
+  <mem-recall op="resume" scope="ws:a1b2c3d4e5f6">
+  [CHECKPOINT · it_01J8... · author: alice:codex · 4m ago]
+    Title: Fix JWT refresh mutex
+    Body: ...
+  [WORKSPACE (reported)] branch: feat-jwt | M src/auth/session.ts (+38/-11) | tests: PASS
+  [ACTIVE CLAIM] alice:claude editing file:src/auth/middleware.ts (4m left — "rate limit")
+  [ANTI-PATTERNS]
+    - [it_01J7...] Never add >2 auto-retries on JWT refresh (ev_01J6...)
+  [L2 POINTERS]
+    - memory_slice("ev_01J8...") — Added JWT refresh mutex in session.ts
+  </mem-recall>
+  ```
+- **`RES-04` (Mechanical vs. Semantic Updates)**: Post-turn hooks may refresh mechanical workspace/L2 pointers at `$0` LLM cost; semantic Goal / Ruled-Out / Next prose is written ONLY via explicit `memory_save(kind = "checkpoint")`.
 
 ---
 
-## 3. Advisory `Claims` & Optimistic Concurrency (`CLM-*`, `cz-coding`, `VS-04`)
+## 2. Opt-In Per-Worktree Ground-Truth `Anchors` (`ANC-01`..`ANC-04`, `cz-coding`, `M2`)
 
-Storage selection is blocked until `RT-38` passes. These are advisory observations. The Kernel cannot lock the worktree.
+Stored natively in v3 `anchors` (`id = "an_<ULID>"`, supporting multiple spans/headings in the same file, `RT-37`) and per-worktree `anchor_cache(anchor_id, workspace_root)`.
 
-- **`CLM-01`**. Use a structured identity of nearest bound non-ephemeral Scope, ResourceKey and Author. Preserve prefix and value without concatenating unescaped delimiters. Default TTL is 300 seconds, range 30–3600. Exclude expired Claims on read and collect expired rows without reusing lease generations.
-- **`CLM-02`**. For a file with `expected_hash`, first observe raw SHA-256 through the bound `WorkspaceFs`, respecting `ANC-02`. A mismatch or unknown hash returns `granted: false` and `hash_conflict` (unknown actual is null, CLI exit 5, HTTP 409). Do not register. Otherwise serialize observation of live peers and registration or renewal under the same writer transaction. Return the observed peers and grant only when there were none. Concurrent registrations may overlap but the later caller must see the earlier live Claim. Renew or delete only the caller's current generation.
-- **`CLM-03`**. Check-only performs the observation without registering or renewing. A result describes that observation only.
+- **`ANC-01` (Zero-Cost Opt-In & Atomic Persistence)**:
+  - Items with no `anchors` incur `0` filesystem calls.
+  - Verify only on explicit `memory_verify` (`<= 50` items) or top `<= 12` item candidates in `memory_search`, `run_gate`, `resume`, and `compile_zone1`. Without `ctx.workspace_root`, anchored items resolve to `AnchorStatus::Unknown` with `0` FS calls.
+  - `save_item` persists the `Item` and all its `anchors` (`<= 16`) in ONE transaction; any failure rolls back together (`RT-37`). `ForgetMode::Purge` deletes `anchors` and cascades `anchor_cache`.
+- **`ANC-02` (Secret, Traversal & Size Guardrails — `RT-19`)**:
+  Before any read via `kernel.fs()`:
+  1. Reject paths with `..`, leading `/`, drive prefixes, or NUL → `AnchorStatus::Unknown`.
+  2. Secret path patterns (`.env`, `.env.*`, `*.pem`, `*.key`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ed25519*`, `*credentials*`, `*secrets*.json`, `*secrets*.yaml`, `.netrc`, `.npmrc`, `.aws/*`) → `ReadOutcome::SecretWithheld` → `AnchorStatus::Unknown` (`0` bytes read).
+  3. Files `> 1,048,576` bytes → `ReadOutcome::TooLarge` → `AnchorStatus::Unknown`.
+- **`ANC-03` (Day-1 Verifiers & Racy-Clean Fast Path)**:
+  Unknown `verifier` strings resolve gracefully to `AnchorStatus::Unknown`.
+  - **Racy-clean stat fast path**: trust `anchor_cache` `status == 'current'` on `cached_mtime_ms == meta.mtime_ms && cached_size == meta.size_bytes` ONLY when `checked_at - cached_mtime_ms >= 2000` (2 s Git racy-clean rule).
+  - **O(lines) line-shift relocation**: hash each line once and slide a rolling hash over per-line hashes (up to `5,000` lines); tie-break nearest original `start_line`, then lower line.
 
----
+  | Verifier | `ref_json` | Fingerprint | Algorithm |
+  | :--- | :--- | :--- | :--- |
+  | `file_exists` | `{"path":"src/a.ts"}` | `""` | `fs.stat`: secret → `Unknown`; exists → `Current`; else → `Missing` (`0` file reads). |
+  | `code_span` | `{"path":"src/a.ts","start_line":12,"end_line":40}` | SHA-256 of `\n`-normalized lines | `stat` guardrails + racy-clean fast path → read capped `1 MiB` → check cached `shifted_ref_json` or `[start..=end]` → rolling-hash scan (`<= 5,000` lines; match updates `shifted_ref_json` + returns `Current` with `shifted_to`) → else `Drifted`. |
+  | `markdown_section` | `{"path":"notes/maya.md","heading":"## Diet"}` | SHA-256 of section body up to next heading of level `<=` | Same guardrails & fast path → match exact trimmed heading line, hash body until next heading of level `<= heading_level` or EOF → match `Current`, else `Drifted`. |
 
-## 4. Traces (`cz-core`), Deterministic `$0` Citation Check, and Offline `mem replay` (`cz-coding`) (`TRC-*`)
-
-- **`TRC-01` (Trace Recording — `cz-core`)**:
-  - The Kernel records a Trace for search, slice and save. Gate requires the compound Session, Trace and turn commit (`CON-06`, `RT-36`). A standalone Trace cannot replace the compound operation.
-  - `emitted_ids_json` stores the exact ordered list of `ItemId`/`EventId` strings emitted (along with their anchored file paths / distinctive symbols inside `candidates_json`) so citation matching and replay can check retention of specific cited evidence.
-  - `candidates_json` for `cz-coding` `run_gate` MUST store the top `10` scored candidate summaries (`{ id, source, score, raw_bm25, bm25_norm, entity_boost, scope_bonus, kind_bonus, trust_mult, anchor_mult, scope_depth, anchor_status, has_exact_entity_hit, token_cost, byte_cost, root_id, citation_tokens, pinned }`) plus the `10 × 10` pairwise lexical Jaccard matrix (45 floats) so `mem replay` can re-evaluate alternative thresholds, margins, `mmr_lambda`, and token caps offline.
-- **`TRC-02` (Kernel-Internal `$0` Turn Outcome & Cited-ID Recording — `cz-core`)**:
-  - `Kernel::record_turn_outcome(trace_id, assistant_text) -> Result<TurnOutcomeReceipt, KernelError>` lives inside `cz-core` (keeping citation logic out of outer harnesses).
-  - Purely deterministically (`$0` LLM), it checks each emitted ID in the trace's `emitted_ids_json` against `assistant_text`: an emitted candidate counts as cited if `assistant_text` references its `item_id`/`event_id`, its anchored file path, or a distinctive code symbol from `citation_tokens`.
-  - Persists `cited = 1` if at least one emitted ID matched (else `0`) AND stores the matched IDs in `cited_ids_json`.
-- **`TRC-03` (Offline Non-Regression `mem replay` — `cz-coding`)**:
-  - `CodingHarness::replay_traces(ReplayRequest { last_n, candidate_policy })` reads the last `N` `gate` traces (default 50) via `kernel.list_traces_filtered(last_n, None, Some("gate"))`, re-applies `candidate_policy` (`score_threshold`, `margin_threshold`, `mmr_lambda`, `max_card_tokens`) over each trace's saved `candidates_json` (computing both whether the Gate fires AND the exact set of `replayed_emitted_ids` packed within `max_card_tokens`), and reports:
-    - `total_traces`, `baseline_fired`, `candidate_fired`, `silence_rate_baseline`, `silence_rate_candidate`
-    - `newly_fired_ids`, `newly_silenced_ids`, `dropped_cited_trace_ids`
-    - `helped_retained`, `helped_lost`: a trace counts as `helped_lost` if:
-      - it has `feedback == 'helped'` or `cited == 1` AND is newly silenced (`candidate_fired == false`), **OR**
-      - it has non-empty `cited_ids_json` AND **any ID in `cited_ids_json` is absent from `replayed_emitted_ids`** (even when `candidate_fired == true`!). Checking only `gate_fired` lets a smaller `max_card_tokens` or altered `mmr_lambda` drop the one cited item while passing every check.
-    - `hurt_eliminated`, `hurt_retained` (traces with `feedback == 'hurt'` or `cited == 0` that would still fire)
-    - `token_delta_total`
-  - **Non-regression check**: `ReplayReport.passed_non_regression` is `true` ONLY when ALL hold:
-    1. `helped_lost <= max_allowed_helped_loss` (default `0`, including zero dropped cited IDs);
-    2. `hurt_retained <= hurt_baseline`;
-    3. `silence_rate_candidate >= silence_rate_baseline - max_silence_drop` (default `0.02`);
-    4. `token_delta_total <= max_token_delta` (default `0`).
-    Conditions 1–2 alone pass *any* more permissive policy: a policy that fires on every turn loses no `helped` trace and retains no extra `hurt` trace, because newly fired traces carry no feedback label at all. Note that condition 2 (`hurt_retained <= hurt_baseline`) is structurally non-increasing over stored baseline traces because `hurt` is only observable on turns where the baseline fired (`hurt_retained` is a subset of `hurt_baseline`); it is retained as an explicit invariant alongside conditions 3–4 (`silence_rate_candidate` and `token_delta_total`), which are the active guards against noisy-auto-RAG regressions (`INV-02`). Any future strict-improvement mode (e.g. requiring `hurt_eliminated > 0` or penalizing newly fired unlabeled turns) should be decided via an explicit ADR before changing this contract.
-  - **What replay can and cannot evaluate**: replay re-decides over *stored* candidates, so it covers `score_threshold`, `margin_threshold`, `mmr_lambda`, `max_card_tokens`, and re-weighting of the stored score components. It cannot evaluate changes to the tokenizer, FTS5 query construction, candidate retrieval, anchor verification, or Zone 1 compilation, because those change *which* candidates exist. Such changes MUST pass the golden fixtures and eval suite (`VER-05`, `EVL-01`) instead.
-  - `cited` from `record_turn_outcome` is a weak label. An assistant that mentions a file path it would have mentioned anyway counts as "cited". Treat `feedback` as primary and `cited`/`cited_ids` as tie-breaking evidence.
-- **`TRC-04` (Retention)** — Lazily purge Traces beyond the configured retention period (default 30 days). Purge must scrub stored IDs, citation tokens and other derived evidence per ADR-0007 regardless of retention.
+- **`ANC-04` (Worst-Wins Aggregation & Read-Time Only)**:
+  - Multiple anchors on one Item aggregate by worst-wins: `Missing > Drifted > Unknown > Current`.
+  - Persist cache deltas via `kernel.upsert_anchor_cache`. **NEVER mutate `items.status` on drift** (`OPEN-03`).
 
 ---
 
-## 5. Future Extension Seams (Zero Core Edits — Do NOT Build on Day 1)
+## 3. Advisory `Claims` & Optimistic Concurrency (`CLM-01`..`CLM-03`, `M4b`)
 
-These are candidate extensions. A local post-commit callback cannot guarantee durable sync. A Recall Reranker can reorder retrieved candidates only. Independent evidence and recovery tests are required before promising either capability.
+Stored natively in `claims` + additive `v5` `generation` column (`claim_seq` monotonic counter, resolving `PRV-09/10` & `RT-38`). Claims are advisory observations (the kernel does not OS-lock files).
 
-| Future Capability | Out-of-Core Extension Seam | Attaches Via |
-| :--- | :--- | :--- |
-| Hybrid semantic / analogical recall | External vector index fed by `EventHook` + fused via `RecallReranker`, alongside native `links` (`LNK-01`) | `items.id`, `RecallReranker`, `EventHook` |
-| Human-editable Obsidian Vault sync | External `vault_sync` projector fed by `EventHook` (YAML frontmatter ↔ `mem ingest` / `save_item`) | `items.id`, `events.external_ref`, `EventHook` |
-| Closed-loop continual learning (ACE) | External frontier callback emitting surgical `ADD`/`supersedes_id`/`corrects_id` deltas, gated by `mem replay` | `items.id`, `traces.trace_id` |
-| Procedural macro & flake tracking | `state_slots` (`macro:<id>`) + `links` (`rel = "transitions_to"`) | `state_slots`, `links` |
-| Multi-human ACL & team sync | External `scope_members` policy + Git `refs/mem/*` or CRDT relay over `(scope_id, replica_id, lamport_ts, root_id)`; a `replica_id` metadata field is required because Lamport timestamps from two stores collide (`STO-03`) | `scopes.id`, `events.lamport_ts`, `EventHook` |
+- **`CLM-01` (Structured Identity & Monotonic Generations)**:
+  - Keyed by `(scope_id, resource, author_id)` on the nearest bound non-ephemeral Scope (no delimiter concatenation collisions).
+  - TTL `30..=3600 s` (default `300 s`). Expired rows (`expires_at <= now_ms`) are excluded on read and pruned opportunistically without ever reusing a prior `generation`.
+- **`CLM-02` (OCC Hash Check & Atomic Peer Observation)**:
+  - If `expected_hash` is supplied on a `file:` resource, first hash the file via `kernel.fs().read_capped` (obeying `ANC-02`): on mismatch or unreadable/secret file, return `{ granted: false, hash_conflict: Some(...) }` without registering (CLI exit `5`, HTTP `409`).
+  - Otherwise, inside ONE `BEGIN IMMEDIATE` transaction: read all live peer claims (`author_id != ctx.author_id`, `expires_at > now_ms`) across `scope_chain`, then upsert/renew `(scope_id, resource, author_id)` allocating a strictly new `generation` from `claim_seq`. Return `granted = active_peer_claims.is_empty()` alongside `active_peer_claims` and the newly allocated `generation`.
+  - `release_claim` deletes ONLY if `(scope_id, resource, author_id)` still matches `expected_generation` (preventing a stale release from deleting a reacquired lease, `RT-38`).
+- **`CLM-03` (`check_only`)**: Performs the observation without registering, renewing, or advancing `claim_seq`.
+
+---
+
+## 4. Traces, `$0` Citation Check & Offline `mem replay` (`TRC-01`..`TRC-04`, `M0`)
+
+- **`TRC-01`**: `search`, `slice`, `save`, `resume`, `verify`, and `claim` record `traces`; `run_gate` uses atomic `commit_recall` (`RT-36`) storing top `10` scored candidate summaries + `10×10` pairwise Jaccard matrix in `candidates_json`.
+- **`TRC-02`**: `Kernel::record_turn_outcome(trace_id, assistant_text)` deterministically (`$0` LLM) matches `emitted_ids` / anchored file paths / distinctive `citation_tokens` against `assistant_text`, recording `cited` (`0`/`1`) and `cited_ids_json`.
+- **`TRC-03` (4-Condition Non-Regression Replay — `cz-coding`)**:
+  `CodingHarness::replay_traces` re-evaluates `GatePolicy` over stored `candidates_json` and sets `passed_non_regression = true` ONLY when ALL hold:
+  1. `helped_lost <= max_allowed_helped_loss` (default `0`, counting both newly silenced `helped`/`cited` traces AND any trace where an ID in `cited_ids_json` drops out of `replayed_emitted_ids`, `RT-30`);
+  2. `hurt_retained <= hurt_baseline`;
+  3. `silence_rate_candidate >= silence_rate_baseline - max_silence_drop` (default `0.02`);
+  4. `token_delta_total <= max_token_delta` (default `0`).
+  Changes affecting candidate generation (tokenizer, FTS5, `cz-embed` RRF, IDF, Anchors, Zone 1) MUST also pass `VER-05` golden fixtures and `EVL-01`.
+- **`TRC-04` (Retention & Purge)**: Lazily prune traces older than `trace_retention_days` (default `30` days); `ForgetMode::Purge` scrubs target IDs/tokens from `traces` regardless of age.
+
+---
+
+## 5. Opt-In Closed-Loop Idle Curator Sidecar (`CUR-01`..`CUR-03`, `M5`)
+
+Closes the continual-learning / self-organizing memory gap **without violating `INV-01` or `INV-05`**:
+
+- **`CUR-01` (Opt-In, Out-of-Core, Untainted Input Only)**:
+  - Lives in `cz-coding/src/curate.rs` + `mem curate` CLI / optional idle trigger in `memd` (NEVER inside `cz-core`; disabled by default via `KernelFeatures.idle_curator_enabled = false`).
+  - Reads ONLY **untainted** L2 `Events` (`list_events` via `SandboxedReadHandle`, capped at `<= 100` events per batch) since its last processed `lamport_ts` watermark. Tainted sessions and tainted events are strictly invisible to the curator (`RT-45`).
+- **`CUR-02` (Surgical ACE-Style Provisional Deltas & Hard Safety Wall)**:
+  - Calls the operator-configured LLM backend (local Ollama/llama.cpp or configured API key) to propose at most `10` structured JSON deltas per run: `ADD`, `SUPERSEDE` (`supersedes_id`), or `CORRECT` (`corrects_id`), each REQUIRED to carry non-empty `source_ids` pointing to visible L2 `EventId`s (and optional `Anchors`).
+  - **Invariants (`RT-45`)**:
+    1. NEVER mutates or deletes L2 `Events` (`INV-01`).
+    2. Persists strictly under channel `curator` (`TrustTier::Provisional`) with `approval: None` — so curator writes can **NEVER shadow `Trusted` human Items** (`STO-08`) and can **NEVER self-pin** (`pinned = 1` or protected-scope rules go cleanly into `mem inbox` Quarantine for human review, `TNT-05`).
+- **`CUR-03` (Replay-Gated Policy Tuning)**:
+  - Any curator-proposed `GatePolicy` adjustment MUST pass `CodingHarness::replay_traces` (`TRC-03`, all 4 conditions) before being suggested or applied; regressions are discarded and logged.
+
+---
+
+## 6. Optional Encrypted Multi-Device Delta Sync Sidecar (`SYN-01`..`SYN-03`, `M5`)
+
+Enables multi-machine memory (laptop ↔ workstation) with **zero hosted cloud lock-in** and **zero network code inside `cz-core`** (`INV-05`):
+
+- **`SYN-01` (Schema `v6` `replica_id` & Incremental Export)**:
+  - Each device generates a persistent random `replica_id` stored in `$MEM_HOME/replica.id` (mode `0600`). Schema `v6` tags `events`, `items`, and `tombstones` with `replica_id` and tracks per-peer sync offsets in `sync_watermarks`.
+  - `cz-sync` (`mem sync push`) reads incremental `change_log` entries via `kernel.export_sync_delta(after_seq, limit)`, serializes JSONL delta bundles, and encrypts each bundle client-side with authenticated encryption (`XChaCha20-Poly1305`, key derived from operator passphrase/keyfile outside SQLite) before writing to a dumb transport: Git orphan ref (`refs/cozilla/sync`), S3/R2-compatible bucket, or local/Tailscale shared directory.
+- **`SYN-02` (Deterministic Merge, Tombstone Dominance & Security Wall — `RT-46`)**:
+  - `mem sync pull` decrypts remote bundles, verifies AEAD tag, and applies records through `kernel.apply_sync_delta`:
+    - Causal tie-breaking uses `(lamport_ts, replica_id, id)` (`STO-03`).
+    - All incoming payloads pass `ING-01..03` validation & secret redaction.
+    - **Tombstones are monotonic**: a synced `Tombstone` hides (or purges) matching local rows, and a synced Event/Item NEVER resurrects a locally tombstoned record (`STO-09`).
+    - **Zero privilege escalation**: Sync NEVER imports `HumanApproval`, NEVER clears local `Session Taint`, and downgrades untrusted/unknown remote `Items` to `Provisional` (or `Quarantined` if `pinned = 1` / protected scope) unless signed by an explicitly trusted device key (`RT-46`).
+- **`SYN-03` (Offline-First & Zero Core Coupling)**:
+  - Sync is 100% opt-in; disabling it leaves zero network binaries or background jobs active. `cz-sync` is a separate workspace crate depending only on `cz-core`'s public export/apply methods.
