@@ -604,8 +604,9 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// List persisted `Anchor` records for the visible subset of `item_ids` (`CON-06`, `RT-37`).
     ///
     /// Validates `scope_chain` narrowing against `ctx.binding()` even when `item_ids` is empty.
-    /// Invisible, quarantined, tombstoned, shadowed, out-of-scope, or nonexistent IDs are omitted
-    /// identically. Anchors for each visible Item are ordered by `(created_at ASC, id ASC)`.
+    /// Every visible Item maps to its anchors (an empty `Vec` when unanchored); invisible,
+    /// quarantined, tombstoned, shadowed, out-of-scope, or nonexistent IDs are omitted identically.
+    /// Anchors for each visible Item are ordered by `(created_at ASC, id ASC)`.
     pub fn list_anchors_for_items(
         &self,
         ctx: &RequestContext,

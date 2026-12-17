@@ -761,7 +761,7 @@ fn list_anchors_enforces_scope_isolation_narrowing_bounds_and_chunking() {
 
     // Superseding an item shadows it in scoped_items -> its anchors are no longer returned.
     let old_item = created_ids[0].clone();
-    let _replacement = kernel
+    let replacement = kernel
         .save_item(SaveItemRequest {
             ctx: ctx_a.clone(),
             scope: ws_a.clone(),
@@ -784,6 +784,12 @@ fn list_anchors_enforces_scope_isolation_narrowing_bounds_and_chunking() {
         .list_anchors_for_items(&ctx_a, &chain_a, std::slice::from_ref(&old_item))
         .unwrap();
     assert!(after_supersede.is_empty());
+
+    // A visible unanchored Item maps to an empty anchor list (distinct from invisible/nonexistent).
+    let unanchored = kernel
+        .list_anchors_for_items(&ctx_a, &chain_a, std::slice::from_ref(&replacement.item.id))
+        .unwrap();
+    assert_eq!(unanchored.get(&replacement.item.id), Some(&Vec::new()));
 }
 
 #[test]

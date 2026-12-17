@@ -24,10 +24,10 @@ const MAX_ANCHOR_CACHE_BATCH: usize = 1_000;
 const IN_CHUNK: usize = 60;
 
 const SQL_ANCHORS_BY_ITEM_IDS: &str = "\
-SELECT a.id, a.item_id, a.verifier, a.ref_json, a.fingerprint, a.created_at \
-FROM anchors a \
-JOIN scoped_items i ON i.id = a.item_id \
-WHERE a.item_id IN (\
+SELECT i.id, a.id, a.verifier, a.ref_json, a.fingerprint, a.created_at \
+FROM scoped_items i \
+LEFT JOIN anchors a ON a.item_id = i.id \
+WHERE i.id IN (\
   ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,\
   ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,\
   ?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60\
@@ -113,6 +113,9 @@ pub(crate) fn validate_list_anchors_count(len: usize) -> Result<(), KernelError>
 }
 
 /// List persisted anchors for the visible subset of `item_ids` on an already-scoped `SandboxedReadHandle`.
+///
+/// Every visible Item gets an entry (empty for unanchored Items); invisible and nonexistent IDs are
+/// omitted identically.
 pub(crate) fn list_anchors_for_items(
     handle: &SandboxedReadHandle,
     item_ids: &[ItemId],
@@ -139,8 +142,11 @@ pub(crate) fn list_anchors_for_items(
                 .collect();
             let rows = stmt.query_map(params_from_iter(binds.iter()), row_to_anchor_record)?;
             for row in rows {
-                let rec = row??;
-                grouped.entry(rec.item_id.clone()).or_default().push(rec);
+                let (item_id, rec) = row??;
+                let anchors = grouped.entry(item_id).or_default();
+                if let Some(rec) = rec {
+                    anchors.push(rec);
+                }
             }
         }
         Ok(())
@@ -284,30 +290,39 @@ pub(crate) fn upsert_anchor_cache_in_conn(
     Ok(())
 }
 
+/// Map one `scoped_items LEFT JOIN anchors` row to `(item_id, anchor)`; `anchor` is `None` for
+/// an unanchored Item.
 fn row_to_anchor_record(
     row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<AnchorRecord, KernelError>> {
-    let id_raw: String = row.get(0)?;
-    let item_id_raw: String = row.get(1)?;
-    let verifier: String = row.get(2)?;
-    let ref_json_raw: String = row.get(3)?;
-    let fp_raw: String = row.get(4)?;
-    let created_at: i64 = row.get(5)?;
+) -> rusqlite::Result<Result<(ItemId, Option<AnchorRecord>), KernelError>> {
+    let item_id_raw: String = row.get(0)?;
+    let id_raw: Option<String> = row.get(1)?;
+    let verifier: Option<String> = row.get(2)?;
+    let ref_json_raw: Option<String> = row.get(3)?;
+    let fp_raw: Option<String> = row.get(4)?;
+    let created_at: Option<i64> = row.get(5)?;
 
     Ok((|| {
+        let item_id = ItemId::parse(item_id_raw)?;
+        let (Some(id_raw), Some(verifier), Some(ref_json_raw), Some(fp_raw), Some(created_at)) =
+            (id_raw, verifier, ref_json_raw, fp_raw, created_at)
+        else {
+            return Ok((item_id, None));
+        };
         let fingerprint = if fp_raw.is_empty() {
             None
         } else {
             Some(Sha256Hex::parse(fp_raw)?)
         };
-        Ok(AnchorRecord {
+        let record = AnchorRecord {
             id: AnchorId::parse(id_raw)?,
-            item_id: ItemId::parse(item_id_raw)?,
+            item_id: item_id.clone(),
             verifier,
             ref_json: serde_json::from_str(&ref_json_raw)?,
             fingerprint,
             created_at: EpochMs(created_at),
-        })
+        };
+        Ok((item_id, Some(record)))
     })())
 }
 

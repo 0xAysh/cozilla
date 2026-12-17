@@ -10,9 +10,9 @@ mod verifiers;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
-    AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorInput, AnchorStatus, Clock, Entropy,
-    EpochMs, ItemId, Kernel, KernelError, ListItemsRequest, OpTracePayload, RecordOpTraceRequest,
-    RequestContext, ScopeChainRequest, VerifyTracePayload, WorkspaceFs,
+    AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorInput, AnchorRecord, AnchorStatus, Clock,
+    Entropy, EpochMs, ItemId, Kernel, KernelError, OpTracePayload, RecordOpTraceRequest,
+    RequestContext, VerifyTracePayload, WorkspaceFs,
 };
 
 use crate::types::{AnchorVerification, ItemVerificationResult, VerifyRequest, VerifyResponse};
@@ -24,7 +24,6 @@ use self::verifiers::{
 
 const MAX_VERIFY_ITEMS: usize = 50;
 const ANCHOR_CACHE_BATCH: usize = 1_000;
-const LIST_ITEMS_PAGE_LIMIT: usize = 500;
 
 /// Aggregated live freshness for one visible anchored Item (`ANC-01`..`ANC-04`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -79,18 +78,21 @@ fn needs_cache_write(
     false
 }
 
-/// Verify live per-worktree freshness for the visible anchored subset of `item_ids` (`ANC-01`..`ANC-04`).
+/// Verify live per-worktree freshness for the anchored entries of a
+/// `Kernel::list_anchors_for_items` result (`ANC-01`..`ANC-04`).
 ///
-/// Unanchored, invisible, and nonexistent `ItemId`s are absent from the returned map and incur
-/// zero filesystem calls. Callers enforce their own batch caps (e.g. top `<= 12` for Gate/Zone-1/Resume
-/// or `1..=50` for `CodingHarness::verify_items`).
+/// Unanchored Items (empty anchor lists) are absent from the returned map and incur zero
+/// filesystem calls. Callers enforce their own batch caps (e.g. top `<= 12` for
+/// Gate/Zone-1/Resume or `1..=50` for `CodingHarness::verify_items`).
 pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
-    scope_chain: &ScopeChainRequest,
-    item_ids: &[ItemId],
+    listed: BTreeMap<ItemId, Vec<AnchorRecord>>,
 ) -> Result<BTreeMap<ItemId, ItemFreshness>, KernelError> {
-    let anchors_by_item = kernel.list_anchors_for_items(ctx, scope_chain, item_ids)?;
+    let anchors_by_item: BTreeMap<ItemId, Vec<AnchorRecord>> = listed
+        .into_iter()
+        .filter(|(_, anchors)| !anchors.is_empty())
+        .collect();
     if anchors_by_item.is_empty() {
         return Ok(BTreeMap::new());
     }
@@ -217,45 +219,6 @@ pub(crate) fn fingerprint_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(out)
 }
 
-/// Determine which candidate IDs (not returned by `list_anchors_for_items`) are visible unanchored Items.
-fn visible_unanchored_subset<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    ctx: &RequestContext,
-    scope_chain: &ScopeChainRequest,
-    mut remaining: BTreeSet<ItemId>,
-) -> Result<BTreeSet<ItemId>, KernelError> {
-    let mut visible = BTreeSet::new();
-    if remaining.is_empty() {
-        return Ok(visible);
-    }
-
-    let mut cursor = None;
-    loop {
-        let page = kernel.list_items(ListItemsRequest {
-            ctx: ctx.clone(),
-            scope_chain: scope_chain.clone(),
-            kind: None,
-            pinned: None,
-            cursor,
-            limit: LIST_ITEMS_PAGE_LIMIT,
-        })?;
-        for item in page.items {
-            if remaining.remove(&item.id) {
-                visible.insert(item.id);
-                if remaining.is_empty() {
-                    return Ok(visible);
-                }
-            }
-        }
-        match page.next_cursor {
-            Some(next) => cursor = Some(next),
-            None => break,
-        }
-    }
-
-    Ok(visible)
-}
-
 /// Public `CodingHarness::verify_items` implementation (`CON-06`, `CON-08`, `ANC-01`..`ANC-04`).
 pub(crate) fn verify_items<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
@@ -277,15 +240,9 @@ pub(crate) fn verify_items<C: Clock, F: WorkspaceFs, E: Entropy>(
         .filter(|id| seen.insert(id.clone()))
         .collect();
 
-    let mut freshness = verify_freshness(kernel, &req.ctx, &req.scope_chain, &deduped_ids)?;
-
-    let unchecked: BTreeSet<ItemId> = deduped_ids
-        .iter()
-        .filter(|id| !freshness.contains_key(*id))
-        .cloned()
-        .collect();
-    let visible_unanchored =
-        visible_unanchored_subset(kernel, &req.ctx, &req.scope_chain, unchecked)?;
+    let listed = kernel.list_anchors_for_items(&req.ctx, &req.scope_chain, &deduped_ids)?;
+    let visible: BTreeSet<ItemId> = listed.keys().cloned().collect();
+    let mut freshness = verify_freshness(kernel, &req.ctx, listed)?;
 
     let mut results = Vec::with_capacity(deduped_ids.len());
     let mut trace_item_ids = Vec::with_capacity(deduped_ids.len());
@@ -300,7 +257,7 @@ pub(crate) fn verify_items<C: Clock, F: WorkspaceFs, E: Entropy>(
                 status: Some(item_fresh.status),
                 anchors: item_fresh.anchors,
             });
-        } else if visible_unanchored.contains(&id) {
+        } else if visible.contains(&id) {
             trace_item_ids.push(id.clone());
             results.push(ItemVerificationResult {
                 item_id: id,
