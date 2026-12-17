@@ -679,9 +679,9 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope_id = scope.map(ScopeId::parse).transpose()?;
             let op_kind = op.as_deref().map(TraceOpKind::parse).transpose()?;
             let explain_id = explain.map(TraceId::parse).transpose()?;
-            commands::cmd_trace(
+            commands::trace::cmd_trace(
                 &mut env,
-                commands::TraceArgs {
+                commands::trace::TraceArgs {
                     last,
                     scope: scope_id,
                     op_kind,
@@ -696,7 +696,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                 FeedbackArg::Helped => TraceFeedback::Helped,
                 FeedbackArg::Hurt => TraceFeedback::Hurt,
             };
-            commands::cmd_feedback(env.kernel, tid, fb, env.as_json, env.io)
+            commands::trace::cmd_feedback(env.kernel, tid, fb, env.as_json, env.io)
         }
         Commands::Diff {
             scope,
@@ -712,9 +712,9 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             margin,
             mmr_lambda,
             max_card_tokens,
-        } => commands::cmd_replay(
+        } => commands::trace::cmd_replay(
             &mut env,
-            commands::ReplayArgs {
+            commands::trace::ReplayArgs {
                 last,
                 threshold,
                 margin,
