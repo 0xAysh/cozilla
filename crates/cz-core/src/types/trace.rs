@@ -399,6 +399,16 @@ pub enum OpTracePayload {
     Verify(VerifyTracePayload),
 }
 
+impl OpTracePayload {
+    /// Trace operation kind implied by this payload.
+    pub fn op_kind(&self) -> TraceOpKind {
+        match self {
+            Self::Resume(_) => TraceOpKind::Resume,
+            Self::Verify(_) => TraceOpKind::Verify,
+        }
+    }
+}
+
 /// Stored `candidates_json` payload for a `gate` trace (`TRC-01`, `US-24`).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct GateCandidatesPayload {

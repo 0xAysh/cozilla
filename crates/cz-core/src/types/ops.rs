@@ -429,20 +429,17 @@ pub struct FinalizeTurnReceipt {
 
 /// Request for `Kernel::record_op_trace` (`CON-06`, `TRC-01`).
 ///
-/// Accepts only `TraceOpKind::Resume` and `TraceOpKind::Verify`; all other `TraceOpKind`
-/// variants or mismatched `op_kind`/`payload` pairs return `ERR_INVALID_INPUT`.
+/// The trace's `TraceOpKind` (`Resume` or `Verify`) is derived from `payload`.
 #[derive(Clone, Debug)]
 pub struct RecordOpTraceRequest {
     /// Transport-bound caller identity.
     pub ctx: RequestContext,
     /// Primary scope of the operation (must lie within `ctx.binding()`).
     pub scope_id: ScopeId,
-    /// Operation kind (`TraceOpKind::Resume` or `TraceOpKind::Verify` only).
-    pub op_kind: TraceOpKind,
     /// Measured operation latency in milliseconds (must be finite and `>= 0.0`).
     pub latency_ms: f64,
     /// Optional model ID override (defaults to `KernelConfig::default_model_id` when `None`).
     pub model_id: Option<String>,
-    /// Typed operation payload matching `op_kind`.
+    /// Typed operation payload (determines the trace `op_kind`).
     pub payload: OpTracePayload,
 }

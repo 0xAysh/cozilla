@@ -231,59 +231,12 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
     let item_purge = save_simple("Purge target checkpoint");
     let item_keep = save_simple("Kept anti-pattern");
 
-    // 1. Disallowed op_kinds rejected with InvalidInput.
-    for disallowed in [
-        TraceOpKind::Gate,
-        TraceOpKind::Search,
-        TraceOpKind::Query,
-        TraceOpKind::Slice,
-        TraceOpKind::Save,
-        TraceOpKind::Claim,
-    ] {
-        let err = kernel
-            .record_op_trace(RecordOpTraceRequest {
-                ctx: ctx.clone(),
-                scope_id: scope.clone(),
-                op_kind: disallowed,
-                latency_ms: 2.5,
-                model_id: None,
-                payload: OpTracePayload::Resume(ResumeTracePayload {
-                    checkpoint_id: None,
-                    emitted_ids: Vec::new(),
-                    token_count: 10,
-                    has_workspace_snapshot: false,
-                }),
-            })
-            .unwrap_err();
-        assert!(
-            matches!(err, KernelError::InvalidInput(_)),
-            "op_kind {disallowed} should fail with InvalidInput, got {err:?}"
-        );
-    }
-
-    // 2. Mismatched op_kind / payload rejected with InvalidInput.
-    let mismatch = kernel
-        .record_op_trace(RecordOpTraceRequest {
-            ctx: ctx.clone(),
-            scope_id: scope.clone(),
-            op_kind: TraceOpKind::Resume,
-            latency_ms: 1.0,
-            model_id: None,
-            payload: OpTracePayload::Verify(VerifyTracePayload {
-                item_ids: vec![item_keep.clone()],
-                statuses: BTreeMap::from([(item_keep.clone(), AnchorStatus::Current)]),
-            }),
-        })
-        .unwrap_err();
-    assert!(matches!(mismatch, KernelError::InvalidInput(_)));
-
-    // 3. Non-finite or negative latency rejected with InvalidInput.
+    // 1. Non-finite or negative latency rejected with InvalidInput.
     for bad_latency in [-0.1, f64::NAN, f64::INFINITY] {
         let err = kernel
             .record_op_trace(RecordOpTraceRequest {
                 ctx: ctx.clone(),
                 scope_id: scope.clone(),
-                op_kind: TraceOpKind::Verify,
                 latency_ms: bad_latency,
                 model_id: None,
                 payload: OpTracePayload::Verify(VerifyTracePayload {
@@ -295,12 +248,11 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
         assert!(matches!(err, KernelError::InvalidInput(_)));
     }
 
-    // 4. Out-of-binding scope_id rejected with PrivilegeViolation.
+    // 2. Out-of-binding scope_id rejected with PrivilegeViolation.
     let widened = kernel
         .record_op_trace(RecordOpTraceRequest {
             ctx: ctx.clone(),
             scope_id: other_scope,
-            op_kind: TraceOpKind::Resume,
             latency_ms: 1.0,
             model_id: None,
             payload: OpTracePayload::Resume(ResumeTracePayload {
@@ -313,12 +265,11 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
         .unwrap_err();
     assert!(matches!(widened, KernelError::PrivilegeViolation(_)));
 
-    // 5. Record valid Resume trace and Verify trace referencing both items.
+    // 3. Record valid Resume trace and Verify trace referencing both items.
     let resume_tid = kernel
         .record_op_trace(RecordOpTraceRequest {
             ctx: ctx.clone(),
             scope_id: scope.clone(),
-            op_kind: TraceOpKind::Resume,
             latency_ms: 8.5,
             model_id: None,
             payload: OpTracePayload::Resume(ResumeTracePayload {
@@ -337,7 +288,6 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
         .record_op_trace(RecordOpTraceRequest {
             ctx: ctx.clone(),
             scope_id: scope.clone(),
-            op_kind: TraceOpKind::Verify,
             latency_ms: 3.25,
             model_id: Some("custom-model".to_owned()),
             payload: OpTracePayload::Verify(VerifyTracePayload {
@@ -442,7 +392,6 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
         .record_op_trace(RecordOpTraceRequest {
             ctx,
             scope_id: scope.clone(),
-            op_kind: TraceOpKind::Verify,
             latency_ms: 1.5,
             model_id: None,
             payload: OpTracePayload::Verify(VerifyTracePayload {

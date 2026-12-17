@@ -157,21 +157,6 @@ pub(crate) fn record_op_trace(
     clock: &dyn Clock,
     entropy: &dyn Entropy,
 ) -> Result<TraceId, KernelError> {
-    match (req.op_kind, &req.payload) {
-        (TraceOpKind::Resume, OpTracePayload::Resume(_))
-        | (TraceOpKind::Verify, OpTracePayload::Verify(_)) => {}
-        (TraceOpKind::Resume | TraceOpKind::Verify, _) => {
-            return Err(KernelError::InvalidInput(
-                "record_op_trace payload does not match op_kind".to_owned(),
-            ));
-        }
-        (other, _) => {
-            return Err(KernelError::InvalidInput(format!(
-                "record_op_trace only supports 'resume' or 'verify', got '{other}'"
-            )));
-        }
-    }
-
     if !req.latency_ms.is_finite() || req.latency_ms < 0.0 {
         return Err(KernelError::InvalidInput(
             "record_op_trace latency_ms must be finite and >= 0.0".to_owned(),
@@ -240,6 +225,7 @@ pub(crate) fn record_op_trace(
     };
     let tombstoned = filter_tombstoned_ids_in_tx(&tx, &check_ids)?;
 
+    let op_kind = req.payload.op_kind();
     let (emitted_ids, injected_tokens, candidates_json) = match req.payload {
         OpTracePayload::Resume(mut p) => {
             if p.checkpoint_id
@@ -268,7 +254,7 @@ pub(crate) fn record_op_trace(
             scope_id: &req.scope_id,
             channel: req.ctx.channel(),
             model_id: &model_id,
-            op_kind: req.op_kind,
+            op_kind,
             latency_ms: req.latency_ms,
             zone1_hash: None,
             gate_fired: false,
