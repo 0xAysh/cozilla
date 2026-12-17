@@ -1388,4 +1388,88 @@ fn mcp_resolves_session_from_real_pid_session_file_written_by_hook() {
         mcp_save_status(&kernel, &no_pid, "repo:pid_e2e"),
         "quarantined"
     );
+
+    // 5. RT-42 hardening end-to-end: symlinked `<pid>.session` pointing to the clean session file
+    //    or a stale `process_start` (PID reuse) must fail closed to quarantine in `mem mcp`.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+
+        let clean_file = sessions_dir.join(format!("{}.session", clean_child.pid()));
+        let sym_target_pid_file = sessions_dir.join(format!("{}.session", missing_child.pid()));
+        symlink(&clean_file, &sym_target_pid_file).unwrap();
+        assert_eq!(
+            mcp_save_status(&kernel, &missing_pid, "repo:pid_e2e"),
+            "quarantined",
+            "symlinked <pid>.session must not bind clean session in mem mcp"
+        );
+        fs::remove_file(&sym_target_pid_file).unwrap();
+
+        // Stale process_start token for a live PID must fail closed even when pointing at a clean session.
+        let reused_child = LiveChild::spawn();
+        let reused_file = sessions_dir.join(format!("{}.session", reused_child.pid()));
+        fs::write(
+            &reused_file,
+            json!({
+                "pid": reused_child.pid(),
+                "process_start": "Thu Jan  1 00:00:00 1970",
+                "session_id": "sess_pid_clean",
+            })
+            .to_string(),
+        )
+        .unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&reused_file, fs::Permissions::from_mode(0o600)).unwrap();
+        }
+        let mut reused_launch = launch.clone();
+        reused_launch.harness_pid = Some(reused_child.pid());
+        assert_eq!(
+            mcp_save_status(&kernel, &reused_launch, "repo:pid_e2e"),
+            "quarantined",
+            "PID reuse with mismatched process_start must fail closed in mem mcp"
+        );
+
+        // Symlinked `$MEM_HOME/sessions` dir: hook warns on stderr without failing the prompt,
+        // writes nothing to target, and `mem mcp` fails closed.
+        let sym_dir = TempDir::new().unwrap();
+        let real_sessions = sym_dir.path().join("real_sessions");
+        fs::create_dir_all(&real_sessions).unwrap();
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&real_sessions, fs::Permissions::from_mode(0o700)).unwrap();
+        }
+        let sym_home = sym_dir.path().join("mem_home");
+        fs::create_dir_all(&sym_home).unwrap();
+        symlink(&real_sessions, sym_home.join("sessions")).unwrap();
+
+        let mut sym_launch = launch.clone();
+        sym_launch.mem_home = sym_home;
+        sym_launch.harness_pid = Some(clean_child.pid());
+        let (sym_code, sym_io) = run_cli(
+            &kernel,
+            &sym_launch,
+            &["mem", "--json", "hook", "user-prompt-submit"],
+            &clean_payload.to_string(),
+            &mut tty,
+        );
+        assert_eq!(sym_code, 0, "hook must warn rather than fail prompt");
+        assert!(
+            sym_io
+                .stderr_str()
+                .contains("mem hook warning: failed writing PID session map"),
+            "expected PID map warning on stderr, got: {}",
+            sym_io.stderr_str()
+        );
+        assert!(
+            !real_sessions
+                .join(format!("{}.session", clean_child.pid()))
+                .exists(),
+            "hook must never write through a symlinked sessions dir"
+        );
+        assert_eq!(
+            mcp_save_status(&kernel, &sym_launch, "repo:pid_e2e"),
+            "quarantined"
+        );
+    }
 }

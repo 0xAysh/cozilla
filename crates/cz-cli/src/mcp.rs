@@ -7,7 +7,7 @@ use cz_mcp::McpServer;
 
 use crate::config::LaunchConfig;
 use crate::io::CliIo;
-use crate::pid_session::read_pid_session_file;
+use crate::pid_session::{process_start_token, read_pid_session_file_with_start};
 
 /// Run the JSON-RPC 2.0 MCP stdio server over injected `io` against an already-opened `Kernel`.
 pub(crate) fn run_mcp_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
@@ -17,18 +17,25 @@ pub(crate) fn run_mcp_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
 ) -> Result<(), KernelError> {
     let ctx = launch.build_mcp_context()?;
     launch.ensure_launch_scopes(kernel, ctx.binding())?;
-    // Only a known harness PID can have a `$MEM_HOME/sessions/<pid>.session` map entry; with no PID
-    // the server keeps the static launch session instead of probing a bogus `0.session` file.
-    let server = match launch.harness_pid {
-        Some(pid) => {
+    // Only a known harness PID (when no static MEM_SESSION_ID is set) probes
+    // `$MEM_HOME/sessions/<pid>.session`. Probe the harness PID's live start token ONCE at
+    // startup so per-tool-call resolution stays off `ps` while still defending against PID reuse
+    // (`CLI-05`, `MCP-05`, `OPEN-06`).
+    let server = match (ctx.session_id().is_some(), launch.harness_pid) {
+        (false, Some(pid)) => {
+            let expected_start = process_start_token(pid);
             let mem_home = launch.mem_home.clone();
             McpServer::new_with_session_resolver(
                 kernel,
                 ctx,
-                Box::new(move || read_pid_session_file(&mem_home, pid)),
+                Box::new(move || {
+                    expected_start
+                        .as_ref()
+                        .and_then(|start| read_pid_session_file_with_start(&mem_home, pid, start))
+                }),
             )?
         }
-        None => McpServer::new(kernel, ctx)?,
+        _ => McpServer::new(kernel, ctx)?,
     }
     .with_debug(launch.debug);
     server.serve_io(&mut io.stdin, &mut io.stdout)
