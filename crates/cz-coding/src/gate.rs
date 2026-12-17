@@ -10,16 +10,20 @@
 use std::collections::BTreeMap;
 
 use cz_core::{
-    Clock, CommitRecallReceipt, CommitRecallRequest, Entropy, GateCandidatesPayload,
+    AnchorStatus, Clock, CommitRecallReceipt, CommitRecallRequest, Entropy, GateCandidatesPayload,
     GateDecisionReason, HitSource, Kernel, KernelError, MmrKey, RecallCandidate,
     RecallCandidatesRequest, TokenCount, TraceCandidateSummary, TraceId, TrustTier, WorkspaceFs,
     compact_snippet, lexical_jaccard, select_mmr_indices, verify_invariant,
 };
 
+use crate::anchors;
 use crate::types::{GatePolicy, GateRequest, GateResponse};
 use crate::zones::{MAX_CONFLICT_RETRIES, Zone1Plan, prepare_zone1};
 
 const GATE_HARD_CARD_CAP_TOKENS: u32 = 250;
+/// Candidate fetch ceiling (`MAX_RECALL_CANDIDATES` in `cz-core`) so the Gate sees all top `<= 12`
+/// `Item` candidates even alongside Events or dropped `Missing`-anchored items (`GAT-02`, `ANC-01`).
+const GATE_RETRIEVE_CANDIDATES: usize = 50;
 const TRACE_TOP_CANDIDATES: usize = 10;
 const WRAPPER_CLOSE: &str = "</mem-recall>";
 
@@ -53,7 +57,7 @@ pub(crate) fn evaluate_gate_policy(
         .candidates
         .iter()
         .enumerate()
-        .filter(|(_, c)| !c.pinned)
+        .filter(|(_, c)| !c.pinned && c.anchor_status != Some(AnchorStatus::Missing))
         .collect();
     let Some(&(top_orig_idx, top)) = eligible.first() else {
         return GatePolicyEvaluation {
@@ -320,8 +324,9 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         query.push_str(&req.open_files.join(" "));
     }
 
-    // Live Gate decisions and Trace candidates share the EXACT same top-10 universe so live
-    // Gate and offline `mem replay` always agree under the same policy.
+    // Fetch up to 50 candidates so live anchor verification covers the top `<= 12` Item
+    // candidates (`ANC-01`), then drop `Missing` items, re-rank, and truncate to the top 10
+    // shared with `traces.candidates_json` so live Gate and offline `mem replay` always agree.
     let retrieved = kernel.retrieve_recall_candidates(RecallCandidatesRequest {
         ctx: req.ctx.clone(),
         scope_chain: req.scope_chain.clone(),
@@ -332,9 +337,11 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         compact: true,
         exclude_caller_session_events: true,
         exclude_pinned_items: true,
-        limit: TRACE_TOP_CANDIDATES,
+        limit: GATE_RETRIEVE_CANDIDATES,
     })?;
-    let candidates: Vec<RecallCandidate> = retrieved.candidates;
+    let mut candidates: Vec<RecallCandidate> = retrieved.candidates;
+    anchors::apply_gate_anchors(kernel, &req.ctx, &req.scope_chain, &mut candidates)?;
+    candidates.truncate(TRACE_TOP_CANDIDATES);
     let primary_scope = retrieved
         .resolved_scopes
         .first()
@@ -418,6 +425,10 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
             verify_invariant!(
                 cand.hit.trust_tier != TrustTier::Tainted,
                 "Gate must never emit tainted candidate"
+            );
+            verify_invariant!(
+                cand.hit.anchor_status != Some(AnchorStatus::Missing),
+                "Gate must never emit missing-anchored candidate"
             );
             emitted_ids.push(cand.hit.id.clone());
             if cand.hit.source == HitSource::Item
@@ -524,6 +535,12 @@ fn format_gate_line(cand: &RecallCandidate) -> String {
     let body = compact_snippet(&cand.hit.body, 140);
     match cand.hit.source {
         HitSource::Item => {
+            let status_suffix = match cand.hit.anchor_status {
+                None | Some(AnchorStatus::Missing) => "",
+                Some(AnchorStatus::Current) => " · CURRENT",
+                Some(AnchorStatus::Drifted) => " · DRIFTED — re-check before trusting",
+                Some(AnchorStatus::Unknown) => " · UNKNOWN",
+            };
             let slice_hint = cand
                 .hit
                 .source_ids
@@ -532,13 +549,13 @@ fn format_gate_line(cand: &RecallCandidate) -> String {
                 .unwrap_or_default();
             if body.is_empty() {
                 format!(
-                    "[RECALL · {}] {}: {}{}",
-                    cand.hit.id, cand.hit.kind, title, slice_hint
+                    "[RECALL · {}{}] {}: {}{}",
+                    cand.hit.id, status_suffix, cand.hit.kind, title, slice_hint
                 )
             } else {
                 format!(
-                    "[RECALL · {}] {}: {} ({}{})",
-                    cand.hit.id, cand.hit.kind, title, body, slice_hint
+                    "[RECALL · {}{}] {}: {} ({}{})",
+                    cand.hit.id, status_suffix, cand.hit.kind, title, body, slice_hint
                 )
             }
         }

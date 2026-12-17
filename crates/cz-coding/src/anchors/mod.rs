@@ -5,7 +5,10 @@
 //! Never mutates `items.status`; persists per-worktree `anchor_cache` deltas only when
 //! `ctx.workspace_root()` is bound.
 
+mod scoring;
 mod verifiers;
+
+pub(crate) use self::scoring::apply_gate_anchors;
 
 use std::collections::{BTreeMap, BTreeSet};
 

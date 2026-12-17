@@ -290,6 +290,24 @@ fn evaluate_gate_policy_legacy_token_packing_and_pinned_filtering() {
     let ev = evaluate_gate_policy(&all_pinned, &policy);
     assert!(!ev.gate_fired);
     assert_eq!(ev.decision_reason, GateDecisionReason::NoCandidates);
+
+    // Missing-anchored top candidate is ineligible (defense-in-depth): skipped so next valid wins.
+    let mut missing_top = mk_candidate("missing_top", 0.99, true, false, 20, Some(80));
+    missing_top.anchor_status = Some(AnchorStatus::Missing);
+    missing_top.anchor_mult = 0.0;
+    let missing_first = mk_payload(
+        vec![
+            missing_top,
+            mk_candidate("valid_1", 0.80, false, false, 20, Some(80)),
+        ],
+        vec![0.10],
+        15,
+        Some(60),
+    );
+    let ev = evaluate_gate_policy(&missing_first, &policy);
+    assert!(ev.gate_fired);
+    assert_eq!(ev.trigger_candidate_id.as_deref(), Some("valid_1"));
+    assert_eq!(ev.emitted_indices, vec![1]);
 }
 
 // ------------------------------------------------------------------------------------------
