@@ -635,3 +635,37 @@ fn relative_transcript_path_canonicalizes_at_submit_and_recovers_from_nested_cwd
         parse_stdout_json(&spaced_cu)["event_id"]
     );
 }
+
+#[test]
+fn mcp_process_resolves_binding_before_opening_store() {
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    // Malformed `.git` pointer -> `mem mcp` preflight MUST fail before creating `store.db`.
+    let bad_repo = root_canon.join("bad_repo");
+    fs::create_dir_all(&bad_repo).unwrap();
+    fs::write(bad_repo.join(".git"), "gitdir:missing-space\n").unwrap();
+
+    let out = run_mem_process_with_stdin(
+        &bad_repo,
+        &home_dir,
+        &mem_home,
+        &[("MEM_AUTHOR", "codex:agent")],
+        &["mcp"],
+        Some(b""),
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(2),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    assert!(
+        !mem_home.join("store.db").exists(),
+        "failed MCP binding preflight must not create store.db"
+    );
+}

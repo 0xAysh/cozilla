@@ -2,20 +2,22 @@
 //!
 //! This is the ONLY module in `cz-cli` that imports `cz_mcp`.
 
-use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
+use cz_core::{Clock, Entropy, Kernel, KernelError, RequestContext, WorkspaceFs};
 use cz_mcp::McpServer;
 
-use crate::config::LaunchConfig;
+use crate::config::{LaunchBinding, LaunchConfig};
 use crate::io::CliIo;
 use crate::pid_session::{process_start_token, read_pid_session_file_with_start};
 
-/// Run the JSON-RPC 2.0 MCP stdio server over injected `io` against an already-opened `Kernel`.
+/// Run the JSON-RPC 2.0 MCP stdio server over injected `io` against an already-opened `Kernel`
+/// using the already-resolved launch `binding` and `ctx` (`MCP-05`, single-resolution startup).
 pub(crate) fn run_mcp_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     launch: &LaunchConfig,
+    binding: LaunchBinding,
+    ctx: RequestContext,
     io: &mut CliIo<'_>,
 ) -> Result<(), KernelError> {
-    let (binding, ctx) = launch.build_mcp_binding_and_context()?;
     launch.ensure_launch_scopes(kernel, &binding)?;
     // Only a known harness PID (when no static MEM_SESSION_ID is set) probes
     // `$MEM_HOME/sessions/<pid>.session`. Probe the harness PID's live start token ONCE at

@@ -17,7 +17,8 @@ use serde_json::{Value, json};
 
 use cz_core::{
     Clock, Entropy, EventId, ItemId, Kernel, KernelError, OsClock, OsEntropy, OsWorkspaceFs,
-    ScopeId, SessionId, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind, WorkspaceFs,
+    RequestContext, ScopeId, SessionId, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind,
+    WorkspaceFs,
 };
 
 pub use crate::auto_scope::BindingSource;
@@ -332,7 +333,7 @@ pub fn run_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     let as_json = cli.json;
     let is_hook = matches!(cli.command, Commands::Hook { .. });
     let is_mcp = matches!(cli.command, Commands::Mcp);
-    let res = dispatch_cli_with_kernel(kernel, cli, launch, None, io, tty);
+    let res = dispatch_cli_with_kernel(kernel, cli, launch, None, None, io, tty);
     format_cli_result(res, as_json, is_hook, is_mcp, io)
 }
 
@@ -380,9 +381,11 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
             return init::commit_and_report_init(plan, harness, print, as_json, io);
         }
 
-        if is_mcp {
-            let _ = launch.build_mcp_context()?;
-        }
+        let pre_resolved_mcp = if is_mcp {
+            Some(launch.build_mcp_binding_and_context()?)
+        } else {
+            None
+        };
 
         // Read hook stdin and extract live `model`/`model_id` BEFORE `Kernel::open` so
         // `KernelConfig.default_model_id` reflects mid-session model switches.
@@ -403,7 +406,15 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
             OsEntropy::new(),
         )?;
 
-        dispatch_cli_with_kernel(&kernel, cli, &launch, pre_parsed_hook_payload, io, tty)
+        dispatch_cli_with_kernel(
+            &kernel,
+            cli,
+            &launch,
+            pre_parsed_hook_payload,
+            pre_resolved_mcp,
+            io,
+            tty,
+        )
     })();
 
     format_cli_result(result, as_json, is_hook, is_mcp, io)
@@ -414,6 +425,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     cli: Cli,
     launch: &LaunchConfig,
     pre_parsed_hook_payload: Option<Value>,
+    pre_resolved_mcp: Option<(LaunchBinding, RequestContext)>,
     io: &mut CliIo<'_>,
     tty: &mut dyn TtyApproval,
 ) -> Result<i32, KernelError> {
@@ -711,8 +723,89 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         ),
         Commands::Doctor => commands::cmd_doctor(env.kernel, env.as_json, env.io),
         Commands::Mcp => {
-            mcp::run_mcp_with_kernel(env.kernel, env.launch, env.io)?;
+            let (binding, ctx) = match pre_resolved_mcp {
+                Some(resolved) => resolved,
+                None => effective_launch.build_mcp_binding_and_context()?,
+            };
+            mcp::run_mcp_with_kernel(env.kernel, env.launch, binding, ctx, env.io)?;
             Ok(0)
         }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+mod tests {
+    use std::fs;
+
+    use cz_core::{AuthorId, WorkspaceRoot};
+    use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+    use tempfile::TempDir;
+
+    use super::*;
+
+    #[test]
+    fn mcp_pre_resolved_binding_is_used_without_re_reading_git_metadata() {
+        let dir = TempDir::new().unwrap();
+        let root = fs::canonicalize(dir.path()).unwrap();
+        let repo = root.join("repo_once");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        let mut launch = LaunchConfig::for_test(root.join("mem_home"), root.join("store.db"));
+        launch.explicit_author = Some(AuthorId::parse("codex:agent").unwrap());
+        launch.workspace_root = Some(WorkspaceRoot::parse(repo.to_str().unwrap()).unwrap());
+
+        // Resolve ONCE before Kernel::open (exact `execute_process_cli` startup sequence).
+        let (binding, ctx) = launch.build_mcp_binding_and_context().unwrap();
+        let primary = binding.chain.primary.as_str().to_owned();
+        assert!(primary.starts_with("repo:"));
+
+        // Corrupt `.git` on disk AFTER startup resolution: any second resolution would fail with
+        // InvalidInput!
+        fs::remove_dir(repo.join(".git")).unwrap();
+        fs::write(repo.join(".git"), "malformed-after-startup\n").unwrap();
+
+        let kernel = Kernel::open(
+            launch.kernel_config(None),
+            SimClock::default(),
+            SimWorkspaceFs::new(),
+            SimEntropy::new(4041),
+        )
+        .unwrap();
+
+        let req_line = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_search",
+                "arguments": {
+                    "query": "test",
+                    "scope": primary,
+                }
+            }
+        })
+        .to_string();
+        let cli = Cli::try_parse_from(["mem", "mcp"]).unwrap();
+        let mut io = BufferedCliIo::with_stdin(&format!("{req_line}\n"));
+        let mut tty = ScriptedTtyApproval::Unattended;
+
+        let exit = dispatch_cli_with_kernel(
+            &kernel,
+            cli,
+            &launch,
+            None,
+            Some((binding, ctx)),
+            &mut io.as_io(),
+            &mut tty,
+        )
+        .unwrap();
+        assert_eq!(exit, 0);
+        let resp: Value = serde_json::from_str(io.stdout_str().trim()).unwrap();
+        assert_eq!(resp["id"], 1);
+        assert!(
+            resp["result"]["isError"].is_null() || resp["result"]["isError"] == false,
+            "expected successful memory_search using pre-resolved binding, got: {resp}"
+        );
     }
 }
