@@ -1386,6 +1386,76 @@ fn codex_init_handles_subtable_inline_key_and_top_level_inline_mcp_servers_safel
     let updated_n = fs::read_to_string(&toml_n).unwrap();
     assert!(updated_n.starts_with(orig_n));
     assert_eq!(updated_n.matches("\n[mcp_servers.mem]\n").count(), 1);
+
+    // Multiline string example 1: `[example]` inside a triple-quoted string followed by top-level
+    // inline `mcp_servers = { other = { command = "abc" } }` MUST NOT append (would corrupt TOML);
+    // returns unchanged + cannot-safely-append notice + snippet, bytes untouched.
+    let dir_ml1 = env.scratch_dir.join("codex-multiline-inline");
+    fs::create_dir_all(&dir_ml1).unwrap();
+    let toml_ml1 = dir_ml1.join("config.toml");
+    let orig_ml1 = "developer_instructions = \"\"\"\n[example]\n\"\"\"\nmcp_servers = { other = { command = \"abc\" } }\n";
+    fs::write(&toml_ml1, orig_ml1).unwrap();
+    let launch_ml1 =
+        env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_ml1.to_str().unwrap())]);
+    let (code_ml1, io_ml1) = run_cli(
+        &env.dummy_kernel,
+        &launch_ml1,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_ml1, 0, "stderr={}", io_ml1.stderr_str());
+    let rep_ml1 = parse_stdout_json(&io_ml1);
+    assert_eq!(rep_ml1["files"][0]["action"], "unchanged");
+    assert_eq!(fs::read_to_string(&toml_ml1).unwrap(), orig_ml1);
+    let snip_ml1 = rep_ml1["files"][0]["snippet"]
+        .as_str()
+        .expect("multiline inline mcp_servers must include snippet");
+    assert!(snip_ml1.contains("[mcp_servers.mem]"));
+    assert!(
+        rep_ml1["notices"].as_array().unwrap().iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("cannot safely append [mcp_servers.mem]"))),
+        "missing cannot-safely-append notice: {}",
+        rep_ml1["notices"]
+    );
+
+    // Multiline string example 2: literal `[mcp_servers.mem]` inside a triple-quoted string value
+    // is NOT a table header; init MUST append `[mcp_servers.mem]` and preserve original bytes.
+    let dir_ml2 = env.scratch_dir.join("codex-multiline-literal");
+    fs::create_dir_all(&dir_ml2).unwrap();
+    let toml_ml2 = dir_ml2.join("config.toml");
+    let orig_ml2 =
+        "developer_instructions = \"\"\"\n[mcp_servers.mem]\ncommand = \"fake\"\n\"\"\"\n";
+    fs::write(&toml_ml2, orig_ml2).unwrap();
+    let launch_ml2 =
+        env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_ml2.to_str().unwrap())]);
+    let (code_ml2, io_ml2) = run_cli(
+        &env.dummy_kernel,
+        &launch_ml2,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_ml2, 0, "stderr={}", io_ml2.stderr_str());
+    let rep_ml2 = parse_stdout_json(&io_ml2);
+    assert_eq!(rep_ml2["files"][0]["action"], "updated");
+    let updated_ml2 = fs::read_to_string(&toml_ml2).unwrap();
+    assert!(updated_ml2.starts_with(orig_ml2));
+    assert!(updated_ml2.contains(&format!("command = \"{bin}\"")));
+
+    // Invalid existing TOML fails with exit 2 (`ERR_INVALID_INPUT`) and leaves file untouched.
+    let dir_bad = env.scratch_dir.join("codex-invalid-toml");
+    fs::create_dir_all(&dir_bad).unwrap();
+    let toml_bad = dir_bad.join("config.toml");
+    let orig_bad = "model = \"unterminated\n";
+    fs::write(&toml_bad, orig_bad).unwrap();
+    let launch_bad =
+        env.launch_with_env(&env.repo_dir, &[("CODEX_HOME", dir_bad.to_str().unwrap())]);
+    let (code_bad, io_bad) = run_cli(
+        &env.dummy_kernel,
+        &launch_bad,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_bad, 2, "stderr={}", io_bad.stderr_str());
+    assert_eq!(parse_stdout_json(&io_bad)["code"], "ERR_INVALID_INPUT");
+    assert_eq!(fs::read_to_string(&toml_bad).unwrap(), orig_bad);
 }
 
 #[test]
@@ -1533,10 +1603,12 @@ fn symlinked_store_db_is_refused_before_kernel_open_and_preserves_target_bytes()
 }
 
 #[test]
-fn codex_init_fails_safe_on_escaped_mcp_servers_keys_without_appending() {
+fn codex_init_handles_escaped_mcp_servers_keys_without_appending() {
     let env = TestEnv::new(4072);
     let bin = env.mem_bin.to_str().unwrap();
 
+    // Escaped keys that decode to `mcp_servers.mem` are recognized as already defined
+    // by `toml_edit` -> unchanged + already-defined notice, bytes untouched.
     for (idx, orig) in [
         "[mcp_servers.\"m\\u0065m\"]\ncommand = \"mem\"\n",
         "[mcp_servers.\"\\u006dem\"]\ncommand = \"mem\"\n",
@@ -1577,19 +1649,50 @@ fn codex_init_fails_safe_on_escaped_mcp_servers_keys_without_appending() {
             orig,
             "case {idx} must leave config.toml bytes untouched"
         );
-        let snippet = rep["files"][0]["snippet"]
-            .as_str()
-            .expect("escaped-key case must include the TOML block snippet");
-        assert!(snippet.contains("[mcp_servers.mem]"));
-        assert!(snippet.contains(&format!("command = \"{bin}\"")));
+        assert!(
+            rep["files"][0].get("snippet").is_none(),
+            "already-defined escaped key case {idx} should not emit snippet"
+        );
         assert!(
             rep["notices"].as_array().unwrap().iter().any(|v| v
                 .as_str()
-                .is_some_and(|s| s.contains("cannot safely append [mcp_servers.mem]"))),
-            "case {idx} must emit a cannot-safely-append notice: {}",
+                .is_some_and(|s| s.contains("mem MCP server already defined"))),
+            "case {idx} must emit already-defined notice: {}",
             rep["notices"]
         );
     }
+
+    // Escaped inline `mcp_servers` without `mem` -> unchanged + cannot-safely-append + snippet.
+    let dir_inline = env.scratch_dir.join("codex-escaped-inline");
+    fs::create_dir_all(&dir_inline).unwrap();
+    let toml_inline = dir_inline.join("config.toml");
+    let orig_inline = "\"mcp\\u005fservers\" = { other = { command = \"x\" } }\n";
+    fs::write(&toml_inline, orig_inline).unwrap();
+    let launch_inline = env.launch_with_env(
+        &env.repo_dir,
+        &[("CODEX_HOME", dir_inline.to_str().unwrap())],
+    );
+    let (code_i, io_i) = run_cli(
+        &env.dummy_kernel,
+        &launch_inline,
+        &["mem", "--json", "init", "--harness", "codex"],
+    );
+    assert_eq!(code_i, 0, "stderr={}", io_i.stderr_str());
+    let rep_i = parse_stdout_json(&io_i);
+    assert_eq!(rep_i["files"][0]["action"], "unchanged");
+    assert_eq!(fs::read_to_string(&toml_inline).unwrap(), orig_inline);
+    let snippet_i = rep_i["files"][0]["snippet"]
+        .as_str()
+        .expect("escaped inline mcp_servers must include snippet");
+    assert!(snippet_i.contains("[mcp_servers.mem]"));
+    assert!(snippet_i.contains(&format!("command = \"{bin}\"")));
+    assert!(
+        rep_i["notices"].as_array().unwrap().iter().any(|v| v
+            .as_str()
+            .is_some_and(|s| s.contains("cannot safely append [mcp_servers.mem]"))),
+        "missing cannot-safely-append notice: {}",
+        rep_i["notices"]
+    );
 }
 
 #[test]

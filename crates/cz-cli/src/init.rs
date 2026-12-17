@@ -1010,262 +1010,45 @@ fn escape_double_quoted_string(raw: &str) -> String {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum CodexMcpTomlStatus {
-    /// Safe to append `[mcp_servers.mem]`.
-    Absent,
-    /// `mem` is already configured via `[mcp_servers.mem*]`, or `mem =`/`.` inside `[mcp_servers]`.
+    /// Safe to attempt appending `[mcp_servers.mem]` and validating the candidate TOML.
+    CanAppend,
+    /// `mcp_servers.mem` already exists in any TOML form (table, subtable, inline, dotted, escaped).
     AlreadyDefined,
-    /// `mcp_servers` is defined inline or via dotted keys at top level before any table header.
-    InlineTopLevel,
-    /// A table header or key under `mcp_servers` (or top-level `mcp_servers`) contains an escaped
-    /// or undecodable quoted key segment; cannot safely append without risking a duplicate table.
-    AmbiguousKey,
+    /// `mcp_servers` exists without `mem`, but is not a standard table extendable by a
+    /// `[mcp_servers.mem]` header (e.g. inline table, dotted keys, array of tables, or scalar).
+    CannotSafelyAppend,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-enum TomlKeySegment {
-    /// Unambiguously decoded bare, unescaped basic-string, or literal-string key segment.
-    Exact(String),
-    /// Basic-string key containing a backslash escape or a segment we cannot decode safely.
-    Ambiguous,
-}
-
-fn parse_one_toml_key_segment(input: &str) -> Option<(TomlKeySegment, &str)> {
-    let trimmed = input.trim_start_matches([' ', '\t']);
-    let mut chars = trimmed.chars();
-    let first = chars.next()?;
-    match first {
-        '"' => {
-            let after_open = &trimmed[1..];
-            let mut buf = String::new();
-            let mut has_escape = false;
-            let mut escaped = false;
-            for (idx, ch) in after_open.char_indices() {
-                if escaped {
-                    escaped = false;
-                } else if ch == '\\' {
-                    has_escape = true;
-                    escaped = true;
-                } else if ch == '"' {
-                    let seg = if has_escape {
-                        TomlKeySegment::Ambiguous
-                    } else {
-                        TomlKeySegment::Exact(buf)
-                    };
-                    return Some((seg, &after_open[idx + 1..]));
-                } else {
-                    buf.push(ch);
-                }
-            }
-            None
-        }
-        '\'' => {
-            // TOML literal strings perform no backslash escaping.
-            let after_open = &trimmed[1..];
-            let close_idx = after_open.find('\'')?;
-            Some((
-                TomlKeySegment::Exact(after_open[..close_idx].to_owned()),
-                &after_open[close_idx + 1..],
-            ))
-        }
-        _ => {
-            let end = trimmed
-                .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '-'))
-                .unwrap_or(trimmed.len());
-            if end == 0 {
-                return None;
-            }
-            Some((
-                TomlKeySegment::Exact(trimmed[..end].to_owned()),
-                &trimmed[end..],
-            ))
-        }
-    }
-}
-
-fn parse_toml_dotted_segments(input: &str) -> Option<Vec<TomlKeySegment>> {
-    let mut segments = Vec::new();
-    let mut cur = input;
-    loop {
-        let (seg, after_seg) = parse_one_toml_key_segment(cur)?;
-        segments.push(seg);
-        let after_ws = after_seg.trim_start_matches([' ', '\t']);
-        if after_ws.is_empty() {
-            return Some(segments);
-        }
-        cur = after_ws.strip_prefix('.')?;
-    }
-}
-
-fn parse_toml_table_header_segments(line: &str) -> Option<(bool, Vec<TomlKeySegment>)> {
-    let trimmed = line.trim_start();
-    let (is_array, rest) = if let Some(after_double) = trimmed.strip_prefix("[[") {
-        (true, after_double)
-    } else {
-        let after_single = trimmed.strip_prefix('[')?;
-        (false, after_single)
+fn classify_codex_mcp_toml(toml_text: &str) -> Result<CodexMcpTomlStatus, toml_edit::TomlError> {
+    let doc = toml_edit::Document::parse(toml_text)?;
+    let Some(mcp_servers) = doc.get("mcp_servers") else {
+        return Ok(CodexMcpTomlStatus::CanAppend);
     };
-
-    let mut in_double = false;
-    let mut in_single = false;
-    let mut escaped = false;
-    let mut close_idx = None;
-    for (idx, ch) in rest.char_indices() {
-        if in_double {
-            if escaped {
-                escaped = false;
-            } else if ch == '\\' {
-                escaped = true;
-            } else if ch == '"' {
-                in_double = false;
-            }
-        } else if in_single {
-            if ch == '\'' {
-                in_single = false;
-            }
-        } else {
-            match ch {
-                '"' => in_double = true,
-                '\'' => in_single = true,
-                ']' => {
-                    close_idx = Some(idx);
-                    break;
-                }
-                _ => {}
-            }
-        }
+    if mcp_servers
+        .as_table_like()
+        .is_some_and(|servers| servers.contains_key("mem"))
+    {
+        return Ok(CodexMcpTomlStatus::AlreadyDefined);
     }
-    let idx = close_idx?;
-    let after = if is_array {
-        rest[idx + 1..].strip_prefix(']')?.trim_start()
-    } else {
-        rest[idx + 1..].trim_start()
-    };
-    if !after.is_empty() && !after.starts_with('#') {
-        return None;
-    }
-    let inner = rest[..idx].trim();
-    if inner.is_empty() {
-        return None;
-    }
-
-    let segments = parse_toml_dotted_segments(inner)?;
-    Some((is_array, segments))
-}
-
-fn parse_toml_key_path_before_eq(trimmed: &str) -> Option<Vec<TomlKeySegment>> {
-    let mut segments = Vec::new();
-    let mut cur = trimmed;
-    loop {
-        let (seg, after_seg) = parse_one_toml_key_segment(cur)?;
-        segments.push(seg);
-        let after_ws = after_seg.trim_start_matches([' ', '\t']);
-        if after_ws.starts_with('=') {
-            return Some(segments);
-        }
-        cur = after_ws.strip_prefix('.')?;
+    match mcp_servers {
+        toml_edit::Item::Table(table) if !table.is_dotted() => Ok(CodexMcpTomlStatus::CanAppend),
+        _ => Ok(CodexMcpTomlStatus::CannotSafelyAppend),
     }
 }
 
-fn classify_codex_mcp_toml(toml_text: &str) -> CodexMcpTomlStatus {
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum Section {
-        TopLevel,
-        McpServers,
-        Other,
-    }
-
-    let mut section = Section::TopLevel;
-    let mut saw_inline_top_level = false;
-    let mut saw_ambiguous = false;
-
-    for line in toml_text.lines() {
-        let trimmed = line.trim_start();
-        if trimmed.is_empty() || trimmed.starts_with('#') {
-            continue;
-        }
-        if trimmed.starts_with('[') {
-            if let Some((is_array, segs)) = parse_toml_table_header_segments(trimmed) {
-                match segs.first() {
-                    Some(TomlKeySegment::Exact(first)) if first == "mcp_servers" => {
-                        if segs.len() >= 2 {
-                            if segs[1] == TomlKeySegment::Exact("mem".to_owned()) {
-                                return CodexMcpTomlStatus::AlreadyDefined;
-                            }
-                            if segs[1..]
-                                .iter()
-                                .any(|seg| matches!(seg, TomlKeySegment::Ambiguous))
-                            {
-                                saw_ambiguous = true;
-                            }
-                            section = Section::Other;
-                        } else if !is_array {
-                            section = Section::McpServers;
-                        } else {
-                            section = Section::Other;
-                        }
-                    }
-                    Some(TomlKeySegment::Ambiguous) => {
-                        saw_ambiguous = true;
-                        section = Section::Other;
-                    }
-                    _ => {
-                        section = Section::Other;
-                    }
-                }
-                continue;
-            }
-            if trimmed.contains("mcp_servers") {
-                saw_ambiguous = true;
-            }
-            continue;
-        }
-
-        match section {
-            Section::McpServers => {
-                if let Some(segs) = parse_toml_key_path_before_eq(trimmed) {
-                    if segs.first() == Some(&TomlKeySegment::Exact("mem".to_owned())) {
-                        return CodexMcpTomlStatus::AlreadyDefined;
-                    }
-                    if segs
-                        .iter()
-                        .any(|seg| matches!(seg, TomlKeySegment::Ambiguous))
-                    {
-                        saw_ambiguous = true;
-                    }
-                } else if (trimmed.starts_with('"') || trimmed.starts_with('\''))
-                    && trimmed.contains('=')
-                {
-                    saw_ambiguous = true;
-                }
-            }
-            Section::TopLevel => {
-                if let Some(segs) = parse_toml_key_path_before_eq(trimmed) {
-                    match segs.first() {
-                        Some(TomlKeySegment::Exact(first)) if first == "mcp_servers" => {
-                            saw_inline_top_level = true;
-                        }
-                        Some(TomlKeySegment::Ambiguous) => {
-                            saw_ambiguous = true;
-                        }
-                        _ => {}
-                    }
-                } else if (trimmed.starts_with('"') || trimmed.starts_with('\''))
-                    && trimmed.contains('=')
-                {
-                    saw_ambiguous = true;
-                }
-            }
-            Section::Other => {}
-        }
-    }
-
-    if saw_inline_top_level {
-        CodexMcpTomlStatus::InlineTopLevel
-    } else if saw_ambiguous {
-        CodexMcpTomlStatus::AmbiguousKey
-    } else {
-        CodexMcpTomlStatus::Absent
-    }
+fn candidate_defines_mem_binary(candidate_text: &str, mem_binary: &str) -> bool {
+    toml_edit::Document::parse(candidate_text)
+        .ok()
+        .and_then(|doc| {
+            doc.get("mcp_servers")
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|servers| servers.get("mem"))
+                .and_then(toml_edit::Item::as_table_like)
+                .and_then(|mem| mem.get("command"))
+                .and_then(toml_edit::Item::as_str)
+                .map(|cmd| cmd == mem_binary)
+        })
+        .unwrap_or(false)
 }
 
 fn codex_mcp_toml_block(mem_binary: &str) -> String {
@@ -1355,7 +1138,10 @@ fn plan_codex_config_toml(
                     path.display()
                 ))
             })?;
-            match classify_codex_mcp_toml(text) {
+            let status = classify_codex_mcp_toml(text).map_err(|err| {
+                KernelError::InvalidInput(format!("invalid TOML in '{}': {err}", path.display()))
+            })?;
+            match status {
                 CodexMcpTomlStatus::AlreadyDefined => {
                     notices.push(format!(
                         "mem MCP server already defined in {}; left untouched",
@@ -1369,7 +1155,7 @@ fn plan_codex_config_toml(
                         write_op: None,
                     });
                 }
-                CodexMcpTomlStatus::InlineTopLevel => {
+                CodexMcpTomlStatus::CannotSafelyAppend => {
                     notices.push(format!(
                         "cannot safely append [mcp_servers.mem] to {}: mcp_servers is defined inline; add the printed block manually",
                         path.display()
@@ -1382,20 +1168,7 @@ fn plan_codex_config_toml(
                         write_op: None,
                     });
                 }
-                CodexMcpTomlStatus::AmbiguousKey => {
-                    notices.push(format!(
-                        "cannot safely append [mcp_servers.mem] to {}: mcp_servers contains an escaped or undecodable quoted key; add the printed block manually",
-                        path.display()
-                    ));
-                    return Ok(PlannedFile {
-                        path,
-                        kind: "codex_mcp",
-                        action: FileAction::Unchanged,
-                        snippet: Some(block),
-                        write_op: None,
-                    });
-                }
-                CodexMcpTomlStatus::Absent => {}
+                CodexMcpTomlStatus::CanAppend => {}
             }
             let mut new_bytes = orig_bytes.clone();
             if !new_bytes.is_empty() {
@@ -1408,6 +1181,22 @@ fn plan_codex_config_toml(
                 }
             }
             new_bytes.extend_from_slice(block.as_bytes());
+            let candidate_valid = std::str::from_utf8(&new_bytes)
+                .ok()
+                .is_some_and(|candidate| candidate_defines_mem_binary(candidate, mem_binary));
+            if !candidate_valid {
+                notices.push(format!(
+                    "cannot safely append [mcp_servers.mem] to {}: appended TOML did not validate; add the printed block manually",
+                    path.display()
+                ));
+                return Ok(PlannedFile {
+                    path,
+                    kind: "codex_mcp",
+                    action: FileAction::Unchanged,
+                    snippet: Some(block),
+                    write_op: None,
+                });
+            }
             Ok(PlannedFile {
                 path,
                 kind: "codex_mcp",
@@ -1533,9 +1322,7 @@ fn codex_toml_has_mem_mcp(path: &Path) -> bool {
     };
     matches!(
         classify_codex_mcp_toml(&text),
-        CodexMcpTomlStatus::AlreadyDefined
-            | CodexMcpTomlStatus::InlineTopLevel
-            | CodexMcpTomlStatus::AmbiguousKey
+        Ok(CodexMcpTomlStatus::AlreadyDefined)
     )
 }
 
@@ -2041,154 +1828,154 @@ mod tests {
     }
 
     #[test]
-    fn codex_toml_classifier_handles_subtables_inline_keys_top_level_inline_and_normal_files() {
-        // Case (a): `[mcp_servers.mem]` and `[mcp_servers.mem.<anything>]`.
+    fn codex_toml_parser_classifies_subtables_inline_escaped_literal_and_multiline_cases() {
+        // Subtables: `[mcp_servers.mem]` and `[mcp_servers.mem.<anything>]`.
         assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.mem]\ncommand = \"x\""),
+            classify_codex_mcp_toml("[mcp_servers.mem]\ncommand = \"x\"").unwrap(),
             CodexMcpTomlStatus::AlreadyDefined
         );
         assert_eq!(
-            classify_codex_mcp_toml("  [ mcp_servers . \"mem\" ] # comment\n"),
+            classify_codex_mcp_toml("  [ mcp_servers . \"mem\" ] # comment\n").unwrap(),
             CodexMcpTomlStatus::AlreadyDefined
         );
         assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.'mem']\n"),
+            classify_codex_mcp_toml("[mcp_servers.'mem']\n").unwrap(),
             CodexMcpTomlStatus::AlreadyDefined
         );
         assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.mem.env]\nMEM_AUTHOR = \"codex:agent\"\n"),
+            classify_codex_mcp_toml("[mcp_servers.mem.env]\nMEM_AUTHOR = \"codex:agent\"\n")
+                .unwrap(),
             CodexMcpTomlStatus::AlreadyDefined
         );
         assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.mem.nested.opts]\nfoo = 1\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-
-        // Case (b): inside `[mcp_servers]`, `mem` followed by optional spaces and `=` or `.`.
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\nmem = { command = \"mem\" }\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\n  mem.command = \"mem\"\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\n\"mem\" = { command = \"mem\" }\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\n'mem' . command = \"mem\"\n"),
+            classify_codex_mcp_toml("[mcp_servers.mem.nested.opts]\nfoo = 1\n").unwrap(),
             CodexMcpTomlStatus::AlreadyDefined
         );
 
-        // Case (c): top-level `mcp_servers` followed by optional spaces and `=` or `.`.
+        // Inside `[mcp_servers]`: `mem = ...` or `mem.command = ...`.
         assert_eq!(
-            classify_codex_mcp_toml("mcp_servers = { other = { command = \"x\" } }\n"),
-            CodexMcpTomlStatus::InlineTopLevel
+            classify_codex_mcp_toml("[mcp_servers]\nmem = { command = \"mem\" }\n").unwrap(),
+            CodexMcpTomlStatus::AlreadyDefined
         );
         assert_eq!(
-            classify_codex_mcp_toml("mcp_servers.other.command = \"x\"\n"),
-            CodexMcpTomlStatus::InlineTopLevel
+            classify_codex_mcp_toml("[mcp_servers]\n  mem.command = \"mem\"\n").unwrap(),
+            CodexMcpTomlStatus::AlreadyDefined
         );
         assert_eq!(
-            classify_codex_mcp_toml("model = \"gpt-5\"\nmcp_servers . mem . command = \"x\"\n"),
-            CodexMcpTomlStatus::InlineTopLevel
+            classify_codex_mcp_toml("[mcp_servers]\n\"mem\" = { command = \"mem\" }\n").unwrap(),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers]\n'mem' . command = \"mem\"\n").unwrap(),
+            CodexMcpTomlStatus::AlreadyDefined
         );
 
-        // Normal files remain `Absent` (safe to append).
+        // Top-level inline/dotted `mcp_servers` without `mem` -> CannotSafelyAppend;
+        // top-level inline/dotted containing `mem` -> AlreadyDefined.
         assert_eq!(
-            classify_codex_mcp_toml("# [mcp_servers.mem]\n"),
-            CodexMcpTomlStatus::Absent
+            classify_codex_mcp_toml("mcp_servers = { other = { command = \"x\" } }\n").unwrap(),
+            CodexMcpTomlStatus::CannotSafelyAppend
         );
         assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.mem_other]\ncommand = \"x\"\n"),
-            CodexMcpTomlStatus::Absent
+            classify_codex_mcp_toml("mcp_servers.other.command = \"x\"\n").unwrap(),
+            CodexMcpTomlStatus::CannotSafelyAppend
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("model = \"gpt-5\"\nmcp_servers . mem . command = \"x\"\n")
+                .unwrap(),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("\"mcp\\u005fservers\" = {}\n").unwrap(),
+            CodexMcpTomlStatus::CannotSafelyAppend
+        );
+
+        // Escaped basic-string keys decode to `mcp_servers.mem` via the real TOML parser.
+        for escaped in [
+            "[mcp_servers.\"m\\u0065m\"]\ncommand = \"mem\"\n",
+            "[mcp_servers.\"\\u006dem\"]\ncommand = \"mem\"\n",
+            "[mcp_servers.\"m\\U00000065m\"]\ncommand = \"mem\"\n",
+            "[mcp_servers.\"m\\u0065m\".env]\nA = \"1\"\n",
+            "[\"mcp\\u005fservers\".mem]\ncommand = \"mem\"\n",
+            "[mcp_servers]\n\"m\\u0065m\" = { command = \"mem\" }\n",
+            "[mcp_servers]\n\"m\\U00000065m\".command = \"mem\"\n",
+        ] {
+            assert_eq!(
+                classify_codex_mcp_toml(escaped).unwrap(),
+                CodexMcpTomlStatus::AlreadyDefined,
+                "escaped case: {escaped}"
+            );
+        }
+
+        // Literal strings `'...'` perform no escaping in TOML.
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.'mem'.env]\nMEM_AUTHOR = \"codex:agent\"\n")
+                .unwrap(),
+            CodexMcpTomlStatus::AlreadyDefined
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.'m\\u0065m']\ncommand = \"other\"\n").unwrap(),
+            CodexMcpTomlStatus::CanAppend
+        );
+
+        // Multiline strings: `[example]` inside a string does NOT hide a following top-level
+        // inline `mcp_servers`, and a literal `[mcp_servers.mem]` inside a string is NOT a header.
+        assert_eq!(
+            classify_codex_mcp_toml(
+                "developer_instructions = \"\"\"\n[example]\n\"\"\"\nmcp_servers = { other = { command = \"abc\" } }\n"
+            )
+            .unwrap(),
+            CodexMcpTomlStatus::CannotSafelyAppend
+        );
+        assert_eq!(
+            classify_codex_mcp_toml(
+                "developer_instructions = \"\"\"\n[mcp_servers.mem]\ncommand = \"fake\"\n\"\"\"\n"
+            )
+            .unwrap(),
+            CodexMcpTomlStatus::CanAppend
+        );
+
+        // Normal files remain `CanAppend`.
+        assert_eq!(
+            classify_codex_mcp_toml("# [mcp_servers.mem]\n").unwrap(),
+            CodexMcpTomlStatus::CanAppend
+        );
+        assert_eq!(
+            classify_codex_mcp_toml("[mcp_servers.mem_other]\ncommand = \"x\"\n").unwrap(),
+            CodexMcpTomlStatus::CanAppend
         );
         assert_eq!(
             classify_codex_mcp_toml(
                 "[mcp_servers]\nmem_other = { command = \"x\" }\n\n[other]\nmem = 1\n"
-            ),
-            CodexMcpTomlStatus::Absent
+            )
+            .unwrap(),
+            CodexMcpTomlStatus::CanAppend
         );
         assert_eq!(
             classify_codex_mcp_toml(
                 "[mcp_servers]\nother = { command = \"x\" }\n\n[[profiles]]\nmem = \"unrelated\"\n"
-            ),
-            CodexMcpTomlStatus::Absent
+            )
+            .unwrap(),
+            CodexMcpTomlStatus::CanAppend
         );
         assert_eq!(
-            classify_codex_mcp_toml("mcp_servers_extra = {}\nmodel = \"gpt-5\"\n"),
-            CodexMcpTomlStatus::Absent
+            classify_codex_mcp_toml("mcp_servers_extra = {}\nmodel = \"gpt-5\"\n").unwrap(),
+            CodexMcpTomlStatus::CanAppend
         );
-    }
-
-    #[test]
-    fn codex_toml_classifier_fails_safe_on_escaped_keys_and_handles_literal_strings() {
-        // Escaped basic-string keys under `mcp_servers` (4-digit `\u` and 8-digit `\U`).
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.\"m\\u0065m\"]\ncommand = \"mem\"\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.\"\\u006dem\"]\ncommand = \"mem\"\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.\"m\\U00000065m\"]\ncommand = \"mem\"\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.\"m\\u0065m\".env]\nA = \"1\"\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[\"mcp\\u005fservers\".mem]\ncommand = \"mem\"\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\n\"m\\u0065m\" = { command = \"mem\" }\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\n\"m\\U00000065m\".command = \"mem\"\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("\"mcp\\u005fservers\" = {}\n"),
-            CodexMcpTomlStatus::AmbiguousKey
-        );
-
-        // Literal strings `'...'` perform no escaping in TOML: `'mem'` is `AlreadyDefined`,
-        // whereas `'m\u0065m'` is literally the 8-byte key `m\u0065m` (not `mem`).
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.'mem']\ncommand = \"mem\"\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.'mem'.env]\nMEM_AUTHOR = \"codex:agent\"\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers]\n'mem' = { command = \"mem\" }\n"),
-            CodexMcpTomlStatus::AlreadyDefined
-        );
-        assert_eq!(
-            classify_codex_mcp_toml("[mcp_servers.'m\\u0065m']\ncommand = \"other\"\n"),
-            CodexMcpTomlStatus::Absent
-        );
-
-        // Escapes in string values (right of `=`) or unrelated tables do not trigger AmbiguousKey.
         assert_eq!(
             classify_codex_mcp_toml(
                 "model = \"gpt-\\u0035\"\n[profiles.\"a\\u0062\"]\nx = \"1\\n2\"\n"
-            ),
-            CodexMcpTomlStatus::Absent
+            )
+            .unwrap(),
+            CodexMcpTomlStatus::CanAppend
         );
+
+        // Invalid TOML returns a parse error.
+        assert!(classify_codex_mcp_toml("model = \"unterminated\n").is_err());
     }
 
     #[test]
-    fn codex_toml_has_mem_mcp_treats_inline_dotted_and_escaped_forms_as_defined() {
+    fn codex_toml_has_mem_mcp_uses_toml_parser_for_all_forms() {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join("config.toml");
 
@@ -2208,14 +1995,25 @@ mod tests {
             );
         }
 
-        fs::write(
-            &path,
-            "model = \"gpt-5\"\n[mcp_servers.other]\ncommand = \"x\"\n",
-        )
-        .unwrap();
-        assert!(
-            !codex_toml_has_mem_mcp(&path),
-            "unrelated Codex config must not trigger duplicate-MCP warning"
-        );
+        for (label, content) in [
+            (
+                "unrelated",
+                "model = \"gpt-5\"\n[mcp_servers.other]\ncommand = \"x\"\n",
+            ),
+            (
+                "multiline_string",
+                "developer_instructions = \"\"\"\n[mcp_servers.mem]\n\"\"\"\n",
+            ),
+            (
+                "inline_other",
+                "mcp_servers = { other = { command = \"x\" } }\n",
+            ),
+        ] {
+            fs::write(&path, content).unwrap();
+            assert!(
+                !codex_toml_has_mem_mcp(&path),
+                "expected {label} form not to trigger duplicate-MCP warning"
+            );
+        }
     }
 }
