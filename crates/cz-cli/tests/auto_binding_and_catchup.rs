@@ -4212,3 +4212,216 @@ fn fifo_transcript_replacement_returns_promptly_as_unreadable_without_hanging_pr
     assert_eq!(out["catchup"]["finalized"], false);
     assert_eq!(out["turn_id"], "turn_fifo_2");
 }
+
+#[test]
+fn codex_response_item_transcript_recovers_via_next_prompt_manual_catchup_and_stop() {
+    let (dir, launch, kernel) = open_sim_kernel(2309);
+    let scope = ScopeId::parse("repo:codex_envelope").unwrap();
+    let transcript = dir.path().join("codex_rollout.jsonl");
+    fs::write(
+        &transcript,
+        "{\"type\":\"session_meta\",\"payload\":{\"id\":\"codex-sess\"}}\n",
+    )
+    .unwrap();
+    let mut tty = ScriptedTtyApproval::Unattended;
+    let sid = "sess_codex_env";
+
+    // Helper: append a realistic sanitized Codex JSONL slice with user, tool call/output,
+    // assistant message (multiple output_text/text parts), and trailing tool/reasoning entries.
+    let append_codex_turn = |path: &Path, user_text: &str, part1: &str, part2: &str| {
+        append_transcript_line(
+            path,
+            &json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": user_text}]
+                }
+            }),
+        );
+        append_transcript_line(
+            path,
+            &json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call",
+                    "name": "exec_command",
+                    "arguments": "{\"cmd\":\"cargo test\"}"
+                }
+            }),
+        );
+        append_transcript_line(
+            path,
+            &json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "function_call_output",
+                    "output": "test result: ok"
+                }
+            }),
+        );
+        append_transcript_line(
+            path,
+            &json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [
+                        {"type": "output_text", "text": part1},
+                        {"type": "text", "text": part2}
+                    ]
+                }
+            }),
+        );
+        // Trailing non-assistant records must be skipped by reverse scan.
+        append_transcript_line(
+            path,
+            &json!({
+                "type": "response_item",
+                "payload": {
+                    "type": "reasoning",
+                    "summary": [{"type": "summary_text", "text": "internal thought"}]
+                }
+            }),
+        );
+    };
+
+    // 1. Trigger A: NextPrompt catch-up recovers Codex turn 1.
+    let (c1, io1) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid,
+            "turn_id": "codex_t1",
+            "prompt": "Fix parser",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c1, 0, "stderr={}", io1.stderr_str());
+    append_codex_turn(
+        &transcript,
+        "Fix parser",
+        "First Codex paragraph.",
+        "Second Codex paragraph.",
+    );
+
+    let (c2, io2) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid,
+            "turn_id": "codex_t2",
+            "prompt": "Second prompt",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c2, 0, "stderr={}", io2.stderr_str());
+    let resp2 = parse_stdout_json(&io2);
+    assert_eq!(resp2["catchup"]["status"], "recovered");
+    assert_eq!(resp2["catchup"]["turn_id"], "codex_t1");
+    assert_eq!(resp2["catchup"]["finalized"], true);
+
+    // 2. Trigger B: Manual `mem catchup` recovers Codex turn 2.
+    append_codex_turn(
+        &transcript,
+        "Second prompt",
+        "Manual catchup part A.",
+        "Manual catchup part B.",
+    );
+    let (cu_code, cu_io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--session",
+            sid,
+            "catchup",
+            "--scope",
+            scope.as_str(),
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(cu_code, 0, "stderr={}", cu_io.stderr_str());
+    let cu_json = parse_stdout_json(&cu_io);
+    assert_eq!(cu_json["status"], "recovered");
+    assert_eq!(cu_json["turn_id"], "codex_t2");
+    assert_eq!(cu_json["finalized"], true);
+
+    // 3. Trigger C: Transcript-only Stop (no inline text) recovers Codex turn 3.
+    let (c3, io3) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "user-prompt-submit",
+            "--scope",
+            scope.as_str(),
+        ],
+        &json!({
+            "session_id": sid,
+            "turn_id": "codex_t3",
+            "prompt": "Third prompt",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(c3, 0, "stderr={}", io3.stderr_str());
+    append_codex_turn(
+        &transcript,
+        "Third prompt",
+        "Stop transcript part 1.",
+        "Stop transcript part 2.",
+    );
+    let (s3, sio3) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "hook", "stop", "--scope", scope.as_str()],
+        &json!({
+            "session_id": sid,
+            "turn_id": "codex_t3",
+            "transcript_path": transcript.to_str().unwrap(),
+        })
+        .to_string(),
+        &mut tty,
+    );
+    assert_eq!(s3, 0, "stderr={}", sio3.stderr_str());
+    let stop3 = parse_stdout_json(&sio3);
+    assert_eq!(stop3["capture"], "assistant");
+    assert!(stop3["event_id"].is_string());
+
+    let bodies: Vec<String> = scope_events(&kernel, &scope)
+        .into_iter()
+        .map(|ev| ev.body)
+        .collect();
+    assert_eq!(bodies.len(), 3);
+    assert!(bodies.contains(&"First Codex paragraph.\nSecond Codex paragraph.".to_owned()));
+    assert!(bodies.contains(&"Manual catchup part A.\nManual catchup part B.".to_owned()));
+    assert!(bodies.contains(&"Stop transcript part 1.\nStop transcript part 2.".to_owned()));
+}

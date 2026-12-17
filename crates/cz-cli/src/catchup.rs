@@ -595,7 +595,15 @@ fn parse_last_assistant_from_jsonl_bytes(bytes: &[u8]) -> (Option<String>, Optio
         let Ok(val) = serde_json::from_str::<Value>(trimmed) else {
             continue;
         };
-        let is_assistant = val.get("type").and_then(Value::as_str) == Some("assistant")
+        let codex_payload = (val.get("type").and_then(Value::as_str) == Some("response_item"))
+            .then(|| val.get("payload"))
+            .flatten()
+            .filter(|payload| {
+                payload.get("type").and_then(Value::as_str) == Some("message")
+                    && payload.get("role").and_then(Value::as_str) == Some("assistant")
+            });
+        let is_assistant = codex_payload.is_some()
+            || val.get("type").and_then(Value::as_str) == Some("assistant")
             || val.get("role").and_then(Value::as_str) == Some("assistant")
             || val
                 .get("message")
@@ -606,18 +614,18 @@ fn parse_last_assistant_from_jsonl_bytes(bytes: &[u8]) -> (Option<String>, Optio
             continue;
         }
 
-        let model = val
-            .get("message")
-            .and_then(|m| m.get("model"))
+        let model = codex_payload
+            .and_then(|p| p.get("model"))
+            .or_else(|| val.get("message").and_then(|m| m.get("model")))
             .or_else(|| val.get("model"))
             .and_then(Value::as_str)
             .map(str::trim)
             .filter(|s| !s.is_empty() && s.len() <= 128 && !s.chars().any(char::is_control))
             .map(str::to_owned);
 
-        let content_val = val
-            .get("message")
-            .and_then(|m| m.get("content"))
+        let content_val = codex_payload
+            .and_then(|p| p.get("content"))
+            .or_else(|| val.get("message").and_then(|m| m.get("content")))
             .or_else(|| val.get("content"));
         if let Some(s) = content_val.and_then(Value::as_str)
             && !s.trim().is_empty()
@@ -627,6 +635,13 @@ fn parse_last_assistant_from_jsonl_bytes(bytes: &[u8]) -> (Option<String>, Optio
         if let Some(arr) = content_val.and_then(Value::as_array) {
             let texts: Vec<&str> = arr
                 .iter()
+                .filter(|part| {
+                    codex_payload.is_none()
+                        || matches!(
+                            part.get("type").and_then(Value::as_str),
+                            Some("output_text" | "text")
+                        )
+                })
                 .filter_map(|part| part.get("text").and_then(Value::as_str))
                 .collect();
             let joined = texts.join("\n");
