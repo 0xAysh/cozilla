@@ -1027,10 +1027,11 @@ fn rt41_save_item_accepts_meta_up_to_the_serde_json_round_trip_limit() {
         })
         .unwrap();
     let stored = page.items.iter().find(|i| i.id == at_limit).unwrap();
+    let mut expected = nested_meta(MAX_META_DEPTH);
+    expected["author_id"] = json!("alice:human");
     assert_eq!(
-        stored.meta,
-        nested_meta(MAX_META_DEPTH),
-        "decoded, not null"
+        stored.meta, expected,
+        "metadata must round-trip at the depth limit"
     );
 
     let err = save_with_meta(&kernel, nested_meta(MAX_META_DEPTH + 1)).unwrap_err();

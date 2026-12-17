@@ -1612,7 +1612,7 @@ mod resume_tests {
         assert_eq!(cp.title, "Fix JWT refresh mutex");
         assert_eq!(
             cp.author_id.as_ref().map(AuthorId::as_str),
-            Some("alice:codex")
+            Some("alice:human")
         );
         assert_eq!(cp.anchor_status, Some(AnchorStatus::Current));
 
@@ -1636,7 +1636,7 @@ mod resume_tests {
         );
         assert!(resp.packet_xml.ends_with("</mem-recall>"));
         assert!(resp.packet_xml.contains(&format!(
-            "[CHECKPOINT · {cp_id} · author: alice:codex · 4m ago]"
+            "[CHECKPOINT · {cp_id} · author: alice:human · 4m ago]"
         )));
         assert!(resp.packet_xml.contains("  Title: Fix JWT refresh mutex"));
         assert!(
@@ -1943,7 +1943,7 @@ mod resume_tests {
             Some(AnchorStatus::Drifted)
         );
         assert!(resp_drift.packet_xml.contains("anchor: drifted"));
-        assert!(resp_drift.packet_xml.contains("author: unknown"));
+        assert!(resp_drift.packet_xml.contains("author: alice:human"));
         assert!(
             resp_drift
                 .packet_xml

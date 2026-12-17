@@ -147,6 +147,10 @@ pub(crate) fn save_item(
         for key in RESERVED_ITEM_META_KEYS {
             map.remove(*key);
         }
+        map.insert(
+            "author_id".to_owned(),
+            Value::String(req.ctx.author_id().to_string()),
+        );
     }
 
     if clean_title.trim().is_empty() {

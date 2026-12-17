@@ -395,11 +395,7 @@ fn merge_l2_pointers(
 }
 
 fn extract_item_author(meta: &Value) -> Option<AuthorId> {
-    let raw = meta
-        .get("author_id")
-        .or_else(|| meta.get("author"))
-        .and_then(Value::as_str)?;
-    AuthorId::parse(raw).ok()
+    AuthorId::parse(meta.get("author_id")?.as_str()?).ok()
 }
 
 fn is_mentioned_in_checkpoint(item: &ItemRecord, checkpoint_body: &str) -> bool {

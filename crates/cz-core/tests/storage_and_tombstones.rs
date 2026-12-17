@@ -83,6 +83,27 @@ fn review_scope(kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>) -> Reques
 }
 
 #[test]
+fn save_item_replaces_forged_author_with_bound_author() {
+    let (_dir, kernel) = open_test_kernel();
+    let ctx = review_scope(&kernel);
+    let mut request = save_req(ctx.clone(), "repo:review", "Decision", None, false, None);
+    request.meta = json!({"author_id": "mallory:agent", "note": "preserved"});
+    let expected = json!({"author_id": "alice:human", "note": "preserved"});
+    assert_eq!(kernel.save_item(request).unwrap().item.meta, expected);
+    let page = kernel
+        .list_items(cz_core::ListItemsRequest {
+            scope_chain: ctx.binding().clone(),
+            ctx,
+            kind: None,
+            pinned: None,
+            cursor: None,
+            limit: 1,
+        })
+        .unwrap();
+    assert_eq!(page.items[0].meta, expected);
+}
+
+#[test]
 fn review_quarantine_cannot_change_forgotten_successor_shadowing() {
     let (_dir, kernel) = open_test_kernel();
     let ctx = review_scope(&kernel);

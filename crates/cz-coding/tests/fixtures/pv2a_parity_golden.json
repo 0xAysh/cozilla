@@ -286,7 +286,9 @@
             "corrects_id": null,
             "id": "it_ID#46",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#46",
             "scope_id": "org:acme",
@@ -313,7 +315,9 @@
             "corrects_id": null,
             "id": "it_ID#48",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#48",
             "scope_id": "repo:payments",
@@ -347,7 +351,9 @@
             "corrects_id": null,
             "id": "it_ID#49",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#49",
             "scope_id": "ws:feat-jwt",
@@ -381,7 +387,9 @@
             "corrects_id": null,
             "id": "it_ID#47",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#47",
             "scope_id": "user:private",
@@ -408,7 +416,9 @@
             "corrects_id": null,
             "id": "it_ID#15",
             "kind": "anti_pattern",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#15",
             "scope_id": "ws:feat-jwt",
@@ -450,7 +460,9 @@
             "corrects_id": null,
             "id": "it_ID#25",
             "kind": "warning",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#25",
             "scope_id": "repo:payments",
@@ -477,7 +489,9 @@
             "corrects_id": null,
             "id": "it_ID#17",
             "kind": "fact",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#17",
             "scope_id": "repo:payments",
@@ -504,7 +518,9 @@
             "corrects_id": null,
             "id": "it_ID#18",
             "kind": "fact",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#18",
             "scope_id": "repo:payments",
@@ -538,7 +554,9 @@
             "corrects_id": null,
             "id": "it_ID#24",
             "kind": "fact",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#24",
             "scope_id": "ws:feat-jwt",
@@ -572,7 +590,9 @@
             "corrects_id": null,
             "id": "it_ID#23",
             "kind": "fact",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#23",
             "scope_id": "ws:feat-jwt",
@@ -607,6 +627,7 @@
             "id": "it_ID#19",
             "kind": "rule",
             "meta": {
+              "author_id": "alice:human",
               "pending_approval": true,
               "requested_pinned": true
             },
@@ -661,7 +682,9 @@
             "corrects_id": null,
             "id": "it_ID#20",
             "kind": "anti_pattern",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#20",
             "scope_id": "repo:payments",
@@ -688,7 +711,9 @@
             "corrects_id": null,
             "id": "it_ID#21",
             "kind": "anti_pattern",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#21",
             "scope_id": "ws:feat-jwt",
@@ -722,7 +747,9 @@
             "corrects_id": null,
             "id": "it_ID#22",
             "kind": "fact",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#22",
             "scope_id": "ws:feat-jwt",
@@ -749,7 +776,9 @@
             "corrects_id": null,
             "id": "it_ID#16",
             "kind": "fact",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": false,
             "root_id": "it_ID#16",
             "scope_id": "repo:echo",
@@ -776,7 +805,9 @@
             "corrects_id": null,
             "id": "it_ID#26",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#26",
             "scope_id": "ws:overflow",
@@ -803,7 +834,9 @@
             "corrects_id": null,
             "id": "it_ID#27",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#27",
             "scope_id": "ws:overflow",
@@ -837,7 +870,9 @@
             "corrects_id": null,
             "id": "it_ID#28",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#28",
             "scope_id": "ws:overflow",
@@ -877,7 +912,9 @@
             "corrects_id": null,
             "id": "it_ID#29",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#29",
             "scope_id": "ws:overflow",
@@ -923,7 +960,9 @@
             "corrects_id": null,
             "id": "it_ID#30",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#30",
             "scope_id": "ws:overflow",
@@ -975,7 +1014,9 @@
             "corrects_id": null,
             "id": "it_ID#31",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#31",
             "scope_id": "ws:overflow",
@@ -1033,7 +1074,9 @@
             "corrects_id": null,
             "id": "it_ID#32",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#32",
             "scope_id": "ws:overflow",
@@ -1091,7 +1134,9 @@
             "corrects_id": null,
             "id": "it_ID#33",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#33",
             "scope_id": "ws:overflow",
@@ -1149,7 +1194,9 @@
             "corrects_id": null,
             "id": "it_ID#34",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#34",
             "scope_id": "ws:overflow",
@@ -1207,7 +1254,9 @@
             "corrects_id": null,
             "id": "it_ID#35",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#35",
             "scope_id": "ws:overflow",
@@ -1265,7 +1314,9 @@
             "corrects_id": null,
             "id": "it_ID#36",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#36",
             "scope_id": "ws:overflow",
@@ -1323,7 +1374,9 @@
             "corrects_id": null,
             "id": "it_ID#37",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#37",
             "scope_id": "ws:overflow",
@@ -1381,7 +1434,9 @@
             "corrects_id": null,
             "id": "it_ID#38",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#38",
             "scope_id": "ws:overflow",
@@ -1439,7 +1494,9 @@
             "corrects_id": null,
             "id": "it_ID#39",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#39",
             "scope_id": "ws:overflow",
@@ -1497,7 +1554,9 @@
             "corrects_id": null,
             "id": "it_ID#40",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#40",
             "scope_id": "ws:overflow",
@@ -1555,7 +1614,9 @@
             "corrects_id": null,
             "id": "it_ID#41",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#41",
             "scope_id": "ws:overflow",
@@ -1613,7 +1674,9 @@
             "corrects_id": null,
             "id": "it_ID#42",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#42",
             "scope_id": "ws:overflow",
@@ -1671,7 +1734,9 @@
             "corrects_id": null,
             "id": "it_ID#43",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#43",
             "scope_id": "ws:overflow",
@@ -1729,7 +1794,9 @@
             "corrects_id": null,
             "id": "it_ID#44",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#44",
             "scope_id": "ws:overflow",
@@ -1787,7 +1854,9 @@
             "corrects_id": null,
             "id": "it_ID#45",
             "kind": "rule",
-            "meta": {},
+            "meta": {
+              "author_id": "alice:human"
+            },
             "pinned": true,
             "root_id": "it_ID#45",
             "scope_id": "ws:overflow",

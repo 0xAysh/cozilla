@@ -31,7 +31,7 @@ Compiles a worktree-specific Zone-2 `<mem-recall op="resume">` packet targeting 
   </mem-recall>
   ```
   - **Label & Variant Details**:
-    - Checkpoint author renders `author: <author_id>` from `ItemRecord.meta["author_id"]` (falling back to `meta["author"]`), or `author: unknown` when absent. Relative age is computed from `kernel.clock().now_ms()`.
+    - Checkpoint author renders `author: <author_id>` from the Kernel-stamped `ItemRecord.meta["author_id"]`, or `author: unknown` when absent or invalid. Relative age is computed from `kernel.clock().now_ms()`.
     - Non-`Current` checkpoint anchors append ` · anchor: drifted`, ` · anchor: unknown`, or ` · anchor: missing` (with `Body: [withheld: checkpoint anchors are missing in this worktree]`).
     - When no primary-Scope Checkpoint exists: emit `[CHECKPOINT] none (showing last recorded turn; unverified)` followed by `[LAST RECORDED TURN · <ev_id> · author: <author_id> · <age>]` (appending ` · prompt-only` when `prompt_only == true`), or `[CHECKPOINT] none (no checkpoint or recorded turns in primary scope)` if neither exists.
     - Workspace header uses `[WORKSPACE (reported)]` for caller-supplied snapshots, `[WORKSPACE (live)]` when read via `kernel.fs().workspace_snapshot(root)`, or `[WORKSPACE] unknown (no workspace root bound)` when neither is available. Missing `branch`+`head_sha`, `status_lines`, or `last_test_summary` render as `branch: unknown`, `status: unknown`, and `tests: unknown` respectively.

@@ -29,7 +29,7 @@ expression: variants_bundle
 
 === variant_4_unknown_test_status ===
 <mem-recall op="resume" scope="ws:unknown-tests">
-[CHECKPOINT · <it:unknown_tests_cp> · author: unknown · 30s ago]
+[CHECKPOINT · <it:unknown_tests_cp> · author: alice:codex · 30s ago]
   Title: Audit middleware metrics
   Body: Added latency histograms; tests have not been executed yet.
 [WORKSPACE (reported)] branch: feat-metrics | status: unknown | tests: unknown
