@@ -1167,6 +1167,37 @@ pub(crate) fn cmd_replay<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 }
 
+/// Serialize a [`LaunchBinding`] to the canonical `mem scope resolve --json` JSON shape (`CLI-06b`).
+///
+/// Reused by `mem init --json` so both commands emit byte-identical `binding` objects.
+pub(crate) fn binding_to_json(binding: &LaunchBinding) -> Value {
+    let extra_roots: Vec<&str> = binding
+        .chain
+        .extra_roots
+        .iter()
+        .map(ScopeId::as_str)
+        .collect();
+    json!({
+        "primary": binding.chain.primary.as_str(),
+        "parent_scope": binding.parent.as_ref().map(ScopeId::as_str),
+        "extra_roots": extra_roots,
+        "ephemeral": binding.ephemeral,
+        "source": binding.source.as_str(),
+        "workspace_root": binding
+            .workspace_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        "git_common_dir": binding
+            .git_common_dir
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+        "worktree_root": binding
+            .worktree_root
+            .as_ref()
+            .map(|p| p.to_string_lossy().into_owned()),
+    })
+}
+
 /// Run `mem scope resolve` (`CON-11`, `CLI-06b`): print the resolved Scope Binding without mutating SQLite.
 pub(crate) fn cmd_scope_resolve(
     binding: &LaunchBinding,
@@ -1174,31 +1205,7 @@ pub(crate) fn cmd_scope_resolve(
     io: &mut CliIo<'_>,
 ) -> Result<i32, KernelError> {
     if as_json {
-        let extra_roots: Vec<&str> = binding
-            .chain
-            .extra_roots
-            .iter()
-            .map(ScopeId::as_str)
-            .collect();
-        let payload = json!({
-            "primary": binding.chain.primary.as_str(),
-            "parent_scope": binding.parent.as_ref().map(ScopeId::as_str),
-            "extra_roots": extra_roots,
-            "ephemeral": binding.ephemeral,
-            "source": binding.source.as_str(),
-            "workspace_root": binding
-                .workspace_root
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            "git_common_dir": binding
-                .git_common_dir
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-            "worktree_root": binding
-                .worktree_root
-                .as_ref()
-                .map(|p| p.to_string_lossy().into_owned()),
-        });
+        let payload = binding_to_json(binding);
         write_line(io.stdout, &serde_json::to_string(&payload)?)?;
     } else {
         write_line(io.stdout, &format!("source: {}", binding.source.as_str()))?;

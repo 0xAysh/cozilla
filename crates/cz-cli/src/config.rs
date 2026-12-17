@@ -80,18 +80,30 @@ pub struct LaunchConfig {
     pub strict_scope: bool,
     /// Explicit thread ID (`--thread-id` or `MEM_THREAD_ID`) for non-Git scratch auto-binding.
     pub thread_id: Option<String>,
+    /// User home directory from `HOME`, if set (`CLI-06a`).
+    pub user_home: Option<PathBuf>,
+    /// Claude Code configuration directory override from `CLAUDE_CONFIG_DIR`, if set (`CLI-06a`).
+    pub claude_config_dir: Option<PathBuf>,
+    /// Codex CLI home directory override from `CODEX_HOME`, if set (`CLI-06a`).
+    pub codex_home: Option<PathBuf>,
+    /// Canonical path to the running `mem` binary (`std::env::current_exe()` in production, injectable in tests).
+    pub mem_binary: Option<PathBuf>,
 }
 
 impl LaunchConfig {
     /// Load launch configuration from CLI overrides and the current process environment.
     ///
-    /// This is the ONLY `std::env::var` / `std::env::current_dir` call site in `cz-cli`.
+    /// This is the ONLY `std::env::var` / `std::env::current_dir` / `std::env::current_exe` call site in `cz-cli`.
     #[allow(clippy::disallowed_methods)]
     pub fn from_env(overrides: &CliOverrides) -> Result<Self, KernelError> {
         let cwd = std::env::current_dir().ok();
-        Self::from_lookup(overrides, cwd.as_deref(), current_parent_pid(), |key| {
+        let mut cfg = Self::from_lookup(overrides, cwd.as_deref(), current_parent_pid(), |key| {
             std::env::var(key).ok()
-        })
+        })?;
+        cfg.mem_binary = std::env::current_exe()
+            .ok()
+            .map(|exe| std::fs::canonicalize(&exe).unwrap_or(exe));
+        Ok(cfg)
     }
 
     /// Pure, deterministic launch configuration loader using injected `cwd`, `default_ppid`, and env lookup.
@@ -164,6 +176,9 @@ impl LaunchConfig {
             || get_env("MEM_STRICT_SCOPE").as_deref().map(str::trim) == Some("1");
         let thread_id =
             non_empty(overrides.thread_id.clone()).or_else(|| non_empty(get_env("MEM_THREAD_ID")));
+        let user_home = non_empty(user_home_env).map(PathBuf::from);
+        let claude_config_dir = non_empty(get_env("CLAUDE_CONFIG_DIR")).map(PathBuf::from);
+        let codex_home = non_empty(get_env("CODEX_HOME")).map(PathBuf::from);
 
         Ok(Self {
             mem_home,
@@ -179,6 +194,10 @@ impl LaunchConfig {
             debug,
             strict_scope,
             thread_id,
+            user_home,
+            claude_config_dir,
+            codex_home,
+            mem_binary: None,
         })
     }
 
@@ -198,6 +217,10 @@ impl LaunchConfig {
             debug: false,
             strict_scope: false,
             thread_id: None,
+            user_home: None,
+            claude_config_dir: None,
+            codex_home: None,
+            mem_binary: None,
         }
     }
 

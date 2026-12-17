@@ -5,6 +5,7 @@ mod catchup;
 mod commands;
 mod config;
 mod hooks;
+mod init;
 mod io;
 mod mcp;
 mod pid_session;
@@ -24,6 +25,7 @@ pub use crate::config::{CliOverrides, LaunchBinding, LaunchConfig};
 pub use crate::hooks::{
     HookEvent, extract_model_from_payload, parse_hook_stdin, run_hook_with_payload,
 };
+pub use crate::init::Harness;
 pub use crate::io::{
     BufferedCliIo, CliIo, OsTtyApproval, ScriptedTtyApproval, TtyApproval, generate_challenge,
     run_challenge_protocol,
@@ -85,6 +87,15 @@ pub enum ScopeCommands {
 /// Supported `mem` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Initialize `$MEM_HOME`, verify `mem`, report canonical binding, and optionally configure a harness (`CON-11`, `CLI-06a`).
+    Init {
+        /// Coding harness to configure at user level (`claude`, `codex`, `t3`).
+        #[arg(long, value_enum)]
+        harness: Option<Harness>,
+        /// Print target paths and config snippets without writing any harness files.
+        #[arg(long)]
+        print: bool,
+    },
     /// Inspect canonical Scope resolution (`CON-11`, `CLI-06b`).
     Scope {
         #[command(subcommand)]
@@ -343,6 +354,10 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
     let result = (|| -> Result<i32, KernelError> {
         let launch = LaunchConfig::from_env(&overrides)?;
 
+        if let Commands::Init { harness, .. } = cli.command {
+            init::preflight_and_prepare_mem_home(&launch, harness)?;
+        }
+
         if is_mcp {
             let _ = launch.build_mcp_context()?;
         }
@@ -399,6 +414,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
 
     match cli.command {
+        Commands::Init { harness, print } => init::cmd_init(&mut env, harness, print),
         Commands::Scope { command } => match command {
             ScopeCommands::Resolve { scope, extra_roots } => {
                 let binding =
