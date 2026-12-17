@@ -50,6 +50,18 @@ fn validate_non_control_utf8(s: &str, max_bytes: usize, label: &str) -> Result<(
     Ok(())
 }
 
+/// Identity values (`SessionId`, `AuthorId`) must be canonical: surrounding whitespace would let
+/// `" s "` and `"s"` name distinct Sessions and split Session Taint across them (ADR-0008).
+fn validate_identity(s: &str, max_bytes: usize, label: &str) -> Result<(), KernelError> {
+    validate_non_control_utf8(s, max_bytes, label)?;
+    if s.trim() != s {
+        return Err(KernelError::InvalidInput(format!(
+            "{label} must not have leading or trailing whitespace"
+        )));
+    }
+    Ok(())
+}
+
 /// Validated Scope identifier (`1..=128` ASCII `[a-zA-Z0-9:._/-]`).
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 #[serde(try_from = "String", into = "String")]
@@ -178,7 +190,7 @@ impl SessionId {
     /// Parse and validate a `SessionId`.
     pub fn parse(s: impl Into<String>) -> Result<Self, KernelError> {
         let s = s.into();
-        validate_non_control_utf8(&s, 128, "session_id")?;
+        validate_identity(&s, 128, "session_id")?;
         Ok(Self(s))
     }
 
@@ -216,7 +228,7 @@ impl AuthorId {
     /// Parse and validate an `AuthorId`.
     pub fn parse(s: impl Into<String>) -> Result<Self, KernelError> {
         let s = s.into();
-        validate_non_control_utf8(&s, 128, "author_id")?;
+        validate_identity(&s, 128, "author_id")?;
         Ok(Self(s))
     }
 

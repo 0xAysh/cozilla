@@ -49,6 +49,24 @@ fn ing_01_rejects_caller_trust_tier_and_unknown_fields() {
 }
 
 #[test]
+fn identity_ids_reject_surrounding_whitespace_so_taint_cannot_split() {
+    // `" s "` and `"s"` must never name two Sessions: PID-file reads trim, hook payloads did not.
+    for raw in [" sess", "sess ", " sess ", "\u{00a0}sess"] {
+        assert!(
+            SessionId::parse(raw).is_err(),
+            "session {raw:?} must be rejected"
+        );
+        assert!(
+            AuthorId::parse(raw).is_err(),
+            "author {raw:?} must be rejected"
+        );
+    }
+    assert!(SessionId::parse("sess with inner space").is_ok());
+    assert!(AuthorId::parse("alice:human").is_ok());
+    assert!(serde_json::from_value::<SessionId>(json!(" sess ")).is_err());
+}
+
+#[test]
 fn session_ingest_rejects_unbound_or_invalid_retry_references() {
     let (_dir, kernel) = open_test_kernel();
     let mut request = parse_ingest_envelope_json(

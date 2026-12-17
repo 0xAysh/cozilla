@@ -210,6 +210,20 @@ fn run_turn_hook(kernel: &SimKernel, launch: &LaunchConfig, event: &str, payload
 }
 
 #[test]
+fn hook_rejects_whitespace_padded_session_so_pid_map_cannot_split_taint() {
+    // The PID session map trims file content; a padded hook Session would otherwise name a
+    // different Session than the one MCP later resolves, splitting Session Taint (ADR-0008).
+    let (_dir, launch, kernel) = open_sim_kernel("unknown", 1013);
+    let result = run_turn_hook(
+        &kernel,
+        &launch,
+        "user-prompt-submit",
+        json!({"session_id": " padded ", "prompt": "verifySession"}),
+    );
+    assert_eq!(result["code"], "ERR_INVALID_INPUT", "{result}");
+}
+
+#[test]
 fn hook_identity_separates_session_local_turns_and_rejects_changed_retries() {
     let (_dir, launch, kernel) = open_sim_kernel("unknown", 1008);
     let mut ids = std::collections::BTreeSet::new();
