@@ -35,7 +35,7 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M1` *(Done & Verified — Baseline `9e60169`)* — Zero-Friction Setup, Canonical Auto-Binding & Missing-`Stop` Catch-Up
+## `M1` *(Done & Verified — Baseline `0b91f6a`)* — Zero-Friction Setup, Canonical Auto-Binding & Missing-`Stop` Catch-Up
 
 - **Verified Baseline**: `252/252` workspace tests passing (`--locked --offline`; incl. Codex final-review fixes), schema `user_version = 3`, `make check-fast` & `make check-boundary` green.
 - **Depends on**: `M0`
