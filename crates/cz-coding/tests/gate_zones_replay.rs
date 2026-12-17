@@ -992,3 +992,66 @@ proptest! {
         prop_assert_eq!(first.zone1_hash, second.zone1_hash);
     }
 }
+
+#[test]
+fn fixed_vectors_strip_each_marker_family_like_the_historical_stripper() {
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:echo").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let vectors: [(&str, &str); 9] = [
+        ("a <mem-recall op=\"gate\">leak</mem-recall> b", "a  b"),
+        ("a <MEM-RECALL>x\ny</Mem-Recall> b", "a  b"),
+        ("<cozilla-recall v=1>x</cozilla-recall>keep", "keep"),
+        (
+            "<memkernel-recall>x</memkernel-recall>k<debrief-recall z>y</debrief-recall>",
+            "k",
+        ),
+        (
+            "h <!-- MEM L0 TOC (scope: x) -->\n## Hard Invariants\n<!-- /MEM L0 TOC --> t",
+            "h  t",
+        ),
+        ("h <!--  MEMKERNEL L0 TOC old header --> t", "h  t"),
+        // Unclosed paired comment, unrelated comment, and look-alike tag names must survive.
+        (
+            "x <!-- MEM L0 TOC unclosed --> y <!-- other --> <mem-recallx>z</mem-recallx>",
+            "x <!-- MEM L0 TOC unclosed --> y <!-- other --> <mem-recallx>z</mem-recallx>",
+        ),
+        // Markers run in configured order, one pass each: nesting leaves the tail of an outer match.
+        (
+            "<mem-recall>a<mem-recall>b</mem-recall>c</mem-recall>d",
+            "c</mem-recall>d",
+        ),
+        ("", ""),
+    ];
+
+    for (input, expected) in vectors {
+        let saved = kernel
+            .save_item(SaveItemRequest {
+                ctx: ctx_for("repo:echo", &[], Some("sess_echo")),
+                scope: scope.clone(),
+                kind: "fact".to_owned(),
+                title: "Echo probe".to_owned(),
+                body: input.to_owned(),
+                tags: String::new(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({"echo": input}),
+                approval: Some(approval()),
+            })
+            .unwrap();
+        assert_eq!(saved.item.body, expected, "input {input:?}");
+        assert_eq!(saved.item.meta["echo"], expected, "input {input:?}");
+    }
+}

@@ -72,7 +72,7 @@ struct ScoreBreakdown {
     score: f64,
 }
 
-/// Internal scored candidate shared between `search` and `run_gate`.
+/// Internal scored candidate shared by search and recall retrieval.
 #[derive(Clone, Debug)]
 pub(crate) struct ScoredCandidate {
     pub hit: SearchHit,

@@ -1,9 +1,9 @@
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, IngestEnvelopeDefaults, IngestRequest,
-    Kernel, KernelConfig, RequestContext, ScopeChainRequest, ScopeId, SessionId, TrustTier,
-    parse_ingest_envelope_json,
+    AuthorId, ChannelName, EchoMarker, EnsureScopeRequest, EpochMs, IngestEnvelopeDefaults,
+    IngestRequest, Kernel, KernelConfig, RequestContext, ScopeChainRequest, ScopeId, SessionId,
+    TrustTier, parse_ingest_envelope_json,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use proptest::prelude::*;
@@ -13,8 +13,15 @@ use tempfile::TempDir;
 fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("store.db");
+    let mut config = KernelConfig::for_db(db_path);
+    config.echo_markers = vec![
+        EchoMarker::xml_tag("mem-recall").unwrap(),
+        EchoMarker::xml_tag("cozilla-recall").unwrap(),
+        EchoMarker::xml_tag("debrief-recall").unwrap(),
+        EchoMarker::html_comment_block("MEM L0 TOC").unwrap(),
+    ];
     let kernel = Kernel::open(
-        KernelConfig::for_db(db_path),
+        config,
         SimClock::default(),
         SimWorkspaceFs::new(),
         SimEntropy::default(),

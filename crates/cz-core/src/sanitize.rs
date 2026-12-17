@@ -222,86 +222,33 @@ pub(crate) fn truncate_raw(raw: &str) -> String {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
 mod tests {
     use super::*;
-    use crate::types::KernelConfig;
-    use proptest::prelude::*;
-
-    /// Historical hard-coded echo patterns, in their historical strip order.
-    ///
-    /// PV2-A Step 1 oracle: the differential proptest below compares the configurable
-    /// `EchoStripper` against these literals. Once `cz-coding` owns the markers, delete the
-    /// oracle and the proptest but keep `default_markers_compile_to_the_historical_regexes`.
-    const LEGACY_ECHO_PATTERNS: [&str; 6] = [
-        r"(?is)<mem-recall\b[^>]*>.*?</mem-recall>",
-        r"(?is)<cozilla-recall\b[^>]*>.*?</cozilla-recall>",
-        r"(?is)<memkernel-recall\b[^>]*>.*?</memkernel-recall>",
-        r"(?is)<debrief-recall\b[^>]*>.*?</debrief-recall>",
-        r"(?s)<!--\s*MEM L0 TOC\b.*?<!--\s*/MEM L0 TOC\s*-->",
-        r"(?s)<!--\s*MEMKERNEL L0 TOC\b.*?-->",
-    ];
-
-    fn legacy_strip(input: &str) -> String {
-        let mut current = input.to_owned();
-        for pattern in LEGACY_ECHO_PATTERNS {
-            let re = Regex::new(pattern).unwrap();
-            if re.is_match(&current) {
-                current = re.replace_all(&current, "").into_owned();
-            }
-        }
-        current
-    }
-
-    fn default_stripper() -> EchoStripper {
-        EchoStripper::compile(&KernelConfig::for_db("unused.db").echo_markers).unwrap()
-    }
 
     #[test]
-    fn default_markers_compile_to_the_historical_regexes() {
-        let markers = KernelConfig::for_db("unused.db").echo_markers;
-        let patterns: Vec<String> = markers.iter().map(EchoMarker::pattern).collect();
-        assert_eq!(patterns, LEGACY_ECHO_PATTERNS);
-    }
-
-    #[test]
-    fn fixed_vectors_strip_each_marker_family_like_the_historical_stripper() {
-        let stripper = default_stripper();
-        let vectors: [(&str, &str); 9] = [
-            ("a <mem-recall op=\"gate\">leak</mem-recall> b", "a  b"),
-            ("a <MEM-RECALL>x\ny</Mem-Recall> b", "a  b"),
-            ("<cozilla-recall v=1>x</cozilla-recall>keep", "keep"),
-            (
-                "<memkernel-recall>x</memkernel-recall>k<debrief-recall z>y</debrief-recall>",
-                "k",
-            ),
-            (
-                "h <!-- MEM L0 TOC (scope: x) -->\n## Hard Invariants\n<!-- /MEM L0 TOC --> t",
-                "h  t",
-            ),
-            ("h <!--  MEMKERNEL L0 TOC old header --> t", "h  t"),
-            // Unclosed paired comment, unrelated comment, and look-alike tag names must survive.
-            (
-                "x <!-- MEM L0 TOC unclosed --> y <!-- other --> <mem-recallx>z</mem-recallx>",
-                "x <!-- MEM L0 TOC unclosed --> y <!-- other --> <mem-recallx>z</mem-recallx>",
-            ),
-            // Markers run in configured order, one pass each: nesting leaves the tail of an outer match.
-            (
-                "<mem-recall>a<mem-recall>b</mem-recall>c</mem-recall>d",
-                "c</mem-recall>d",
-            ),
-            ("", ""),
-        ];
-        for (input, expected) in vectors {
-            assert_eq!(stripper.strip_str(input), expected, "input {input:?}");
-            assert_eq!(legacy_strip(input), expected, "oracle input {input:?}");
-        }
+    fn marker_variants_compile_to_the_expected_regexes() {
+        assert_eq!(
+            EchoMarker::xml_tag("scratch-pad").unwrap().pattern(),
+            r"(?is)<scratch-pad\b[^>]*>.*?</scratch-pad>"
+        );
+        assert_eq!(
+            EchoMarker::html_comment_block("NOTES BLOCK")
+                .unwrap()
+                .pattern(),
+            r"(?s)<!--\s*NOTES BLOCK\b.*?<!--\s*/NOTES BLOCK\s*-->"
+        );
+        assert_eq!(
+            EchoMarker::html_comment_single("NOTE").unwrap().pattern(),
+            r"(?s)<!--\s*NOTE\b.*?-->"
+        );
     }
 
     #[test]
     fn strip_json_strips_string_leaves_recursively_and_keeps_other_values() {
-        let stripper = default_stripper();
+        let stripper =
+            EchoStripper::compile(&[EchoMarker::xml_tag("scratch-pad").unwrap()]).unwrap();
         let input = serde_json::json!({
-            "a": "x<mem-recall>y</mem-recall>z",
+            "a": "x<scratch-pad>y</scratch-pad>z",
             "n": 7,
-            "b": [true, null, "<cozilla-recall>q</cozilla-recall>keep", {"deep": "1<debrief-recall>2</debrief-recall>3"}],
+            "b": [true, null, "<scratch-pad>q</scratch-pad>keep", {"deep": "1<scratch-pad>2</scratch-pad>3"}],
         });
         let expected = serde_json::json!({
             "a": "xz",
@@ -314,7 +261,8 @@ mod tests {
     #[test]
     fn empty_marker_list_strips_nothing() {
         let stripper = EchoStripper::compile(&[]).unwrap();
-        let input = "<mem-recall>stays</mem-recall> <!-- MEM L0 TOC x --> y <!-- /MEM L0 TOC -->";
+        let input =
+            "<scratch-pad>stays</scratch-pad> <!-- NOTES BLOCK x --> y <!-- /NOTES BLOCK -->";
         assert_eq!(stripper.strip_str(input), input);
     }
 
@@ -358,62 +306,17 @@ mod tests {
         assert!(bad_label("a\nb"));
         assert!(bad_label("label\u{e9}"));
         assert!(bad_label(&"a".repeat(65)));
-        assert!(!bad_label("MEM L0 TOC"));
+        assert!(!bad_label("NOTES BLOCK"));
         assert!(!bad_label(&"a".repeat(64)));
     }
 
     #[test]
     fn checked_constructors_apply_the_same_grammar() {
-        assert!(EchoMarker::xml_tag("mem-recall").is_ok());
+        assert!(EchoMarker::xml_tag("scratch-pad").is_ok());
         assert!(EchoMarker::xml_tag("9bad").is_err());
-        assert!(EchoMarker::html_comment_block("MEM L0 TOC").is_ok());
+        assert!(EchoMarker::html_comment_block("NOTES BLOCK").is_ok());
         assert!(EchoMarker::html_comment_block("a+b").is_err());
-        assert!(EchoMarker::html_comment_single("MEMKERNEL L0 TOC").is_ok());
+        assert!(EchoMarker::html_comment_single("NOTE").is_ok());
         assert!(EchoMarker::html_comment_single("").is_err());
-    }
-
-    fn fragment() -> impl Strategy<Value = String> {
-        let fixed = prop::sample::select(vec![
-            "<mem-recall>",
-            "<MEM-RECALL op=\"gate\" scope=\"x\">",
-            "</mem-recall>",
-            "</Mem-Recall>",
-            "<mem-recallx>",
-            "<cozilla-recall v=\"1\">",
-            "</cozilla-recall>",
-            "<memkernel-recall>",
-            "</memkernel-recall>",
-            "<debrief-recall x>",
-            "</debrief-recall>",
-            "<!-- MEM L0 TOC",
-            "<!--MEM L0 TOC (scope: x)",
-            "<!-- /MEM L0 TOC -->",
-            "<!--  /MEM L0 TOC",
-            "<!-- MEMKERNEL L0 TOC",
-            "<!-- MEMKERNEL L0 TOC old header -->",
-            "MEM L0 TOC",
-            "<!--",
-            "-->",
-            " -->",
-            "\n",
-            " ",
-            "<",
-            ">",
-        ])
-        .prop_map(str::to_owned);
-        prop_oneof![3 => fixed, 1 => "[a-zA-Z0-9 _<>/!-]{0,8}"]
-    }
-
-    proptest! {
-        #![proptest_config(ProptestConfig::with_cases(256))]
-
-        #[test]
-        fn configurable_stripper_matches_the_historical_stripper(
-            parts in prop::collection::vec(fragment(), 0..24)
-        ) {
-            let input: String = parts.concat();
-            let stripper = default_stripper();
-            prop_assert_eq!(stripper.strip_str(&input), legacy_strip(&input));
-        }
     }
 }

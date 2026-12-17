@@ -84,6 +84,10 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
         .list_traces_filtered(10, Some(&scope), Some(TraceOpKind::Save))
         .unwrap();
     assert_eq!(save_traces.len(), 1);
+    assert_eq!(
+        save_traces[0].candidates_json.as_ref().unwrap()["kind_class"],
+        "anti_pattern"
+    );
     assert_eq!(save_traces[0].model_id, "claude-opus-5-5");
     assert_eq!(
         save_traces[0].emitted_ids,

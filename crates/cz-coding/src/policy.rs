@@ -64,19 +64,46 @@ pub fn coding_kernel_config(db_path: impl Into<PathBuf>) -> KernelConfig {
 mod tests {
     use super::*;
 
-    /// Until core flips `for_db` to neutral defaults, the coding policy must equal what core
-    /// currently bakes in, value for value and marker for marker.
+    use std::collections::BTreeMap;
+
     #[test]
-    fn coding_policy_equals_current_core_defaults() {
-        let core = KernelConfig::for_db("unused.db");
-        assert_eq!(coding_scoring_profile(), core.scoring_profile);
-        assert_eq!(coding_echo_markers(), core.echo_markers);
-        for marker in coding_echo_markers() {
-            assert!(marker.validate().is_ok(), "{marker:?}");
-        }
-        let applied = coding_kernel_config("unused.db");
-        assert_eq!(applied.scoring_profile, core.scoring_profile);
-        assert_eq!(applied.echo_markers, core.echo_markers);
-        assert!(applied.scoring_profile.validate().is_ok());
+    #[allow(clippy::unwrap_used)]
+    fn coding_policy_matches_v3_defaults() {
+        let config = coding_kernel_config("unused.db");
+        assert_eq!(coding_scoring_profile(), config.scoring_profile);
+        assert_eq!(coding_echo_markers(), config.echo_markers);
+        assert_eq!(
+            config.echo_markers,
+            [
+                EchoMarker::xml_tag("mem-recall").unwrap(),
+                EchoMarker::xml_tag("cozilla-recall").unwrap(),
+                EchoMarker::xml_tag("memkernel-recall").unwrap(),
+                EchoMarker::xml_tag("debrief-recall").unwrap(),
+                EchoMarker::html_comment_block("MEM L0 TOC").unwrap(),
+                EchoMarker::html_comment_single("MEMKERNEL L0 TOC").unwrap(),
+            ]
+        );
+        let profile = &config.scoring_profile;
+        assert_eq!(profile.item_base_bonus, 0.10);
+        assert_eq!(profile.event_base_bonus, 0.0);
+        assert_eq!(profile.mmr_lambda, crate::GatePolicy::default().mmr_lambda);
+        assert_eq!(
+            profile.item_kind_bonuses,
+            BTreeMap::from([
+                ("anti_pattern".to_owned(), 0.08),
+                ("rule".to_owned(), 0.08),
+                ("warning".to_owned(), 0.08),
+            ])
+        );
+        assert_eq!(
+            profile.event_kind_bonuses,
+            BTreeMap::from([
+                ("contract".to_owned(), 0.04),
+                ("file_change".to_owned(), 0.04),
+                ("outcome".to_owned(), 0.04),
+            ])
+        );
+        profile.validate().unwrap();
+        assert_eq!(config.echo_markers.len(), 6);
     }
 }

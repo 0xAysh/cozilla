@@ -7,7 +7,6 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::KernelError;
-use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::seams::{Clock, Entropy};
 use crate::sessions::append_session_turn_trace_in_tx;
 use crate::tombstones::filter_tombstoned_ids_in_tx;
@@ -563,36 +562,6 @@ pub(crate) fn update_trace_model_if_unknown(
     let updated = update_trace_model_if_unknown_in_tx(&tx, trace_id, model_id)?;
     tx.commit()?;
     Ok(updated)
-}
-
-/// Count historical citations per ItemId in `traces` over the last 30 days on a read-only handle (`ZON-01`).
-pub(crate) fn citation_counts_last_30_days(
-    handle: &SandboxedReadHandle,
-    now_ms: EpochMs,
-) -> Result<BTreeMap<String, usize>, KernelError> {
-    citation_counts_since(handle, EpochMs(now_ms.0.saturating_sub(30 * MS_PER_DAY)))
-}
-
-/// Count historical citations per ItemId in `traces` with `created_at >= since` (`ZON-01`).
-pub(crate) fn citation_counts_since(
-    handle: &SandboxedReadHandle,
-    since: EpochMs,
-) -> Result<BTreeMap<String, usize>, KernelError> {
-    let cutoff = since.0;
-    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-    let mut stmt = handle.prepare_trusted(TrustedSql(
-        "SELECT cited_ids_json FROM traces WHERE created_at >= ?1 AND cited_ids_json IS NOT NULL",
-    ))?;
-    let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
-    for row in rows {
-        let raw = row?;
-        if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
-            for id in ids {
-                *counts.entry(id).or_insert(0) += 1;
-            }
-        }
-    }
-    Ok(counts)
 }
 
 pub(crate) fn row_to_trace(

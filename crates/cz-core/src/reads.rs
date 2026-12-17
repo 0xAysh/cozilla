@@ -392,7 +392,6 @@ mod tests {
 
     use super::*;
     use crate::os_adapters::{OsClock, OsEntropy, OsWorkspaceFs};
-    use crate::traces::citation_counts_last_30_days;
     use crate::types::{
         AuthorId, ChannelName, EnsureScopeRequest, HumanApproval, KernelConfig, SaveItemRequest,
     };
@@ -498,6 +497,29 @@ mod tests {
             2,
             "the next statement outside the snapshot sees the commit"
         );
+    }
+
+    /// Scope-blind v3 reference for the differential citation test only.
+    fn citation_counts_last_30_days(
+        handle: &SandboxedReadHandle,
+        now_ms: EpochMs,
+    ) -> Result<BTreeMap<String, usize>, KernelError> {
+        let cutoff = now_ms.0.saturating_sub(30 * DAY_MS);
+        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+        let mut stmt = handle.prepare_trusted(TrustedSql(
+            "SELECT cited_ids_json FROM traces
+             WHERE created_at >= ?1 AND cited_ids_json IS NOT NULL",
+        ))?;
+        let rows = stmt.query_map(params![cutoff], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            let raw = row?;
+            if let Ok(ids) = serde_json::from_str::<Vec<String>>(&raw) {
+                for id in ids {
+                    *counts.entry(id).or_insert(0) += 1;
+                }
+            }
+        }
+        Ok(counts)
     }
 
     /// `citation_counts_for_items` must return exactly the legacy `citation_counts_last_30_days`

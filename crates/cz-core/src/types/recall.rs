@@ -114,7 +114,7 @@ pub struct CommitZone1Request {
 
 /// Atomic commit request for one Gate turn (`CON-06`, `PRV-04`, `RT-36`).
 ///
-/// Carries no SQL, no caller-supplied authority, and no preformatted `<mem-recall>` XML.
+/// Carries no SQL, no caller-supplied authority, and no preformatted Recall Card.
 #[derive(Clone, Debug)]
 pub struct CommitRecallRequest {
     /// Transport-bound caller identity.

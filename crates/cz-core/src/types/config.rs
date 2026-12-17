@@ -3,7 +3,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
-use super::coding::GatePolicy;
 use super::context::{TrustTier, UnboundSessionPolicy};
 use super::ids::{AuthorId, ChannelName, WorkspaceRoot, validate_kind};
 use crate::error::KernelError;
@@ -461,51 +460,6 @@ fn ends_alphanumeric(s: &str) -> bool {
         .is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
-/// Coding-vertical `Item`/`Event` kind bonuses currently baked into the kernel.
-///
-/// PV2-A Step 1 keeps these as the `KernelConfig::for_db` default so behavior is identical; a later
-/// step moves them to `cz_coding::coding_scoring_profile()` and flips the default to neutral.
-fn current_coding_scoring_profile() -> ScoringProfile {
-    ScoringProfile {
-        item_base_bonus: 0.10,
-        item_kind_bonuses: ["anti_pattern", "warning", "rule"]
-            .into_iter()
-            .map(|kind| (kind.to_owned(), 0.08))
-            .collect(),
-        event_base_bonus: 0.0,
-        event_kind_bonuses: ["file_change", "contract", "outcome"]
-            .into_iter()
-            .map(|kind| (kind.to_owned(), 0.04))
-            .collect(),
-        mmr_lambda: 0.70,
-    }
-}
-
-/// Coding-vertical echo markers currently baked into the kernel, in their historical strip order
-/// (see `current_coding_scoring_profile` for the migration plan).
-fn current_coding_echo_markers() -> Vec<EchoMarker> {
-    vec![
-        EchoMarker::XmlTag {
-            tag: "mem-recall".to_owned(),
-        },
-        EchoMarker::XmlTag {
-            tag: "cozilla-recall".to_owned(),
-        },
-        EchoMarker::XmlTag {
-            tag: "memkernel-recall".to_owned(),
-        },
-        EchoMarker::XmlTag {
-            tag: "debrief-recall".to_owned(),
-        },
-        EchoMarker::HtmlCommentBlock {
-            label: "MEM L0 TOC".to_owned(),
-        },
-        EchoMarker::HtmlCommentSingle {
-            label: "MEMKERNEL L0 TOC".to_owned(),
-        },
-    ]
-}
-
 /// Configuration passed to `Kernel::open`.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct KernelConfig {
@@ -521,8 +475,6 @@ pub struct KernelConfig {
     pub tool_taint_policy: ToolTaintPolicy,
     /// Policy when `RequestContext.session_id` is `None` (`TNT-05`).
     pub unbound_session_policy: UnboundSessionPolicy,
-    /// Gate threshold, MMR, and Zone 1 TTL policy (`GAT-01`).
-    pub gate_policy: GatePolicy,
     /// Kind bonuses and MMR lambda applied by `Kernel::search` (`SRC-03`, `PRV-07`).
     pub scoring_profile: ScoringProfile,
     /// Echo-block markers stripped from ingested text (`ING-02`, `PRV-07`; at most 32).
@@ -536,7 +488,7 @@ pub struct KernelConfig {
 }
 
 impl KernelConfig {
-    /// Create a default `KernelConfig` for the given database path.
+    /// Create a neutral configuration with zero kind bonuses and no Echo markers.
     pub fn for_db(db_path: impl Into<PathBuf>) -> Self {
         Self {
             db_path: db_path.into(),
@@ -545,9 +497,8 @@ impl KernelConfig {
             channel_trust: ChannelTrustPolicy::default(),
             tool_taint_policy: ToolTaintPolicy::default(),
             unbound_session_policy: UnboundSessionPolicy::Quarantine,
-            gate_policy: GatePolicy::default(),
-            scoring_profile: current_coding_scoring_profile(),
-            echo_markers: current_coding_echo_markers(),
+            scoring_profile: ScoringProfile::default(),
+            echo_markers: Vec::new(),
             trace_retention_days: 30,
             default_model_id: "unknown".to_owned(),
             features: KernelFeatures::default(),

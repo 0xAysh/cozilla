@@ -4,14 +4,12 @@ mod brand;
 mod diff;
 mod doctor;
 mod error;
-mod gate;
 mod ingest;
 mod invariants;
 mod items;
 mod kernel;
 mod os_adapters;
 mod reads;
-mod replay;
 pub(crate) mod sandbox;
 pub(crate) mod sanitize;
 pub(crate) mod scopes;
@@ -23,7 +21,6 @@ mod tokenizer;
 pub(crate) mod tombstones;
 mod traces;
 mod types;
-mod zones;
 
 // PV2-A typed recall seams + pure lexical/digest helpers for the coding vertical (`CON-06`, `PRV-04`).
 mod recall;
@@ -49,16 +46,14 @@ pub use types::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, ChannelTrustPolicy, DiffReport, DoctorReport,
     EchoMarker, EnsureScopeRequest, EpochMs, EventId, EventRecord, FeedbackReceipt,
     FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview,
-    GateCandidatesPayload, GateDecisionReason, GatePolicy, GateRequest, GateResponse, GcReport,
-    HitSource, HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId, ItemRecord,
-    ItemStatus, KernelConfig, KernelFeatures, LamportTs, LatencySummary, OverflowWarning,
-    PruneReport, QuarantineReport, ReplayReport, ReplayRequest, RequestContext, ResourceKey,
+    GateCandidatesPayload, GateDecisionReason, GcReport, HitSource, HumanApproval, InboxRequest,
+    IngestReceipt, IngestRequest, ItemId, ItemRecord, ItemStatus, KernelConfig, KernelFeatures,
+    LamportTs, LatencySummary, PruneReport, QuarantineReport, RequestContext, ResourceKey,
     SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, ScoringProfile,
     SearchHit, SearchRequest, SearchResponse, SessionId, SessionState, SessionTurn, Sha256Hex,
     SimilarItemHit, SliceRequest, SliceResponse, SynchronousLevel, TokenCount, TombstoneRecord,
     TombstoneTarget, ToolTaintPolicy, TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind,
     TraceRecord, TraceStats, TrustTier, TurnOutcomeReceipt, UnboundSessionPolicy, WorkspaceRoot,
-    Zone1Packet, Zone1Request,
 };
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
 pub use types::{

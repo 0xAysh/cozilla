@@ -6,6 +6,7 @@ use super::ids::{
     TraceId,
 };
 use super::records::{AnchorStatus, EventRecord, ItemRecord, SimilarItemHit, TombstoneRecord};
+use super::trace::{TraceFeedback, TraceOpKind};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -121,7 +122,7 @@ pub struct SaveItemRequest {
     pub ctx: RequestContext,
     /// Target scope (must lie within `ctx.binding`).
     pub scope: ScopeId,
-    /// Open string item kind (e.g., `fact`, `rule`, `principle`, `anti_pattern`, `checkpoint`).
+    /// Caller-defined Item kind.
     pub kind: String,
     /// Concise title (non-empty after sanitization).
     pub title: String,
@@ -129,7 +130,7 @@ pub struct SaveItemRequest {
     pub body: String,
     /// Space/comma-separated tags.
     pub tags: String,
-    /// Whether caller requested pinning into Zone 1 `L0 TOC`.
+    /// Whether the caller requested a Pin in L0.
     pub pinned: bool,
     /// Optional Item superseded by this Item.
     pub supersedes_id: Option<ItemId>,
@@ -347,4 +348,62 @@ pub struct DoctorReport {
     pub view_self_test_ok: bool,
     /// Diagnostic messages if any check failed.
     pub errors: Vec<String>,
+}
+
+/// Receipt returned by `Kernel::record_turn_outcome` (`TRC-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TurnOutcomeReceipt {
+    /// Trace updated.
+    pub trace_id: TraceId,
+    /// True if at least one emitted ID was cited.
+    pub cited: bool,
+    /// Matched emitted IDs.
+    pub cited_ids: Vec<String>,
+}
+
+/// Receipt returned by `Kernel::record_feedback` (`TRC-03`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FeedbackReceipt {
+    /// Trace updated.
+    pub trace_id: TraceId,
+    /// Operation kind of the updated trace (`gate`, `search`, `save`, ...).
+    pub op_kind: TraceOpKind,
+    /// Recorded operator feedback.
+    pub feedback: TraceFeedback,
+    /// True when `op_kind == TraceOpKind::Gate` (only Gate traces are evaluated by `mem replay`).
+    pub affects_replay: bool,
+}
+
+/// Request for `Kernel::finalize_turn` (`CON-02`, `TRC-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizeTurnRequest {
+    /// Active session whose turn should be consumed.
+    pub session_id: SessionId,
+    /// Optional exact turn identifier to finalize (prevents late Stops from finalizing a newer turn).
+    /// When `None`, finalizes the newest unfinalized turn for `session_id`.
+    #[serde(default)]
+    pub turn_id: Option<String>,
+    /// Assistant response text used for deterministic `$0` citation matching (`TRC-02`).
+    pub assistant_text: String,
+    /// Optional model ID observed at turn completion (backfills `"unknown"` traces; `"unknown"` treated as `None`).
+    pub observed_model: Option<String>,
+}
+
+/// Receipt returned by `Kernel::finalize_turn` (`CON-02`, `TRC-02`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FinalizeTurnReceipt {
+    /// True if an unfinalized turn was consumed; false on idempotent repeat or no active turn.
+    pub finalized: bool,
+    /// Consumed turn identifier, if a turn was finalized.
+    pub turn_id: Option<String>,
+    /// Optional harness cursor stored on the consumed turn.
+    pub cursor: Option<Value>,
+    /// Trace IDs evaluated for citation outcomes during finalization.
+    pub evaluated_trace_ids: Vec<TraceId>,
+    /// Number of traces whose `model_id` was backfilled from `"unknown"`.
+    pub model_updated_count: usize,
+    /// True if any evaluated trace had at least one cited emitted ID (`None` if none evaluated).
+    pub cited: Option<bool>,
+    /// Per-trace citation outcome receipts.
+    pub outcomes: Vec<TurnOutcomeReceipt>,
 }

@@ -10,9 +10,9 @@
 use std::collections::BTreeMap;
 
 use cz_core::{
-    AuthorId, ChannelName, EchoMarker, EnsureScopeRequest, EpochMs, GatePolicy, HitSource,
-    HumanApproval, IngestRequest, Kernel, KernelConfig, KernelError, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, ScoringProfile, SearchRequest, SessionId,
+    AuthorId, ChannelName, EchoMarker, EnsureScopeRequest, EpochMs, HitSource, HumanApproval,
+    IngestRequest, Kernel, KernelConfig, KernelError, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, ScoringProfile, SearchRequest, SessionId,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -173,7 +173,7 @@ fn bonus(map: &BTreeMap<String, f64>, source: HitSource, kind: &str) -> f64 {
 }
 
 #[test]
-fn scoring_profile_default_is_neutral_and_for_db_keeps_current_coding_values() {
+fn scoring_profile_and_for_db_defaults_are_neutral() {
     let neutral = ScoringProfile::default();
     assert_eq!(neutral.item_base_bonus, 0.0);
     assert_eq!(neutral.event_base_bonus, 0.0);
@@ -182,30 +182,9 @@ fn scoring_profile_default_is_neutral_and_for_db_keeps_current_coding_values() {
     assert_eq!(neutral.mmr_lambda, 0.70);
     neutral.validate().unwrap();
 
-    // During PV2-A Step 1 `for_db` keeps the behavior of the previously hard-coded constants.
     let config = KernelConfig::for_db("unused.db");
-    let profile = &config.scoring_profile;
-    assert_eq!(profile.item_base_bonus, 0.10);
-    assert_eq!(profile.event_base_bonus, 0.0);
-    assert_eq!(profile.mmr_lambda, config.gate_policy.mmr_lambda);
-    assert_eq!(
-        profile.item_kind_bonuses,
-        BTreeMap::from([
-            ("anti_pattern".to_owned(), 0.08),
-            ("rule".to_owned(), 0.08),
-            ("warning".to_owned(), 0.08),
-        ])
-    );
-    assert_eq!(
-        profile.event_kind_bonuses,
-        BTreeMap::from([
-            ("contract".to_owned(), 0.04),
-            ("file_change".to_owned(), 0.04),
-            ("outcome".to_owned(), 0.04),
-        ])
-    );
-    profile.validate().unwrap();
-    assert_eq!(config.echo_markers.len(), 6);
+    assert_eq!(config.scoring_profile, neutral);
+    assert!(config.echo_markers.is_empty());
 }
 
 #[test]
@@ -326,8 +305,17 @@ fn kernel_open_rejects_invalid_scoring_profile_and_echo_markers() {
 
 #[test]
 fn search_kind_bonus_follows_the_configured_scoring_profile() {
-    // Current coding defaults keep the historical constants bit-for-bit.
-    let (_dir, kernel) = open_ok(|_| {});
+    // Exercise the historical v3 bonuses as explicit caller configuration.
+    let (_dir, kernel) = open_ok(|c| {
+        c.scoring_profile.item_base_bonus = 0.10;
+        c.scoring_profile.item_kind_bonuses =
+            BTreeMap::from([("anti_pattern".to_owned(), 0.08), ("rule".to_owned(), 0.08)]);
+        c.scoring_profile.event_kind_bonuses = BTreeMap::from([
+            ("file_change".to_owned(), 0.04),
+            ("contract".to_owned(), 0.04),
+            ("outcome".to_owned(), 0.04),
+        ]);
+    });
     let coding = kind_bonuses(&kernel);
     assert_eq!(bonus(&coding, HitSource::Item, "fact"), 0.10 + 0.0);
     assert_eq!(bonus(&coding, HitSource::Item, "anti_pattern"), 0.10 + 0.08);
@@ -338,7 +326,7 @@ fn search_kind_bonus_follows_the_configured_scoring_profile() {
     assert_eq!(bonus(&coding, HitSource::Event, "outcome"), 0.04);
 
     // The neutral default scores every kind identically.
-    let (_dir, kernel) = open_ok(|c| c.scoring_profile = ScoringProfile::default());
+    let (_dir, kernel) = open_ok(|_| {});
     let neutral = kind_bonuses(&kernel);
     assert!(neutral.values().all(|b| *b == 0.0), "{neutral:?}");
     assert_eq!(neutral.len(), 7);
@@ -402,13 +390,9 @@ fn seed_mmr_fixture(kernel: &TestKernel) -> ScopeId {
 
 #[test]
 fn search_mmr_lambda_comes_from_the_scoring_profile_not_the_gate_policy() {
-    let order = |scoring_lambda: f64, gate_lambda: f64| -> Vec<String> {
+    let order = |scoring_lambda: f64| -> Vec<String> {
         let (_dir, kernel) = open_ok(|c| {
             c.scoring_profile.mmr_lambda = scoring_lambda;
-            c.gate_policy = GatePolicy {
-                mmr_lambda: gate_lambda,
-                ..GatePolicy::default()
-            };
         });
         let scope = seed_mmr_fixture(&kernel);
         search(&kernel, &scope, "mmrpivot", 3)
@@ -417,8 +401,8 @@ fn search_mmr_lambda_comes_from_the_scoring_profile_not_the_gate_policy() {
             .collect()
     };
 
-    let relevance_only = order(1.0, 0.0);
-    let diversity_only = order(0.0, 1.0);
+    let relevance_only = order(1.0);
+    let diversity_only = order(0.0);
     assert_eq!(relevance_only.len(), 3);
     assert_eq!(diversity_only.len(), 3);
     assert_eq!(
@@ -465,8 +449,9 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
         );
     }
 
-    // The default (current coding) markers strip `<mem-recall>` but leave the custom wrapper alone.
-    let (_dir, kernel) = open_ok(|_| {});
+    // Explicitly selecting the historical wrapper leaves the custom wrapper alone.
+    let (_dir, kernel) =
+        open_ok(|c| c.echo_markers = vec![EchoMarker::xml_tag("mem-recall").unwrap()]);
     let scope = ensure_scope(&kernel, "repo:echo");
     ingest(&kernel, &scope, "note", "event title", custom_body);
     save(
@@ -486,7 +471,7 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
     }
 
     // An empty marker list strips nothing at all.
-    let (_dir, kernel) = open_ok(|c| c.echo_markers = Vec::new());
+    let (_dir, kernel) = open_ok(|_| {});
     let scope = ensure_scope(&kernel, "repo:echo");
     ingest(&kernel, &scope, "note", "event title", custom_body);
     save(

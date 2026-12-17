@@ -1,6 +1,5 @@
 //! Frozen domain newtypes, configs, and request/response contracts (`CON-04`, `CON-06a`).
 
-mod coding;
 mod config;
 mod context;
 mod ids;
@@ -10,11 +9,6 @@ mod recall;
 mod records;
 mod trace;
 
-pub use coding::{
-    FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest, GatePolicy, GateRequest,
-    GateResponse, OverflowWarning, ReplayReport, ReplayRequest, SessionTurn, TurnOutcomeReceipt,
-    Zone1Packet, Zone1Request,
-};
 pub(crate) use config::MAX_ECHO_MARKERS;
 pub use config::{
     ChannelTrustPolicy, EchoMarker, KernelConfig, KernelFeatures, ScoringProfile, SynchronousLevel,
@@ -30,9 +24,10 @@ pub use ids::{
     Sha256Hex, TokenCount, TraceId, WorkspaceRoot,
 };
 pub use ops::{
-    AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, GcReport, HitSource, InboxRequest,
-    IngestReceipt, IngestRequest, PruneReport, QuarantineReport, SaveItemReceipt, SaveItemRequest,
-    SearchHit, SearchRequest, SearchResponse, SliceRequest, SliceResponse,
+    AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, FeedbackReceipt,
+    FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest, IngestReceipt,
+    IngestRequest, PruneReport, QuarantineReport, SaveItemReceipt, SaveItemRequest, SearchHit,
+    SearchRequest, SearchResponse, SliceRequest, SliceResponse, TurnOutcomeReceipt,
 };
 pub use reads::{
     EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,
@@ -45,7 +40,7 @@ pub use recall::{
 };
 pub use records::{
     AnchorStatus, EventRecord, ForgetTargetPreview, ItemRecord, ItemStatus, ScopeRecord,
-    SessionState, SimilarItemHit, TombstoneRecord,
+    SessionState, SessionTurn, SimilarItemHit, TombstoneRecord,
 };
 pub use trace::{
     GateCandidatesPayload, GateDecisionReason, LatencySummary, TraceCandidateSummary,

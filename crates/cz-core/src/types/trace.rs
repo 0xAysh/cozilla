@@ -1,4 +1,4 @@
-//! Coding-vertical trace types (Gate decisions, trace payloads, stats); PV2-A will move these to `cz-coding`.
+//! Stored v3 Trace payloads, decisions and statistics used by erasure and observability.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -292,7 +292,7 @@ pub(crate) enum SaveKindClass {
     Principle,
     /// `decision` item.
     Decision,
-    /// `anti_pattern` item.
+    /// Anti-pattern Item.
     AntiPattern,
     /// `fact` item.
     Fact,
@@ -307,16 +307,9 @@ pub(crate) enum SaveKindClass {
 impl SaveKindClass {
     /// Classify a caller-supplied item kind into the closed telemetry set.
     pub(crate) fn classify(kind: &str) -> Self {
-        match kind {
-            "rule" => Self::Rule,
-            "principle" => Self::Principle,
-            "decision" => Self::Decision,
-            "anti_pattern" => Self::AntiPattern,
-            "fact" => Self::Fact,
-            "procedure" => Self::Procedure,
-            "preference" => Self::Preference,
-            _ => Self::Other,
-        }
+        // Use the stored snake_case vocabulary as the only allowlist for telemetry.
+        let value = serde::de::value::StrDeserializer::<serde::de::value::Error>::new(kind);
+        Self::deserialize(value).unwrap_or(Self::Other)
     }
 }
 
@@ -348,7 +341,7 @@ pub struct GateCandidatesPayload {
     pub candidates: Vec<TraceCandidateSummary>,
     /// Upper-triangular pairwise lexical Jaccard matrix (`n*(n-1)/2` floats).
     pub pairwise_jaccard: Vec<f64>,
-    /// Wrapper XML overhead tokens for the Gate card (`<mem-recall ...>...</mem-recall>`).
+    /// Wrapper overhead in tokens for the Recall Card.
     #[serde(default)]
     pub card_overhead_tokens: u32,
     /// Exact UTF-8 byte length of the wrapper XML overhead for exact `mem replay` token parity.
@@ -612,7 +605,7 @@ mod tests {
             bm25_norm: 0.33,
             entity_boost: 0.35,
             scope_bonus: 0.15,
-            kind_bonus: 0.10,
+            kind_bonus: 0.0,
             trust_mult: 1.0,
             anchor_mult: 1.0,
             scope_depth: 0,

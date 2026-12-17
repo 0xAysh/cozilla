@@ -7,11 +7,9 @@ use rusqlite::{Connection, OpenFlags};
 use crate::diff;
 use crate::doctor;
 use crate::error::KernelError;
-use crate::gate;
 use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
 use crate::os_adapters::ensure_db_parent_dir;
-use crate::replay;
 use crate::sandbox::SandboxedReadHandle;
 use crate::sanitize::EchoStripper;
 use crate::scopes::{ensure_scope_in_tx, gc_ephemeral_scopes_in_tx};
@@ -24,17 +22,15 @@ use crate::tombstones;
 use crate::traces::{self, CommitReadTraceParams, ReadTracePayload};
 use crate::types::{
     AuthorId, DiffReport, DoctorReport, EnsureScopeRequest, EpochMs, FeedbackReceipt,
-    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview, GateRequest,
-    GateResponse, GcReport, HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId,
-    ItemRecord, KernelConfig, PruneReport, QuarantineReport, ReplayReport, ReplayRequest,
-    RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId,
-    ScopeRecord, SearchRequest, SearchResponse, SearchTraceCandidate, SessionId, SessionState,
-    SessionTurn, SliceRequest, SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry,
-    TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt, Zone1Packet,
-    Zone1Request,
+    FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview, GcReport,
+    HumanApproval, InboxRequest, IngestReceipt, IngestRequest, ItemId, ItemRecord, KernelConfig,
+    PruneReport, QuarantineReport, RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest,
+    ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest, SearchResponse, SearchTraceCandidate,
+    SessionId, SessionState, SessionTurn, SliceRequest, SliceResponse, TombstoneRecord,
+    TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind, TraceRecord,
+    TraceStats, TurnOutcomeReceipt,
 };
 use crate::verify_invariant;
-use crate::zones;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
@@ -91,7 +87,6 @@ pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> {
 impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// Open or initialize the SQLite WAL database with verified PRAGMAs (`STO-01`).
     pub fn open(config: KernelConfig, clock: C, fs: F, entropy: E) -> Result<Self, KernelError> {
-        config.gate_policy.validate()?;
         config.scoring_profile.validate()?;
         let echo = EchoStripper::compile(&config.echo_markers)?;
         ensure_db_parent_dir(&config.db_path)?;
@@ -467,7 +462,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     }
 
     // ------------------------------------------------------------------------
-    // Scoped Reads, Gate & Zone 1 (SRC-01..04, GAT-01..03, ZON-01..02)
+    // Scoped search and slice (SRC-01..04)
     // ------------------------------------------------------------------------
 
     /// Execute 4-slot weighted FTS5 + Origin Root dedup + lexical MMR search (`SRC-01`..`SRC-04`).
@@ -599,49 +594,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         })
     }
 
-    /// Compile or warm-verify Zone 1 `L0 TOC` (`ZON-01`, `ZON-02`).
-    /// Runs all reads strictly on the read-only WAL handle; locks the writer only if a state update is needed.
-    pub fn compile_zone1(&self, req: Zone1Request) -> Result<Zone1Packet, KernelError> {
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
-        let (pkt, staged_update) = zones::prepare_zone1(
-            &handle,
-            &req.ctx,
-            &resolved,
-            req.force_cold_refresh,
-            &self.config.gate_policy,
-            &self.clock,
-        )?;
-        drop(handle);
-        if let Some(ref update) = staged_update {
-            let mut conn = self.lock_writer()?;
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            sessions::apply_zone1_update_in_tx(&tx, update)?;
-            tx.commit()?;
-        }
-        Ok(pkt)
-    }
-
-    /// Execute the calibrated `<50 ms` pre-turn Gate (`GAT-01`..`GAT-03`, `ZON-02`, `TRC-01`).
-    /// Holds the writer mutex ONLY for the final short commit transaction, never across retrieval.
-    pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError> {
-        let start_us = self.clock.monotonic_us();
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
-        let prepared = gate::prepare_gate(&handle, &resolved, &req, &self.config, &self.clock)?;
-        drop(handle);
-        let mut conn = self.lock_writer()?;
-        gate::commit_gate(
-            &mut conn,
-            prepared,
-            &req,
-            &self.config,
-            &self.clock,
-            &self.entropy,
-            start_us,
-        )
-    }
-
     // ------------------------------------------------------------------------
-    // Observability, Replay & Diagnostics (TRC-01..04, STO-04, CON-06)
+    // Observability & Diagnostics (TRC-01..04, STO-04, CON-06)
     // ------------------------------------------------------------------------
 
     /// List recent `traces` (`CON-06`, `CON-11`).
@@ -711,12 +665,6 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     ) -> Result<FeedbackReceipt, KernelError> {
         let conn = self.lock_writer()?;
         traces::record_feedback(&conn, trace_id, feedback)
-    }
-
-    /// Run offline non-regression replay over logged `gate` traces (`TRC-03`, `RT-30`).
-    pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError> {
-        let conn = self.lock_writer()?;
-        replay::replay_traces(&conn, &req)
     }
 
     /// Show visible items, events, and tombstones changed at or after `since_ms` (`CON-06`).

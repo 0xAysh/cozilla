@@ -6,7 +6,7 @@ use serde_json::Value;
 use super::context::{ForgetMode, TombstoneTarget, TrustTier};
 use super::ids::{
     AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ResourceKey, ScopeId, SessionId,
-    Sha256Hex,
+    Sha256Hex, TraceId,
 };
 use crate::error::KernelError;
 
@@ -83,7 +83,7 @@ pub struct ItemRecord {
     pub scope_id: ScopeId,
     /// Open string item kind.
     pub kind: String,
-    /// True if pinned into Zone 1 `L0 TOC`.
+    /// True if pinned in L0.
     pub pinned: bool,
     /// Lifecycle status.
     pub status: ItemStatus,
@@ -227,5 +227,22 @@ pub struct SessionState {
     /// Timestamp of the last `run_gate` turn (`ZON-02`).
     pub last_turn_at: Option<EpochMs>,
     /// Last update timestamp.
+    pub updated_at: EpochMs,
+}
+
+/// Per-session turn trace ledger entry (`CON-02`, Sidecar 5 `session_turns`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SessionTurn {
+    /// Session identifier.
+    pub session_id: SessionId,
+    /// Opaque turn identifier.
+    pub turn_id: String,
+    /// Ordered deduplicated trace IDs recorded during this turn (Gate + mid-turn reads).
+    pub trace_ids: Vec<TraceId>,
+    /// Optional opaque harness cursor metadata (e.g. transcript path + byte offset).
+    pub cursor: Option<Value>,
+    /// Whether this turn has already been finalized.
+    pub finalized: bool,
+    /// Last update timestamp in epoch ms.
     pub updated_at: EpochMs,
 }
