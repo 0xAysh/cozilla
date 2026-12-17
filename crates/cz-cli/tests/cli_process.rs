@@ -165,3 +165,147 @@ fn init_process_invalid_harness_json_creates_neither_mem_home_nor_store_db() {
     assert!(!home_dir.join(".claude.json").exists());
     assert!(!claude_dir.join("settings.json.mem-init.bak").exists());
 }
+
+#[test]
+fn init_process_claude_creates_mem_home_0700_store_db_and_uses_current_exe_in_hooks() {
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    let repo_dir = init_git_repo(&root_canon.join("repo"), &home_dir);
+
+    let expected_bin = fs::canonicalize(env!("CARGO_BIN_EXE_mem"))
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+
+    let out = run_mem_process(
+        &repo_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["init", "--harness", "claude", "--json"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let report = parse_stdout_json(&out);
+    assert_eq!(report["mem_home"], mem_home.to_str().unwrap());
+    assert_eq!(
+        report["db_path"],
+        mem_home.join("store.db").to_str().unwrap()
+    );
+    assert_eq!(report["mem_binary"], expected_bin);
+    assert_eq!(report["harness"], "claude");
+    assert_eq!(report["mode"], "write");
+
+    assert!(mem_home.is_dir());
+    let db_path = mem_home.join("store.db");
+    assert!(db_path.is_file(), "mem init must create store.db");
+    assert!(
+        fs::metadata(&db_path).unwrap().len() > 0,
+        "store.db must be initialized by Kernel::open"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::symlink_metadata(&mem_home)
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o777;
+        assert_eq!(mode, 0o700, "$MEM_HOME must be created with mode 0700");
+    }
+
+    let settings: Value = serde_json::from_str(
+        &fs::read_to_string(home_dir.join(".claude").join("settings.json")).unwrap(),
+    )
+    .unwrap();
+    for (event_key, hook_subcmd) in [
+        ("UserPromptSubmit", "user-prompt-submit"),
+        ("PostToolUse", "post-tool-use"),
+        ("Stop", "stop"),
+    ] {
+        let cmd = settings["hooks"][event_key][0]["hooks"][0]["command"]
+            .as_str()
+            .expect("hook command string");
+        assert!(
+            cmd.contains(&expected_bin),
+            "{event_key} command must reference current_exe '{expected_bin}': {cmd}"
+        );
+        assert!(
+            cmd.ends_with(&format!("hook {hook_subcmd}")),
+            "{event_key} command must invoke hook {hook_subcmd}: {cmd}"
+        );
+    }
+    assert_eq!(
+        settings["permissions"]["deny"].as_array().unwrap().len(),
+        12
+    );
+
+    let claude_json: Value =
+        serde_json::from_str(&fs::read_to_string(home_dir.join(".claude.json")).unwrap()).unwrap();
+    assert_eq!(claude_json["mcpServers"]["mem"]["command"], expected_bin);
+    assert_eq!(
+        claude_json["mcpServers"]["mem"]["env"]["MEM_AUTHOR"],
+        "claude-code:agent"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn init_process_refuses_symlinked_store_db_before_any_write() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let root = TempDir::new().unwrap();
+    let root_canon = fs::canonicalize(root.path()).unwrap();
+    let home_dir = root_canon.join("home");
+    let mem_home = root_canon.join("mem_home");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&mem_home).unwrap();
+    fs::set_permissions(&mem_home, fs::Permissions::from_mode(0o700)).unwrap();
+    let repo_dir = init_git_repo(&root_canon.join("repo"), &home_dir);
+
+    let target = root_canon.join("protected-target.txt");
+    let sentinel = "protected-bytes-must-not-be-overwritten";
+    fs::write(&target, sentinel).unwrap();
+    let db_link = mem_home.join("store.db");
+    symlink(&target, &db_link).unwrap();
+
+    let out = run_mem_process(
+        &repo_dir,
+        &home_dir,
+        &mem_home,
+        &[],
+        &["--json", "init", "--harness", "claude"],
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(3),
+        "stdout={} stderr={}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let err = parse_stdout_json(&out);
+    assert_eq!(err["code"], "ERR_PRIVILEGE_VIOLATION");
+
+    assert!(
+        fs::symlink_metadata(&db_link)
+            .unwrap()
+            .file_type()
+            .is_symlink(),
+        "symlink must remain intact"
+    );
+    assert_eq!(
+        fs::read_to_string(&target).unwrap(),
+        sentinel,
+        "symlink target must remain untouched"
+    );
+    assert!(!home_dir.join(".claude").exists());
+    assert!(!home_dir.join(".claude.json").exists());
+}
