@@ -35,8 +35,8 @@ pub use ops::{
     SearchHit, SearchRequest, SearchResponse, SliceRequest, SliceResponse,
 };
 pub use reads::{
-    EventCursor, EventPage, GetEventsRequest, ListEventsRequest, ListItemsRequest, ScopeStats,
-    ScopeStatsReport,
+    EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,
+    ListItemsRequest, ScopeStats, ScopeStatsReport,
 };
 pub use recall::{
     CommitRecallReceipt, CommitRecallRequest, CommitZone1Request, RecallCandidate,

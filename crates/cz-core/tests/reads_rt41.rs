@@ -7,9 +7,10 @@ use std::path::PathBuf;
 
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, EpochMs, EventCursor, EventId, EventRecord,
-    ForgetMode, GetEventsRequest, HumanApproval, IngestRequest, ItemId, Kernel, KernelConfig,
-    KernelError, ListEventsRequest, ListItemsRequest, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier, Zone1Request,
+    ForgetMode, GetEventsRequest, HumanApproval, IngestRequest, ItemCursor, ItemId, Kernel,
+    KernelConfig, KernelError, ListEventsRequest, ListItemsRequest, RequestContext,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
+    Zone1Request,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use rusqlite::{Connection, params};
@@ -289,6 +290,7 @@ fn rt41_scope_widening_fails_with_privilege_violation_even_for_empty_inputs() {
             scope_chain: w.clone(),
             kind: None,
             pinned: None,
+            cursor: None,
             limit: 10,
         });
         assert!(is_privilege_violation(&items), "list_items: {items:?}");
@@ -338,6 +340,7 @@ fn rt41_limits_are_enforced_as_invalid_input() {
             scope_chain: chain("ws:a"),
             kind: None,
             pinned: None,
+            cursor: None,
             limit: bad,
         });
         assert!(matches!(r, Err(KernelError::InvalidInput(_))), "{r:?}");
@@ -347,6 +350,7 @@ fn rt41_limits_are_enforced_as_invalid_input() {
         scope_chain: chain("ws:a"),
         kind: None,
         pinned: None,
+        cursor: None,
         limit: 500,
     });
     assert!(ok.is_ok());
@@ -603,9 +607,11 @@ fn rt41_list_items_filters_before_limit_and_matches_zone1_pin_order() {
                 scope_chain: chain("ws:a"),
                 kind: kind.map(str::to_owned),
                 pinned,
+                cursor: None,
                 limit,
             })
             .unwrap()
+            .items
     };
 
     let all = list(None, None, 500);
@@ -821,14 +827,24 @@ fn rt41_scope_stats_excludes_invisible_rows_from_counts() {
 // ---------------------------------------------------------------------------
 
 fn insert_trace(db_path: &PathBuf, trace_id: &str, created_at: i64, cited: &[&ItemId]) {
+    insert_trace_in(db_path, "ws:a", trace_id, created_at, cited);
+}
+
+fn insert_trace_in(
+    db_path: &PathBuf,
+    scope_id: &str,
+    trace_id: &str,
+    created_at: i64,
+    cited: &[&ItemId],
+) {
     let conn = Connection::open(db_path).unwrap();
     let cited_json =
         serde_json::to_string(&cited.iter().map(|i| i.as_str()).collect::<Vec<_>>()).unwrap();
     conn.execute(
         "INSERT INTO traces (trace_id, scope_id, channel, model_id, op_kind, latency_ms,
                              gate_fired, injected_tokens, cited, cited_ids_json, created_at)
-         VALUES (?1, 'ws:a', 'cli', 'm', 'gate', 1.0, 0, 0, 1, ?2, ?3)",
-        params![trace_id, cited_json, created_at],
+         VALUES (?1, ?4, 'cli', 'm', 'gate', 1.0, 0, 0, 1, ?2, ?3)",
+        params![trace_id, cited_json, created_at, scope_id],
     )
     .unwrap();
 }
@@ -918,4 +934,286 @@ fn rt41_citation_counts_omit_foreign_and_invisible_item_ids() {
         .unwrap();
     assert_eq!(wide.get(&a), Some(&4));
     assert_eq!(wide.get(&b), Some(&2));
+}
+
+/// Citation counts only include Traces recorded in the caller's own Scope Chain: a sibling Scope's
+/// Trace citing a shared ancestor Item must not change what this caller sees (no cross-Scope disclosure).
+#[test]
+fn rt41_citation_counts_ignore_traces_from_sibling_scopes() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "repo:root", None);
+    ensure(&kernel, "ws:a", Some("repo:root"));
+    ensure(&kernel, "ws:b", Some("repo:root"));
+    let shared = save_item(&kernel, "repo:root", "fact", "Shared pin", "shared", true);
+
+    insert_trace_in(
+        &db,
+        "ws:a",
+        "tr_00000000000000000000000001",
+        NOW_MS - DAY_MS,
+        &[&shared],
+    );
+    insert_trace_in(
+        &db,
+        "ws:b",
+        "tr_00000000000000000000000002",
+        NOW_MS - DAY_MS,
+        &[&shared],
+    );
+    insert_trace_in(
+        &db,
+        "ws:b",
+        "tr_00000000000000000000000003",
+        NOW_MS - 2 * DAY_MS,
+        &[&shared],
+    );
+
+    let count_from = |primary: &str| {
+        kernel
+            .citation_counts_for_items(
+                &ctx_for(primary, None),
+                &chain(primary),
+                std::slice::from_ref(&shared),
+                EpochMs(0),
+            )
+            .unwrap()
+            .get(&shared)
+            .copied()
+    };
+    assert_eq!(
+        count_from("ws:a"),
+        Some(1),
+        "ws:b traces must not leak into ws:a"
+    );
+    assert_eq!(count_from("ws:b"), Some(2));
+    // The parent Scope's own chain contains neither child, so it sees no citations.
+    assert_eq!(count_from("repo:root"), None);
+}
+
+/// An invisible-but-cited id must cost the same as a nonexistent id: no work may depend on whether a
+/// hidden Item was ever cited (timing oracle), and repeated ids are checked once.
+/// Wall-clock based, so `slow_`: skipped by `check-fast`, run by `check-deep`.
+#[test]
+fn slow_rt41_citation_counts_do_not_leak_hidden_item_citations_through_timing() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    ensure(&kernel, "user:secret", None);
+    let hidden = save_item(&kernel, "user:secret", "fact", "Hidden", "h", true);
+    insert_trace(
+        &db,
+        "tr_00000000000000000000000001",
+        NOW_MS - DAY_MS,
+        &[&hidden],
+    );
+    let nonexistent = ItemId::parse(format!("it_{}", "0".repeat(26))).unwrap();
+
+    let ctx = ctx_for("ws:a", None);
+    let best_of = |id: &ItemId| {
+        let ids = vec![id.clone(); 10_000];
+        (0..5)
+            .map(|_| {
+                let start = std::time::Instant::now();
+                let counts = kernel
+                    .citation_counts_for_items(&ctx, &chain("ws:a"), &ids, EpochMs(0))
+                    .unwrap();
+                assert!(counts.is_empty());
+                start.elapsed()
+            })
+            .min()
+            .unwrap()
+    };
+    let hidden_time = best_of(&hidden);
+    let absent_time = best_of(&nonexistent);
+    assert!(
+        hidden_time <= absent_time * 3 + std::time::Duration::from_millis(3),
+        "hidden cited id took {hidden_time:?} vs nonexistent {absent_time:?}"
+    );
+}
+
+// ---------------------------------------------------------------------------
+// list_items: source references and keyset pagination
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rt41_list_items_hides_unseen_internal_source_ids_but_keeps_external_references() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "repo:root", None);
+    ensure(&kernel, "ws:a", Some("repo:root"));
+    ensure(&kernel, "user:secret", None);
+
+    let (visible_ev, _) = ingest_event(&kernel, "ws:a", "cli", "turn", "", 1);
+    let (foreign_ev, _) = ingest_event(&kernel, "user:secret", "cli", "turn", "", 2);
+    let (doomed_ev, _) = ingest_event(&kernel, "ws:a", "cli", "turn", "", 3);
+    forget_hide(&kernel, TombstoneTarget::Event(doomed_ev.clone()));
+    let visible_item = save_item(&kernel, "repo:root", "fact", "Visible source", "v", false);
+    let foreign_item = save_item(&kernel, "user:secret", "fact", "Foreign source", "f", false);
+    let holder = save_item(&kernel, "ws:a", "fact", "Holder", "holder", true);
+
+    let sources = [
+        visible_ev.as_str(),
+        foreign_ev.as_str(),
+        doomed_ev.as_str(),
+        visible_item.as_str(),
+        foreign_item.as_str(),
+        "https://example.com/spec",
+    ];
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE items SET source_ids = ?1 WHERE id = ?2",
+            params![serde_json::to_string(&sources).unwrap(), holder.as_str()],
+        )
+        .unwrap();
+
+    let page = kernel
+        .list_items(ListItemsRequest {
+            ctx: ctx_for("ws:a", None),
+            scope_chain: chain("ws:a"),
+            kind: None,
+            pinned: Some(true),
+            cursor: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.items.len(), 1);
+    assert_eq!(
+        page.items[0].source_ids,
+        vec![
+            visible_ev.as_str().to_owned(),
+            visible_item.as_str().to_owned(),
+            "https://example.com/spec".to_owned()
+        ]
+    );
+}
+
+/// `>500` pins page losslessly in the exact `(scope_depth, updated_at DESC, id)` order that Zone 1's
+/// `load_visible_pinned` uses, including rows that tie on `updated_at`.
+#[test]
+fn rt41_list_items_keyset_pages_over_500_pins_in_zone1_order() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "repo:root", None);
+    ensure(&kernel, "ws:a", Some("repo:root"));
+    for n in 0..520usize {
+        let scope_id = if n % 2 == 0 { "ws:a" } else { "repo:root" };
+        save_item(&kernel, scope_id, "fact", &format!("Pin {n}"), "t", true);
+    }
+    save_item(&kernel, "ws:a", "fact", "Not pinned", "t", false);
+    // Collapse timestamps into 5 buckets so most rows tie on `updated_at`.
+    let conn = Connection::open(&db).unwrap();
+    conn.execute("UPDATE items SET updated_at = 1000 + (rowid % 5)", [])
+        .unwrap();
+    let expected: Vec<String> = conn
+        .prepare(
+            "SELECT id FROM items WHERE pinned = 1
+             ORDER BY CASE scope_id WHEN 'ws:a' THEN 0 ELSE 1 END, updated_at DESC, id ASC",
+        )
+        .unwrap()
+        .query_map([], |r| r.get(0))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    assert_eq!(expected.len(), 520);
+
+    let ctx = ctx_for("ws:a", None);
+    let page_at = |cursor: Option<ItemCursor>, limit: usize| {
+        kernel
+            .list_items(ListItemsRequest {
+                ctx: ctx.clone(),
+                scope_chain: chain("ws:a"),
+                kind: None,
+                pinned: Some(true),
+                cursor,
+                limit,
+            })
+            .unwrap()
+    };
+
+    let first = page_at(None, 500);
+    assert_eq!(first.items.len(), 500);
+    assert!(first.next_cursor.is_some(), "520 pins exceed one 500 page");
+
+    for limit in [500usize, 137, 1] {
+        let mut got: Vec<String> = Vec::new();
+        let mut cursor = None;
+        let mut pages = 0;
+        loop {
+            let page = page_at(cursor, limit);
+            assert!(page.items.len() <= limit);
+            got.extend(page.items.iter().map(|i| i.id.as_str().to_owned()));
+            pages += 1;
+            match page.next_cursor {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        assert_eq!(pages, expected.len().div_ceil(limit), "limit {limit}");
+        assert_eq!(got, expected, "limit {limit} must page losslessly in order");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Stored identities written before the canonical-whitespace rule stay readable
+// ---------------------------------------------------------------------------
+
+#[test]
+fn rt41_reads_decode_stored_identities_with_surrounding_whitespace() {
+    let (_dir, db, kernel) = open_kernel();
+    ensure(&kernel, "ws:a", None);
+    let (id, _) = ingest_event(&kernel, "ws:a", "cli", "turn", "", 1);
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE events SET author_id = ' alice ', session_id = ' sess ' WHERE id = ?1",
+            params![id.as_str()],
+        )
+        .unwrap();
+
+    let ctx = ctx_for("ws:a", None);
+    let got = kernel
+        .get_events(GetEventsRequest {
+            ctx: ctx.clone(),
+            scope_chain: chain("ws:a"),
+            event_ids: vec![id.clone()],
+        })
+        .unwrap();
+    assert_eq!(got.len(), 1);
+    assert_eq!(got[0].author_id.as_str(), " alice ");
+    assert_eq!(
+        got[0].session_id.as_ref().map(|s| s.as_str()),
+        Some(" sess ")
+    );
+
+    let page = kernel
+        .list_events(ListEventsRequest {
+            ctx,
+            scope_chain: chain("ws:a"),
+            kinds: Vec::new(),
+            cursor: None,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(page.events.len(), 1);
+
+    // Session state rows decode through the same lenient path.
+    let sid = SessionId::parse("sess_pad").unwrap();
+    let author = AuthorId::parse("alice:human").unwrap();
+    kernel
+        .mark_session_tainted(&sid, &scope("ws:a"), &author, "test")
+        .unwrap();
+    Connection::open(&db)
+        .unwrap()
+        .execute(
+            "UPDATE session_state SET author_id = ' alice ' WHERE session_id = 'sess_pad'",
+            [],
+        )
+        .unwrap();
+    let state = kernel
+        .mark_session_tainted(&sid, &scope("ws:a"), &author, "again")
+        .unwrap();
+    assert_eq!(state.author_id.as_str(), " alice ");
+
+    // Ingress stays strict.
+    assert!(AuthorId::parse(" alice ").is_err());
+    assert!(SessionId::parse(" sess ").is_err());
+    assert!(serde_json::from_str::<AuthorId>("\" alice \"").is_err());
 }

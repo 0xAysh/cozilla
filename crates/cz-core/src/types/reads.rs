@@ -3,8 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use super::context::{RequestContext, ScopeChainRequest};
-use super::ids::{EventId, LamportTs, ScopeId, Sha256Hex};
-use super::records::EventRecord;
+use super::ids::{EpochMs, EventId, ItemId, LamportTs, ScopeId, Sha256Hex};
+use super::records::{EventRecord, ItemRecord};
 
 /// Exclusive descending pagination cursor for `Kernel::list_events` (`CON-06`, `PRV-06`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -63,8 +63,30 @@ pub struct ListItemsRequest {
     pub kind: Option<String>,
     /// Optional pin filter (`Some(true)` for Zone 1 pins, `Some(false)` for unpinned, `None` for all).
     pub pinned: Option<bool>,
-    /// Maximum items to return (`1..=500`; `0` or `> 500` returns `ERR_INVALID_INPUT`).
+    /// Optional exclusive keyset cursor taken from the previous page's `ItemPage::next_cursor`.
+    pub cursor: Option<ItemCursor>,
+    /// Page size (`1..=500`; `0` or `> 500` returns `ERR_INVALID_INPUT`).
     pub limit: usize,
+}
+
+/// Exclusive keyset cursor over `(scope_depth ASC, updated_at DESC, id ASC)` for `Kernel::list_items`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemCursor {
+    /// Resolved Scope Chain depth of the last returned Item (`0` = primary Scope).
+    pub scope_depth: usize,
+    /// `updated_at` of the last returned Item.
+    pub updated_at: EpochMs,
+    /// ItemId tie-breaker of the last returned Item.
+    pub item_id: ItemId,
+}
+
+/// Page returned by `Kernel::list_items`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ItemPage {
+    /// Visible Items ordered by `(scope_depth ASC, updated_at DESC, id ASC)`.
+    pub items: Vec<ItemRecord>,
+    /// Exclusive cursor for the next call; `Some` iff more matching Items remain.
+    pub next_cursor: Option<ItemCursor>,
 }
 
 /// Per-Scope visible counts and top tokens, exactly as the v3 Zone 1 Memory Map derives them (`CON-06`, `PRV-06`).

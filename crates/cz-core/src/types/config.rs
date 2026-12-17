@@ -318,7 +318,8 @@ impl Default for ScoringProfile {
 }
 
 impl ScoringProfile {
-    /// Reject non-finite or negative bonuses, invalid `kind` keys, and an out-of-range `mmr_lambda`.
+    /// Reject bonuses outside `0.0..=10.0` (so every effective `base + kind` sum stays finite), invalid
+    /// `kind` keys, and an out-of-range `mmr_lambda`.
     pub fn validate(&self) -> Result<(), KernelError> {
         check_bonus("item_base_bonus", self.item_base_bonus)?;
         check_bonus("event_base_bonus", self.event_base_bonus)?;
@@ -341,10 +342,14 @@ impl ScoringProfile {
     }
 }
 
+/// Upper bound of one scoring bonus; BM25-normalized scores live in `0.0..=1.0`, so this is generous
+/// while guaranteeing `base + kind` sums can never overflow to infinity.
+const MAX_BONUS: f64 = 10.0;
+
 fn check_bonus(label: &str, value: f64) -> Result<(), KernelError> {
-    if !value.is_finite() || value < 0.0 {
+    if !(0.0..=MAX_BONUS).contains(&value) {
         return Err(KernelError::InvalidInput(format!(
-            "scoring {label} must be finite and >= 0.0, got {value}"
+            "scoring {label} must be in 0.0..={MAX_BONUS}, got {value}"
         )));
     }
     Ok(())
@@ -363,17 +368,18 @@ pub(crate) const MAX_ECHO_MARKERS: usize = 32;
 pub enum EchoMarker {
     /// Case-insensitive wrapper `<tag ...>...</tag>`.
     XmlTag {
-        /// ASCII tag name (`[A-Za-z][A-Za-z0-9_-]{0,63}`).
+        /// ASCII tag name (`[A-Za-z]([A-Za-z0-9_-]{0,62}[A-Za-z0-9])?`); the last character must be
+        /// alphanumeric so the `\b` that ends the opening tag can match.
         tag: String,
     },
     /// Paired HTML comment block `<!-- label ... --> ... <!-- /label -->`.
     HtmlCommentBlock {
-        /// ASCII label (`[A-Za-z0-9 _-]{1,64}`, non-blank).
+        /// ASCII label (`[A-Za-z0-9 _-]{1,64}`, non-blank, ending in `[A-Za-z0-9]`).
         label: String,
     },
     /// Single HTML comment `<!-- label ... -->`.
     HtmlCommentSingle {
-        /// ASCII label (`[A-Za-z0-9 _-]{1,64}`, non-blank).
+        /// ASCII label (`[A-Za-z0-9 _-]{1,64}`, non-blank, ending in `[A-Za-z0-9]`).
         label: String,
     },
 }
@@ -411,22 +417,24 @@ impl EchoMarker {
                 let mut bytes = tag.bytes();
                 let valid = tag.len() <= 64
                     && bytes.next().is_some_and(|b| b.is_ascii_alphabetic())
-                    && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
+                    && bytes.all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                    && ends_alphanumeric(tag);
                 if !valid {
                     return Err(KernelError::InvalidInput(format!(
-                        "echo marker tag must match [A-Za-z][A-Za-z0-9_-]{{0,63}}, got {tag:?}"
+                        "echo marker tag must match [A-Za-z]([A-Za-z0-9_-]{{0,62}}[A-Za-z0-9])?, got {tag:?}"
                     )));
                 }
             }
             Self::HtmlCommentBlock { label } | Self::HtmlCommentSingle { label } => {
                 let valid = (1..=64).contains(&label.len())
                     && !label.trim().is_empty()
+                    && ends_alphanumeric(label)
                     && label
                         .bytes()
                         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-'));
                 if !valid {
                     return Err(KernelError::InvalidInput(format!(
-                        "echo marker label must be non-blank [A-Za-z0-9 _-]{{1,64}}, got {label:?}"
+                        "echo marker label must be non-blank [A-Za-z0-9 _-]{{1,64}} ending in [A-Za-z0-9], got {label:?}"
                     )));
                 }
             }
@@ -444,6 +452,13 @@ impl EchoMarker {
             Self::HtmlCommentSingle { label } => format!(r"(?s)<!--\s*{label}\b.*?-->"),
         }
     }
+}
+
+/// A trailing non-word character defeats the `\b` that every marker pattern ends its opener with.
+fn ends_alphanumeric(s: &str) -> bool {
+    s.bytes()
+        .next_back()
+        .is_some_and(|b| b.is_ascii_alphanumeric())
 }
 
 /// Coding-vertical `Item`/`Event` kind bonuses currently baked into the kernel.

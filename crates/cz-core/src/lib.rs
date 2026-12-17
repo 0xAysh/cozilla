@@ -62,6 +62,6 @@ pub use types::{
 };
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
 pub use types::{
-    EventCursor, EventPage, GetEventsRequest, ListEventsRequest, ListItemsRequest, ScopeStats,
-    ScopeStatsReport,
+    EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,
+    ListItemsRequest, ScopeStats, ScopeStatsReport,
 };

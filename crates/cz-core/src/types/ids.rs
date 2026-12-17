@@ -50,8 +50,9 @@ fn validate_non_control_utf8(s: &str, max_bytes: usize, label: &str) -> Result<(
     Ok(())
 }
 
-/// Identity values (`SessionId`, `AuthorId`) must be canonical: surrounding whitespace would let
-/// `" s "` and `"s"` name distinct Sessions and split Session Taint across them (ADR-0008).
+/// Identity values (`SessionId`, `AuthorId`) must be canonical at INGRESS: surrounding whitespace would
+/// let `" s "` and `"s"` name distinct Sessions and split Session Taint across them (ADR-0008).
+/// Rows already stored (including v3 stores) are decoded with the lenient `parse_stored` instead.
 fn validate_identity(s: &str, max_bytes: usize, label: &str) -> Result<(), KernelError> {
     validate_non_control_utf8(s, max_bytes, label)?;
     if s.trim() != s {
@@ -194,6 +195,14 @@ impl SessionId {
         Ok(Self(s))
     }
 
+    /// Decode an identity already persisted in the store: the original non-control/length rules only,
+    /// so rows written before the canonical-whitespace rule stay readable (never use for ingress).
+    pub(crate) fn parse_stored(s: impl Into<String>) -> Result<Self, KernelError> {
+        let s = s.into();
+        validate_non_control_utf8(&s, 128, "session_id")?;
+        Ok(Self(s))
+    }
+
     /// Borrow inner string slice.
     pub fn as_str(&self) -> &str {
         &self.0
@@ -229,6 +238,14 @@ impl AuthorId {
     pub fn parse(s: impl Into<String>) -> Result<Self, KernelError> {
         let s = s.into();
         validate_identity(&s, 128, "author_id")?;
+        Ok(Self(s))
+    }
+
+    /// Decode an identity already persisted in the store: the original non-control/length rules only,
+    /// so rows written before the canonical-whitespace rule stay readable (never use for ingress).
+    pub(crate) fn parse_stored(s: impl Into<String>) -> Result<Self, KernelError> {
+        let s = s.into();
+        validate_non_control_utf8(&s, 128, "author_id")?;
         Ok(Self(s))
     }
 

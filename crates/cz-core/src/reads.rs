@@ -15,12 +15,12 @@ use crate::items::row_to_item_record;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::scopes::scope_chain_hash;
 use crate::seams::{Clock, Entropy, WorkspaceFs};
+use crate::search::filter_visible_source_ids;
 use crate::tokenizer::tokenize_identifiers;
-use crate::traces::citation_counts_since;
 use crate::types::{
-    EpochMs, EventCursor, EventId, EventPage, EventRecord, GetEventsRequest, ItemId, ItemRecord,
-    ListEventsRequest, ListItemsRequest, RequestContext, ScopeChainRequest, ScopeId, ScopeStats,
-    ScopeStatsReport, validate_kind,
+    EpochMs, EventCursor, EventId, EventPage, EventRecord, GetEventsRequest, ItemCursor, ItemId,
+    ItemPage, ItemRecord, ListEventsRequest, ListItemsRequest, RequestContext, ScopeChainRequest,
+    ScopeId, ScopeStats, ScopeStatsReport, validate_kind,
 };
 
 const MAX_LIST_EVENTS_LIMIT: usize = 100;
@@ -42,13 +42,21 @@ const SQL_EVENTS_BY_IDS: &str = scoped_events_sql!(
     "WHERE id IN (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60)"
 );
 
+/// `?1` kind (nullable), `?2` pinned (nullable), `?3` limit, `?4..=?6` keyset cursor `(depth, updated_at, id)` (all NULL = first page).
 const SQL_LIST_ITEMS: &str = "SELECT id, scope_id, kind, pinned, status, trust_tier, root_id,
         title, body, tags, supersedes_id, corrects_id, source_ids,
-        meta_json, updated_at
+        meta_json, updated_at, scope_depth
  FROM scoped_items
  WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR pinned = ?2)
+   AND (?4 IS NULL OR scope_depth > ?4
+        OR (scope_depth = ?4 AND (updated_at < ?5 OR (updated_at = ?5 AND id > ?6))))
  ORDER BY scope_depth ASC, updated_at DESC, id ASC
  LIMIT ?3";
+
+/// Visible Item rows citing `id`'s traces: `?1` since, scoped to the caller's resolved Scope Chain.
+const SQL_CHAIN_CITATIONS: &str = "SELECT cited_ids_json FROM traces
+ WHERE created_at >= ?1 AND cited_ids_json IS NOT NULL
+   AND scope_id IN (SELECT scope_id FROM _ctx_scopes)";
 
 fn invalid_limit(what: &str, max: usize, got: usize) -> KernelError {
     KernelError::InvalidInput(format!("{what} limit must be 1..={max}, got {got}"))
@@ -212,21 +220,24 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         let ordered: Vec<&EventId> = req.event_ids.iter().filter(|id| seen.insert(id)).collect();
 
         let mut found: BTreeMap<EventId, EventRecord> = BTreeMap::new();
-        for chunk in ordered.chunks(IN_CHUNK) {
-            let mut stmt = handle.prepare_trusted(TrustedSql(SQL_EVENTS_BY_IDS))?;
-            let binds: Vec<SqlValue> = (0..IN_CHUNK)
-                .map(|slot| {
-                    chunk
-                        .get(slot)
-                        .map_or(SqlValue::Null, |id| SqlValue::Text(id.as_str().to_owned()))
-                })
-                .collect();
-            let rows = stmt.query_map(params_from_iter(binds.iter()), row_to_event_record)?;
-            for row in rows {
-                let ev = row??;
-                found.insert(ev.id.clone(), ev);
+        handle.read_snapshot(|| {
+            for chunk in ordered.chunks(IN_CHUNK) {
+                let mut stmt = handle.prepare_trusted(TrustedSql(SQL_EVENTS_BY_IDS))?;
+                let binds: Vec<SqlValue> = (0..IN_CHUNK)
+                    .map(|slot| {
+                        chunk
+                            .get(slot)
+                            .map_or(SqlValue::Null, |id| SqlValue::Text(id.as_str().to_owned()))
+                    })
+                    .collect();
+                let rows = stmt.query_map(params_from_iter(binds.iter()), row_to_event_record)?;
+                for row in rows {
+                    let ev = row??;
+                    found.insert(ev.id.clone(), ev);
+                }
             }
-        }
+            Ok(())
+        })?;
 
         Ok(ordered
             .into_iter()
@@ -234,11 +245,12 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .collect())
     }
 
-    /// Scoped read of visible L0/L1 Items ordered `(scope_depth ASC, updated_at DESC, id ASC)` (`CON-06`, `PRV-06`).
+    /// Keyset-paginated scoped read of visible L0/L1 Items ordered `(scope_depth ASC, updated_at DESC, id ASC)` (`CON-06`, `PRV-06`).
     ///
-    /// `kind` and `pinned` filters apply before `LIMIT`. With `pinned = Some(true)` the order equals
-    /// the Zone 1 pin order.
-    pub fn list_items(&self, req: ListItemsRequest) -> Result<Vec<ItemRecord>, KernelError> {
+    /// `kind` and `pinned` filters apply before `LIMIT`; `cursor` is exclusive. With `pinned = Some(true)`
+    /// the concatenated pages equal the Zone 1 pin order. `source_ids` keep external references and drop
+    /// Event/Item ids the caller cannot see, exactly as `search` does.
+    pub fn list_items(&self, req: ListItemsRequest) -> Result<ItemPage, KernelError> {
         if req.limit == 0 || req.limit > MAX_LIST_ITEMS_LIMIT {
             return Err(invalid_limit("list_items", MAX_LIST_ITEMS_LIMIT, req.limit));
         }
@@ -247,20 +259,62 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         }
         let (handle, _resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
 
-        let mut stmt = handle.prepare_trusted(TrustedSql(SQL_LIST_ITEMS))?;
-        let rows = stmt.query_map(
-            params![
-                req.kind.as_deref(),
-                req.pinned.map(i64::from),
-                i64::try_from(req.limit).unwrap_or(i64::MAX)
-            ],
-            row_to_item_record,
-        )?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row??);
-        }
-        Ok(out)
+        let (depth, updated_at, item_id) = match &req.cursor {
+            Some(c) => (
+                SqlValue::Integer(i64::try_from(c.scope_depth).unwrap_or(i64::MAX)),
+                SqlValue::Integer(c.updated_at.0),
+                SqlValue::Text(c.item_id.as_str().to_owned()),
+            ),
+            None => (SqlValue::Null, SqlValue::Null, SqlValue::Null),
+        };
+        // Fetch one extra row to compute `next_cursor` without a second query.
+        let fetch = i64::try_from(req.limit.saturating_add(1)).unwrap_or(i64::MAX);
+
+        handle.read_snapshot(|| {
+            let mut stmt = handle.prepare_trusted(TrustedSql(SQL_LIST_ITEMS))?;
+            let rows = stmt.query_map(
+                params![
+                    req.kind.as_deref(),
+                    req.pinned.map(i64::from),
+                    fetch,
+                    depth,
+                    updated_at,
+                    item_id
+                ],
+                |row| Ok((row_to_item_record(row)?, row.get::<_, i64>(15)?)),
+            )?;
+            let mut items: Vec<(ItemRecord, i64)> = Vec::with_capacity(req.limit + 1);
+            for row in rows {
+                let (record, depth) = row?;
+                items.push((record?, depth));
+            }
+            drop(stmt);
+
+            let has_more = items.len() > req.limit;
+            items.truncate(req.limit);
+            let next_cursor = match items.last() {
+                Some((last, depth)) if has_more => Some(ItemCursor {
+                    scope_depth: usize::try_from(*depth).unwrap_or(0),
+                    updated_at: last.updated_at,
+                    item_id: last.id.clone(),
+                }),
+                _ => None,
+            };
+            let mut records = Vec::with_capacity(items.len());
+            for (mut record, _) in items {
+                record.source_ids = filter_visible_source_ids(
+                    &handle,
+                    std::mem::take(&mut record.source_ids),
+                    None,
+                    true,
+                )?;
+                records.push(record);
+            }
+            Ok(ItemPage {
+                items: records,
+                next_cursor,
+            })
+        })
     }
 
     /// Exact per-Scope visible counts and top-5 tokens, matching the v3 Zone 1 Memory Map data (`CON-06`, `PRV-06`).
@@ -273,15 +327,16 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     ) -> Result<ScopeStatsReport, KernelError> {
         let (handle, resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
         Ok(ScopeStatsReport {
-            scopes: collect_scope_stats(&handle, &resolved)?,
+            scopes: handle.read_snapshot(|| collect_scope_stats(&handle, &resolved))?,
             scope_chain_hash: scope_chain_hash(&resolved),
         })
     }
 
-    /// Count historical citations since `since` for the caller-visible subset of `item_ids` (`ZON-01`).
+    /// Count citations since `since` for the caller-visible subset of `item_ids` (`ZON-01`).
     ///
-    /// Counting matches the v3 Zone 1 overflow ranking (`traces.cited_ids_json`, `created_at >= since`).
-    /// IDs that are invisible, nonexistent or uncited get no entry.
+    /// Only Traces recorded in the caller's resolved Scope Chain count, so sibling-Scope activity never
+    /// leaks. IDs are deduplicated and checked for visibility independently of citation history; IDs
+    /// that are invisible, nonexistent or uncited get no entry.
     pub fn citation_counts_for_items(
         &self,
         ctx: &RequestContext,
@@ -290,30 +345,41 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         since: EpochMs,
     ) -> Result<BTreeMap<ItemId, usize>, KernelError> {
         let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
-        if item_ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let counts = citation_counts_since(&handle, since)?;
+        let unique: BTreeSet<&ItemId> = item_ids.iter().collect();
 
-        let mut out: BTreeMap<ItemId, usize> = BTreeMap::new();
-        let mut stmt =
-            handle.prepare_trusted(TrustedSql("SELECT 1 FROM scoped_items WHERE id = ?1"))?;
-        for id in item_ids {
-            if out.contains_key(id) {
-                continue;
+        handle.read_snapshot(|| {
+            let mut visible: BTreeMap<&str, &ItemId> = BTreeMap::new();
+            {
+                let mut stmt = handle
+                    .prepare_trusted(TrustedSql("SELECT 1 FROM scoped_items WHERE id = ?1"))?;
+                for id in unique {
+                    if stmt
+                        .query_row(params![id.as_str()], |_| Ok(()))
+                        .optional()?
+                        .is_some()
+                    {
+                        visible.insert(id.as_str(), id);
+                    }
+                }
             }
-            let Some(&count) = counts.get(id.as_str()) else {
-                continue;
-            };
-            let visible = stmt
-                .query_row(params![id.as_str()], |_| Ok(()))
-                .optional()?
-                .is_some();
-            if visible {
-                out.insert(id.clone(), count);
+            let mut counts: BTreeMap<&str, usize> = BTreeMap::new();
+            if !visible.is_empty() {
+                let mut stmt = handle.prepare_trusted(TrustedSql(SQL_CHAIN_CITATIONS))?;
+                let rows = stmt.query_map(params![since.0], |r| r.get::<_, String>(0))?;
+                for row in rows {
+                    let cited: Vec<String> = serde_json::from_str(&row?).unwrap_or_default();
+                    for cited_id in &cited {
+                        if let Some((&id, _)) = visible.get_key_value(cited_id.as_str()) {
+                            *counts.entry(id).or_insert(0) += 1;
+                        }
+                    }
+                }
             }
-        }
-        Ok(out)
+            Ok(visible
+                .into_iter()
+                .filter_map(|(key, id)| counts.get(key).map(|c| (id.clone(), *c)))
+                .collect())
+        })
     }
 }
 
@@ -332,6 +398,107 @@ mod tests {
     };
 
     const DAY_MS: i64 = 86_400_000;
+
+    type OsKernel = Kernel<OsClock, OsWorkspaceFs, OsEntropy>;
+
+    fn save_pinned_fact(kernel: &OsKernel, scope: &ScopeId, title: &str) -> ItemId {
+        let author = AuthorId::parse("alice:human").unwrap();
+        let save_ctx = RequestContext::new(
+            None,
+            author.clone(),
+            ChannelName::parse("cli").unwrap(),
+            ScopeChainRequest::single(scope.clone()),
+            None,
+        );
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: save_ctx,
+                scope: scope.clone(),
+                kind: "fact".to_owned(),
+                title: title.to_owned(),
+                body: format!("{title} body"),
+                tags: String::new(),
+                pinned: true,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: serde_json::json!({}),
+                approval: Some(HumanApproval::from_explicit_human(author, "test").unwrap()),
+            })
+            .unwrap()
+            .item
+            .id
+    }
+
+    /// Inside `read_snapshot` a concurrent commit stays invisible to later statements; outside it the
+    /// same handle sees the new row (the hazard the multi-statement reads must not have).
+    #[test]
+    fn read_snapshot_pins_one_wal_snapshot_across_statements() {
+        let dir = TempDir::new().unwrap();
+        let kernel = Kernel::open(
+            KernelConfig::for_db(dir.path().join("store.db")),
+            OsClock::new(),
+            OsWorkspaceFs,
+            OsEntropy,
+        )
+        .unwrap();
+        let ws = ScopeId::parse("ws:a").unwrap();
+        kernel
+            .ensure_scope(EnsureScopeRequest {
+                id: ws.clone(),
+                parent_id: None,
+                ephemeral: false,
+                protected: false,
+            })
+            .unwrap();
+        let ctx = RequestContext::new(
+            None,
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("cli").unwrap(),
+            ScopeChainRequest::single(ws.clone()),
+            None,
+        );
+        let count = |handle: &SandboxedReadHandle| -> i64 {
+            handle
+                .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM scoped_items"))
+                .unwrap()
+                .query_row([], |r| r.get(0))
+                .unwrap()
+        };
+        let open = || {
+            kernel
+                .open_read_handle(&ScopeChainRequest::single(ws.clone()), ctx.binding())
+                .unwrap()
+                .0
+        };
+
+        let plain = open();
+        assert_eq!(count(&plain), 0);
+        save_pinned_fact(&kernel, &ws, "one");
+        assert_eq!(
+            count(&plain),
+            1,
+            "without a read transaction the handle drifts"
+        );
+
+        let snap = open();
+        let (before, after) = snap
+            .read_snapshot(|| {
+                let before = count(&snap);
+                save_pinned_fact(&kernel, &ws, "two");
+                Ok((before, count(&snap)))
+            })
+            .unwrap();
+        assert_eq!((before, after), (1, 1));
+        assert_eq!(
+            count(&snap),
+            2,
+            "the next statement outside the snapshot sees the commit"
+        );
+    }
 
     /// `citation_counts_for_items` must return exactly the legacy `citation_counts_last_30_days`
     /// counts for every caller-visible id (the Zone 1 overflow ranking input), and nothing else.
@@ -358,45 +525,14 @@ mod tests {
                 })
                 .unwrap();
         }
-        let author = AuthorId::parse("alice:human").unwrap();
         let ctx = RequestContext::new(
             None,
-            author.clone(),
+            AuthorId::parse("alice:human").unwrap(),
             ChannelName::parse("cli").unwrap(),
             ScopeChainRequest::single(ws.clone()),
             None,
         );
-        let approval = HumanApproval::from_explicit_human(author, "test").unwrap();
-        let save = |scope: &ScopeId, title: &str| {
-            let save_ctx = RequestContext::new(
-                None,
-                AuthorId::parse("alice:human").unwrap(),
-                ChannelName::parse("cli").unwrap(),
-                ScopeChainRequest::single(scope.clone()),
-                None,
-            );
-            kernel
-                .save_item(SaveItemRequest {
-                    ctx: save_ctx,
-                    scope: scope.clone(),
-                    kind: "fact".to_owned(),
-                    title: title.to_owned(),
-                    body: format!("{title} body"),
-                    tags: String::new(),
-                    pinned: true,
-                    supersedes_id: None,
-                    corrects_id: None,
-                    source_ids: Vec::new(),
-                    relies_on: Vec::new(),
-                    root_id: None,
-                    anchors: Vec::new(),
-                    meta: serde_json::json!({}),
-                    approval: Some(approval.clone()),
-                })
-                .unwrap()
-                .item
-                .id
-        };
+        let save = |scope: &ScopeId, title: &str| save_pinned_fact(&kernel, scope, title);
         let visible: Vec<ItemId> = (0..4).map(|n| save(&ws, &format!("Visible {n}"))).collect();
         let foreign_id = save(&foreign, "Foreign");
 

@@ -241,9 +241,28 @@ fn scoring_profile_validation_rejects_non_finite_negative_and_out_of_range_value
     invalid(|p| {
         p.event_kind_bonuses.insert("bad\nkind".to_owned(), 0.1);
     });
+    // Individually finite bonuses must not sum to infinity: each bonus is capped at 10.0.
+    invalid(|p| {
+        p.item_base_bonus = f64::MAX;
+        p.item_kind_bonuses.insert("rule".to_owned(), f64::MAX);
+    });
+    invalid(|p| p.event_base_bonus = f64::MAX);
+    invalid(|p| p.item_base_bonus = 10.01);
+    invalid(|p| {
+        p.event_kind_bonuses.insert("outcome".to_owned(), 10.01);
+    });
     invalid(|p| p.mmr_lambda = f64::NAN);
     invalid(|p| p.mmr_lambda = -0.01);
     invalid(|p| p.mmr_lambda = 1.01);
+
+    let mut at_cap = ScoringProfile {
+        item_base_bonus: 10.0,
+        event_base_bonus: 10.0,
+        ..ScoringProfile::default()
+    };
+    at_cap.item_kind_bonuses.insert("rule".to_owned(), 10.0);
+    at_cap.validate().unwrap();
+    assert!((at_cap.item_base_bonus + at_cap.item_kind_bonuses["rule"]).is_finite());
 
     for lambda in [0.0, 1.0] {
         ScoringProfile {
@@ -518,4 +537,32 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
         .unwrap();
     assert!(receipt.skipped_echo_only);
     assert!(receipt.event_id.is_none());
+}
+
+/// A marker whose last character is not alphanumeric would never match its own closing `\b` and
+/// silently leave the echoed block in place, so it is rejected at construction.
+#[test]
+fn echo_markers_reject_trailing_non_alphanumeric_tags_and_labels() {
+    for bad in ["tag-", "tag_", "a-b-", "scratch_"] {
+        assert!(EchoMarker::xml_tag(bad).is_err(), "{bad}");
+        assert!(
+            EchoMarker::XmlTag {
+                tag: bad.to_owned()
+            }
+            .validate()
+            .is_err(),
+            "{bad}"
+        );
+    }
+    for bad in ["note-", "note ", "note_", "A B-"] {
+        assert!(EchoMarker::html_comment_block(bad).is_err(), "{bad:?}");
+        assert!(EchoMarker::html_comment_single(bad).is_err(), "{bad:?}");
+    }
+    for good in ["t", "tag-1", "scratch-pad", "a_b"] {
+        EchoMarker::xml_tag(good).unwrap();
+    }
+    for good in ["note", "MEM L0 TOC", "a-b c"] {
+        EchoMarker::html_comment_block(good).unwrap();
+        EchoMarker::html_comment_single(good).unwrap();
+    }
 }

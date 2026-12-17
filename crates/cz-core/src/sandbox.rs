@@ -287,6 +287,18 @@ impl SandboxedReadHandle {
         Ok((handle, resolved))
     }
 
+    /// Run `f` inside one deferred read transaction so every statement it issues sees the same WAL
+    /// snapshot; concurrent commits cannot change visibility between the statements.
+    pub(crate) fn read_snapshot<T>(
+        &self,
+        f: impl FnOnce() -> Result<T, KernelError>,
+    ) -> Result<T, KernelError> {
+        let tx = self.conn.unchecked_transaction()?;
+        let out = f()?;
+        tx.commit()?;
+        Ok(out)
+    }
+
     /// Prepare a compile-time-constant internal query against scoped views.
     pub(crate) fn prepare_trusted(
         &self,

@@ -166,9 +166,9 @@ pub(crate) fn read_session_state(
     }
 
     Ok(SessionState {
-        session_id: SessionId::parse(sid)?,
+        session_id: SessionId::parse_stored(sid)?,
         scope_id: ScopeId::parse(scope_raw)?,
-        author_id: AuthorId::parse(author_raw)?,
+        author_id: AuthorId::parse_stored(author_raw)?,
         tainted: tainted_i != 0,
         taint_reason,
         tainted_at: tainted_at.map(EpochMs),
@@ -656,7 +656,7 @@ pub(crate) fn read_turn(
         .transpose()?;
 
     Ok(Some(SessionTurn {
-        session_id: SessionId::parse(sid)?,
+        session_id: SessionId::parse_stored(sid)?,
         turn_id,
         trace_ids,
         cursor,

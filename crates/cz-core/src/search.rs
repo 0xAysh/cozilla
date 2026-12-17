@@ -531,9 +531,12 @@ fn build_candidate(
     let trust_tier = TrustTier::parse_db(&raw.trust_raw)?;
 
     let source_ids = match raw.source_ids_raw.as_deref() {
-        Some(source_ids_raw) => {
-            filter_visible_source_ids(handle, source_ids_raw, opts.exclude_session_id)?
-        }
+        Some(source_ids_raw) => filter_visible_source_ids(
+            handle,
+            serde_json::from_str(source_ids_raw).unwrap_or_default(),
+            opts.exclude_session_id,
+            false,
+        )?,
         None => Vec::new(),
     };
 
@@ -704,13 +707,16 @@ pub fn compact_snippet(text: &str, max_bytes: usize) -> String {
 
 /// Filter an Item's stored `source_ids` through the current `SandboxedReadHandle`'s scoped views
 /// so tombstoned, tainted, out-of-scope, or (in Gate) same-session Event pointers are never leaked (`STO-09`).
-fn filter_visible_source_ids(
+///
+/// References that are not Kernel ids (`ev_`/`it_`) are external pointers: retrieval drops them
+/// (`keep_external = false`, v3 behavior) while `list_items` keeps them.
+pub(crate) fn filter_visible_source_ids(
     handle: &SandboxedReadHandle,
-    source_ids_raw: &str,
+    source_ids: Vec<String>,
     exclude_session_id: Option<&SessionId>,
+    keep_external: bool,
 ) -> Result<Vec<String>, KernelError> {
-    let parsed: Vec<String> = serde_json::from_str(source_ids_raw).unwrap_or_default();
-    if parsed.is_empty() {
+    if source_ids.is_empty() {
         return Ok(Vec::new());
     }
     let excl_sid = exclude_session_id.map(SessionId::as_str);
@@ -722,22 +728,22 @@ fn filter_visible_source_ids(
     let mut it_stmt =
         handle.prepare_trusted(TrustedSql("SELECT 1 FROM scoped_items WHERE id = ?1"))?;
 
-    let mut visible = Vec::with_capacity(parsed.len());
-    for src in parsed {
-        if src.starts_with("ev_") {
-            if ev_stmt
+    let mut visible = Vec::with_capacity(source_ids.len());
+    for src in source_ids {
+        let keep = if src.starts_with("ev_") {
+            ev_stmt
                 .query_row(params![&src, excl_sid], |_| Ok(true))
                 .optional()?
                 .unwrap_or(false)
-            {
-                visible.push(src);
-            }
-        } else if src.starts_with("it_")
-            && it_stmt
+        } else if src.starts_with("it_") {
+            it_stmt
                 .query_row(params![&src], |_| Ok(true))
                 .optional()?
                 .unwrap_or(false)
-        {
+        } else {
+            keep_external
+        };
+        if keep {
             visible.push(src);
         }
     }
