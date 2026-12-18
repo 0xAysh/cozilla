@@ -151,3 +151,52 @@ fn code_span_relocation_in_repeated_file_picks_nearest_lower_match() {
         Some(json!({"path": "src/dup.rs", "start_line": 2_498, "end_line": 2_499}))
     );
 }
+
+fn markdown_section(path: &str, heading: &str) -> AnchorInput {
+    AnchorInput {
+        verifier: "markdown_section".to_owned(),
+        ref_json: json!({"path": path, "heading": heading}),
+        fingerprint: None,
+    }
+}
+
+#[test]
+fn markdown_section_ignores_headings_inside_fenced_code_blocks() {
+    for fence in ["```", "~~~"] {
+        let fx = Fixture::new();
+        let doc = |tail: &str| {
+            format!(
+                "# Guide\n## Usage\nIntro prose.\n{fence}md\n## Example\ncode\n{fence}\n{tail}\n## Next\nOther."
+            )
+        };
+        fx.write("docs/guide.md", &doc("Closing prose."));
+        let (status, _) = fx.verify_after(markdown_section("docs/guide.md", "## Usage"), |fx| {
+            fx.write("docs/guide.md", &doc("Edited prose."));
+        });
+        assert_eq!(
+            status,
+            Some(AnchorStatus::Drifted),
+            "prose after a fenced `## Example` ({fence}) belongs to the section"
+        );
+    }
+}
+
+#[test]
+fn markdown_section_heading_inside_fence_is_not_a_section() {
+    let fx = Fixture::new();
+    fx.write(
+        "docs/fenced.md",
+        "# Doc\n```\n## Example\nfenced\n```\n## Example\nReal body.",
+    );
+    let (status, _) = fx.verify_after(markdown_section("docs/fenced.md", "## Example"), |fx| {
+        fx.write(
+            "docs/fenced.md",
+            "# Doc\n```\n## Example\nfenced edit\n```\n## Example\nReal body.",
+        );
+    });
+    assert_eq!(
+        status,
+        Some(AnchorStatus::Current),
+        "the fenced heading must not be matched; the real section is unchanged"
+    );
+}

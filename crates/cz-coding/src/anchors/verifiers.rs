@@ -306,20 +306,53 @@ fn parse_markdown_section_ref(ref_json: &Value) -> Option<MarkdownSectionRef<'_>
     })
 }
 
-/// Extract lines forming the body of `trimmed_heading` until the next heading of level `<= level` or EOF.
+/// Code fence marker `(char, run length)` when `line` opens with `>= 3` backticks or tildes.
+fn fence_marker(line: &str) -> Option<(u8, usize)> {
+    let trimmed = line.trim_start();
+    let c = *trimmed.as_bytes().first()?;
+    if c != b'`' && c != b'~' {
+        return None;
+    }
+    let run = trimmed.bytes().take_while(|&b| b == c).count();
+    (run >= 3).then_some((c, run))
+}
+
+/// Per-line flag: `true` for lines outside fenced code blocks (fence delimiters count as inside).
+/// A fence closes on a line of only the opening character, at least as long as the opening run.
+fn outside_fences(lines: &[&str]) -> Vec<bool> {
+    let mut open: Option<(u8, usize)> = None;
+    lines
+        .iter()
+        .map(|line| match (open, fence_marker(line)) {
+            (None, None) => true,
+            (None, Some(marker)) => {
+                open = Some(marker);
+                false
+            }
+            (Some((c, n)), Some((mc, mn))) if mc == c && mn >= n && line.trim().len() == mn => {
+                open = None;
+                false
+            }
+            (Some(_), _) => false,
+        })
+        .collect()
+}
+
+/// Extract lines forming the body of `trimmed_heading` until the next heading of level `<= level`
+/// or EOF, ignoring heading-like lines inside fenced code blocks.
 fn extract_markdown_section<'a>(
     lines: &'a [&'a str],
     trimmed_heading: &str,
     level: usize,
 ) -> Option<&'a [&'a str]> {
-    let start_idx = lines
-        .iter()
-        .position(|line| line.trim() == trimmed_heading)?;
+    let outside = outside_fences(lines);
+    let start_idx = (0..lines.len()).find(|&i| outside[i] && lines[i].trim() == trimmed_heading)?;
     let body_start = start_idx + 1;
-    let body_end = lines[body_start..]
-        .iter()
-        .position(|line| parse_markdown_heading_level(line).is_some_and(|lvl| lvl <= level))
-        .map_or(lines.len(), |offset| body_start + offset);
+    let body_end = (body_start..lines.len())
+        .find(|&i| {
+            outside[i] && parse_markdown_heading_level(lines[i]).is_some_and(|lvl| lvl <= level)
+        })
+        .unwrap_or(lines.len());
     Some(&lines[body_start..body_end])
 }
 
