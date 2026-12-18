@@ -313,12 +313,16 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                     .or_else(|| tool_input.get("path"))
                     .and_then(Value::as_str)
                 && let Ok(resource) = ResourceKey::parse(format!("file:{path}"))
-            {
-                let _ = kernel.record_watched_resources(
+                && let Err(error) = kernel.record_watched_resources(
                     session_id,
                     &scope_chain.primary,
                     &author,
                     &[resource],
+                )
+            {
+                let _ = writeln!(
+                    io.stderr,
+                    "mem hook warning: failed recording watched resource: {error}"
                 );
             }
 

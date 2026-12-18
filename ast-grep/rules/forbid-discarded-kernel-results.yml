@@ -1,0 +1,16 @@
+id: forbid-discarded-kernel-results
+language: rust
+severity: error
+message: "Kernel / CodingHarness results MUST NOT be discarded with `let _ =`; propagate with `?` or report the error (e.g. a `mem hook warning:` line)."
+note: "A silently dropped kernel error hides failed writes from users and from tests."
+files:
+  - crates/cz-coding/src/**/*.rs
+  - crates/cz-mcp/src/**/*.rs
+  - crates/cz-cli/src/**/*.rs
+rule:
+  any:
+    - pattern: let _ = $RECV.$METHOD($$$ARGS);
+    - pattern: _ = $RECV.$METHOD($$$ARGS);
+constraints:
+  RECV:
+    regex: "(?i)(kernel|harness)$"
