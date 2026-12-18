@@ -2,14 +2,14 @@
 //!
 //! Compiles a worktree-specific Zone-2 `<mem-recall op="resume">` handoff packet bounded strictly
 //! to `<= 650` estimated tokens (`ENG-04`), built 100% on `cz-core`'s public `Kernel` interface
-//! and `cz-coding::anchors::verify_freshness`.
+//! and `cz-coding::anchors::verify_capped`.
 
 mod render;
 #[cfg(test)]
 mod tests;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 
 use cz_core::{
     AnchorStatus, AuthorId, Clock, Entropy, EventId, EventRecord, GetEventsRequest, ItemId,
@@ -19,7 +19,9 @@ use cz_core::{
 };
 use serde_json::Value;
 
-use crate::anchors::{ItemFreshness, verify_freshness};
+use crate::anchors::{
+    AnchorVerdict, CappedVerification, MAX_VERIFIED_ANCHORED_ITEMS, verify_capped,
+};
 use crate::types::{EventPointer, ItemSummary, ResumeRequest, ResumeResponse, WorkspaceSource};
 use crate::zones::MAX_CONFLICT_RETRIES;
 
@@ -29,7 +31,6 @@ use self::render::{
     normalize_multiline, render_resume_packet, sanitize_inline, truncate_body_to_tokens,
 };
 
-const MAX_ANCHOR_VERIFY_ITEMS: usize = 12;
 const MAX_ANTI_PATTERNS: usize = 3;
 const MAX_RECENT_PRIMARY_EVENTS: usize = 3;
 const MAX_CHECKPOINT_SOURCE_EVENTS: usize = 128;
@@ -160,7 +161,7 @@ fn compile<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     // 4. Resolve checkpoint freshness + body (withhold if Missing; truncate only if > 320 tokens).
     let checkpoint_resolved = checkpoint_item.map(|item| {
-        let anchor_status = freshness.get(&item.id).map(|f| f.status);
+        let anchor_status = resume_anchor_status(&freshness, &item.id);
         let body = if anchor_status == Some(AnchorStatus::Missing) {
             WITHHELD_CHECKPOINT_BODY.to_owned()
         } else {
@@ -188,7 +189,7 @@ fn compile<C: Clock, F: WorkspaceFs, E: Entropy>(
         if anti_pattern_candidates.len() >= MAX_ANTI_PATTERNS {
             break;
         }
-        let anchor_status = freshness.get(&item.id).map(|f| f.status);
+        let anchor_status = resume_anchor_status(&freshness, &item.id);
         if anchor_status == Some(AnchorStatus::Missing) {
             continue;
         }
@@ -308,7 +309,7 @@ fn load_anti_pattern_candidates<C: Clock, F: WorkspaceFs, E: Entropy>(
     scope_chain: &ScopeChainRequest,
     checkpoint: Option<&ItemRecord>,
 ) -> Result<Vec<ItemRecord>, KernelError> {
-    let slots = MAX_ANCHOR_VERIFY_ITEMS.saturating_sub(usize::from(checkpoint.is_some()));
+    let slots = MAX_VERIFIED_ANCHORED_ITEMS.saturating_sub(usize::from(checkpoint.is_some()));
     if slots == 0 {
         return Ok(Vec::new());
     }
@@ -372,22 +373,24 @@ fn verify_resume_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     scope_chain: &ScopeChainRequest,
     checkpoint: Option<&ItemRecord>,
     anti_patterns: &[ItemRecord],
-) -> Result<BTreeMap<ItemId, ItemFreshness>, KernelError> {
-    let mut item_ids: Vec<ItemId> = Vec::with_capacity(MAX_ANCHOR_VERIFY_ITEMS);
-    if let Some(cp) = checkpoint {
-        item_ids.push(cp.id.clone());
+) -> Result<CappedVerification, KernelError> {
+    let item_ids: Vec<ItemId> = checkpoint
+        .into_iter()
+        .chain(anti_patterns)
+        .map(|item| item.id.clone())
+        .collect();
+    verify_capped(kernel, ctx, scope_chain, &item_ids)
+}
+
+/// Live anchor status for a resume Item. The candidate pool is capped at
+/// `MAX_VERIFIED_ANCHORED_ITEMS`, so `Unverified` cannot occur; if it ever did, it is treated as
+/// `Missing` so the Item is withheld or excluded rather than rendered unchecked (`INV-02`).
+fn resume_anchor_status(capped: &CappedVerification, id: &ItemId) -> Option<AnchorStatus> {
+    match capped.verdict(id) {
+        AnchorVerdict::Verified(fresh) => Some(fresh.status),
+        AnchorVerdict::Unanchored => None,
+        AnchorVerdict::Unverified => Some(AnchorStatus::Missing),
     }
-    for item in anti_patterns {
-        if item_ids.len() >= MAX_ANCHOR_VERIFY_ITEMS {
-            break;
-        }
-        item_ids.push(item.id.clone());
-    }
-    if item_ids.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let listed = kernel.list_anchors_for_items(ctx, scope_chain, &item_ids)?;
-    verify_freshness(kernel, ctx, scope_chain, listed)
 }
 
 fn load_checkpoint_source_events<C: Clock, F: WorkspaceFs, E: Entropy>(
