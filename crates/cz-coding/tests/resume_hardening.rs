@@ -4,40 +4,21 @@
 
 use cz_coding::{CodingHarness, ResumeRequest, ResumeResponse, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, IngestReceipt, IngestRequest,
-    Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TokenCount,
-    WorkspaceSnapshot,
+    AuthorId, ChannelName, Clock, EpochMs, IngestReceipt, IngestRequest, RequestContext,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TokenCount, WorkspaceSnapshot,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, chain, ensure_scope, item_request, open_sim_kernel, save_item_after,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-const START_MS: i64 = 1_765_000_000_000;
-
 fn open(dir: &TempDir) -> SimKernel {
-    Kernel::open(
+    open_sim_kernel(
         coding_kernel_config(dir.path().join("store.db")),
-        SimClock::new(START_MS),
-        SimWorkspaceFs::new(),
-        SimEntropy::new(0x5EED),
+        START_MS,
+        0x5EED,
     )
-    .unwrap()
-}
-
-fn ensure_scope(kernel: &SimKernel, id: &str, parent: Option<&str>) {
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: ScopeId::parse(id).unwrap(),
-            parent_id: parent.map(|p| ScopeId::parse(p).unwrap()),
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-}
-
-fn chain(primary: &str) -> ScopeChainRequest {
-    ScopeChainRequest::single(ScopeId::parse(primary).unwrap())
 }
 
 fn ctx(primary: &str) -> RequestContext {
@@ -45,7 +26,7 @@ fn ctx(primary: &str) -> RequestContext {
         Some(SessionId::parse("sess_resume").unwrap()),
         AuthorId::parse("alice:codex").unwrap(),
         ChannelName::parse("cli").unwrap(),
-        chain(primary),
+        chain(primary, &[]),
         None,
     )
 }
@@ -58,26 +39,15 @@ fn save(
     body: &str,
     source_ids: Vec<String>,
 ) {
-    kernel.clock().advance_ms(5);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx(scope),
-            scope: ScopeId::parse(scope).unwrap(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            body: body.to_owned(),
-            tags: String::new(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids,
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: None,
-        })
-        .unwrap();
+    let request = SaveItemRequest {
+        kind: kind.to_owned(),
+        body: body.to_owned(),
+        tags: String::new(),
+        source_ids,
+        approval: None,
+        ..item_request(&ctx(scope), scope, title)
+    };
+    save_item_after(kernel, 5, request);
 }
 
 fn ingest(
@@ -121,7 +91,7 @@ fn resume(
         .unwrap()
         .resume(ResumeRequest {
             ctx: ctx(primary),
-            scope_chain: chain(primary),
+            scope_chain: chain(primary, &[]),
             workspace_snapshot,
         })
         .unwrap()

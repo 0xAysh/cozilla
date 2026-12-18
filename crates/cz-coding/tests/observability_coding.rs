@@ -2,61 +2,34 @@
 
 use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, FinalizeTurnRequest, ForgetMode,
-    GateCandidatesPayload, GateDecisionReason, HumanApproval, IngestRequest, Kernel, KernelError,
-    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId,
-    SliceRequest, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind,
+    AuthorId, ChannelName, Clock, EpochMs, FinalizeTurnRequest, ForgetMode, GateCandidatesPayload,
+    GateDecisionReason, IngestRequest, Kernel, KernelError, RequestContext, SaveItemRequest,
+    ScopeChainRequest, SearchRequest, SessionId, SliceRequest, TombstoneTarget, TraceFeedback,
+    TraceId, TraceOpKind,
+};
+use cz_testkit::kernel_fixtures::{
+    SimKernel, approval, chain, ctx_on_channel, ensure_scope, temp_sim_kernel,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
 use tempfile::TempDir;
 
-fn open_test_kernel(model_id: &str) -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let mut config = coding_kernel_config(db_path);
-    config.default_model_id = model_id.to_owned();
-    let kernel = Kernel::open(
-        config,
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
+fn open_test_kernel(model_id: &str) -> (TempDir, SimKernel) {
+    temp_sim_kernel(|db_path| {
+        let mut config = coding_kernel_config(db_path);
+        config.default_model_id = model_id.to_owned();
+        config
+    })
 }
 
 fn ctx_for(scope: &str, sid: &str, channel: &str) -> RequestContext {
-    RequestContext::new(
-        Some(SessionId::parse(sid).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse(channel).unwrap(),
-        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "obs-test").unwrap()
-}
-
-fn ensure_scope(kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>, name: &str) -> ScopeId {
-    let scope = ScopeId::parse(name).unwrap();
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope.clone(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-    scope
+    ctx_on_channel(Some(sid), channel, chain(scope, &[]))
 }
 
 #[test]
 fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
     let (_dir, kernel) = open_test_kernel("claude-opus-5-5");
-    let scope = ensure_scope(&kernel, "repo:obs");
+    let scope = ensure_scope(&kernel, "repo:obs", None);
     let ctx = ctx_for("repo:obs", "sess_obs", "claude-code");
 
     // 1. save_item atomically records an `op_kind = "save"` trace without copying free-form kind.
@@ -217,7 +190,7 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
 #[test]
 fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
     let (_dir, kernel) = open_test_kernel("claude-opus-5-5");
-    let scope = ensure_scope(&kernel, "repo:obs-gate-purge");
+    let scope = ensure_scope(&kernel, "repo:obs-gate-purge", None);
     let ctx = ctx_for("repo:obs-gate-purge", "sess_gp", "cli");
 
     let item1 = kernel
@@ -349,7 +322,7 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
 #[test]
 fn slice_traces_support_symbol_citations_and_missing_trace_returns_exit_4_and_model_backfill() {
     let (_dir, kernel) = open_test_kernel("unknown");
-    let scope = ensure_scope(&kernel, "repo:obs-slice");
+    let scope = ensure_scope(&kernel, "repo:obs-slice", None);
     let ctx = ctx_for("repo:obs-slice", "sess_sl", "claude-code");
 
     // 1. Missing trace returns TraceNotFound (CLI exit code 4, HTTP 404).
@@ -437,7 +410,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
     )
     .unwrap();
 
-    let scope = ensure_scope(&kernel, "repo:turns");
+    let scope = ensure_scope(&kernel, "repo:turns", None);
     let sid = SessionId::parse("sess_turn_main").unwrap();
     let ctx = ctx_for("repo:turns", "sess_turn_main", "claude-code");
 
@@ -790,7 +763,7 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
 
     // 3. TraceRecord::gate_payload and FeedbackReceipt (affects_replay true on gate vs false on search/save).
     let (_dir, kernel) = open_test_kernel("claude-opus-5-5");
-    let scope = ensure_scope(&kernel, "repo:typed-traces");
+    let scope = ensure_scope(&kernel, "repo:typed-traces", None);
     let ctx = ctx_for("repo:typed-traces", "sess_tt", "cli");
 
     let _saved = kernel

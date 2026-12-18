@@ -2,15 +2,15 @@
 
 use cz_coding::{CodingHarness, GateRequest, Zone1Request, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, EventId, ForgetMode, HumanApproval,
-    IngestRequest, ItemId, Kernel, ListItemsRequest, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
+    AuthorId, ChannelName, Clock, EpochMs, EventId, ForgetMode, IngestRequest, ItemId,
+    ListItemsRequest, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
+    TombstoneTarget, TrustTier,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_testkit::kernel_fixtures::{
+    SimKernel, approval, chain, ctx, ensure_scope, item_request, save_item_after, temp_sim_kernel,
+};
 use serde_json::json;
 use tempfile::TempDir;
-
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
 
 const NOW_MS: i64 = 1_765_000_000_000;
 
@@ -18,46 +18,12 @@ fn scope(s: &str) -> ScopeId {
     ScopeId::parse(s).unwrap()
 }
 
-fn chain(primary: &str) -> ScopeChainRequest {
-    ScopeChainRequest::single(scope(primary))
-}
-
 fn ctx_for(primary: &str, sid: Option<&str>) -> RequestContext {
-    RequestContext::new(
-        sid.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        chain(primary),
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "test").unwrap()
+    ctx(sid, chain(primary, &[]))
 }
 
 fn open_kernel() -> (TempDir, SimKernel) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let kernel = Kernel::open(
-        coding_kernel_config(db_path),
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
-}
-
-fn ensure(kernel: &SimKernel, id: &str, parent: Option<&str>) {
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope(id),
-            parent_id: parent.map(scope),
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
+    temp_sim_kernel(coding_kernel_config)
 }
 
 /// Ingest one Event and advance the clock so ULIDs sort in insertion order.
@@ -108,28 +74,14 @@ fn save_item(
     tags: &str,
     pinned: bool,
 ) -> ItemId {
-    kernel.clock().advance_ms(1);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx_for(scope_id, None),
-            scope: scope(scope_id),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            body: format!("{title} body"),
-            tags: tags.to_owned(),
-            pinned,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap()
-        .item
-        .id
+    let request = SaveItemRequest {
+        kind: kind.to_owned(),
+        body: format!("{title} body"),
+        tags: tags.to_owned(),
+        pinned,
+        ..item_request(&ctx_for(scope_id, None), scope_id, title)
+    };
+    save_item_after(kernel, 1, request)
 }
 
 // ---------------------------------------------------------------------------
@@ -139,9 +91,9 @@ fn save_item(
 #[test]
 fn rt41_list_items_filters_before_limit_and_matches_zone1_pin_order() {
     let (_dir, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
-    ensure(&kernel, "user:secret", None);
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "user:secret", None);
 
     // Interleave scopes/kinds/pins across distinct updated_at values.
     let mut pinned_all = Vec::new();
@@ -182,7 +134,7 @@ fn rt41_list_items_filters_before_limit_and_matches_zone1_pin_order() {
         kernel
             .list_items(ListItemsRequest {
                 ctx: ctx.clone(),
-                scope_chain: chain("ws:a"),
+                scope_chain: chain("ws:a", &[]),
                 kind: kind.map(str::to_owned),
                 pinned,
                 cursor: None,
@@ -225,7 +177,7 @@ fn rt41_list_items_filters_before_limit_and_matches_zone1_pin_order() {
         .unwrap()
         .compile_zone1(Zone1Request {
             ctx: ctx.clone(),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             force_cold_refresh: true,
         })
         .unwrap();
@@ -267,12 +219,12 @@ fn memory_map_lines(toc: &str) -> Vec<String> {
 
 fn assert_stats_match_toc(kernel: &SimKernel, primary: &str, sid: &str) {
     let ctx = ctx_for(primary, Some(sid));
-    let stats = kernel.scope_stats(&ctx, &chain(primary)).unwrap();
+    let stats = kernel.scope_stats(&ctx, &chain(primary, &[])).unwrap();
     let zone1 = CodingHarness::with_default_policy(kernel)
         .unwrap()
         .compile_zone1(Zone1Request {
             ctx: ctx.clone(),
-            scope_chain: chain(primary),
+            scope_chain: chain(primary, &[]),
             force_cold_refresh: true,
         })
         .unwrap();
@@ -296,7 +248,7 @@ fn assert_stats_match_toc(kernel: &SimKernel, primary: &str, sid: &str) {
     assert_eq!(
         stats.scope_chain_hash.as_str(),
         kernel
-            .inspect_zone1_state(&ctx, &chain(primary))
+            .inspect_zone1_state(&ctx, &chain(primary, &[]))
             .unwrap()
             .warm
             .unwrap()
@@ -310,8 +262,8 @@ fn assert_stats_match_toc(kernel: &SimKernel, primary: &str, sid: &str) {
 #[test]
 fn rt41_scope_stats_matches_zone1_memory_map_tag_path() {
     let (_dir, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
 
     // Tag path: mixed case, duplicates, 1-byte tokens dropped, > 5 distinct tokens, ties.
     save_item(
@@ -335,7 +287,7 @@ fn rt41_scope_stats_matches_zone1_memory_map_tag_path() {
     ingest_event(&kernel, "ws:a", "cli", "turn", "ignoredEntity", 1);
 
     let ctx = ctx_for("ws:a", None);
-    let stats = kernel.scope_stats(&ctx, &chain("ws:a")).unwrap();
+    let stats = kernel.scope_stats(&ctx, &chain("ws:a", &[])).unwrap();
     assert_eq!(stats.scopes.len(), 2);
     let primary = &stats.scopes[0];
     assert_eq!((primary.scope_id.as_str(), primary.depth), ("ws:a", 0));
@@ -354,7 +306,7 @@ fn rt41_scope_stats_matches_zone1_memory_map_tag_path() {
 #[test]
 fn rt41_scope_stats_entity_fallback_reads_oldest_200_events_like_v3() {
     let (_dir, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
 
     // No item tags => entity fallback. The 200 OLDEST events carry "alpha"; the newest carry
     // a more frequent "omega". v3 only reads the oldest 200 (ORDER BY id ASC LIMIT 200),
@@ -367,7 +319,7 @@ fn rt41_scope_stats_entity_fallback_reads_oldest_200_events_like_v3() {
     }
 
     let ctx = ctx_for("ws:a", None);
-    let stats = kernel.scope_stats(&ctx, &chain("ws:a")).unwrap();
+    let stats = kernel.scope_stats(&ctx, &chain("ws:a", &[])).unwrap();
     assert_eq!(stats.scopes[0].event_count, 215);
     assert_eq!(stats.scopes[0].item_count, 0);
     // Ingest derives extra entity tokens, so assert on the quirk itself: only the oldest 200 rows
@@ -380,7 +332,7 @@ fn rt41_scope_stats_entity_fallback_reads_oldest_200_events_like_v3() {
 
     // Once any item tag token exists, the fallback is skipped entirely.
     save_item(&kernel, "ws:a", "fact", "Tagged", "tagged", false);
-    let stats = kernel.scope_stats(&ctx, &chain("ws:a")).unwrap();
+    let stats = kernel.scope_stats(&ctx, &chain("ws:a", &[])).unwrap();
     assert_eq!(stats.scopes[0].top_tokens, ["tagged"]);
     assert_stats_match_toc(&kernel, "ws:a", "sess_entities_2");
 }
@@ -389,7 +341,7 @@ fn rt41_scope_stats_entity_fallback_reads_oldest_200_events_like_v3() {
 fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
     let (_dir, kernel) = open_kernel();
     let primary = "repo:rc";
-    ensure(&kernel, primary, None);
+    ensure_scope(&kernel, primary, None);
     let pin_a = save_item(
         &kernel,
         primary,
@@ -407,7 +359,7 @@ fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
         true,
     );
     let ctx = ctx_for(primary, Some("sess_rc"));
-    let chain = chain(primary);
+    let chain = chain(primary, &[]);
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
     let gate_request = || GateRequest {
         ctx: ctx.clone(),
@@ -473,7 +425,7 @@ fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
 #[test]
 fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
     let (_dir, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
     let nested = |levels: usize| (1..levels).fold(json!({}), |inner, _| json!({ "k": inner }));
     let save = |meta: serde_json::Value| {
         kernel.clock().advance_ms(1);
@@ -505,7 +457,7 @@ fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
         .unwrap()
         .compile_zone1(Zone1Request {
             ctx: ctx_for("ws:a", Some("sess_deep")),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             force_cold_refresh: true,
         })
         .unwrap();
@@ -519,8 +471,8 @@ fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
 #[test]
 fn inspect_zone1_state_returns_only_pins_visible_to_the_caller() {
     let (_dir, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
-    ensure(&kernel, "user:x", None);
+    ensure_scope(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "user:x", None);
     let pin_a = save_item(&kernel, "ws:a", "rule", "Alpha rule", "alpha", true);
     let pin_x = save_item(&kernel, "user:x", "rule", "Private rule", "private", true);
     let pin_gone = save_item(&kernel, "ws:a", "rule", "Doomed rule", "doomed", true);
@@ -540,7 +492,7 @@ fn inspect_zone1_state_returns_only_pins_visible_to_the_caller() {
         )
     };
     let wide_ctx = bound(wide_chain.clone());
-    let narrow_ctx = bound(chain("ws:a"));
+    let narrow_ctx = bound(chain("ws:a", &[]));
 
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
     let zone1 = harness
@@ -557,7 +509,7 @@ fn inspect_zone1_state_returns_only_pins_visible_to_the_caller() {
 
     // (a) Narrower chain, same Session: the foreign Pin ID is neither listed nor trusted as rendered.
     let narrow = kernel
-        .inspect_zone1_state(&narrow_ctx, &chain("ws:a"))
+        .inspect_zone1_state(&narrow_ctx, &chain("ws:a", &[]))
         .unwrap();
     let warm = narrow
         .warm

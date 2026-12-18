@@ -10,36 +10,20 @@ use cz_core::{
     ItemId, ItemStatus, Kernel, KernelConfig, KernelError, RequestContext, SaveItemRequest,
     ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
 };
+use cz_testkit::kernel_fixtures::{
+    SimKernel, chain, ctx_on_channel, item_request, temp_sim_kernel,
+};
 use cz_testkit::{OracleItem, ReferenceOracle, SimClock, SimEntropy, SimWorkspaceFs};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
 
-fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let config = KernelConfig::for_db(db_path);
-    let kernel = Kernel::open(
-        config,
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
+fn open_test_kernel() -> (TempDir, SimKernel) {
+    temp_sim_kernel(KernelConfig::for_db)
 }
 
 fn ctx_for(scope: &str, extra: &[&str], channel: &str) -> RequestContext {
-    RequestContext::new(
-        Some(SessionId::parse("sess_01").unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse(channel).unwrap(),
-        ScopeChainRequest {
-            primary: ScopeId::parse(scope).unwrap(),
-            extra_roots: extra.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
-        },
-        None,
-    )
+    ctx_on_channel(Some("sess_01"), channel, chain(scope, extra))
 }
 
 fn save_req(
@@ -51,25 +35,17 @@ fn save_req(
     approval: Option<HumanApproval>,
 ) -> SaveItemRequest {
     SaveItemRequest {
-        ctx,
-        scope: ScopeId::parse(scope).unwrap(),
         kind: "fact".to_owned(),
-        title: title.to_owned(),
         body: format!("body for {title}"),
         tags: "tag1".to_owned(),
         pinned,
         supersedes_id,
-        corrects_id: None,
-        source_ids: Vec::new(),
-        relies_on: Vec::new(),
-        root_id: None,
-        anchors: Vec::new(),
-        meta: json!({}),
         approval,
+        ..item_request(&ctx, scope, title)
     }
 }
 
-fn review_scope(kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>) -> RequestContext {
+fn review_scope(kernel: &SimKernel) -> RequestContext {
     let ctx = ctx_for("repo:review", &[], "cli");
     kernel
         .ensure_scope(EnsureScopeRequest {
@@ -769,7 +745,7 @@ fn protected_scope_case_b_and_ordinary_scope_low_friction() {
 
 /// Persist a real scoped recall candidate to exercise erasure and migration of v3 Traces.
 fn commit_item_recall(
-    kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>,
+    kernel: &SimKernel,
     ctx: &RequestContext,
     query: &str,
     cursor: Option<serde_json::Value>,

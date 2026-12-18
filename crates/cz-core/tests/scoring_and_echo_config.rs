@@ -10,9 +10,12 @@
 use std::collections::BTreeMap;
 
 use cz_core::{
-    AuthorId, ChannelName, EchoMarker, EnsureScopeRequest, EpochMs, HitSource, HumanApproval,
-    IngestRequest, Kernel, KernelConfig, KernelError, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, ScoringProfile, SearchRequest, SessionId,
+    AuthorId, ChannelName, EchoMarker, EpochMs, HitSource, IngestRequest, Kernel, KernelConfig,
+    KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, ScoringProfile,
+    SearchRequest, SessionId,
+};
+use cz_testkit::kernel_fixtures::{
+    chain, ctx_on_channel, ensure_scope, item_request, save_item_after,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -38,53 +41,17 @@ fn open_ok(mutate: impl FnOnce(&mut KernelConfig)) -> (TempDir, TestKernel) {
 }
 
 fn ctx(scope: &str) -> RequestContext {
-    RequestContext::new(
-        Some(SessionId::parse("sess_cfg").unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("claude-code").unwrap(),
-        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "cfg-test").unwrap()
-}
-
-fn ensure_scope(kernel: &TestKernel, scope: &str) -> ScopeId {
-    let id = ScopeId::parse(scope).unwrap();
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: id.clone(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-    id
+    ctx_on_channel(Some("sess_cfg"), "claude-code", chain(scope, &[]))
 }
 
 fn save(kernel: &TestKernel, scope: &ScopeId, kind: &str, title: &str, body: &str, tags: &str) {
-    kernel.clock().advance_ms(2);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx(scope.as_str()),
-            scope: scope.clone(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            body: body.to_owned(),
-            tags: tags.to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap();
+    let request = SaveItemRequest {
+        kind: kind.to_owned(),
+        body: body.to_owned(),
+        tags: tags.to_owned(),
+        ..item_request(&ctx(scope.as_str()), scope.as_str(), title)
+    };
+    save_item_after(kernel, 2, request);
 }
 
 fn ingest(kernel: &TestKernel, scope: &ScopeId, kind: &str, title: &str, body: &str) {
@@ -137,7 +104,7 @@ fn search(
 /// Seed one Item and one Event of each probed `kind`, all matching `kbonusprobe`, and return the
 /// `kind_bonus` the scorer assigned to each `(source, kind)`.
 fn kind_bonuses(kernel: &TestKernel) -> BTreeMap<String, f64> {
-    let scope = ensure_scope(kernel, "repo:bonus");
+    let scope = ensure_scope(kernel, "repo:bonus", None);
     for (kind, tag) in [
         ("fact", "alpha"),
         ("anti_pattern", "beta"),
@@ -360,7 +327,7 @@ fn search_kind_bonus_follows_the_configured_scoring_profile() {
 
 /// Item `A` is the best hit, `B` a near-duplicate of `A`, and `C` a lower-scoring but unrelated item.
 fn seed_mmr_fixture(kernel: &TestKernel) -> ScopeId {
-    let scope = ensure_scope(kernel, "repo:mmr");
+    let scope = ensure_scope(kernel, "repo:mmr", None);
     save(
         kernel,
         &scope,
@@ -429,7 +396,7 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
             EchoMarker::html_comment_single("NOTE").unwrap(),
         ];
     });
-    let scope = ensure_scope(&kernel, "repo:echo");
+    let scope = ensure_scope(&kernel, "repo:echo", None);
     ingest(&kernel, &scope, "note", "event title", custom_body);
     save(
         &kernel,
@@ -452,7 +419,7 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
     // Explicitly selecting the historical wrapper leaves the custom wrapper alone.
     let (_dir, kernel) =
         open_ok(|c| c.echo_markers = vec![EchoMarker::xml_tag("mem-recall").unwrap()]);
-    let scope = ensure_scope(&kernel, "repo:echo");
+    let scope = ensure_scope(&kernel, "repo:echo", None);
     ingest(&kernel, &scope, "note", "event title", custom_body);
     save(
         &kernel,
@@ -472,7 +439,7 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
 
     // An empty marker list strips nothing at all.
     let (_dir, kernel) = open_ok(|_| {});
-    let scope = ensure_scope(&kernel, "repo:echo");
+    let scope = ensure_scope(&kernel, "repo:echo", None);
     ingest(&kernel, &scope, "note", "event title", custom_body);
     save(
         &kernel,
@@ -497,7 +464,7 @@ fn custom_echo_markers_strip_ingest_and_save_item_text_and_default_markers_are_r
     let (_dir, kernel) = open_ok(|c| {
         c.echo_markers = vec![EchoMarker::xml_tag("scratch-pad").unwrap()];
     });
-    let scope = ensure_scope(&kernel, "repo:echo");
+    let scope = ensure_scope(&kernel, "repo:echo", None);
     let receipt = kernel
         .ingest(vec![IngestRequest {
             scope,

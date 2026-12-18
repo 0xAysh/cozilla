@@ -5,38 +5,20 @@ use cz_coding::{
 };
 use cz_core::{
     AuthorId, ChannelName, EnsureScopeRequest, ForgetMode, GateCandidatesPayload,
-    GateDecisionReason, HumanApproval, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest,
-    ScopeId, SessionId, TombstoneTarget, TraceFeedback,
+    GateDecisionReason, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
+    TombstoneTarget, TraceFeedback,
 };
+use cz_testkit::kernel_fixtures::{SimKernel, approval, chain, ctx, temp_sim_kernel};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
 use tempfile::TempDir;
 
-fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let kernel = Kernel::open(
-        coding_kernel_config(db_path),
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
+fn open_test_kernel() -> (TempDir, SimKernel) {
+    temp_sim_kernel(coding_kernel_config)
 }
 
 fn ctx_for(scope: &str, sid: &str) -> RequestContext {
-    RequestContext::new(
-        Some(SessionId::parse(sid).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "operator").unwrap()
+    ctx(Some(sid), chain(scope, &[]))
 }
 
 #[test]

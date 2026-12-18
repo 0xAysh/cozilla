@@ -5,65 +5,15 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cz_coding::{CodingHarness, coding_kernel_config};
-use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, HumanApproval, Kernel, KernelConfig, RequestContext,
-    ScopeChainRequest, ScopeId, SessionId,
-};
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_core::ScopeChainRequest;
+use cz_testkit::kernel_fixtures::{SimKernel, ctx, open_sim_kernel};
 use regex::Regex;
 use serde_json::Value;
 
-pub(crate) type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-
-pub(crate) const START_MS: i64 = 1_765_000_000_000;
-
-fn config(db: &Path) -> KernelConfig {
+pub(crate) fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
     let mut config = coding_kernel_config(db);
     config.default_model_id = "claude-opus-5-5".to_owned();
-    config
-}
-
-pub(crate) fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
-    Kernel::open(
-        config(db),
-        SimClock::new(now_ms),
-        SimWorkspaceFs::new(),
-        SimEntropy::new(seed),
-    )
-    .unwrap()
-}
-
-pub(crate) fn ensure_scope(kernel: &SimKernel, id: &str, parent: Option<&str>) {
-    kernel.clock().advance_ms(2);
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: ScopeId::parse(id).unwrap(),
-            parent_id: parent.map(|p| ScopeId::parse(p).unwrap()),
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-}
-
-pub(crate) fn chain(primary: &str, extras: &[&str]) -> ScopeChainRequest {
-    ScopeChainRequest {
-        primary: ScopeId::parse(primary).unwrap(),
-        extra_roots: extras.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
-    }
-}
-
-pub(crate) fn ctx(session: Option<&str>, binding: ScopeChainRequest) -> RequestContext {
-    RequestContext::new(
-        session.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        binding,
-        None,
-    )
-}
-
-pub(crate) fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "pv2a").unwrap()
+    open_sim_kernel(config, now_ms, seed)
 }
 
 /// One scripted Gate turn.

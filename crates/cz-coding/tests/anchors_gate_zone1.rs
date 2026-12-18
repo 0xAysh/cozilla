@@ -8,63 +8,22 @@ use cz_coding::{
     CodingHarness, GatePolicy, GateRequest, ReplayRequest, Zone1Request, coding_kernel_config,
 };
 use cz_core::{
-    AnchorInput, AnchorStatus, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval,
-    IngestRequest, ItemId, Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SearchRequest, SessionId, TraceFeedback, WorkspaceRoot,
+    AnchorInput, AnchorStatus, AuthorId, ChannelName, EpochMs, IngestRequest, ItemId, Kernel,
+    RequestContext, SaveItemRequest, ScopeId, SearchRequest, SessionId, TraceFeedback,
+    WorkspaceRoot,
+};
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, chain, ctx_with_root, ensure_scope_ticking, item_request, open_sim_kernel,
+    save_item_after,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
 use tempfile::TempDir;
 
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-
-const START_MS: i64 = 1_765_000_000_000;
-
 fn open(db: &Path, seed: u64) -> SimKernel {
     let mut cfg = coding_kernel_config(db);
     cfg.default_model_id = "claude-opus-5-5".to_owned();
-    Kernel::open(
-        cfg,
-        SimClock::new(START_MS),
-        SimWorkspaceFs::new(),
-        SimEntropy::new(seed),
-    )
-    .unwrap()
-}
-
-fn ensure_scope(kernel: &SimKernel, id: &str) {
-    kernel.clock().advance_ms(2);
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: ScopeId::parse(id).unwrap(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-}
-
-fn chain(primary: &str) -> ScopeChainRequest {
-    ScopeChainRequest::single(ScopeId::parse(primary).unwrap())
-}
-
-fn ctx_with_root(
-    session: Option<&str>,
-    binding: ScopeChainRequest,
-    root: Option<&WorkspaceRoot>,
-) -> RequestContext {
-    RequestContext::new(
-        session.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        binding,
-        root.cloned(),
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "m2-slice-c")
-        .unwrap()
+    open_sim_kernel(cfg, START_MS, seed)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -79,28 +38,15 @@ fn save_item(
     pinned: bool,
     anchors: Vec<AnchorInput>,
 ) -> ItemId {
-    kernel.clock().advance_ms(5);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx.clone(),
-            scope: ScopeId::parse(scope).unwrap(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            body: body.to_owned(),
-            tags: tags.to_owned(),
-            pinned,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors,
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap()
-        .item
-        .id
+    let request = SaveItemRequest {
+        kind: kind.to_owned(),
+        body: body.to_owned(),
+        tags: tags.to_owned(),
+        pinned,
+        anchors,
+        ..item_request(ctx, scope, title)
+    };
+    save_item_after(kernel, 5, request)
 }
 
 fn file_exists_anchor(path: &str) -> AnchorInput {
@@ -132,7 +78,7 @@ fn run_gate(
     harness
         .run_gate(GateRequest {
             ctx,
-            scope_chain: chain(scope),
+            scope_chain: chain(scope, &[]),
             prompt: prompt.to_owned(),
             open_files: Vec::new(),
             active_resources: Vec::new(),
@@ -151,10 +97,10 @@ fn run_gate(
 fn gate_missing_anchored_item_is_dropped_and_gate_stays_silent() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 101);
-    ensure_scope(&kernel, "ws:gate");
+    ensure_scope_ticking(&kernel, "ws:gate", None);
 
     let root = WorkspaceRoot::parse("/work/repo-gate").unwrap();
-    let sc = chain("ws:gate");
+    let sc = chain("ws:gate", &[]);
     let ctx = ctx_with_root(Some("sess_gate_1"), sc.clone(), Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -234,10 +180,10 @@ fn gate_missing_anchored_item_is_dropped_and_gate_stays_silent() {
 fn gate_missing_top_item_drops_and_fires_next_valid_item() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 102);
-    ensure_scope(&kernel, "ws:gate2");
+    ensure_scope_ticking(&kernel, "ws:gate2", None);
 
     let root = WorkspaceRoot::parse("/work/repo-gate2").unwrap();
-    let sc = chain("ws:gate2");
+    let sc = chain("ws:gate2", &[]);
     let ctx = ctx_with_root(Some("sess_gate_2"), sc, Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -285,10 +231,10 @@ fn gate_missing_top_item_drops_and_fires_next_valid_item() {
 fn gate_drifted_and_unknown_items_apply_multipliers_and_labels() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 103);
-    ensure_scope(&kernel, "ws:drift");
+    ensure_scope_ticking(&kernel, "ws:drift", None);
 
     let root = WorkspaceRoot::parse("/work/repo-drift").unwrap();
-    let sc = chain("ws:drift");
+    let sc = chain("ws:drift", &[]);
     let ctx = ctx_with_root(Some("sess_drift"), sc.clone(), Some(&root));
     // Lower threshold slightly so even a 0.55-multiplied single item fires for label verification.
     let policy = GatePolicy {
@@ -396,10 +342,10 @@ fn gate_drifted_and_unknown_items_apply_multipliers_and_labels() {
 fn gate_verifies_only_top_12_item_candidates_and_skips_13th_and_events() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 104);
-    ensure_scope(&kernel, "ws:cap12");
+    ensure_scope_ticking(&kernel, "ws:cap12", None);
 
     let root = WorkspaceRoot::parse("/work/repo-cap12").unwrap();
-    let sc = chain("ws:cap12");
+    let sc = chain("ws:cap12", &[]);
     let ctx = ctx_with_root(Some("sess_cap12"), sc, Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -481,10 +427,10 @@ fn gate_verifies_only_top_12_item_candidates_and_skips_13th_and_events() {
 fn gate_unanchored_store_incurs_zero_fs_calls_and_keeps_exact_label() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 105);
-    ensure_scope(&kernel, "ws:unanchored");
+    ensure_scope_ticking(&kernel, "ws:unanchored", None);
 
     let root = WorkspaceRoot::parse("/work/repo-unanchored").unwrap();
-    let sc = chain("ws:unanchored");
+    let sc = chain("ws:unanchored", &[]);
     let ctx = ctx_with_root(Some("sess_unanch"), sc, Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -523,10 +469,10 @@ fn gate_unanchored_store_incurs_zero_fs_calls_and_keeps_exact_label() {
 fn gate_replay_reproduces_anchored_traces_offline_without_fs_access() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 106);
-    ensure_scope(&kernel, "ws:replay");
+    ensure_scope_ticking(&kernel, "ws:replay", None);
 
     let root = WorkspaceRoot::parse("/work/repo-replay").unwrap();
-    let sc = chain("ws:replay");
+    let sc = chain("ws:replay", &[]);
     let ctx = ctx_with_root(Some("sess_replay"), sc, Some(&root));
     let policy = GatePolicy {
         score_threshold: 0.30,
@@ -645,7 +591,7 @@ fn compile_zone1(
     harness
         .compile_zone1(Zone1Request {
             ctx,
-            scope_chain: chain(scope),
+            scope_chain: chain(scope, &[]),
             force_cold_refresh,
         })
         .unwrap()
@@ -655,10 +601,10 @@ fn compile_zone1(
 fn zone1_deleted_anchored_pin_forces_warm_recompile_and_next_turn_is_stable() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 201);
-    ensure_scope(&kernel, "ws:z1");
+    ensure_scope_ticking(&kernel, "ws:z1", None);
 
     let root = WorkspaceRoot::parse("/work/repo-z1").unwrap();
-    let sc = chain("ws:z1");
+    let sc = chain("ws:z1", &[]);
     let ctx = ctx_with_root(Some("sess_z1"), sc, Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -758,7 +704,7 @@ fn zone1_deleted_anchored_pin_forces_warm_recompile_and_next_turn_is_stable() {
         b"pub const PIN_A: u32 = 1;\n",
         START_MS + 20_000,
     );
-    let gate_ctx = ctx_with_root(Some("sess_z1_gate"), chain("ws:z1"), Some(&root));
+    let gate_ctx = ctx_with_root(Some("sess_z1_gate"), chain("ws:z1", &[]), Some(&root));
     let g1 = run_gate(
         &harness,
         gate_ctx.clone(),
@@ -797,10 +743,10 @@ fn zone1_deleted_anchored_pin_forces_warm_recompile_and_next_turn_is_stable() {
 fn zone1_cold_compile_excludes_multiple_missing_pins_with_single_invalidated_line() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 202);
-    ensure_scope(&kernel, "ws:z1multi");
+    ensure_scope_ticking(&kernel, "ws:z1multi", None);
 
     let root = WorkspaceRoot::parse("/work/repo-z1multi").unwrap();
-    let sc = chain("ws:z1multi");
+    let sc = chain("ws:z1multi", &[]);
     let ctx = ctx_with_root(Some("sess_z1multi"), sc, Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -868,14 +814,14 @@ fn zone1_cold_compile_excludes_multiple_missing_pins_with_single_invalidated_lin
 fn zone1_unanchored_pins_incur_zero_fs_calls_and_drifted_pin_stays_warm() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 203);
-    ensure_scope(&kernel, "ws:z1unanch");
-    ensure_scope(&kernel, "ws:z1drift");
+    ensure_scope_ticking(&kernel, "ws:z1unanch", None);
+    ensure_scope_ticking(&kernel, "ws:z1drift", None);
 
     let root = WorkspaceRoot::parse("/work/repo-z1u").unwrap();
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
     // (a) Unanchored pins: 0 FS calls on both cold compile and warm reuse.
-    let sc_u = chain("ws:z1unanch");
+    let sc_u = chain("ws:z1unanch", &[]);
     let ctx_u = ctx_with_root(Some("sess_z1u"), sc_u, Some(&root));
     save_item(
         &kernel,
@@ -898,7 +844,7 @@ fn zone1_unanchored_pins_incur_zero_fs_calls_and_drifted_pin_stays_warm() {
     assert_eq!(kernel.fs().read_calls(), reads_before);
 
     // (b) Drifted code_span pin does NOT trigger critical_invalidation or warm recompile.
-    let sc_d = chain("ws:z1drift");
+    let sc_d = chain("ws:z1drift", &[]);
     let ctx_d = ctx_with_root(Some("sess_z1d"), sc_d, Some(&root));
     kernel
         .fs()
@@ -943,10 +889,10 @@ fn zone1_unanchored_pins_incur_zero_fs_calls_and_drifted_pin_stays_warm() {
 fn zone1_caps_pin_anchor_verification_at_12_in_render_order() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 204);
-    ensure_scope(&kernel, "ws:z1cap12");
+    ensure_scope_ticking(&kernel, "ws:z1cap12", None);
 
     let root = WorkspaceRoot::parse("/work/repo-z1cap12").unwrap();
-    let sc = chain("ws:z1cap12");
+    let sc = chain("ws:z1cap12", &[]);
     let ctx = ctx_with_root(Some("sess_z1cap12"), sc, Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -988,10 +934,10 @@ fn zone1_caps_pin_anchor_verification_at_12_in_render_order() {
 fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 301);
-    ensure_scope(&kernel, "ws:search");
+    ensure_scope_ticking(&kernel, "ws:search", None);
 
     let root = WorkspaceRoot::parse("/work/repo-search").unwrap();
-    let sc = chain("ws:search");
+    let sc = chain("ws:search", &[]);
     let ctx = ctx_with_root(Some("sess_search"), sc.clone(), Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -1168,10 +1114,10 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
 fn search_verifies_top_12_anchored_hits_and_excludes_the_rest() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 302);
-    ensure_scope(&kernel, "ws:searchcap");
+    ensure_scope_ticking(&kernel, "ws:searchcap", None);
 
     let root = WorkspaceRoot::parse("/work/repo-searchcap").unwrap();
-    let sc = chain("ws:searchcap");
+    let sc = chain("ws:searchcap", &[]);
     let ctx = ctx_with_root(Some("sess_searchcap"), sc.clone(), Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
@@ -1249,10 +1195,14 @@ fn gate_cache_write_under_writer_contention_falls_back_to_busy_snapshot() {
     let db_path = dir.path().join("store.db");
     let kernel = open(&db_path, 401);
     assert_eq!(kernel.config().busy_timeout_ms, 5_000);
-    ensure_scope(&kernel, "ws:busycache");
+    ensure_scope_ticking(&kernel, "ws:busycache", None);
 
     let root = WorkspaceRoot::parse("/work/repo-busycache").unwrap();
-    let ctx = ctx_with_root(Some("sess_busycache"), chain("ws:busycache"), Some(&root));
+    let ctx = ctx_with_root(
+        Some("sess_busycache"),
+        chain("ws:busycache", &[]),
+        Some(&root),
+    );
     kernel
         .fs()
         .write_file(&root, "src/lock.rs", b"fn lock() {}\n", START_MS);
@@ -1327,7 +1277,7 @@ fn gate_cache_write_under_writer_contention_falls_back_to_busy_snapshot() {
     let resp = harness
         .run_gate(GateRequest {
             ctx: ctx.clone(),
-            scope_chain: chain("ws:busycache"),
+            scope_chain: chain("ws:busycache", &[]),
             prompt: "How do we handle busyCacheToken?".to_owned(),
             open_files: Vec::new(),
             active_resources: Vec::new(),
@@ -1359,10 +1309,10 @@ fn gate_cache_write_under_writer_contention_falls_back_to_busy_snapshot() {
 fn zone1_excludes_older_missing_pin_ranked_after_12_unanchored_pins() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 501);
-    ensure_scope(&kernel, "ws:z1late");
+    ensure_scope_ticking(&kernel, "ws:z1late", None);
 
     let root = WorkspaceRoot::parse("/work/repo-z1late").unwrap();
-    let ctx = ctx_with_root(Some("sess_z1late"), chain("ws:z1late"), Some(&root));
+    let ctx = ctx_with_root(Some("sess_z1late"), chain("ws:z1late", &[]), Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
     // Oldest pin is anchored to a file absent from this worktree; 12 newer pins render first.
@@ -1407,10 +1357,14 @@ fn zone1_excludes_older_missing_pin_ranked_after_12_unanchored_pins() {
 fn gate_never_emits_13th_anchored_item_left_unverified_by_the_cap() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 502);
-    ensure_scope(&kernel, "ws:gatelate");
+    ensure_scope_ticking(&kernel, "ws:gatelate", None);
 
     let root = WorkspaceRoot::parse("/work/repo-gatelate").unwrap();
-    let ctx = ctx_with_root(Some("sess_gatelate"), chain("ws:gatelate"), Some(&root));
+    let ctx = ctx_with_root(
+        Some("sess_gatelate"),
+        chain("ws:gatelate", &[]),
+        Some(&root),
+    );
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
     // 13 anchored items whose files are all absent: 12 are verified Missing and dropped; the
@@ -1470,10 +1424,10 @@ fn gate_never_emits_13th_anchored_item_left_unverified_by_the_cap() {
 fn search_with_all_current_anchors_preserves_kernel_mmr_order() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 503);
-    ensure_scope(&kernel, "ws:mmr");
+    ensure_scope_ticking(&kernel, "ws:mmr", None);
 
     let root = WorkspaceRoot::parse("/work/repo-mmr").unwrap();
-    let sc = chain("ws:mmr");
+    let sc = chain("ws:mmr", &[]);
     let ctx = ctx_with_root(Some("sess_mmr"), sc.clone(), Some(&root));
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
     kernel

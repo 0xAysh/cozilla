@@ -4,57 +4,25 @@
 use std::collections::BTreeMap;
 
 use cz_core::{
-    AnchorCacheWrite, AnchorId, AnchorInput, AnchorStatus, AuthorId, ChannelName,
-    EnsureScopeRequest, EpochMs, ForgetMode, HumanApproval, ItemId, Kernel, KernelConfig,
-    KernelError, ListItemsRequest, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    SessionId, Sha256Hex, TombstoneTarget, TraceOpKind, WorkspaceRoot,
+    AnchorCacheWrite, AnchorId, AnchorInput, AnchorStatus, EpochMs, ForgetMode, HumanApproval,
+    ItemId, KernelConfig, KernelError, ListItemsRequest, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, Sha256Hex, TombstoneTarget, TraceOpKind, WorkspaceRoot,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, approval, ctx_on_channel, ensure_scope, item_request, open_sim_kernel,
+};
 use rusqlite::Connection;
 use serde_json::json;
 use tempfile::TempDir;
 
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-
 fn open_test_kernel() -> (TempDir, SimKernel) {
     let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let kernel = Kernel::open(
-        KernelConfig::for_db(db_path),
-        SimClock::new(1_765_000_000_000),
-        SimWorkspaceFs::new(),
-        SimEntropy::new(42),
-    )
-    .unwrap();
+    let kernel = open_sim_kernel(
+        KernelConfig::for_db(dir.path().join("store.db")),
+        START_MS,
+        42,
+    );
     (dir, kernel)
-}
-
-fn ensure_scope(kernel: &SimKernel, id: &str, parent: Option<&str>) -> ScopeId {
-    let scope = ScopeId::parse(id).unwrap();
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope.clone(),
-            parent_id: parent.map(|p| ScopeId::parse(p).unwrap()),
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-    scope
-}
-
-fn ctx_for(binding: ScopeChainRequest, session: Option<&str>, channel: &str) -> RequestContext {
-    RequestContext::new(
-        session.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse(channel).unwrap(),
-        binding,
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "rt37-test")
-        .unwrap()
 }
 
 fn fp(byte: u8) -> Sha256Hex {
@@ -71,21 +39,10 @@ fn save_with_anchors(
     appr: Option<HumanApproval>,
 ) -> Result<cz_core::SaveItemReceipt, KernelError> {
     kernel.save_item(SaveItemRequest {
-        ctx,
-        scope: scope.clone(),
-        kind: "decision".to_owned(),
-        title: title.to_owned(),
-        body: format!("Body for {title}"),
-        tags: "auth".to_owned(),
         pinned,
-        supersedes_id: None,
-        corrects_id: None,
-        source_ids: Vec::new(),
-        relies_on: Vec::new(),
-        root_id: None,
         anchors,
-        meta: json!({}),
         approval: appr,
+        ..item_request(&ctx, scope.as_str(), title)
     })
 }
 
@@ -109,7 +66,7 @@ fn rt37_multi_anchor_same_file_saved_atomically_and_ordered() {
     let (_dir, kernel) = open_test_kernel();
     let ws = ensure_scope(&kernel, "ws:rt37-multi", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_1"), "cli");
+    let ctx = ctx_on_channel(Some("sess_1"), "cli", chain.clone());
 
     let anchors = vec![
         AnchorInput {
@@ -188,7 +145,7 @@ fn save_item_anchor_validation_failures_write_nothing() {
     let (_dir, kernel) = open_test_kernel();
     let ws = ensure_scope(&kernel, "ws:rt37-val", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_val"), "cli");
+    let ctx = ctx_on_channel(Some("sess_val"), "cli", chain.clone());
 
     let valid_anchor = AnchorInput {
         verifier: "file_exists".to_owned(),
@@ -345,7 +302,7 @@ fn rt37_injected_failure_on_nth_anchor_rolls_back_item_and_earlier_anchors() {
     let (_dir, kernel) = open_test_kernel();
     let ws = ensure_scope(&kernel, "ws:rt37-tx", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_tx"), "cli");
+    let ctx = ctx_on_channel(Some("sess_tx"), "cli", chain.clone());
 
     // Inject a SQLite abort when the 2nd anchor for an item is inserted, AFTER item + 1st anchor already ran.
     let side = Connection::open(&kernel.config().db_path).unwrap();
@@ -410,7 +367,7 @@ fn rt37_quarantined_multi_anchor_item_hidden_until_approved_then_anchors_visible
     let (_dir, kernel) = open_test_kernel();
     let ws = ensure_scope(&kernel, "ws:rt37-approve", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_q"), "mcp-tool");
+    let ctx = ctx_on_channel(Some("sess_q"), "mcp-tool", chain.clone());
 
     // Unapproved pin enters Quarantine with 2 anchors.
     let saved = save_with_anchors(
@@ -462,7 +419,7 @@ fn rt37_forget_hide_and_purge_clear_anchors_and_cache() {
     let (_dir, kernel) = open_test_kernel();
     let ws = ensure_scope(&kernel, "ws:rt37-forget", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_f"), "cli");
+    let ctx = ctx_on_channel(Some("sess_f"), "cli", chain.clone());
     let root_a = WorkspaceRoot::parse("/tmp/worktree-a").unwrap();
     let root_b = WorkspaceRoot::parse("/tmp/worktree-b").unwrap();
 
@@ -640,8 +597,8 @@ fn list_anchors_enforces_scope_isolation_narrowing_bounds_and_chunking() {
 
     let chain_a = ScopeChainRequest::single(ws_a.clone());
     let chain_b = ScopeChainRequest::single(ws_b.clone());
-    let ctx_a = ctx_for(chain_a.clone(), Some("sess_a"), "cli");
-    let ctx_b = ctx_for(chain_b.clone(), Some("sess_b"), "cli");
+    let ctx_a = ctx_on_channel(Some("sess_a"), "cli", chain_a.clone());
+    let ctx_b = ctx_on_channel(Some("sess_b"), "cli", chain_b.clone());
 
     let item_b = save_with_anchors(
         &kernel,
@@ -704,10 +661,10 @@ fn list_anchors_enforces_scope_isolation_narrowing_bounds_and_chunking() {
         created_ids.push(id);
     }
     // Also add one item in parent repo:main (visible via CoW inheritance in ws:a).
-    let repo_ctx = ctx_for(
-        ScopeChainRequest::single(repo.clone()),
+    let repo_ctx = ctx_on_channel(
         Some("sess_r"),
         "cli",
+        ScopeChainRequest::single(repo.clone()),
     );
     let repo_item = save_with_anchors(
         &kernel,
@@ -799,7 +756,7 @@ fn anchor_cache_upsert_read_overwrite_skip_missing_and_bounds() {
     let (_dir, kernel) = open_test_kernel();
     let ws = ensure_scope(&kernel, "ws:cache", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_c"), "cli");
+    let ctx = ctx_on_channel(Some("sess_c"), "cli", chain.clone());
     let root = WorkspaceRoot::parse("/tmp/wt-cache").unwrap();
 
     let item = save_with_anchors(
@@ -952,9 +909,9 @@ fn read_anchor_cache_returns_only_rows_of_items_visible_to_the_caller() {
     let ws = ensure_scope(&kernel, "ws:cache-vis", None);
     let other = ensure_scope(&kernel, "ws:cache-other", None);
     let chain = ScopeChainRequest::single(ws.clone());
-    let ctx = ctx_for(chain.clone(), Some("sess_v"), "cli");
+    let ctx = ctx_on_channel(Some("sess_v"), "cli", chain.clone());
     let other_chain = ScopeChainRequest::single(other);
-    let other_ctx = ctx_for(other_chain.clone(), Some("sess_o"), "cli");
+    let other_ctx = ctx_on_channel(Some("sess_o"), "cli", other_chain.clone());
     let root = WorkspaceRoot::parse("/tmp/wt-cache-vis").unwrap();
 
     let item = save_with_anchors(

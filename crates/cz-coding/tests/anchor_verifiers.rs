@@ -3,17 +3,13 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use cz_coding::{CodingHarness, VerifyRequest, coding_kernel_config};
-use cz_core::{
-    AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, EnsureScopeRequest, HumanApproval,
-    Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, WorkspaceRoot,
+use cz_core::{AnchorInput, AnchorStatus, Clock, RequestContext, SaveItemRequest, WorkspaceRoot};
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, chain, ctx_with_root, ensure_scope, item_request, open_sim_kernel,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
 
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-
-const START_MS: i64 = 1_765_000_000_000;
 const SCOPE: &str = "ws:verifiers";
 
 struct Fixture {
@@ -26,29 +22,14 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         let dir = TempDir::new().unwrap();
-        let kernel = Kernel::open(
+        let kernel = open_sim_kernel(
             coding_kernel_config(dir.path().join("store.db")),
-            SimClock::new(START_MS),
-            SimWorkspaceFs::new(),
-            SimEntropy::new(9),
-        )
-        .unwrap();
-        kernel
-            .ensure_scope(EnsureScopeRequest {
-                id: ScopeId::parse(SCOPE).unwrap(),
-                parent_id: None,
-                ephemeral: false,
-                protected: false,
-            })
-            .unwrap();
-        let root = WorkspaceRoot::parse("/work/repo-verifiers").unwrap();
-        let ctx = RequestContext::new(
-            Some(SessionId::parse("sess_verifiers").unwrap()),
-            AuthorId::parse("alice:human").unwrap(),
-            ChannelName::parse("cli").unwrap(),
-            chain(),
-            Some(root.clone()),
+            START_MS,
+            9,
         );
+        ensure_scope(&kernel, SCOPE, None);
+        let root = WorkspaceRoot::parse("/work/repo-verifiers").unwrap();
+        let ctx = ctx_with_root(Some("sess_verifiers"), chain(SCOPE, &[]), Some(&root));
         Self {
             _dir: dir,
             kernel,
@@ -77,39 +58,19 @@ impl Fixture {
             .fingerprint_anchors(&self.ctx, vec![anchor])
             .unwrap();
         assert!(anchors[0].fingerprint.is_some(), "anchor must fingerprint");
-        let item_id = self
-            .kernel
-            .save_item(SaveItemRequest {
-                ctx: self.ctx.clone(),
-                scope: ScopeId::parse(SCOPE).unwrap(),
-                kind: "fact".to_owned(),
-                title: "Anchored fact".to_owned(),
-                body: "Body.".to_owned(),
-                tags: String::new(),
-                pinned: false,
-                supersedes_id: None,
-                corrects_id: None,
-                source_ids: Vec::new(),
-                relies_on: Vec::new(),
-                root_id: None,
-                anchors,
-                meta: json!({}),
-                approval: Some(
-                    HumanApproval::from_explicit_human(
-                        AuthorId::parse("alice:human").unwrap(),
-                        "verifiers",
-                    )
-                    .unwrap(),
-                ),
-            })
-            .unwrap()
-            .item
-            .id;
+        let request = SaveItemRequest {
+            kind: "fact".to_owned(),
+            body: "Body.".to_owned(),
+            tags: String::new(),
+            anchors,
+            ..item_request(&self.ctx, SCOPE, "Anchored fact")
+        };
+        let item_id = self.kernel.save_item(request).unwrap().item.id;
         edit(self);
         let mut resp = harness
             .verify_items(VerifyRequest {
                 ctx: self.ctx.clone(),
-                scope_chain: chain(),
+                scope_chain: chain(SCOPE, &[]),
                 item_ids: vec![item_id],
             })
             .unwrap();
@@ -117,10 +78,6 @@ impl Fixture {
         let shifted = result.anchors.into_iter().next().and_then(|a| a.shifted_to);
         (result.status, shifted)
     }
-}
-
-fn chain() -> ScopeChainRequest {
-    ScopeChainRequest::single(ScopeId::parse(SCOPE).unwrap())
 }
 
 fn code_span(path: &str, start_line: u64, end_line: u64) -> AnchorInput {

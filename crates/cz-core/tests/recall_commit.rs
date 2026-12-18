@@ -13,17 +13,16 @@ use std::time::{Duration, Instant};
 use cz_core::{
     AuthorId, ChannelName, Clock, CommitRecallRequest, CommitZone1Request, EnsureScopeRequest,
     EventId, FinalizeTurnRequest, ForgetMode, GateCandidatesPayload, GateDecisionReason, HitSource,
-    HumanApproval, IngestRequest, ItemId, Kernel, KernelConfig, KernelError,
-    RecallCandidatesRequest, RecallCandidatesResponse, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SearchRequest, SessionId, Sha256Hex, TokenCount, TombstoneTarget,
-    TraceOpKind, Zone1CommitUpdate,
+    IngestRequest, ItemId, Kernel, KernelConfig, KernelError, RecallCandidatesRequest,
+    RecallCandidatesResponse, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
+    SearchRequest, SessionId, Sha256Hex, TokenCount, TombstoneTarget, TraceOpKind,
+    Zone1CommitUpdate,
 };
+use cz_testkit::kernel_fixtures::{self, SimKernel, approval, item_request};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde_json::{Value, json};
 use tempfile::TempDir;
-
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
 
 const SCOPE: &str = "repo:rc";
 const SID: &str = "sess_rc";
@@ -62,40 +61,20 @@ fn chain() -> ScopeChainRequest {
 }
 
 fn ctx_with(sid: Option<&str>) -> RequestContext {
-    RequestContext::new(
-        sid.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        chain(),
-        None,
-    )
+    kernel_fixtures::ctx(sid, chain())
 }
 
 fn ctx() -> RequestContext {
     ctx_with(Some(SID))
 }
 
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "test").unwrap()
-}
-
 fn item(kind: &str, title: &str, body: &str, tags: &str, pinned: bool) -> SaveItemRequest {
     SaveItemRequest {
-        ctx: ctx(),
-        scope: scope(),
         kind: kind.to_owned(),
-        title: title.to_owned(),
         body: body.to_owned(),
         tags: tags.to_owned(),
         pinned,
-        supersedes_id: None,
-        corrects_id: None,
-        source_ids: Vec::new(),
-        relies_on: Vec::new(),
-        root_id: None,
-        anchors: Vec::new(),
-        meta: json!({}),
-        approval: Some(approval()),
+        ..item_request(&ctx(), SCOPE, title)
     }
 }
 

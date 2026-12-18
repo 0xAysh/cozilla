@@ -3,61 +3,33 @@
 use std::collections::BTreeMap;
 
 use cz_core::{
-    AnchorStatus, AuthorId, ChannelName, Clock, EnsureScopeRequest, ForgetMode, HumanApproval,
-    IngestRequest, Kernel, KernelConfig, KernelError, OpTracePayload, OsClock,
-    RecordOpTraceRequest, RequestContext, ResumeTracePayload, SaveItemRequest, ScopeChainRequest,
-    ScopeId, SearchRequest, SessionId, TombstoneTarget, TraceOpKind, VerifyTracePayload,
+    AnchorStatus, AuthorId, ChannelName, Clock, ForgetMode, IngestRequest, KernelConfig,
+    KernelError, OpTracePayload, OsClock, RecordOpTraceRequest, RequestContext, ResumeTracePayload,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, TombstoneTarget, TraceOpKind,
+    VerifyTracePayload,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_testkit::kernel_fixtures::{
+    SimKernel, approval, chain, ctx_on_channel, ensure_scope, temp_sim_kernel,
+};
 use serde_json::json;
 use tempfile::TempDir;
 
-fn open_test_kernel(model_id: &str) -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let mut config = KernelConfig::for_db(db_path);
-    config.default_model_id = model_id.to_owned();
-    let kernel = Kernel::open(
-        config,
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
+fn open_test_kernel(model_id: &str) -> (TempDir, SimKernel) {
+    temp_sim_kernel(|db_path| {
+        let mut config = KernelConfig::for_db(db_path);
+        config.default_model_id = model_id.to_owned();
+        config
+    })
 }
 
 fn ctx_for(scope: &str, sid: &str, channel: &str) -> RequestContext {
-    RequestContext::new(
-        Some(SessionId::parse(sid).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse(channel).unwrap(),
-        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "obs-test").unwrap()
-}
-
-fn ensure_scope(kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>, name: &str) -> ScopeId {
-    let scope = ScopeId::parse(name).unwrap();
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope.clone(),
-            parent_id: None,
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-    scope
+    ctx_on_channel(Some(sid), channel, chain(scope, &[]))
 }
 
 #[test]
 fn save_trace_drops_freeform_kind_hides_quarantined_id_and_purge_scrubs_search_and_save_traces() {
     let (dir, kernel) = open_test_kernel("gpt-6.2-sol");
-    let scope = ensure_scope(&kernel, "repo:obs-purge");
+    let scope = ensure_scope(&kernel, "repo:obs-purge", None);
 
     let secret_kind = "SECRET_FREEFORM_KIND_9988";
     let canary = "canary_search_trace_token_449911";
@@ -201,8 +173,8 @@ fn os_clock_provides_sub_millisecond_microsecond_resolution() {
 #[test]
 fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge() {
     let (_dir, kernel) = open_test_kernel("claude-sonnet-4");
-    let scope = ensure_scope(&kernel, "ws:op-trace");
-    let other_scope = ensure_scope(&kernel, "ws:other-scope");
+    let scope = ensure_scope(&kernel, "ws:op-trace", None);
+    let other_scope = ensure_scope(&kernel, "ws:other-scope", None);
     let ctx = ctx_for("ws:op-trace", "sess_op", "mcp-tool");
 
     let save_simple = |title: &str| {
@@ -412,8 +384,8 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
 #[test]
 fn record_op_trace_resume_conflicts_on_any_emitted_id_no_longer_visible() {
     let (_dir, kernel) = open_test_kernel("claude-sonnet-4");
-    let scope = ensure_scope(&kernel, "ws:op-conflict");
-    let foreign = ensure_scope(&kernel, "ws:op-foreign");
+    let scope = ensure_scope(&kernel, "ws:op-conflict", None);
+    let foreign = ensure_scope(&kernel, "ws:op-foreign", None);
     let ctx = ctx_for("ws:op-conflict", "sess_c", "sdk");
     let save = |scope: &ScopeId, title: &str| {
         kernel

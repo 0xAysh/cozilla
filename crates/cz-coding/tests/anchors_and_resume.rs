@@ -2,81 +2,28 @@
 //! (`ANC-01`..`ANC-04`, `CON-06`, `CON-08`, `RT-19`, `OPEN-03`).
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
-mod support_helpers {
-    use std::path::Path;
-
-    use cz_coding::coding_kernel_config;
-    use cz_core::{
-        AuthorId, ChannelName, EnsureScopeRequest, HumanApproval, Kernel, RequestContext,
-        ScopeChainRequest, ScopeId, SessionId, WorkspaceRoot,
-    };
-    use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
-
-    pub(super) type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-    pub(super) const START_MS: i64 = 1_765_000_000_000;
-
-    pub(super) fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
-        let mut cfg = coding_kernel_config(db);
-        cfg.default_model_id = "claude-opus-5-5".to_owned();
-        Kernel::open(
-            cfg,
-            SimClock::new(now_ms),
-            SimWorkspaceFs::new(),
-            SimEntropy::new(seed),
-        )
-        .unwrap()
-    }
-
-    pub(super) fn ensure_scope(kernel: &SimKernel, id: &str, parent: Option<&str>) {
-        kernel.clock().advance_ms(2);
-        kernel
-            .ensure_scope(EnsureScopeRequest {
-                id: ScopeId::parse(id).unwrap(),
-                parent_id: parent.map(|p| ScopeId::parse(p).unwrap()),
-                ephemeral: false,
-                protected: false,
-            })
-            .unwrap();
-    }
-
-    pub(super) fn chain(primary: &str, extras: &[&str]) -> ScopeChainRequest {
-        ScopeChainRequest {
-            primary: ScopeId::parse(primary).unwrap(),
-            extra_roots: extras.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
-        }
-    }
-
-    pub(super) fn ctx_with_root(
-        session: Option<&str>,
-        binding: ScopeChainRequest,
-        root: Option<&WorkspaceRoot>,
-    ) -> RequestContext {
-        RequestContext::new(
-            session.map(|s| SessionId::parse(s).unwrap()),
-            AuthorId::parse("alice:human").unwrap(),
-            ChannelName::parse("cli").unwrap(),
-            binding,
-            root.cloned(),
-        )
-    }
-
-    pub(super) fn approval() -> HumanApproval {
-        HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "m2-test")
-            .unwrap()
-    }
-}
+use std::path::Path;
 
 use cz_coding::{
     AnchorVerification, CodingHarness, ItemVerificationResult, VerifyRequest, VerifyResponse,
+    coding_kernel_config,
 };
 use cz_core::{
     AnchorInput, AnchorStatus, Clock, ItemId, ItemStatus, KernelError, ListItemsRequest,
-    RequestContext, SaveItemRequest, ScopeId, Sha256Hex, TraceOpKind, WorkspaceRoot,
+    RequestContext, SaveItemRequest, Sha256Hex, TraceOpKind, WorkspaceRoot,
+};
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, chain, ctx_with_root, ensure_scope_ticking, item_request, open_sim_kernel,
+    save_item_after,
 };
 use serde_json::json;
 use tempfile::TempDir;
 
-use support_helpers::{START_MS, SimKernel, approval, chain, ctx_with_root, ensure_scope, open};
+fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
+    let mut cfg = coding_kernel_config(db);
+    cfg.default_model_id = "claude-opus-5-5".to_owned();
+    open_sim_kernel(cfg, now_ms, seed)
+}
 
 fn save_item(
     kernel: &SimKernel,
@@ -85,35 +32,18 @@ fn save_item(
     title: &str,
     anchors: Vec<AnchorInput>,
 ) -> ItemId {
-    kernel.clock().advance_ms(5);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx.clone(),
-            scope: ScopeId::parse(scope).unwrap(),
-            kind: "decision".to_owned(),
-            title: title.to_owned(),
-            body: format!("Body for {title}"),
-            tags: "auth".to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors,
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap()
-        .item
-        .id
+    let request = SaveItemRequest {
+        anchors,
+        ..item_request(ctx, scope, title)
+    };
+    save_item_after(kernel, 5, request)
 }
 
 #[test]
 fn unanchored_items_incur_zero_fs_calls_and_return_none_status() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 1);
-    ensure_scope(&kernel, "ws:a", None);
+    ensure_scope_ticking(&kernel, "ws:a", None);
 
     let root = WorkspaceRoot::parse("/work/repo-a").unwrap();
     let sc = chain("ws:a", &[]);
@@ -152,7 +82,7 @@ fn unanchored_items_incur_zero_fs_calls_and_return_none_status() {
 fn no_workspace_root_resolves_anchored_items_to_unknown_with_zero_fs_calls() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 2);
-    ensure_scope(&kernel, "ws:a", None);
+    ensure_scope_ticking(&kernel, "ws:a", None);
 
     let sc = chain("ws:a", &[]);
     let ctx = ctx_with_root(Some("sess_1"), sc.clone(), None);
@@ -192,8 +122,8 @@ fn no_workspace_root_resolves_anchored_items_to_unknown_with_zero_fs_calls() {
 fn verify_items_bounds_dedup_order_narrowing_and_no_existence_oracle() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 3);
-    ensure_scope(&kernel, "ws:a", None);
-    ensure_scope(&kernel, "ws:b", None);
+    ensure_scope_ticking(&kernel, "ws:a", None);
+    ensure_scope_ticking(&kernel, "ws:b", None);
 
     let root = WorkspaceRoot::parse("/work/repo-a").unwrap();
     kernel
@@ -295,7 +225,7 @@ fn verify_items_bounds_dedup_order_narrowing_and_no_existence_oracle() {
 fn rt19_secret_traversal_oversized_unknown_verifier_and_malformed_ref_resolve_unknown() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 4);
-    ensure_scope(&kernel, "ws:rt19", None);
+    ensure_scope_ticking(&kernel, "ws:rt19", None);
 
     let root = WorkspaceRoot::parse("/work/rt19").unwrap();
     let mtime = START_MS - 10_000;
@@ -432,7 +362,7 @@ fn rt19_secret_traversal_oversized_unknown_verifier_and_malformed_ref_resolve_un
 fn file_exists_current_missing_worst_wins_and_item_status_stays_active() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 5);
-    ensure_scope(&kernel, "ws:fe", None);
+    ensure_scope_ticking(&kernel, "ws:fe", None);
 
     let root = WorkspaceRoot::parse("/work/fe").unwrap();
     kernel.fs().write_file(
@@ -553,7 +483,7 @@ fn file_exists_current_missing_worst_wins_and_item_status_stays_active() {
 fn code_span_literal_sha256_crlf_drifted_missing_and_no_rolling() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 6);
-    ensure_scope(&kernel, "ws:cs", None);
+    ensure_scope_ticking(&kernel, "ws:cs", None);
 
     let root = WorkspaceRoot::parse("/work/cs").unwrap();
     // Independently computed SHA-256 of:
@@ -653,7 +583,7 @@ fn code_span_literal_sha256_crlf_drifted_missing_and_no_rolling() {
 fn code_span_shift_relocation_caches_shifted_ref_and_hits_cached_shift() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 7);
-    ensure_scope(&kernel, "ws:shift", None);
+    ensure_scope_ticking(&kernel, "ws:shift", None);
 
     let root = WorkspaceRoot::parse("/work/shift").unwrap();
     let original_file = concat!(
@@ -774,7 +704,7 @@ fn code_span_shift_relocation_caches_shifted_ref_and_hits_cached_shift() {
 fn code_span_relocation_tie_breaks_nearest_then_lower_line_and_caps_at_5000_lines() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 8);
-    ensure_scope(&kernel, "ws:tie", None);
+    ensure_scope_ticking(&kernel, "ws:tie", None);
 
     let root = WorkspaceRoot::parse("/work/tie").unwrap();
     // Independently computed SHA-256 + rolling of ["let retry = 2;", "enforce(retry);"]
@@ -887,7 +817,7 @@ fn code_span_relocation_tie_breaks_nearest_then_lower_line_and_caps_at_5000_line
 fn racy_clean_fast_path_skips_read_at_2000ms_and_rereads_under_2000ms() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 9);
-    ensure_scope(&kernel, "ws:racy", None);
+    ensure_scope_ticking(&kernel, "ws:racy", None);
 
     let root = WorkspaceRoot::parse("/work/racy").unwrap();
     let body = "pub fn refresh_token() -> bool {\n    acquire_mutex();\n    true\n}\n";
@@ -962,7 +892,7 @@ fn racy_clean_fast_path_skips_read_at_2000ms_and_rereads_under_2000ms() {
 fn markdown_section_tracks_multiple_headings_drift_and_racy_clean_cache() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 10);
-    ensure_scope(&kernel, "ws:md", None);
+    ensure_scope_ticking(&kernel, "ws:md", None);
 
     let root = WorkspaceRoot::parse("/work/md").unwrap();
     // Independently computed hashes:
@@ -1107,7 +1037,7 @@ fn markdown_section_tracks_multiple_headings_drift_and_racy_clean_cache() {
 fn fingerprint_anchors_preserves_caller_fingerprints_and_respects_guardrails() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 11);
-    ensure_scope(&kernel, "ws:fp", None);
+    ensure_scope_ticking(&kernel, "ws:fp", None);
 
     let root = WorkspaceRoot::parse("/work/fp").unwrap();
     let mtime = START_MS - 5_000;
@@ -1179,7 +1109,7 @@ fn fingerprint_anchors_preserves_caller_fingerprints_and_respects_guardrails() {
 fn rt19_code_span_and_markdown_oversized_malformed_and_non_utf8_resolve_unknown() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 12);
-    ensure_scope(&kernel, "ws:rt19b", None);
+    ensure_scope_ticking(&kernel, "ws:rt19b", None);
 
     let root = WorkspaceRoot::parse("/work/rt19b").unwrap();
     let mtime = START_MS - 5_000;
@@ -1306,7 +1236,7 @@ fn rt19_code_span_and_markdown_oversized_malformed_and_non_utf8_resolve_unknown(
 fn per_worktree_cache_isolation_and_wire_serde_roundtrip() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 13);
-    ensure_scope(&kernel, "ws:wt", None);
+    ensure_scope_ticking(&kernel, "ws:wt", None);
 
     let root_a = WorkspaceRoot::parse("/work/wt-a").unwrap();
     let root_b = WorkspaceRoot::parse("/work/wt-b").unwrap();
@@ -1412,9 +1342,12 @@ mod resume_tests {
     use serde_json::{Value, json};
     use tempfile::TempDir;
 
-    use super::support_helpers::{
-        START_MS, SimKernel, approval, chain, ctx_with_root, ensure_scope, open,
+    use cz_testkit::kernel_fixtures::{
+        START_MS, SimKernel, approval, chain, ctx_with_root, ensure_scope_ticking, item_request,
+        save_item_after,
     };
+
+    use super::open;
 
     #[allow(clippy::too_many_arguments)]
     fn save_typed_item(
@@ -1428,28 +1361,16 @@ mod resume_tests {
         anchors: Vec<AnchorInput>,
         meta: Value,
     ) -> ItemId {
-        kernel.clock().advance_ms(5);
-        kernel
-            .save_item(SaveItemRequest {
-                ctx: ctx.clone(),
-                scope: ScopeId::parse(scope).unwrap(),
-                kind: kind.to_owned(),
-                title: title.to_owned(),
-                body: body.to_owned(),
-                tags: "resume".to_owned(),
-                pinned: false,
-                supersedes_id: None,
-                corrects_id: None,
-                source_ids,
-                relies_on: Vec::new(),
-                root_id: None,
-                anchors,
-                meta,
-                approval: Some(approval()),
-            })
-            .unwrap()
-            .item
-            .id
+        let request = SaveItemRequest {
+            kind: kind.to_owned(),
+            body: body.to_owned(),
+            tags: "resume".to_owned(),
+            source_ids,
+            anchors,
+            meta,
+            ..item_request(ctx, scope, title)
+        };
+        save_item_after(kernel, 5, request)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1492,8 +1413,8 @@ mod resume_tests {
     fn resume_with_checkpoint_anti_patterns_reported_workspace_l2_and_trace() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 101);
-        ensure_scope(&kernel, "repo:app", None);
-        ensure_scope(&kernel, "ws:feat-jwt", Some("repo:app"));
+        ensure_scope_ticking(&kernel, "repo:app", None);
+        ensure_scope_ticking(&kernel, "ws:feat-jwt", Some("repo:app"));
 
         let root = WorkspaceRoot::parse("/work/feat-jwt").unwrap();
         kernel.fs().write_file(
@@ -1678,7 +1599,7 @@ mod resume_tests {
     fn resume_without_checkpoint_surfaces_last_recorded_turn_and_prompt_only_label() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 102);
-        ensure_scope(&kernel, "ws:no-cp", None);
+        ensure_scope_ticking(&kernel, "ws:no-cp", None);
 
         let sc = chain("ws:no-cp", &[]);
         let ctx = ctx_with_root(Some("sess_1"), sc.clone(), None);
@@ -1729,7 +1650,7 @@ mod resume_tests {
     fn resume_empty_worktree_states_explicit_absence_without_inventing() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 103);
-        ensure_scope(&kernel, "ws:empty", None);
+        ensure_scope_ticking(&kernel, "ws:empty", None);
 
         let sc = chain("ws:empty", &[]);
         let ctx = ctx_with_root(Some("sess_empty"), sc.clone(), None);
@@ -1768,9 +1689,9 @@ mod resume_tests {
     fn resume_conflicting_newer_parent_checkpoint_is_not_used() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 104);
-        ensure_scope(&kernel, "repo:main", None);
-        ensure_scope(&kernel, "ws:branch-a", Some("repo:main"));
-        ensure_scope(&kernel, "ws:branch-b", Some("repo:main"));
+        ensure_scope_ticking(&kernel, "repo:main", None);
+        ensure_scope_ticking(&kernel, "ws:branch-a", Some("repo:main"));
+        ensure_scope_ticking(&kernel, "ws:branch-b", Some("repo:main"));
 
         let sc_a = chain("ws:branch-a", &[]);
         let sc_b = chain("ws:branch-b", &[]);
@@ -1837,7 +1758,7 @@ mod resume_tests {
     fn resume_missing_anchored_checkpoint_withholds_instructions() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 105);
-        ensure_scope(&kernel, "ws:stale-cp", None);
+        ensure_scope_ticking(&kernel, "ws:stale-cp", None);
 
         let root = WorkspaceRoot::parse("/work/stale-cp").unwrap();
         // Do NOT create src/auth/verify.ts -> Missing anchor.
@@ -1886,8 +1807,8 @@ mod resume_tests {
     fn resume_drifted_and_unknown_checkpoint_anchors_are_labelled() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 106);
-        ensure_scope(&kernel, "ws:drift", None);
-        ensure_scope(&kernel, "ws:unk", None);
+        ensure_scope_ticking(&kernel, "ws:drift", None);
+        ensure_scope_ticking(&kernel, "ws:unk", None);
 
         let root = WorkspaceRoot::parse("/work/drift").unwrap();
         kernel.fs().write_file(
@@ -1990,8 +1911,8 @@ mod resume_tests {
     fn resume_excludes_missing_anchored_anti_pattern_dedups_and_caps_at_three() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 107);
-        ensure_scope(&kernel, "repo:ap", None);
-        ensure_scope(&kernel, "ws:ap", Some("repo:ap"));
+        ensure_scope_ticking(&kernel, "repo:ap", None);
+        ensure_scope_ticking(&kernel, "ws:ap", Some("repo:ap"));
 
         let root = WorkspaceRoot::parse("/work/ap").unwrap();
         kernel
@@ -2089,7 +2010,7 @@ mod resume_tests {
     fn resume_workspace_live_vs_reported_unknown_fields_and_zero_fs_without_root() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 108);
-        ensure_scope(&kernel, "ws:snap", None);
+        ensure_scope_ticking(&kernel, "ws:snap", None);
 
         let root = WorkspaceRoot::parse("/work/snap").unwrap();
         kernel.fs().set_snapshot(
@@ -2164,7 +2085,7 @@ mod resume_tests {
     fn resume_enforces_650_token_cap_truncates_huge_checkpoint_and_preserves_priority() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 109);
-        ensure_scope(&kernel, "ws:budget", None);
+        ensure_scope_ticking(&kernel, "ws:budget", None);
 
         let sc = chain("ws:budget", &[]);
         let ctx = ctx_with_root(Some("sess_budget"), sc.clone(), None);
@@ -2247,8 +2168,8 @@ mod resume_tests {
     fn resume_rejects_scope_widening_with_privilege_violation() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 110);
-        ensure_scope(&kernel, "ws:allowed", None);
-        ensure_scope(&kernel, "ws:forbidden", None);
+        ensure_scope_ticking(&kernel, "ws:allowed", None);
+        ensure_scope_ticking(&kernel, "ws:forbidden", None);
 
         let ctx = ctx_with_root(Some("sess_sec"), chain("ws:allowed", &[]), None);
         let harness = CodingHarness::with_default_policy(&kernel).unwrap();
@@ -2270,8 +2191,8 @@ mod resume_tests {
     fn resume_completes_under_25ms_on_seeded_store() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 111);
-        ensure_scope(&kernel, "repo:perf-res", None);
-        ensure_scope(&kernel, "ws:perf-res", Some("repo:perf-res"));
+        ensure_scope_ticking(&kernel, "repo:perf-res", None);
+        ensure_scope_ticking(&kernel, "ws:perf-res", Some("repo:perf-res"));
 
         let sc = chain("ws:perf-res", &[]);
         let ctx = ctx_with_root(Some("sess_perf_res"), sc.clone(), None);
@@ -2381,7 +2302,7 @@ mod resume_tests {
     fn resume_caps_anchor_verification_at_12_and_handles_multiline_and_drifted_warnings() {
         let dir = TempDir::new().unwrap();
         let kernel = open(&dir.path().join("store.db"), START_MS, 112);
-        ensure_scope(&kernel, "ws:cap12", None);
+        ensure_scope_ticking(&kernel, "ws:cap12", None);
 
         let root = WorkspaceRoot::parse("/work/cap12").unwrap();
         for i in 0..16 {

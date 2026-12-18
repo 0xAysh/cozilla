@@ -23,35 +23,23 @@ use cz_core::{
     OsWorkspaceFs, SaveItemRequest, ScopeId, SearchRequest, SessionId, TombstoneTarget,
     TraceOpKind,
 };
-use serde_json::{Value, json};
-use support::{
-    IdNormalizer, START_MS, SimKernel, Turn, approval, chain, ctx, ensure_scope, open, run_gate,
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, approval, chain, ctx, ensure_scope_ticking, item_request, save_item_after,
 };
+use serde_json::{Value, json};
+use support::{IdNormalizer, Turn, open, run_gate};
 use tempfile::TempDir;
 
 const SEED: u64 = 0x5256_3339;
 
 fn save_item(kernel: &SimKernel, scope: &str, kind: &str, title: &str, body: &str, tags: &str) {
-    kernel.clock().advance_ms(2);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx(Some("sess_seed"), chain(scope, &[])),
-            scope: ScopeId::parse(scope).unwrap(),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            body: body.to_owned(),
-            tags: tags.to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap();
+    let request = SaveItemRequest {
+        kind: kind.to_owned(),
+        body: body.to_owned(),
+        tags: tags.to_owned(),
+        ..item_request(&ctx(Some("sess_seed"), chain(scope, &[])), scope, title)
+    };
+    save_item_after(kernel, 2, request);
 }
 
 fn mcp_search(kernel: &SimKernel, session: &str, scope: &str, query: &str) {
@@ -125,7 +113,7 @@ fn rt39_restart_retry() -> Vec<Value> {
     let mut log = Vec::new();
 
     let kernel = open(&db, START_MS, SEED);
-    ensure_scope(&kernel, scope, None);
+    ensure_scope_ticking(&kernel, scope, None);
     save_item(
         &kernel,
         scope,
@@ -189,7 +177,7 @@ fn rt39_cross_session() -> Vec<Value> {
     let mut log = Vec::new();
 
     let kernel = open(&db, START_MS, SEED);
-    ensure_scope(&kernel, scope, None);
+    ensure_scope_ticking(&kernel, scope, None);
     save_item(
         &kernel,
         scope,

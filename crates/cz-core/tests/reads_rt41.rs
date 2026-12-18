@@ -6,17 +6,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, EventCursor, EventId, EventRecord,
-    ForgetMode, GetEventsRequest, HumanApproval, IngestRequest, ItemCursor, ItemId, Kernel,
-    KernelConfig, KernelError, ListEventsRequest, ListItemsRequest, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
+    AuthorId, ChannelName, EpochMs, EventCursor, EventId, EventRecord, ForgetMode,
+    GetEventsRequest, IngestRequest, ItemCursor, ItemId, Kernel, KernelConfig, KernelError,
+    ListEventsRequest, ListItemsRequest, RequestContext, SaveItemRequest, ScopeChainRequest,
+    ScopeId, SessionId, TombstoneTarget, TrustTier,
+};
+use cz_testkit::kernel_fixtures::{
+    SimKernel, approval, chain, ctx, ensure_scope, item_request, save_item_after,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use rusqlite::{Connection, params};
 use serde_json::json;
 use tempfile::TempDir;
-
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
 
 const NOW_MS: i64 = 1_765_000_000_000;
 const DAY_MS: i64 = 86_400_000;
@@ -25,22 +26,8 @@ fn scope(s: &str) -> ScopeId {
     ScopeId::parse(s).unwrap()
 }
 
-fn chain(primary: &str) -> ScopeChainRequest {
-    ScopeChainRequest::single(scope(primary))
-}
-
 fn ctx_for(primary: &str, sid: Option<&str>) -> RequestContext {
-    RequestContext::new(
-        sid.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        chain(primary),
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "test").unwrap()
+    ctx(sid, chain(primary, &[]))
 }
 
 fn open_kernel() -> (TempDir, PathBuf, SimKernel) {
@@ -54,17 +41,6 @@ fn open_kernel() -> (TempDir, PathBuf, SimKernel) {
     )
     .unwrap();
     (dir, db_path, kernel)
-}
-
-fn ensure(kernel: &SimKernel, id: &str, parent: Option<&str>) {
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: scope(id),
-            parent_id: parent.map(scope),
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
 }
 
 /// Ingest one Event and advance the clock so ULIDs sort in insertion order.
@@ -115,28 +91,14 @@ fn save_item(
     tags: &str,
     pinned: bool,
 ) -> ItemId {
-    kernel.clock().advance_ms(1);
-    kernel
-        .save_item(SaveItemRequest {
-            ctx: ctx_for(scope_id, None),
-            scope: scope(scope_id),
-            kind: kind.to_owned(),
-            title: title.to_owned(),
-            body: format!("{title} body"),
-            tags: tags.to_owned(),
-            pinned,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: Vec::new(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({}),
-            approval: Some(approval()),
-        })
-        .unwrap()
-        .item
-        .id
+    let request = SaveItemRequest {
+        kind: kind.to_owned(),
+        body: format!("{title} body"),
+        tags: tags.to_owned(),
+        pinned,
+        ..item_request(&ctx_for(scope_id, None), scope_id, title)
+    };
+    save_item_after(kernel, 1, request)
 }
 
 struct EventFixture {
@@ -160,9 +122,9 @@ fn nonexistent_event_id() -> EventId {
 /// with a mix of trusted, tainted and tombstoned rows.
 fn event_fixture() -> EventFixture {
     let (dir, _db_path, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
-    ensure(&kernel, "user:secret", None);
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "user:secret", None);
 
     let kinds = ["turn", "note", "decision"];
     let mut visible = Vec::new();
@@ -222,7 +184,7 @@ impl EventFixture {
     ) -> Result<cz_core::EventPage, KernelError> {
         self.kernel.list_events(ListEventsRequest {
             ctx: self.ctx.clone(),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
             primary_scope_only: false,
             cursor,
@@ -233,7 +195,7 @@ impl EventFixture {
     fn get(&self, ids: Vec<EventId>) -> Result<Vec<EventRecord>, KernelError> {
         self.kernel.get_events(GetEventsRequest {
             ctx: self.ctx.clone(),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             event_ids: ids,
         })
     }
@@ -261,7 +223,7 @@ fn is_privilege_violation<T: std::fmt::Debug>(r: &Result<T, KernelError>) -> boo
 fn rt41_scope_widening_fails_with_privilege_violation_even_for_empty_inputs() {
     let fx = event_fixture();
     let widened = [
-        chain("user:secret"),
+        chain("user:secret", &[]),
         ScopeChainRequest {
             primary: scope("ws:a"),
             extra_roots: vec![scope("user:secret")],
@@ -338,7 +300,7 @@ fn rt41_limits_are_enforced_as_invalid_input() {
     for bad in [0usize, 501] {
         let r = fx.kernel.list_items(ListItemsRequest {
             ctx: fx.ctx.clone(),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kind: None,
             pinned: None,
             cursor: None,
@@ -348,7 +310,7 @@ fn rt41_limits_are_enforced_as_invalid_input() {
     }
     let ok = fx.kernel.list_items(ListItemsRequest {
         ctx: fx.ctx.clone(),
-        scope_chain: chain("ws:a"),
+        scope_chain: chain("ws:a", &[]),
         kind: None,
         pinned: None,
         cursor: None,
@@ -485,7 +447,7 @@ fn rt41_list_events_primary_scope_only_filters_before_limit() {
         fx.kernel
             .list_events(ListEventsRequest {
                 ctx: fx.ctx.clone(),
-                scope_chain: chain("ws:a"),
+                scope_chain: chain("ws:a", &[]),
                 kinds: vec!["turn".to_owned()],
                 primary_scope_only: true,
                 cursor,
@@ -607,7 +569,7 @@ fn rt41_list_events_never_returns_invisible_classes() {
 #[test]
 fn rt41_scope_stats_excludes_invisible_rows_from_counts() {
     let fx = event_fixture();
-    let stats = fx.kernel.scope_stats(&fx.ctx, &chain("ws:a")).unwrap();
+    let stats = fx.kernel.scope_stats(&fx.ctx, &chain("ws:a", &[])).unwrap();
     let total: usize = stats.scopes.iter().map(|s| s.event_count).sum();
     assert_eq!(total, fx.visible.len());
     assert!(
@@ -648,9 +610,9 @@ fn insert_trace_in(
 #[test]
 fn rt41_citation_counts_omit_foreign_and_invisible_item_ids() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
-    ensure(&kernel, "user:secret", None);
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "user:secret", None);
 
     let a = save_item(&kernel, "ws:a", "fact", "Visible A", "a1", true);
     let b = save_item(&kernel, "repo:root", "fact", "Visible B", "b1", true);
@@ -691,7 +653,7 @@ fn rt41_citation_counts_omit_foreign_and_invisible_item_ids() {
     let counts = kernel
         .citation_counts_for_items(
             &ctx,
-            &chain("ws:a"),
+            &chain("ws:a", &[]),
             &[
                 a.clone(),
                 b.clone(),
@@ -719,14 +681,19 @@ fn rt41_citation_counts_omit_foreign_and_invisible_item_ids() {
     // Empty id list on a valid chain is Ok(empty).
     assert!(
         kernel
-            .citation_counts_for_items(&ctx, &chain("ws:a"), &[], since)
+            .citation_counts_for_items(&ctx, &chain("ws:a", &[]), &[], since)
             .unwrap()
             .is_empty()
     );
 
     // A wider window counts the older trace too.
     let wide = kernel
-        .citation_counts_for_items(&ctx, &chain("ws:a"), &[a.clone(), b.clone()], EpochMs(0))
+        .citation_counts_for_items(
+            &ctx,
+            &chain("ws:a", &[]),
+            &[a.clone(), b.clone()],
+            EpochMs(0),
+        )
         .unwrap();
     assert_eq!(wide.get(&a), Some(&4));
     assert_eq!(wide.get(&b), Some(&2));
@@ -737,9 +704,9 @@ fn rt41_citation_counts_omit_foreign_and_invisible_item_ids() {
 #[test]
 fn rt41_citation_counts_ignore_traces_from_sibling_scopes() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
-    ensure(&kernel, "ws:b", Some("repo:root"));
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "ws:b", Some("repo:root"));
     let shared = save_item(&kernel, "repo:root", "fact", "Shared pin", "shared", true);
 
     insert_trace_in(
@@ -768,7 +735,7 @@ fn rt41_citation_counts_ignore_traces_from_sibling_scopes() {
         kernel
             .citation_counts_for_items(
                 &ctx_for(primary, None),
-                &chain(primary),
+                &chain(primary, &[]),
                 std::slice::from_ref(&shared),
                 EpochMs(0),
             )
@@ -792,8 +759,8 @@ fn rt41_citation_counts_ignore_traces_from_sibling_scopes() {
 #[test]
 fn slow_rt41_citation_counts_do_not_leak_hidden_item_citations_through_timing() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
-    ensure(&kernel, "user:secret", None);
+    ensure_scope(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "user:secret", None);
     let hidden = save_item(&kernel, "user:secret", "fact", "Hidden", "h", true);
     insert_trace(
         &db,
@@ -810,7 +777,7 @@ fn slow_rt41_citation_counts_do_not_leak_hidden_item_citations_through_timing() 
             .map(|_| {
                 let start = std::time::Instant::now();
                 let counts = kernel
-                    .citation_counts_for_items(&ctx, &chain("ws:a"), &ids, EpochMs(0))
+                    .citation_counts_for_items(&ctx, &chain("ws:a", &[]), &ids, EpochMs(0))
                     .unwrap();
                 assert!(counts.is_empty());
                 start.elapsed()
@@ -833,9 +800,9 @@ fn slow_rt41_citation_counts_do_not_leak_hidden_item_citations_through_timing() 
 #[test]
 fn rt41_list_items_hides_unseen_internal_source_ids_but_keeps_external_references() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
-    ensure(&kernel, "user:secret", None);
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "user:secret", None);
 
     let (visible_ev, _) = ingest_event(&kernel, "ws:a", "cli", "turn", "", 1);
     let (foreign_ev, _) = ingest_event(&kernel, "user:secret", "cli", "turn", "", 2);
@@ -864,7 +831,7 @@ fn rt41_list_items_hides_unseen_internal_source_ids_but_keeps_external_reference
     let page = kernel
         .list_items(ListItemsRequest {
             ctx: ctx_for("ws:a", None),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kind: None,
             pinned: Some(true),
             cursor: None,
@@ -887,8 +854,8 @@ fn rt41_list_items_hides_unseen_internal_source_ids_but_keeps_external_reference
 #[test]
 fn rt41_list_items_keyset_pages_over_500_pins_in_zone1_order() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "repo:root", None);
-    ensure(&kernel, "ws:a", Some("repo:root"));
+    ensure_scope(&kernel, "repo:root", None);
+    ensure_scope(&kernel, "ws:a", Some("repo:root"));
     for n in 0..520usize {
         let scope_id = if n % 2 == 0 { "ws:a" } else { "repo:root" };
         save_item(&kernel, scope_id, "fact", &format!("Pin {n}"), "t", true);
@@ -915,7 +882,7 @@ fn rt41_list_items_keyset_pages_over_500_pins_in_zone1_order() {
         kernel
             .list_items(ListItemsRequest {
                 ctx: ctx.clone(),
-                scope_chain: chain("ws:a"),
+                scope_chain: chain("ws:a", &[]),
                 kind: None,
                 pinned: Some(true),
                 cursor,
@@ -954,7 +921,7 @@ fn rt41_list_items_keyset_pages_over_500_pins_in_zone1_order() {
 #[test]
 fn rt41_reads_decode_stored_identities_with_surrounding_whitespace() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
     let (id, _) = ingest_event(&kernel, "ws:a", "cli", "turn", "", 1);
     Connection::open(&db)
         .unwrap()
@@ -968,7 +935,7 @@ fn rt41_reads_decode_stored_identities_with_surrounding_whitespace() {
     let got = kernel
         .get_events(GetEventsRequest {
             ctx: ctx.clone(),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             event_ids: vec![id.clone()],
         })
         .unwrap();
@@ -982,7 +949,7 @@ fn rt41_reads_decode_stored_identities_with_surrounding_whitespace() {
     let page = kernel
         .list_events(ListEventsRequest {
             ctx,
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kinds: Vec::new(),
             primary_scope_only: false,
             cursor: None,
@@ -1061,7 +1028,7 @@ const MAX_META_DEPTH: usize = 127;
 #[test]
 fn rt41_save_item_accepts_meta_up_to_the_serde_json_round_trip_limit() {
     let (_dir, _db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
 
     let at_limit = save_with_meta(&kernel, nested_meta(MAX_META_DEPTH))
         .expect("the serde_json round-trip limit is inclusive")
@@ -1071,7 +1038,7 @@ fn rt41_save_item_accepts_meta_up_to_the_serde_json_round_trip_limit() {
     let page = kernel
         .list_items(ListItemsRequest {
             ctx: ctx_for("ws:a", None),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kind: None,
             pinned: Some(true),
             cursor: None,
@@ -1124,13 +1091,13 @@ fn ingest_with_meta(kernel: &SimKernel, meta: serde_json::Value) -> Result<Event
 #[test]
 fn rt41_ingest_bounds_event_meta_at_the_serde_json_round_trip_limit() {
     let (_dir, _db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
 
     let id = ingest_with_meta(&kernel, nested_meta(MAX_META_DEPTH)).expect("inclusive limit");
     let stored = kernel
         .get_events(GetEventsRequest {
             ctx: ctx_for("ws:a", None),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             event_ids: vec![id],
         })
         .unwrap();
@@ -1154,7 +1121,7 @@ fn rt41_ingest_bounds_event_meta_at_the_serde_json_round_trip_limit() {
 #[test]
 fn rt41_event_reads_tolerate_stored_meta_that_cannot_be_decoded() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
     let good = ingest_with_meta(&kernel, json!({"ok": true})).unwrap();
     let deep = ingest_with_meta(&kernel, json!({})).unwrap();
     let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));
@@ -1175,7 +1142,7 @@ fn rt41_event_reads_tolerate_stored_meta_that_cannot_be_decoded() {
     let page = kernel
         .list_events(ListEventsRequest {
             ctx: ctx_for("ws:a", None),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kinds: Vec::new(),
             primary_scope_only: false,
             cursor: None,
@@ -1186,13 +1153,13 @@ fn rt41_event_reads_tolerate_stored_meta_that_cannot_be_decoded() {
     let got = kernel
         .get_events(GetEventsRequest {
             ctx: ctx_for("ws:a", None),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             event_ids: vec![good.clone(), deep.clone()],
         })
         .expect("get_events must tolerate one undecodable meta");
     check(&got, "get_events");
     let report = kernel
-        .diff(&ctx_for("ws:a", None), &chain("ws:a"), EpochMs(0))
+        .diff(&ctx_for("ws:a", None), &chain("ws:a", &[]), EpochMs(0))
         .expect("diff must tolerate one undecodable meta");
     check(&report.events, "diff");
 }
@@ -1202,7 +1169,7 @@ fn rt41_event_reads_tolerate_stored_meta_that_cannot_be_decoded() {
 #[test]
 fn rt41_list_items_tolerates_stored_meta_that_cannot_be_decoded() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
     let good = save_item(&kernel, "ws:a", "fact", "Healthy pin", "ok", true);
     let deep = save_item(&kernel, "ws:a", "fact", "Deep meta pin", "deep", true);
 
@@ -1219,7 +1186,7 @@ fn rt41_list_items_tolerates_stored_meta_that_cannot_be_decoded() {
     let page = kernel
         .list_items(ListItemsRequest {
             ctx: ctx_for("ws:a", None),
-            scope_chain: chain("ws:a"),
+            scope_chain: chain("ws:a", &[]),
             kind: None,
             pinned: Some(true),
             cursor: None,
@@ -1237,7 +1204,7 @@ fn rt41_list_items_tolerates_stored_meta_that_cannot_be_decoded() {
 #[test]
 fn rt41_approve_item_normalizes_undecodable_stored_meta_to_an_object() {
     let (_dir, db, kernel) = open_kernel();
-    ensure(&kernel, "ws:a", None);
+    ensure_scope(&kernel, "ws:a", None);
     let id = save_item(&kernel, "ws:a", "fact", "Needs review", "review", false);
     kernel.quarantine_item(&id, "test").unwrap();
     let too_deep = format!("{}{}", "[".repeat(200), "]".repeat(200));

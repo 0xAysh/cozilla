@@ -2,43 +2,22 @@
 
 use cz_coding::{CodingHarness, GateRequest, Zone1Request, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, HumanApproval, IngestRequest, Kernel,
-    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId,
-    SliceRequest, TokenCount,
+    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, IngestRequest, Kernel, RequestContext,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
+    TokenCount,
 };
+use cz_testkit::kernel_fixtures::{SimKernel, approval, chain, ctx, temp_sim_kernel};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
 
-fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let kernel = Kernel::open(
-        coding_kernel_config(db_path),
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
+fn open_test_kernel() -> (TempDir, SimKernel) {
+    temp_sim_kernel(coding_kernel_config)
 }
 
 fn ctx_for(scope: &str, extra: &[&str], sid: Option<&str>) -> RequestContext {
-    RequestContext::new(
-        sid.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        ScopeChainRequest {
-            primary: ScopeId::parse(scope).unwrap(),
-            extra_roots: extra.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
-        },
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "test").unwrap()
+    ctx(sid, chain(scope, extra))
 }
 
 #[test]

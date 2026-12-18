@@ -2,42 +2,29 @@
 
 use cz_core::{
     AuthorId, ChannelName, EchoMarker, EnsureScopeRequest, EpochMs, IngestEnvelopeDefaults,
-    IngestRequest, Kernel, KernelConfig, RequestContext, ScopeChainRequest, ScopeId, SessionId,
-    TrustTier, parse_ingest_envelope_json,
+    IngestRequest, KernelConfig, RequestContext, ScopeChainRequest, ScopeId, SessionId, TrustTier,
+    parse_ingest_envelope_json,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_testkit::kernel_fixtures::{SimKernel, chain, ctx, temp_sim_kernel};
 use proptest::prelude::*;
 use serde_json::json;
 use tempfile::TempDir;
 
-fn open_test_kernel() -> (TempDir, Kernel<SimClock, SimWorkspaceFs, SimEntropy>) {
-    let dir = TempDir::new().unwrap();
-    let db_path = dir.path().join("store.db");
-    let mut config = KernelConfig::for_db(db_path);
-    config.echo_markers = vec![
-        EchoMarker::xml_tag("mem-recall").unwrap(),
-        EchoMarker::xml_tag("cozilla-recall").unwrap(),
-        EchoMarker::xml_tag("debrief-recall").unwrap(),
-        EchoMarker::html_comment_block("MEM L0 TOC").unwrap(),
-    ];
-    let kernel = Kernel::open(
-        config,
-        SimClock::default(),
-        SimWorkspaceFs::new(),
-        SimEntropy::default(),
-    )
-    .unwrap();
-    (dir, kernel)
+fn open_test_kernel() -> (TempDir, SimKernel) {
+    temp_sim_kernel(|db_path| {
+        let mut config = KernelConfig::for_db(db_path);
+        config.echo_markers = vec![
+            EchoMarker::xml_tag("mem-recall").unwrap(),
+            EchoMarker::xml_tag("cozilla-recall").unwrap(),
+            EchoMarker::xml_tag("debrief-recall").unwrap(),
+            EchoMarker::html_comment_block("MEM L0 TOC").unwrap(),
+        ];
+        config
+    })
 }
 
 fn ctx_for(scope: &str) -> RequestContext {
-    RequestContext::new(
-        Some(SessionId::parse("sess_ing").unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
-        None,
-    )
+    ctx(Some("sess_ing"), chain(scope, &[]))
 }
 
 #[test]

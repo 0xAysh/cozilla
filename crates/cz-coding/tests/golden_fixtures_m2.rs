@@ -12,67 +12,21 @@ use std::path::Path;
 
 use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, FinalizeTurnRequest,
-    GetEventsRequest, HumanApproval, IngestRequest, Kernel, KernelConfig, RequestContext,
+    AuthorId, ChannelName, Clock, EpochMs, FinalizeTurnRequest, GetEventsRequest, IngestRequest,
     SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
 };
-use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
+use cz_testkit::kernel_fixtures::{
+    START_MS, SimKernel, approval, chain, ctx, ensure_scope_ticking, open_sim_kernel,
+};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 use tempfile::TempDir;
 
-type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
-
-const START_MS: i64 = 1_765_000_000_000;
-
-fn config(db: &Path) -> KernelConfig {
+fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
     let mut config = coding_kernel_config(db);
     config.default_model_id = "claude-opus-5-5".to_owned();
-    config
-}
-
-fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
-    Kernel::open(
-        config(db),
-        SimClock::new(now_ms),
-        SimWorkspaceFs::new(),
-        SimEntropy::new(seed),
-    )
-    .unwrap()
-}
-
-fn ensure_scope(kernel: &SimKernel, id: &str, parent: Option<&str>) {
-    kernel.clock().advance_ms(2);
-    kernel
-        .ensure_scope(EnsureScopeRequest {
-            id: ScopeId::parse(id).unwrap(),
-            parent_id: parent.map(|p| ScopeId::parse(p).unwrap()),
-            ephemeral: false,
-            protected: false,
-        })
-        .unwrap();
-}
-
-fn chain(primary: &str, extras: &[&str]) -> ScopeChainRequest {
-    ScopeChainRequest {
-        primary: ScopeId::parse(primary).unwrap(),
-        extra_roots: extras.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
-    }
-}
-
-fn ctx(session: Option<&str>, binding: ScopeChainRequest) -> RequestContext {
-    RequestContext::new(
-        session.map(|s| SessionId::parse(s).unwrap()),
-        AuthorId::parse("alice:human").unwrap(),
-        ChannelName::parse("cli").unwrap(),
-        binding,
-        None,
-    )
-}
-
-fn approval() -> HumanApproval {
-    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "pv2a").unwrap()
+    open_sim_kernel(config, now_ms, seed)
 }
 
 const FIXTURE5_SEED: u64 = 0x0000_00F5_2026_0005;
@@ -245,7 +199,7 @@ fn fixture5_20_turn_kv_stability_and_gate_silence() {
     let kernel = open(&db_path, START_MS, FIXTURE5_SEED);
 
     let scope_str = "repo:fixture5";
-    ensure_scope(&kernel, scope_str, None);
+    ensure_scope_ticking(&kernel, scope_str, None);
     let scope = ScopeId::parse(scope_str).unwrap();
     let scope_chain: ScopeChainRequest = chain(scope_str, &[]);
     let session_id = SessionId::parse("sess_fixture5").unwrap();
@@ -940,8 +894,8 @@ fn fixture3_cross_model_resume_m2() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, FIXTURE3_SEED);
 
-    ensure_scope(&kernel, "repo:payments", None);
-    ensure_scope(&kernel, "ws:a1b2c3d4e5f6", Some("repo:payments"));
+    ensure_scope_ticking(&kernel, "repo:payments", None);
+    ensure_scope_ticking(&kernel, "ws:a1b2c3d4e5f6", Some("repo:payments"));
 
     let root = WorkspaceRoot::parse("/work/payments-jwt").unwrap();
     let session_ts = "\
@@ -1154,12 +1108,12 @@ fn fixture3_cross_model_resume_variants_m2() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, FIXTURE3_SEED + 1);
 
-    ensure_scope(&kernel, "repo:variants", None);
-    ensure_scope(&kernel, "ws:no-cp", Some("repo:variants"));
-    ensure_scope(&kernel, "ws:conflict", Some("repo:variants"));
-    ensure_scope(&kernel, "ws:missing-anchor", Some("repo:variants"));
-    ensure_scope(&kernel, "ws:unknown-tests", Some("repo:variants"));
-    ensure_scope(&kernel, "ws:empty", None);
+    ensure_scope_ticking(&kernel, "repo:variants", None);
+    ensure_scope_ticking(&kernel, "ws:no-cp", Some("repo:variants"));
+    ensure_scope_ticking(&kernel, "ws:conflict", Some("repo:variants"));
+    ensure_scope_ticking(&kernel, "ws:missing-anchor", Some("repo:variants"));
+    ensure_scope_ticking(&kernel, "ws:unknown-tests", Some("repo:variants"));
+    ensure_scope_ticking(&kernel, "ws:empty", None);
 
     let root = WorkspaceRoot::parse("/work/variants").unwrap();
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
@@ -1432,7 +1386,7 @@ fn fixture1_maya_personal_fact_shift() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 1_772_323_200_000, 0xF1); // 2026-03-01 UTC
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
-    ensure_scope(&kernel, "user:maya", None);
+    ensure_scope_ticking(&kernel, "user:maya", None);
     let sc = chain("user:maya", &[]);
     // Bind a root so the no-workspace fast path cannot mask accidental FS calls.
     let root = WorkspaceRoot::parse("/work/personal").unwrap();
@@ -1586,7 +1540,7 @@ fn fixture2_auth_refactor_verify_to_session() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), START_MS, 0xF2);
     let harness = CodingHarness::with_default_policy(&kernel).unwrap();
-    ensure_scope(&kernel, "ws:auth", None);
+    ensure_scope_ticking(&kernel, "ws:auth", None);
     let root = WorkspaceRoot::parse("/work/auth").unwrap();
     let sc = chain("ws:auth", &[]);
     let ctx = fixture3_ctx(Some("sess_fixture2"), sc.clone(), Some(&root));
