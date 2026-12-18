@@ -382,7 +382,13 @@ pub(crate) fn ensure_db_parent_dir(db_path: &Path) -> Result<(), KernelError> {
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
-            let _ = fs::set_permissions(parent, fs::Permissions::from_mode(0o700));
+            // Fail closed: a store directory we could not restrict must not be used (`STO-01`).
+            fs::set_permissions(parent, fs::Permissions::from_mode(0o700)).map_err(|err| {
+                KernelError::Storage(format!(
+                    "failed to set mode 0700 on {}: {err}",
+                    parent.display()
+                ))
+            })?;
         }
     }
     Ok(())
@@ -661,5 +667,19 @@ mod tests {
                 "unsafe HEAD '{bad_head}' must never resolve head_sha"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_store_parent_directory_is_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = TempDir::new().unwrap();
+        let mem_home = dir.path().join("nested").join("mem-home");
+        ensure_db_parent_dir(&mem_home.join("store.db")).unwrap();
+        let mode = fs::metadata(&mem_home).unwrap().permissions().mode() & 0o7777;
+        assert_eq!(
+            mode, 0o700,
+            "STO-01: new $MEM_HOME must be 0700, got {mode:o}"
+        );
     }
 }
