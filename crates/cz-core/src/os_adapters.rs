@@ -285,14 +285,23 @@ fn read_small_utf8(path: &Path, max_bytes: u64) -> Option<String> {
     String::from_utf8(buf).ok()
 }
 
-/// Extract a single non-empty path line from a Git pointer file (`gitdir:` / `commondir`).
+/// Extract the single path line of a Git pointer file (`gitdir: ` / `commondir`), mirroring
+/// `mem init` (`CLI-06b`): strip only a trailing `\n` or `\r\n`, preserve all other whitespace,
+/// and reject NUL or any additional non-empty line.
 fn parse_single_line(content: &str) -> Option<&str> {
-    let mut lines = content.lines();
-    let first = lines.next()?.trim_end_matches('\r');
+    let first = match content.split_once('\n') {
+        Some((head, tail)) => {
+            if tail
+                .split('\n')
+                .any(|line| !line.strip_suffix('\r').unwrap_or(line).is_empty())
+            {
+                return None;
+            }
+            head.strip_suffix('\r').unwrap_or(head)
+        }
+        None => content,
+    };
     if first.is_empty() || first.contains('\0') {
-        return None;
-    }
-    if lines.any(|extra| !extra.trim_end_matches('\r').is_empty()) {
         return None;
     }
     Some(first)
@@ -306,12 +315,7 @@ fn resolve_git_dir(root: &Path) -> Option<PathBuf> {
     }
     if git_path.is_file() {
         let content = read_small_utf8(&git_path, MAX_GIT_META_BYTES)?;
-        let line = parse_single_line(&content)?;
-        let rel = line.strip_prefix("gitdir:")?.trim();
-        if rel.is_empty() {
-            return None;
-        }
-        let candidate = Path::new(rel);
+        let candidate = Path::new(parse_single_line(content.strip_prefix("gitdir: ")?)?);
         return Some(if candidate.is_absolute() {
             candidate.to_path_buf()
         } else {
@@ -328,11 +332,7 @@ fn resolve_common_dir(git_dir: &Path) -> PathBuf {
     let Some(line) = parse_single_line(&content) else {
         return git_dir.to_path_buf();
     };
-    let rel = line.trim();
-    if rel.is_empty() {
-        return git_dir.to_path_buf();
-    }
-    let candidate = Path::new(rel);
+    let candidate = Path::new(line);
     if candidate.is_absolute() {
         candidate.to_path_buf()
     } else {
@@ -466,6 +466,34 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(2))
             .expect("read_capped must not open a FIFO");
         assert_eq!(outcome.unwrap(), ReadOutcome::NotFound);
+    }
+
+    #[test]
+    fn workspace_snapshot_preserves_spaces_in_git_pointer_paths() {
+        let dir = TempDir::new().unwrap();
+        let git = dir.path().join(" linked ");
+        let common = dir.path().join(" common ");
+        fs::create_dir_all(&git).unwrap();
+        fs::create_dir_all(common.join("refs/heads")).unwrap();
+        fs::write(dir.path().join(".git"), "gitdir:  linked \r\n").unwrap();
+        fs::write(git.join("HEAD"), "ref: refs/heads/topic\n").unwrap();
+        fs::write(git.join("commondir"), "../ common \n").unwrap();
+        fs::write(common.join("refs/heads/topic"), SHA_A).unwrap();
+        let snap = OsWorkspaceFs
+            .workspace_snapshot(&ws_root(dir.path()))
+            .unwrap()
+            .unwrap();
+        assert_eq!(snap.branch.as_deref(), Some("topic"));
+        assert_eq!(snap.head_sha.as_deref(), Some(SHA_A));
+
+        // Git's exact `gitdir: ` prefix is required, like `mem init` (`CLI-06b`).
+        fs::write(dir.path().join(".git"), "gitdir:linked\n").unwrap();
+        assert_eq!(
+            OsWorkspaceFs
+                .workspace_snapshot(&ws_root(dir.path()))
+                .unwrap(),
+            None
+        );
     }
 
     #[test]
