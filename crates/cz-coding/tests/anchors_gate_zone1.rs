@@ -1165,7 +1165,7 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
 }
 
 #[test]
-fn search_verifies_only_top_12_item_hits_and_skips_13th() {
+fn search_verifies_top_12_anchored_hits_and_excludes_the_rest() {
     let dir = TempDir::new().unwrap();
     let kernel = open(&dir.path().join("store.db"), 302);
     ensure_scope(&kernel, "ws:searchcap");
@@ -1221,11 +1221,13 @@ fn search_verifies_only_top_12_item_hits_and_skips_13th() {
             compact: true,
         })
         .unwrap();
-    assert_eq!(resp.hits.len(), 14);
+    // The 13th and 14th anchored hits exceed the verification budget and are excluded rather
+    // than returned unverified (`INV-02`, `ENG-04`).
+    assert_eq!(resp.hits.len(), 12);
     assert_eq!(
         kernel.fs().stat_calls() - stats_before,
         12,
-        "CodingHarness::search must verify at most top 12 Item hits"
+        "CodingHarness::search must verify at most 12 anchored Item hits"
     );
     assert_eq!(kernel.fs().read_calls() - reads_before, 0);
     let verified_count = resp
@@ -1347,4 +1349,220 @@ fn gate_cache_write_under_writer_contention_falls_back_to_busy_snapshot() {
         "Busy fallback renders without a trace"
     );
     assert_eq!(resp.emitted_ids, vec![item_id.as_str().to_owned()]);
+}
+
+// ============================================================================
+// Capped verification never lets unchecked anchored Items through (INV-02, ENG-04, ANC-01)
+// ============================================================================
+
+#[test]
+fn zone1_excludes_older_missing_pin_ranked_after_12_unanchored_pins() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 501);
+    ensure_scope(&kernel, "ws:z1late");
+
+    let root = WorkspaceRoot::parse("/work/repo-z1late").unwrap();
+    let ctx = ctx_with_root(Some("sess_z1late"), chain("ws:z1late"), Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    // Oldest pin is anchored to a file absent from this worktree; 12 newer pins render first.
+    let missing_pin = save_item(
+        &kernel,
+        &ctx,
+        "ws:z1late",
+        "rule",
+        "Late anchored pin",
+        "Short.",
+        "late",
+        true,
+        vec![file_exists_anchor("src/gone.rs")],
+    );
+    for i in 1..=12 {
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:z1late",
+            "rule",
+            &format!("Unanchored pin {i:02}"),
+            "Short.",
+            "late",
+            true,
+            Vec::new(),
+        );
+    }
+
+    let z1 = compile_zone1(&harness, ctx, "ws:z1late", false);
+    assert!(z1.recompiled);
+    assert!(
+        !z1.pinned_ids.contains(&missing_pin),
+        "a Missing pin past render position 12 must not be rendered"
+    );
+    assert_eq!(z1.pinned_ids.len(), 12);
+    assert!(z1.critical_invalidation);
+    assert!(z1.toc_markdown.contains("[INVALIDATED PIN]"));
+    assert_eq!(kernel.fs().stat_calls(), 1);
+}
+
+#[test]
+fn gate_never_emits_13th_anchored_item_left_unverified_by_the_cap() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 502);
+    ensure_scope(&kernel, "ws:gatelate");
+
+    let root = WorkspaceRoot::parse("/work/repo-gatelate").unwrap();
+    let ctx = ctx_with_root(Some("sess_gatelate"), chain("ws:gatelate"), Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    // 13 anchored items whose files are all absent: 12 are verified Missing and dropped; the
+    // 13th exceeds the verification budget and must be excluded rather than emitted unchecked.
+    let mut anchored = Vec::new();
+    for i in 1..=13 {
+        anchored.push(save_item(
+            &kernel,
+            &ctx,
+            "ws:gatelate",
+            "fact",
+            &format!("gateLateToken rule {i:02}"),
+            &format!("Details for gateLateToken module {i:02}"),
+            "gateLateToken",
+            false,
+            vec![file_exists_anchor(&format!("src/gone_{i:02}.rs"))],
+        ));
+    }
+    for i in 1..=15 {
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:gatelate",
+            "fact",
+            &format!("Unrelated background item {i:02}"),
+            &format!("Background corpus entry {i:02} for scope-local DF."),
+            "background",
+            false,
+            Vec::new(),
+        );
+    }
+
+    let resp = run_gate(&harness, ctx, "ws:gatelate", "Check gateLateToken rules");
+    assert_eq!(kernel.fs().stat_calls(), 12);
+    assert!(
+        resp.emitted_ids
+            .iter()
+            .all(|id| !anchored.iter().any(|a| a.as_str() == id)),
+        "no unverified or Missing anchored item may be emitted: {:?}",
+        resp.emitted_ids
+    );
+    assert!(!resp.gate_fired);
+    let payload = kernel
+        .get_trace(resp.trace_id.as_ref().unwrap())
+        .unwrap()
+        .gate_payload()
+        .unwrap();
+    assert!(
+        payload
+            .candidates
+            .iter()
+            .all(|c| !anchored.iter().any(|a| a.as_str() == c.id))
+    );
+}
+
+#[test]
+fn search_with_all_current_anchors_preserves_kernel_mmr_order() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir.path().join("store.db"), 503);
+    ensure_scope(&kernel, "ws:mmr");
+
+    let root = WorkspaceRoot::parse("/work/repo-mmr").unwrap();
+    let sc = chain("ws:mmr");
+    let ctx = ctx_with_root(Some("sess_mmr"), sc.clone(), Some(&root));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    kernel
+        .fs()
+        .write_file(&root, "src/mmr.rs", b"fn mmr() {}\n", START_MS);
+
+    // Two near-duplicates outscore a distinct item, so MMR diversification places the distinct
+    // item between them and the kernel order is not a plain score sort.
+    let docs = [
+        (
+            "mmrOrderToken retry budget rule",
+            "mmrOrderToken retry budget mmrOrderToken limit",
+        ),
+        (
+            "mmrOrderToken retry budget rules",
+            "mmrOrderToken retry budget mmrOrderToken limit",
+        ),
+        (
+            "mmrOrderToken unrelated cache eviction",
+            "cache eviction policy for mmrOrderToken",
+        ),
+    ];
+    for (title, body) in docs {
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:mmr",
+            "fact",
+            title,
+            body,
+            "mmrOrderToken",
+            false,
+            vec![file_exists_anchor("src/mmr.rs")],
+        );
+    }
+    for i in 1..=6 {
+        save_item(
+            &kernel,
+            &ctx,
+            "ws:mmr",
+            "fact",
+            &format!("Background filler {i:02}"),
+            &format!("Filler text {i:02}"),
+            "filler",
+            false,
+            Vec::new(),
+        );
+    }
+
+    let search = |verify_anchors: bool| {
+        harness
+            .search(SearchRequest {
+                ctx: ctx.clone(),
+                scope_chain: sc.clone(),
+                query: "mmrOrderToken retry budget".to_owned(),
+                kind: None,
+                limit: 10,
+                include_events: false,
+                include_items: true,
+                verify_anchors,
+                compact: true,
+            })
+            .unwrap()
+    };
+    let plain = search(false);
+    let ids =
+        |resp: &cz_core::SearchResponse| resp.hits.iter().map(|h| h.id.clone()).collect::<Vec<_>>();
+    let mut score_sorted = plain.hits.clone();
+    score_sorted.sort_by(|a, b| b.score.total_cmp(&a.score).then_with(|| a.id.cmp(&b.id)));
+    assert_eq!(plain.hits.len(), 3);
+    assert_ne!(
+        ids(&plain),
+        score_sorted
+            .iter()
+            .map(|h| h.id.clone())
+            .collect::<Vec<_>>(),
+        "fixture must produce an MMR order that differs from a plain score sort"
+    );
+
+    let verified = search(true);
+    assert!(
+        verified
+            .hits
+            .iter()
+            .all(|h| h.anchor_status == Some(AnchorStatus::Current))
+    );
+    assert_eq!(
+        ids(&verified),
+        ids(&plain),
+        "unchanged scores must keep MMR order"
+    );
 }

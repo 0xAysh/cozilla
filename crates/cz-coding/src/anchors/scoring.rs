@@ -1,132 +1,269 @@
-//! Live `Anchor` freshness multipliers and candidate application helpers for Gate, Zone 1,
-//! and `CodingHarness::search` (`SRC-03`, `GAT-02`, `ZON-01`, `ZON-02`, `ANC-01`).
+//! Capped live `Anchor` verification and freshness multipliers for Gate, Zone 1, Search and
+//! Resume (`SRC-03`, `GAT-02`, `ZON-01`, `ZON-02`, `ANC-01`, `INV-02`, `ENG-04`).
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
     AnchorStatus, Clock, Entropy, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
     RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse, WorkspaceFs,
 };
 
-use super::verify_freshness;
+use super::{ItemFreshness, verify_freshness};
 
-/// Maximum number of Item candidates verified per Gate, Zone 1, or Search call (`ANC-01`).
-pub(crate) const MAX_CANDIDATE_ANCHOR_VERIFY: usize = 12;
+/// Maximum anchored Items FS-verified per Gate, Zone 1, Search, or Resume call (`ANC-01`).
+pub(crate) const MAX_VERIFIED_ANCHORED_ITEMS: usize = 12;
+
+/// `Kernel::list_anchors_for_items` per-call Item ID limit (`CON-06a`).
+const LIST_ANCHORS_BATCH: usize = 500;
 
 /// Staleness badge attached to `Missing`-anchored search hits (`SRC-03`, `CON-08`).
-pub(crate) const STALE_MISSING_BADGE: &str = "[STALE · MISSING]";
+const STALE_MISSING_BADGE: &str = "[STALE · MISSING]";
 
-/// `SRC-03` item 5 anchor freshness multiplier for `run_gate`.
-pub(crate) const fn gate_anchor_mult(status: AnchorStatus) -> f64 {
-    match status {
-        AnchorStatus::Current => 1.00,
-        AnchorStatus::Unknown => 0.90,
-        AnchorStatus::Drifted => 0.55,
-        AnchorStatus::Missing => 0.00,
+/// How a caller treats `Missing` anchors (`SRC-03` item 5).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MissingPolicy {
+    /// `run_gate`: `Missing = 0.00`, dropped before ranking.
+    Drop,
+    /// `CodingHarness::search`: `Missing = 0.25` with a stale badge.
+    Demote,
+}
+
+/// `SRC-03` item 5 `anchor_mult` table.
+pub(crate) const fn anchor_mult(status: AnchorStatus, missing: MissingPolicy) -> f64 {
+    match (status, missing) {
+        (AnchorStatus::Current, _) => 1.00,
+        (AnchorStatus::Unknown, _) => 0.90,
+        (AnchorStatus::Drifted, _) => 0.55,
+        (AnchorStatus::Missing, MissingPolicy::Drop) => 0.00,
+        (AnchorStatus::Missing, MissingPolicy::Demote) => 0.25,
     }
 }
 
-/// `SRC-03` item 5 anchor freshness multiplier for `CodingHarness::search` / `memory_search`.
-pub(crate) const fn search_anchor_mult(status: AnchorStatus) -> f64 {
-    match status {
-        AnchorStatus::Current => 1.00,
-        AnchorStatus::Unknown => 0.90,
-        AnchorStatus::Drifted => 0.55,
-        AnchorStatus::Missing => 0.25,
+/// Anchor verdict for one Item of a capped verification pass.
+pub(crate) enum AnchorVerdict<'a> {
+    /// Unanchored or not visible: render as-is (`0` FS calls).
+    Unanchored,
+    /// Anchored and live-verified within the budget.
+    Verified(&'a ItemFreshness),
+    /// Anchored but past the verification budget: callers MUST exclude it (`INV-02`, `ENG-04`).
+    Unverified,
+}
+
+/// Outcome of [`verify_capped`]: verified anchored Items plus anchored Items left unverified.
+#[derive(Debug, Default)]
+pub(crate) struct CappedVerification {
+    verified: BTreeMap<ItemId, ItemFreshness>,
+    unverified: BTreeSet<ItemId>,
+}
+
+impl CappedVerification {
+    pub(crate) fn verdict(&self, id: &ItemId) -> AnchorVerdict<'_> {
+        if let Some(fresh) = self.verified.get(id) {
+            AnchorVerdict::Verified(fresh)
+        } else if self.unverified.contains(id) {
+            AnchorVerdict::Unverified
+        } else {
+            AnchorVerdict::Unanchored
+        }
     }
+
+    /// `true` iff any verified Item resolved `Missing`.
+    pub(crate) fn any_missing(&self) -> bool {
+        self.verified
+            .values()
+            .any(|f| f.status == AnchorStatus::Missing)
+    }
+
+    /// `true` iff any anchored Item was left unverified by the budget.
+    pub(crate) fn any_unverified(&self) -> bool {
+        !self.unverified.is_empty()
+    }
+}
+
+/// Capped live verification over `ordered_ids` in rank / render order (`ANC-01`).
+///
+/// Lists anchors for every ID from the DB (no FS), then FS-verifies at most
+/// [`MAX_VERIFIED_ANCHORED_ITEMS`] anchored Items in order; later anchored Items are reported
+/// [`AnchorVerdict::Unverified`]. Unanchored Items incur `0` FS calls and never consume budget.
+/// Without a bound workspace root every anchored Item resolves `Unknown` with `0` FS calls, so
+/// none is left unverified.
+pub(crate) fn verify_capped<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    ordered_ids: &[ItemId],
+) -> Result<CappedVerification, KernelError> {
+    verify_capped_reusing(
+        kernel,
+        ctx,
+        scope_chain,
+        ordered_ids,
+        &CappedVerification::default(),
+    )
+}
+
+/// [`verify_capped`] reusing `prior` verified verdicts from an earlier pass of the same call (e.g.
+/// Zone 1's warm re-verification): they consume budget but incur no new FS calls.
+pub(crate) fn verify_capped_reusing<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    ordered_ids: &[ItemId],
+    prior: &CappedVerification,
+) -> Result<CappedVerification, KernelError> {
+    if ordered_ids.is_empty() {
+        return Ok(CappedVerification::default());
+    }
+    let mut listed = BTreeMap::new();
+    for chunk in ordered_ids.chunks(LIST_ANCHORS_BATCH) {
+        listed.extend(kernel.list_anchors_for_items(ctx, scope_chain, chunk)?);
+    }
+    let budget = if ctx.workspace_root().is_some() {
+        MAX_VERIFIED_ANCHORED_ITEMS
+    } else {
+        usize::MAX
+    };
+
+    let mut out = CappedVerification::default();
+    let mut to_verify = BTreeMap::new();
+    let mut used = 0usize;
+    for id in ordered_ids {
+        let Some(anchors) = listed.remove(id) else {
+            continue;
+        };
+        if anchors.is_empty() {
+            continue;
+        }
+        if used >= budget {
+            out.unverified.insert(id.clone());
+            continue;
+        }
+        used += 1;
+        if let Some(fresh) = prior.verified.get(id) {
+            out.verified.insert(id.clone(), fresh.clone());
+        } else {
+            to_verify.insert(id.clone(), anchors);
+        }
+    }
+    out.verified
+        .extend(verify_freshness(kernel, ctx, scope_chain, to_verify)?);
+    Ok(out)
 }
 
 /// Deterministic ranking comparator matching `cz_core::MmrKey::cmp_rank`:
 /// `score DESC`, `scope_depth ASC`, `id ASC`.
-pub(crate) fn cmp_hit_rank(a: &SearchHit, b: &SearchHit) -> Ordering {
+fn cmp_hit_rank(a: &SearchHit, b: &SearchHit) -> Ordering {
     b.score
         .total_cmp(&a.score)
         .then_with(|| a.scope_depth.cmp(&b.scope_depth))
         .then_with(|| a.id.cmp(&b.id))
 }
 
-/// Verify top `<= 12` `HitSource::Item` Gate candidates (`GAT-02` Phase 2, `ANC-01`), apply
-/// `anchor_mult`, drop `Missing`-anchored items, and re-rank by `(score DESC, scope_depth ASC, id ASC)`.
-///
-/// Events and unanchored items incur zero filesystem calls.
+/// A ranked entry carrying a `SearchHit` (Gate candidates and search hits).
+trait HasHit {
+    fn hit(&self) -> &SearchHit;
+    fn hit_mut(&mut self) -> &mut SearchHit;
+}
+
+impl HasHit for SearchHit {
+    fn hit(&self) -> &SearchHit {
+        self
+    }
+    fn hit_mut(&mut self) -> &mut SearchHit {
+        self
+    }
+}
+
+impl HasHit for RecallCandidate {
+    fn hit(&self) -> &SearchHit {
+        &self.hit
+    }
+    fn hit_mut(&mut self) -> &mut SearchHit {
+        &mut self.hit
+    }
+}
+
+/// What [`apply_capped_verification`] changed.
+#[derive(Default)]
+struct Applied {
+    rescored: bool,
+    dropped: bool,
+}
+
+/// Capped-verify the `HitSource::Item` entries in rank order, apply `anchor_mult`, and drop
+/// unverified anchored Items plus any whose multiplier is `0.00`. Preserves input order.
+fn apply_capped_verification<T: HasHit, C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    entries: &mut Vec<T>,
+    missing: MissingPolicy,
+) -> Result<Applied, KernelError> {
+    let item_ids: Vec<ItemId> = entries
+        .iter()
+        .map(HasHit::hit)
+        .filter(|h| h.source == HitSource::Item)
+        .filter_map(|h| ItemId::parse(h.id.clone()).ok())
+        .collect();
+    let capped = verify_capped(kernel, ctx, scope_chain, &item_ids)?;
+
+    let mut applied = Applied::default();
+    entries.retain_mut(|entry| {
+        let hit = entry.hit_mut();
+        if hit.source != HitSource::Item {
+            return true;
+        }
+        let Ok(item_id) = ItemId::parse(hit.id.clone()) else {
+            return true;
+        };
+        let status = match capped.verdict(&item_id) {
+            AnchorVerdict::Unanchored => return true,
+            AnchorVerdict::Unverified => {
+                applied.dropped = true;
+                return false;
+            }
+            AnchorVerdict::Verified(fresh) => fresh.status,
+        };
+        let mult = anchor_mult(status, missing);
+        if mult == 0.0 {
+            applied.dropped = true;
+            return false;
+        }
+        hit.anchor_status = Some(status);
+        hit.anchor_mult = mult;
+        if mult != 1.0 {
+            hit.score *= mult;
+            applied.rescored = true;
+        }
+        if status == AnchorStatus::Missing {
+            hit.stale_badge = Some(STALE_MISSING_BADGE.to_owned());
+        }
+        true
+    });
+    Ok(applied)
+}
+
+/// Gate Phase 2 anchor pass (`GAT-02`, `ANC-01`): capped verification in pre-anchor rank order,
+/// `Missing` and unverified anchored Items dropped, then re-rank by
+/// `(score DESC, scope_depth ASC, id ASC)`. Events and unanchored Items incur `0` FS calls.
 pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
     scope_chain: &ScopeChainRequest,
     candidates: &mut Vec<RecallCandidate>,
 ) -> Result<(), KernelError> {
-    let top_item_ids: Vec<ItemId> = candidates
-        .iter()
-        .filter(|c| c.hit.source == HitSource::Item)
-        .take(MAX_CANDIDATE_ANCHOR_VERIFY)
-        .filter_map(|c| ItemId::parse(c.hit.id.clone()).ok())
-        .collect();
-    if top_item_ids.is_empty() {
-        return Ok(());
+    let applied =
+        apply_capped_verification(kernel, ctx, scope_chain, candidates, MissingPolicy::Drop)?;
+    if applied.rescored || applied.dropped {
+        candidates.sort_by(|a, b| cmp_hit_rank(&a.hit, &b.hit));
     }
-
-    let listed = kernel.list_anchors_for_items(ctx, scope_chain, &top_item_ids)?;
-    let freshness = verify_freshness(kernel, ctx, scope_chain, listed)?;
-    if freshness.is_empty() {
-        return Ok(());
-    }
-
-    let mut any_dropped_or_rescaled = false;
-    let mut kept = Vec::with_capacity(candidates.len());
-    for mut cand in candidates.drain(..) {
-        if cand.hit.source == HitSource::Item
-            && let Ok(item_id) = ItemId::parse(cand.hit.id.clone())
-            && let Some(item_fresh) = freshness.get(&item_id)
-        {
-            let status = item_fresh.status;
-            if status == AnchorStatus::Missing {
-                any_dropped_or_rescaled = true;
-                continue;
-            }
-            let mult = gate_anchor_mult(status);
-            cand.hit.anchor_status = Some(status);
-            cand.hit.anchor_mult = mult;
-            if mult != 1.0 {
-                cand.hit.score *= mult;
-                any_dropped_or_rescaled = true;
-            }
-        }
-        kept.push(cand);
-    }
-
-    if any_dropped_or_rescaled {
-        kept.sort_by(|a, b| cmp_hit_rank(&a.hit, &b.hit));
-    }
-    *candidates = kept;
     Ok(())
 }
 
-/// Verify live per-worktree anchor freshness for the first `<= 12` pinned Item IDs in render
-/// order (`ZON-01`, `ZON-02`, `ANC-01`).
-///
-/// Returns only anchored pins with their worst-wins `AnchorStatus`. Unanchored pins are absent
-/// and incur zero filesystem calls.
-pub(crate) fn verify_pin_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    ctx: &RequestContext,
-    scope_chain: &ScopeChainRequest,
-    pin_ids: &[ItemId],
-) -> Result<BTreeMap<ItemId, AnchorStatus>, KernelError> {
-    let capped = &pin_ids[..pin_ids.len().min(MAX_CANDIDATE_ANCHOR_VERIFY)];
-    if capped.is_empty() {
-        return Ok(BTreeMap::new());
-    }
-    let listed = kernel.list_anchors_for_items(ctx, scope_chain, capped)?;
-    let freshness = verify_freshness(kernel, ctx, scope_chain, listed)?;
-    Ok(freshness
-        .into_iter()
-        .map(|(id, item)| (id, item.status))
-        .collect())
-}
-
-/// Execute `Kernel::search` and, when `req.verify_anchors` is `true`, apply live per-worktree
-/// anchor verification to the top `<= 12` `HitSource::Item` hits (`SRC-03` item 5, `CON-06`, `CON-08`).
+/// Execute `Kernel::search` and, when `req.verify_anchors` is `true`, apply capped live anchor
+/// verification to `HitSource::Item` hits in rank order (`SRC-03` item 5, `CON-06`, `CON-08`),
+/// re-sorting only when a score changed so the kernel's MMR order is otherwise preserved.
 pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     req: SearchRequest,
@@ -138,45 +275,15 @@ pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     let Some((ctx, scope_chain)) = verify_ctx else {
         return Ok(resp);
     };
-    if resp.hits.is_empty() {
-        return Ok(resp);
+    let applied = apply_capped_verification(
+        kernel,
+        &ctx,
+        &scope_chain,
+        &mut resp.hits,
+        MissingPolicy::Demote,
+    )?;
+    if applied.rescored {
+        resp.hits.sort_by(cmp_hit_rank);
     }
-
-    let top_item_ids: Vec<ItemId> = resp
-        .hits
-        .iter()
-        .filter(|h| h.source == HitSource::Item)
-        .take(MAX_CANDIDATE_ANCHOR_VERIFY)
-        .filter_map(|h| ItemId::parse(h.id.clone()).ok())
-        .collect();
-    if top_item_ids.is_empty() {
-        return Ok(resp);
-    }
-
-    let listed = kernel.list_anchors_for_items(&ctx, &scope_chain, &top_item_ids)?;
-    let freshness = verify_freshness(kernel, &ctx, &scope_chain, listed)?;
-    if freshness.is_empty() {
-        return Ok(resp);
-    }
-
-    for hit in &mut resp.hits {
-        if hit.source == HitSource::Item
-            && let Ok(item_id) = ItemId::parse(hit.id.clone())
-            && let Some(item_fresh) = freshness.get(&item_id)
-        {
-            let status = item_fresh.status;
-            let mult = search_anchor_mult(status);
-            hit.anchor_status = Some(status);
-            hit.anchor_mult = mult;
-            if mult != 1.0 {
-                hit.score *= mult;
-            }
-            if status == AnchorStatus::Missing {
-                hit.stale_badge = Some(STALE_MISSING_BADGE.to_owned());
-            }
-        }
-    }
-
-    resp.hits.sort_by(cmp_hit_rank);
     Ok(resp)
 }

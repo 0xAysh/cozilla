@@ -9,7 +9,7 @@ mod scoring;
 mod verifiers;
 
 pub(crate) use self::scoring::{
-    MAX_CANDIDATE_ANCHOR_VERIFY, apply_gate_anchors, search_with_anchors, verify_pin_anchors,
+    AnchorVerdict, apply_gate_anchors, search_with_anchors, verify_capped, verify_capped_reusing,
 };
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -87,8 +87,8 @@ fn needs_cache_write(
 /// `Kernel::list_anchors_for_items` result (`ANC-01`..`ANC-04`).
 ///
 /// Unanchored Items (empty anchor lists) are absent from the returned map and incur zero
-/// filesystem calls. Callers enforce their own batch caps (e.g. top `<= 12` for
-/// Gate/Zone-1/Resume or `1..=50` for `CodingHarness::verify_items`).
+/// filesystem calls. Uncapped: ranked callers (Gate, Zone 1, Search, Resume) go through
+/// [`verify_capped`]; `CodingHarness::verify_items` enforces its own `1..=50` request cap.
 pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,

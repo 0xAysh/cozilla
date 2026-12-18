@@ -3,8 +3,6 @@
 //! Phase A only: every read goes through `Kernel` scoped reads; persistence is the caller's
 //! `commit_zone1` / `commit_recall`.
 
-use std::collections::{BTreeMap, BTreeSet};
-
 use cz_core::{
     AnchorStatus, Clock, CommitZone1Request, Entropy, EpochMs, ItemId, ItemRecord, Kernel,
     KernelError, ListItemsRequest, RequestContext, ScopeChainRequest, ScopeId, Sha256Hex,
@@ -12,7 +10,7 @@ use cz_core::{
 };
 use sha2::{Digest, Sha256};
 
-use crate::anchors::{MAX_CANDIDATE_ANCHOR_VERIFY, verify_pin_anchors};
+use crate::anchors::{AnchorVerdict, verify_capped, verify_capped_reusing};
 use crate::types::{GatePolicy, OverflowWarning, Zone1Packet, Zone1Request};
 
 const ZONE1_MAX_TOKENS: u32 = 800;
@@ -62,11 +60,11 @@ pub(crate) fn prepare_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     // Pull-verified Pin invalidation (ZON-02, RT-29): `inspect_zone1_state` checks ONLY the
     // previously rendered Pin IDs (zero full Pin body scan on a warm turn). When the cache would
-    // otherwise stay warm, re-verify anchored rendered pins (capped at 12 in render order) so any
-    // anchor flipping `Missing` triggers immediate critical invalidation (`ZON-02` condition 2).
+    // otherwise stay warm, re-verify anchored rendered pins (capped at 12 anchored pins in render
+    // order) so any anchor flipping `Missing` triggers immediate critical invalidation (`ZON-02`
+    // condition 2); a rendered anchored pin left unverified by the cap forces a recompile.
     let mut critical_invalidation = false;
-    let mut checked_pin_ids: BTreeSet<ItemId> = BTreeSet::new();
-    let mut pin_statuses: BTreeMap<ItemId, AnchorStatus> = BTreeMap::new();
+    let mut warm_check = None;
     if ctx.session_id().is_some()
         && let Some(warm) = status.warm
     {
@@ -85,17 +83,12 @@ pub(crate) fn prepare_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
             .is_some_and(|lt| now_ms.0.saturating_sub(lt.0) >= ttl_ms);
 
         if !force_cold_refresh && !pin_vanished && !chain_changed && !cache_expired {
-            let warm_statuses = verify_pin_anchors(kernel, ctx, scope_chain, &warm.pinned_ids)?;
-            for id in warm.pinned_ids.iter().take(MAX_CANDIDATE_ANCHOR_VERIFY) {
-                checked_pin_ids.insert(id.clone());
-            }
-            let any_anchor_missing = warm_statuses
-                .values()
-                .any(|&st| st == AnchorStatus::Missing);
-            pin_statuses = warm_statuses;
-
-            if any_anchor_missing {
+            let check = verify_capped(kernel, ctx, scope_chain, &warm.pinned_ids)?;
+            if check.any_missing() {
                 critical_invalidation = true;
+            }
+            if check.any_missing() || check.any_unverified() {
+                warm_check = Some(check);
             } else {
                 return Ok(Zone1Plan {
                     packet: Zone1Packet {
@@ -116,26 +109,28 @@ pub(crate) fn prepare_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
     // Recompile Zone 1 deterministically (ZON-01, CON-10).
     let pinned_rows = load_visible_pins(kernel, ctx, scope_chain)?;
 
-    // Verify anchored pinned items, capped at the first 12 pins in render order (`ZON-01`, `ANC-01`),
-    // reusing any statuses already verified on the warm check above.
-    let unchecked_pin_ids: Vec<ItemId> = pinned_rows
-        .iter()
-        .take(MAX_CANDIDATE_ANCHOR_VERIFY)
-        .map(|p| p.id.clone())
-        .filter(|id| !checked_pin_ids.contains(id))
-        .collect();
-    if !unchecked_pin_ids.is_empty() {
-        let extra = verify_pin_anchors(kernel, ctx, scope_chain, &unchecked_pin_ids)?;
-        pin_statuses.extend(extra);
-    }
+    // Verify anchored pins, capped at the first 12 anchored pins in render order (`ZON-01`,
+    // `ANC-01`), reusing verdicts from the warm check above. `Missing` pins are invalidated;
+    // anchored pins past the cap are never rendered unchecked and surface as omitted.
+    let pin_ids: Vec<ItemId> = pinned_rows.iter().map(|p| p.id.clone()).collect();
+    let pin_check = verify_capped_reusing(
+        kernel,
+        ctx,
+        scope_chain,
+        &pin_ids,
+        &warm_check.unwrap_or_default(),
+    )?;
 
     let mut missing_pin_ids: Vec<ItemId> = Vec::new();
+    let mut unverified_pin_ids: Vec<ItemId> = Vec::new();
     let mut active_pins: Vec<&ItemRecord> = Vec::with_capacity(pinned_rows.len());
     for pin in &pinned_rows {
-        if pin_statuses.get(&pin.id) == Some(&AnchorStatus::Missing) {
-            missing_pin_ids.push(pin.id.clone());
-        } else {
-            active_pins.push(pin);
+        match pin_check.verdict(&pin.id) {
+            AnchorVerdict::Verified(f) if f.status == AnchorStatus::Missing => {
+                missing_pin_ids.push(pin.id.clone());
+            }
+            AnchorVerdict::Unverified => unverified_pin_ids.push(pin.id.clone()),
+            AnchorVerdict::Verified(_) | AnchorVerdict::Unanchored => active_pins.push(pin),
         }
     }
     if !missing_pin_ids.is_empty() {
@@ -255,6 +250,7 @@ pub(crate) fn prepare_zone1<C: Clock, F: WorkspaceFs, E: Entropy>(
         "Zone 1 must never render a Missing-anchored pin in Hard Invariants"
     );
 
+    omitted_pinned_ids.extend(unverified_pin_ids);
     let overflow_warning = if omitted_pinned_ids.is_empty() {
         None
     } else {
