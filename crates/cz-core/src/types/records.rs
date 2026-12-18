@@ -71,7 +71,7 @@ impl AnchorStatus {
     }
 
     /// Parse from SQLite text representation.
-    pub fn parse_db(s: &str) -> Result<Self, KernelError> {
+    pub(crate) fn parse_db(s: &str) -> Result<Self, KernelError> {
         match s {
             "current" => Ok(Self::Current),
             "drifted" => Ok(Self::Drifted),

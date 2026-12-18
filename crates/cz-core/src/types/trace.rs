@@ -401,7 +401,7 @@ pub enum OpTracePayload {
 
 impl OpTracePayload {
     /// Trace operation kind implied by this payload.
-    pub fn op_kind(&self) -> TraceOpKind {
+    pub(crate) fn op_kind(&self) -> TraceOpKind {
         match self {
             Self::Resume(_) => TraceOpKind::Resume,
             Self::Verify(_) => TraceOpKind::Verify,
