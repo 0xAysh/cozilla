@@ -222,11 +222,11 @@ def read_capped_text(path: str) -> Optional[str]:
         return None
 
 
-def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str]]:
+def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, Optional[str], str]]:
     """Split markdown text into (heading_title, anchor_heading, section_body) tuples.
 
     `anchor_heading` is the exact original heading line (trimmed of surrounding
-    whitespace only), or a synthetic `## <stem>` for a preamble with no `#` heading.
+    whitespace only), or `None` for a preamble with no `#` heading (no line to anchor).
 
     Content before the first `##` heading is the preamble section keyed by the
     document's `#` H1 title (or filename stem if no H1 is present). If the
@@ -305,7 +305,7 @@ def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str
     else:
         body_lines = preamble_lines
         preamble_title = file_stem
-        preamble_anchor = f"## {file_stem}"
+        preamble_anchor = None
 
     preamble_body = "\n".join(body_lines).strip()
     raw_preamble = "\n".join(preamble_lines).strip()
@@ -359,15 +359,16 @@ def build_envelopes(files: Sequence[Tuple[str, str, os.stat_result]]) -> Built:
                     "body": body,
                     "entities": relpath,
                     "event_time": event_time,
-                    "meta": {
-                        "anchor": {
-                            "verifier": "markdown_section",
-                            "ref_json": {
-                                "path": relpath,
-                                "heading": anchor_heading,
-                            },
+                    "meta": (
+                        {
+                            "anchor": {
+                                "verifier": "markdown_section",
+                                "ref_json": {"path": relpath, "heading": anchor_heading},
+                            }
                         }
-                    },
+                        if anchor_heading is not None
+                        else {}
+                    ),
                 }
             )
             owners.append(relpath)

@@ -15,7 +15,7 @@ Flags: `--file <path>` (or positional `<path>` / `-` for stdin), `--mem`, `--db`
 
 ## `markdown-watcher.py` (`CNN-03`)
 
-Python 3 stdlib-only scanner/watcher for Markdown folders and Obsidian vaults. Splits `*.md` files by `##` headings (preamble before the first `##` is keyed by the `#` title or filename stem) and ingests each section as an **Event** with `external_ref = <relpath>#<heading>@<sha256(body)[:12]>`.
+Python 3 stdlib-only scanner/watcher for Markdown folders and Obsidian vaults. Splits `*.md` files by `##` headings (preamble before the first `##` is keyed by the `#` title or filename stem; a preamble without a `#` heading carries no `meta.anchor`, since there is no line to anchor) and ingests each section as an **Event** with `external_ref = <relpath>#<heading>@<sha256(body)[:12]>`.
 
 Each Event carries an *advisory* `markdown_section` anchor in `meta.anchor` (`{"verifier": "markdown_section", "ref_json": {"path": "<relpath>", "heading": "<exact heading line>"}}`). `ref_json.heading` is the original heading line as written (trimmed of surrounding whitespace only, e.g. `##   Rules ##`), matching the verifier's exact trimmed-line comparison. Verifiable Anchors exist only on curated Items in M2, so the connector does not create them; promote one with `mem save --anchor '<that meta.anchor JSON>'`.
 
