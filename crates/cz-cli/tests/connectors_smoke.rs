@@ -66,13 +66,17 @@ fn is_lower_hex(s: &str, expected_len: usize) -> bool {
 }
 
 #[test]
-fn jsonl_import_smoke_idempotent_and_loose_records() {
+fn jsonl_import_smoke_idempotent_and_rejects_unknown_fields() {
     if !tool_available("bash") {
-        eprintln!("skipping jsonl_import_smoke_idempotent_and_loose_records: bash unavailable");
+        eprintln!(
+            "skipping jsonl_import_smoke_idempotent_and_rejects_unknown_fields: bash unavailable"
+        );
         return;
     }
     if !tool_available("python3") {
-        eprintln!("skipping jsonl_import_smoke_idempotent_and_loose_records: python3 unavailable");
+        eprintln!(
+            "skipping jsonl_import_smoke_idempotent_and_rejects_unknown_fields: python3 unavailable"
+        );
         return;
     }
 
@@ -87,7 +91,10 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
     let sample = [
         r#"{"title":"JWT retry cap","body":"Never enable >2 auto-retries on JWT refresh."}"#,
         r#"{"title":"Explicit ref note","body":"Keep WAL mode enabled.","external_ref":"notes:manual:1"}"#,
-        r#"{"text":"Loose record body text","subject":"Loose record title","source":"archive","priority":2}"#,
+        r#"{"title":"Meta passthrough","body":"Meta stays untouched.","meta":{"source":"archive","priority":2}}"#,
+        // Misspelled / non-CON-07 fields MUST reach `mem ingest` untouched and fail (CON-07).
+        r#"{"text":"Loose record body text","subject":"Loose record title","source":"archive"}"#,
+        r#"{"title":"Shadowed meta","body":"Never merged.","meta":{"source":"a"},"source":"b"}"#,
     ]
     .join("\n")
         + "\n";
@@ -121,7 +128,7 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
         cmd.output().expect("jsonl-import.sh must execute")
     };
 
-    // First import: all 3 records ingested.
+    // First import: 3 valid records ingested, 2 unknown-field records rejected by `mem ingest`.
     let out1 = run_script(None);
     assert_eq!(
         out1.status.code(),
@@ -133,7 +140,7 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
     let summary1 = parse_stdout_json(&out1);
     assert_eq!(summary1["ingested"], 3);
     assert_eq!(summary1["deduplicated"], 0);
-    assert_eq!(summary1["errors"], json!([]));
+    assert_unknown_field_errors(&summary1["errors"], &[4, 5]);
 
     // Verify stored events via `mem diff`.
     let diff1 = run_mem_json(
@@ -159,18 +166,25 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
     // Event 1: existing external_ref preserved verbatim.
     assert_eq!(events1[1]["external_ref"], "notes:manual:1");
 
-    // Event 2: loose record mapped text->body, subject->title, extras->meta.
+    // Event 2: `meta` is passed through verbatim; the importer never rewrites it.
     let ext2 = events1[2]["external_ref"].as_str().unwrap();
-    let hash2 = ext2
-        .strip_prefix("notes:records.jsonl:")
-        .expect("loose record should receive deterministic external_ref");
-    assert!(is_lower_hex(hash2, 16));
-    assert_eq!(events1[2]["title"], "Loose record title");
-    assert_eq!(events1[2]["body"], "Loose record body text");
-    assert_eq!(events1[2]["meta"]["source"], "archive");
-    assert_eq!(events1[2]["meta"]["priority"], 2);
+    assert!(
+        ext2.strip_prefix("notes:records.jsonl:")
+            .is_some_and(|h| is_lower_hex(h, 16)),
+        "expected deterministic external_ref, got {ext2}"
+    );
+    assert_eq!(
+        events1[2]["meta"],
+        json!({"source": "archive", "priority": 2})
+    );
 
-    // Second import of identical file: 0 new events, 3 deduplicated.
+    // No rejected record leaked into the store under any rewritten shape.
+    for ev in events1 {
+        assert_ne!(ev["title"], "Loose record title");
+        assert_ne!(ev["title"], "Shadowed meta");
+    }
+
+    // Second import of identical file: 0 new events, 3 deduplicated, same 2 rejections.
     let out2 = run_script(None);
     assert_eq!(
         out2.status.code(),
@@ -182,7 +196,7 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
     let summary2 = parse_stdout_json(&out2);
     assert_eq!(summary2["ingested"], 0);
     assert_eq!(summary2["deduplicated"], 3);
-    assert_eq!(summary2["errors"], json!([]));
+    assert_unknown_field_errors(&summary2["errors"], &[4, 5]);
 
     let diff2 = run_mem_json(
         &home_dir,
@@ -191,6 +205,84 @@ fn jsonl_import_smoke_idempotent_and_loose_records() {
         &["diff", "--scope", scope, "--since", "0"],
     );
     assert_eq!(diff2["events"].as_array().unwrap().len(), 3);
+}
+
+fn assert_unknown_field_errors(errors: &Value, lines: &[u64]) {
+    let errors = errors.as_array().expect("errors must be an array");
+    assert_eq!(errors.len(), lines.len(), "unexpected errors: {errors:?}");
+    for (err, line) in errors.iter().zip(lines) {
+        assert_eq!(err["code"], "ERR_INVALID_INPUT", "{err}");
+        assert_eq!(err["line"], *line, "{err}");
+    }
+}
+
+#[test]
+fn jsonl_import_default_channel_matches_stored_channel() {
+    if !tool_available("bash") || !tool_available("python3") {
+        eprintln!(
+            "skipping jsonl_import_default_channel_matches_stored_channel: bash/python3 unavailable"
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let home_dir = root.join("home");
+    let mem_home = root.join("mem_home");
+    let db_path = mem_home.join("store.db");
+    fs::create_dir_all(&home_dir).unwrap();
+
+    let jsonl_path = root.join("plain.jsonl");
+    fs::write(
+        &jsonl_path,
+        "{\"title\":\"Default channel\",\"body\":\"No --channel flag given.\"}\n",
+    )
+    .unwrap();
+
+    let scope = "repo:smoke-jsonl-default";
+    let out = Command::new("bash")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home_dir)
+        .env("MEM_HOME", &mem_home)
+        .arg(connector_path("jsonl-import.sh"))
+        .arg("--mem")
+        .arg(env!("CARGO_BIN_EXE_mem"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--scope")
+        .arg(scope)
+        .arg("--json")
+        .arg(&jsonl_path)
+        .output()
+        .expect("jsonl-import.sh must execute");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "import failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&out.stdout),
+        String::from_utf8_lossy(&out.stderr),
+    );
+    let summary = parse_stdout_json(&out);
+    assert_eq!(summary["ingested"], 1);
+    assert_eq!(summary["errors"], json!([]));
+
+    let diff = run_mem_json(
+        &home_dir,
+        &mem_home,
+        &db_path,
+        &["diff", "--scope", scope, "--since", "0"],
+    );
+    let events = diff["events"].as_array().unwrap();
+    assert_eq!(events.len(), 1);
+    // The channel used in the generated external_ref is the channel the Event is stored under.
+    assert_eq!(events[0]["channel"], "jsonl");
+    let ext = events[0]["external_ref"].as_str().unwrap();
+    assert!(
+        ext.strip_prefix("jsonl:plain.jsonl:")
+            .is_some_and(|h| is_lower_hex(h, 16)),
+        "external_ref must be <channel>:<file>:<sha16> with the stored channel, got {ext}"
+    );
 }
 
 #[test]
