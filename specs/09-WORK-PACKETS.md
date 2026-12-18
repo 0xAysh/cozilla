@@ -6,8 +6,8 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 | :--- | :--- | :--- | :--- |
 | **`M0`** *(Done)* | Embedded Kernel (`VS-01`) + `cz-coding` Extraction (`PV2-A`) | `v3` | Clean 2-layer Rust foundation (169/169 tests green on `main`) |
 | **`M1`** *(Done)* | Zero-Friction Setup (`mem init`), Canonical Auto-Binding & Missing-`Stop` Catch-Up | `v3` | Zero-config onboarding across repos, worktrees & non-project chats |
-| **`M2`** *(Next)* | Live Per-Worktree `Anchors`, `memory_verify`, `memory_resume` (5 MCP tools) & Local Connectors | `v3` | **Daily-Usable Solo Coding MVP** |
-| **`M3`** | Hybrid Whole-Record Semantic Recall (`change_log`, RRF fusion, `cz-embed`) & Scope-Local IDF | `v4` | **Competitive Paraphrase Recall** (matches/beats cloud RAG locally) |
+| **`M2`** *(Done)* | Live Per-Worktree `Anchors`, `memory_verify`, `memory_resume` (5 MCP tools) & Local Connectors | `v3` | **Daily-Usable Solo Coding MVP** |
+| **`M3`** *(Next)* | Hybrid Whole-Record Semantic Recall (`change_log`, RRF fusion, `cz-embed`) & Scope-Local IDF | `v4` | **Competitive Paraphrase Recall** (matches/beats cloud RAG locally) |
 | **`M4a`** | Trust, Taint & Governance Fortress (`VS-03`) | `v4` | Full OWASP ASI06 / MINJA defense across CLI, hooks & MCP |
 | **`M4b`** | Advisory `Claims` (6/6 MCP tools), 4-Layer `Watchlist`, `memd` + Streamable HTTP MCP & Channel Sidecars (`VS-04`) | `v5` | **Complete Multi-Agent & Multi-Channel Product** (Claude/Codex/T3/Devin + Slack/Discord/GitHub/Obsidian) |
 | **`M5`** | Opt-In Idle Curator, Encrypted Delta Sync & Verification Fortress (`VS-05`) | `v6` | **Release-Ready v1.0** (self-improving, multi-device, DST/fuzz/mutants/calibrated) |
@@ -64,8 +64,14 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M2` *(Next)* — Live Per-Worktree `Anchors` & Explicit `memory_resume` (`VS-02`) → *Daily-Usable Solo MVP*
+## `M2` *(Done & Verified — Baseline `8179389`)* — Live Per-Worktree `Anchors` & Explicit `memory_resume` (`VS-02`) → *Daily-Usable Solo MVP*
 
+- **Verified Baseline**: `345/345` workspace tests passing (`--locked --offline`, `INSTA_UPDATE=no`; incl. two-axis final-review fixes), schema `user_version = 3`, `make check-fast`, `make check-boundary` and CI `ast-grep` green.
+- **Known follow-ups** (deliberately not done in `M2`):
+  - Items saved before `M2` may carry a caller-supplied `meta.author_id` that `resume` cannot distinguish from a kernel-stamped one (`CON-06a`).
+  - `Fixture 5` showed little `score_threshold` headroom on small Scopes: an `anti_pattern`/`warning`/`rule` Item at `scope_depth = 0` starts at `0.33` (`scope_bonus + kind_bonus`), so one incidental term match can fire the Gate. Calibrate in `M5` via `mem replay`.
+  - `memory_verify` traces still drop concurrently tombstoned IDs silently; only `resume` replans on `ERR_CONFLICT`.
+  - `OsWorkspaceFs` checks for a regular file before opening it; without `O_NONBLOCK` a file swapped for a FIFO in that window could still block.
 - **Depends on**: `M1`
 - **Goal**: Give every solo developer a complete, ground-truth coding memory tool: live per-worktree code/Markdown freshness checks (`memory_verify` + Gate/Zone-1 integration), cross-model `memory_resume` (even without a `Checkpoint`), 5 MCP tools, and local JSONL + Obsidian/Markdown ingestion.
 - **Required Reading**:
@@ -91,13 +97,13 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - `cargo test -p cz-mcp --locked`
   - Smoke test `examples/connectors/jsonl-import.sh` and `examples/connectors/markdown-watcher.py` against a temp DB
 - **Exhaustive Completion Criteria**:
-  - [ ] `save_item` persists `Item` + all `anchors` (`<= 16`, supporting multiple spans/headings in one file) atomically in one transaction; `approve_item` promotes them atomically; `ForgetMode::Purge` removes all `anchors` and `anchor_cache` rows (`RT-37`).
-  - [ ] Unanchored items incur `0` FS calls; traversal/secret/`>1 MiB` paths read `0` bytes and resolve to `Unknown` (`RT-19`); `file_exists`, `code_span` (with `2 s` racy-clean fast path + O(lines) rolling-hash relocation), and `markdown_section` pass; worst-wins aggregation never mutates `items.status`.
-  - [ ] `run_gate` drops `Missing` anchored items (`anchor_mult = 0.00`), applies `0.55` to `Drifted`, and `compile_zone1` invalidates `Missing`-anchored pins immediately (`ZON-01`, `ZON-02`).
-  - [ ] `OsWorkspaceFs::workspace_snapshot` reads branch/HEAD for both standard `.git/` dirs and linked worktree `.git` files without spawning `git`.
-  - [ ] `memory_resume(scope)` produces a `<= 650`-token `<mem-recall op="resume">` packet in `< 25 ms` (snapshot supplied), working cleanly both with and without a `Checkpoint` and refusing ancestor task substitution (`RES-01`..`RES-04`).
-  - [ ] `mem mcp` advertises and serves 5 tools (`memory_search`, `memory_slice`, `memory_save`, `memory_resume`, `memory_verify`).
-  - [ ] Golden Fixtures 1 (`Maya`), 2 (`Auth Refactor`), 3 (`Resume`, `M2` mode), and 5 (`20-Turn KV Stability`) pass with locked `insta` snapshots, and `pv2a_parity_golden` + `mem replay` stay green.
+  - [x] `save_item` persists `Item` + all `anchors` (`<= 16`, supporting multiple spans/headings in one file) atomically in one transaction; `approve_item` promotes them atomically; `ForgetMode::Purge` removes all `anchors` and `anchor_cache` rows (`RT-37`).
+  - [x] Unanchored items incur `0` FS calls; traversal/secret/`>1 MiB` paths read `0` bytes and resolve to `Unknown` (`RT-19`); `file_exists`, `code_span` (with `2 s` racy-clean fast path + O(lines) rolling-hash relocation), and `markdown_section` pass; worst-wins aggregation never mutates `items.status`.
+  - [x] `run_gate` drops `Missing` anchored items (`anchor_mult = 0.00`), applies `0.55` to `Drifted`, and `compile_zone1` invalidates `Missing`-anchored pins immediately (`ZON-01`, `ZON-02`).
+  - [x] `OsWorkspaceFs::workspace_snapshot` reads branch/HEAD for both standard `.git/` dirs and linked worktree `.git` files without spawning `git`.
+  - [x] `memory_resume(scope)` produces a `<= 650`-token `<mem-recall op="resume">` packet in `< 25 ms` (snapshot supplied), working cleanly both with and without a `Checkpoint` and refusing ancestor task substitution (`RES-01`..`RES-04`).
+  - [x] `mem mcp` advertises and serves 5 tools (`memory_search`, `memory_slice`, `memory_save`, `memory_resume`, `memory_verify`).
+  - [x] Golden Fixtures 1 (`Maya`), 2 (`Auth Refactor`), 3 (`Resume`, `M2` mode), and 5 (`20-Turn KV Stability`) pass with locked `insta` snapshots, and `pv2a_parity_golden` + `mem replay` stay green.
 
 ---
 
