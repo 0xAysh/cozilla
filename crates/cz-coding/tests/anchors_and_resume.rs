@@ -2397,8 +2397,9 @@ mod resume_tests {
         let ctx = ctx_with_root(Some("sess_cap12"), sc.clone(), Some(&root));
         let harness = CodingHarness::with_default_policy(&kernel).unwrap();
 
-        // Save an anchored checkpoint with 400 newlines in its body (tests indentation budget trim).
-        let nl_body = "x\n".repeat(400);
+        // Save an anchored checkpoint with 120 short lines: the 320-token threshold measures the body
+        // itself, while per-line indentation counts against the 650-token packet cap (`RES-02`).
+        let nl_body = "x\n".repeat(120);
         save_typed_item(
             &kernel,
             &ctx,
@@ -2477,5 +2478,6 @@ mod resume_tests {
         assert_eq!(resp.token_count, TokenCount::estimate(&resp.packet_xml));
         assert!(resp.packet_xml.contains("head: deadbeef0123"));
         assert!(resp.packet_xml.contains("· drifted]"));
+        assert_eq!(resp.checkpoint.unwrap().body, nl_body.trim());
     }
 }

@@ -245,8 +245,10 @@ fn neutralize_wrapper_tags(text: &str) -> String {
     out
 }
 
+/// Truncate `text` with `"...[cut by kernel]"` only if the body itself exceeds `max_tokens`
+/// (`RES-02`); indentation overhead counts against the packet cap, not this threshold.
 pub(super) fn truncate_body_to_tokens(text: &str, max_tokens: u32) -> String {
-    if TokenCount::estimate(&format_indented_body(text)).0 <= max_tokens {
+    if TokenCount::estimate(text).0 <= max_tokens {
         return text.to_owned();
     }
     let max_bytes = usize::try_from(max_tokens)
@@ -267,7 +269,7 @@ pub(super) fn truncate_body_to_tokens(text: &str, max_tokens: u32) -> String {
         }
         let prefix = text[..end].trim_end();
         let candidate = format!("{prefix}{CUT_MARKER}");
-        if TokenCount::estimate(&format_indented_body(&candidate)).0 <= max_tokens {
+        if TokenCount::estimate(&candidate).0 <= max_tokens {
             best = candidate;
             lo = mid.saturating_add(1);
         } else if mid == 0 {

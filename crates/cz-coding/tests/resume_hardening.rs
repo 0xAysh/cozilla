@@ -5,7 +5,7 @@
 use cz_coding::{CodingHarness, ResumeRequest, ResumeResponse, coding_kernel_config};
 use cz_core::{
     AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, IngestReceipt, IngestRequest,
-    Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
+    Kernel, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TokenCount,
     WorkspaceSnapshot,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -301,4 +301,36 @@ fn resume_finds_primary_last_turn_behind_500_newer_parent_events() {
     );
     let pointers: Vec<_> = resp.l2_pointers.iter().map(|p| &p.event_id).collect();
     assert_eq!(pointers, vec![&primary_turn]);
+}
+
+#[test]
+fn resume_truncates_checkpoint_body_only_above_320_tokens() {
+    for (bytes, truncated) in [(1_280usize, false), (1_281, true)] {
+        let dir = TempDir::new().unwrap();
+        let kernel = open(&dir);
+        ensure_scope(&kernel, "ws:budget", None);
+        let body = "x".repeat(bytes);
+        assert_eq!(
+            TokenCount::estimate(&body).0,
+            if truncated { 321 } else { 320 }
+        );
+        save(
+            &kernel,
+            "ws:budget",
+            "checkpoint",
+            "Budget",
+            &body,
+            Vec::new(),
+        );
+
+        let resp = resume(&kernel, "ws:budget", None);
+        let summary = resp.checkpoint.unwrap();
+        if truncated {
+            assert!(summary.body.ends_with("...[cut by kernel]"), "{bytes}");
+            assert!(TokenCount::estimate(&summary.body).0 <= 320, "{bytes}");
+        } else {
+            assert_eq!(summary.body, body, "{bytes}");
+        }
+        assert!(resp.token_count.0 <= 650);
+    }
 }
