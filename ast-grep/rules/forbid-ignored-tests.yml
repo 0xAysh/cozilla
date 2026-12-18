@@ -1,0 +1,11 @@
+id: forbid-ignored-tests
+language: rust
+severity: error
+message: "Tests MUST NOT be disabled with #[ignore]; fix the test, or prefix a genuinely slow test with `slow_` so `check-deep` still runs it (ENG-05)."
+note: "An ignored test is a deleted check that still looks like coverage."
+files:
+  - crates/**/*.rs
+  - examples/**/*.rs
+rule:
+  kind: attribute_item
+  regex: "^#\\[\\s*ignore\\b"
