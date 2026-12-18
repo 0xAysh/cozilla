@@ -1,5 +1,6 @@
 //! Deterministic testkit adapters and ReferenceOracle (`cz-testkit`).
 
+pub mod kernel_fixtures;
 pub mod oracle;
 pub mod parity;
 pub mod sim_clock;
