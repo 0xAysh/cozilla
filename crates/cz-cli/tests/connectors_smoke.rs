@@ -355,6 +355,15 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         "## Ignored Credentials\nDo not read.\n",
     )
     .unwrap();
+    // Section body > 256 KiB (but file < 1 MiB): skipped with a warning, never truncated (INV-01).
+    fs::write(
+        vault.join("big-section.md"),
+        format!(
+            "## Oversized\n{}\n\n## Small\nFits fine.\n",
+            "y".repeat(300_000)
+        ),
+    )
+    .unwrap();
     // > 1 MiB file (1,048,576 + 1 bytes).
     let oversized = format!("## Huge\n{}\n", "x".repeat(1_048_600));
     fs::write(vault.join("huge.md"), oversized).unwrap();
@@ -391,7 +400,7 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         cmd.output().expect("markdown-watcher.py must execute")
     };
 
-    // Pass 1: 2 files / 3 sections -> 3 events ingested.
+    // Pass 1: 3 valid sections + `## Small` ingested; `## Oversized` skipped and counted.
     let out1 = run_once();
     assert_eq!(
         out1.status.code(),
@@ -401,9 +410,15 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         String::from_utf8_lossy(&out1.stderr),
     );
     let summary1 = parse_stdout_json(&out1);
-    assert_eq!(summary1["ingested"], 3);
+    assert_eq!(summary1["ingested"], 4);
     assert_eq!(summary1["deduplicated"], 0);
     assert_eq!(summary1["errors"], json!([]));
+    assert_eq!(summary1["skipped_oversized"], 1);
+    let stderr1 = String::from_utf8_lossy(&out1.stderr);
+    assert!(
+        stderr1.contains("big-section.md") && stderr1.contains("Oversized"),
+        "expected an oversized-section warning on stderr, got: {stderr1}"
+    );
 
     let diff1 = run_mem_json(
         &home_dir,
@@ -412,7 +427,11 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         &["diff", "--scope", scope, "--since", "0"],
     );
     let events1 = diff1["events"].as_array().unwrap();
-    assert_eq!(events1.len(), 3);
+    assert_eq!(events1.len(), 4);
+    assert!(
+        events1.iter().all(|e| e["title"] != "Oversized"),
+        "oversized section must not be ingested (not even truncated)"
+    );
 
     for ev in events1 {
         assert_eq!(ev["kind"], "note");
@@ -428,7 +447,7 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         assert_eq!(ev["meta"]["anchor"]["verifier"], "markdown_section");
         let rel = ev["meta"]["anchor"]["ref_json"]["path"].as_str().unwrap();
         assert!(
-            rel == "notes/arch.md" || rel == "ops/deploy.md",
+            rel == "notes/arch.md" || rel == "ops/deploy.md" || rel == "big-section.md",
             "unexpected file ingested: {rel}"
         );
         assert!(
@@ -468,7 +487,7 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
     );
     let summary2 = parse_stdout_json(&out2);
     assert_eq!(summary2["ingested"], 1);
-    assert_eq!(summary2["deduplicated"], 2);
+    assert_eq!(summary2["deduplicated"], 3);
     assert_eq!(summary2["errors"], json!([]));
 
     let diff2 = run_mem_json(
@@ -477,14 +496,14 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         &db_path,
         &["diff", "--scope", scope, "--since", "0"],
     );
-    assert_eq!(diff2["events"].as_array().unwrap().len(), 4);
+    assert_eq!(diff2["events"].as_array().unwrap().len(), 5);
 
     // Pass 3: Rerun unchanged -> 0 new events.
     let out3 = run_once();
     assert_eq!(out3.status.code(), Some(0));
     let summary3 = parse_stdout_json(&out3);
     assert_eq!(summary3["ingested"], 0);
-    assert_eq!(summary3["deduplicated"], 3);
+    assert_eq!(summary3["deduplicated"], 4);
     assert_eq!(summary3["errors"], json!([]));
 
     let diff3 = run_mem_json(
@@ -493,7 +512,7 @@ fn markdown_watcher_smoke_once_edit_rerun_and_guardrails() {
         &db_path,
         &["diff", "--scope", scope, "--since", "0"],
     );
-    assert_eq!(diff3["events"].as_array().unwrap().len(), 4);
+    assert_eq!(diff3["events"].as_array().unwrap().len(), 5);
 
     // Search via `mem search` finds the edited note.
     let search = run_mem_json(
@@ -604,5 +623,214 @@ fn markdown_watcher_watch_mode_detects_edit() {
     assert!(
         saw_updated,
         "watcher did not ingest edited markdown section"
+    );
+}
+
+#[test]
+fn markdown_watcher_secret_like_paths_keep_dot_segments() {
+    if !tool_available("python3") {
+        eprintln!(
+            "skipping markdown_watcher_secret_like_paths_keep_dot_segments: python3 unavailable"
+        );
+        return;
+    }
+    let probe = r#"
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("mw", sys.argv[1])
+mod = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(mod)
+print(json.dumps({p: mod.is_secret_like_path(p) for p in sys.argv[2:]}))
+"#;
+    let paths = [
+        ".env",
+        "notes/.env.local",
+        "./.env",
+        "././.env",
+        "./notes/.env.local",
+        ".hidden/a.md",
+        "./.hidden/a.md",
+        "notes/ok.md",
+        "./notes/ok.md",
+    ];
+    let out = Command::new("python3")
+        .arg("-I")
+        .arg("-c")
+        .arg(probe)
+        .arg(connector_path("markdown-watcher.py"))
+        .args(paths)
+        .output()
+        .expect("python3 must execute");
+    assert_eq!(
+        out.status.code(),
+        Some(0),
+        "probe failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let verdicts = parse_stdout_json(&out);
+    for p in &paths[..7] {
+        assert_eq!(verdicts[p], true, "{p} must be treated as secret-like");
+    }
+    for p in &paths[7..] {
+        assert_eq!(verdicts[p], false, "{p} must not be treated as secret-like");
+    }
+}
+
+#[test]
+fn markdown_watcher_preserves_exact_heading_line_in_anchor() {
+    if !tool_available("python3") {
+        eprintln!(
+            "skipping markdown_watcher_preserves_exact_heading_line_in_anchor: python3 unavailable"
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let home_dir = root.join("home");
+    let mem_home = root.join("mem_home");
+    let db_path = mem_home.join("store.db");
+    let vault = root.join("vault");
+    fs::create_dir_all(&home_dir).unwrap();
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(
+        vault.join("style.md"),
+        "#  Style Guide #\n\nIntro prose.\n\n##   Rules ##  \n\nAlways keep headings exact.\n",
+    )
+    .unwrap();
+
+    let scope = "repo:smoke-heading";
+    let out = Command::new("python3")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("HOME", &home_dir)
+        .env("MEM_HOME", &mem_home)
+        .arg(connector_path("markdown-watcher.py"))
+        .arg("--mem")
+        .arg(env!("CARGO_BIN_EXE_mem"))
+        .arg("--db")
+        .arg(&db_path)
+        .arg("--scope")
+        .arg(scope)
+        .arg("--root")
+        .arg(&vault)
+        .arg("--once")
+        .arg("--json")
+        .output()
+        .expect("markdown-watcher.py must execute");
+    assert_eq!(out.status.code(), Some(0));
+    assert_eq!(parse_stdout_json(&out)["ingested"], 2);
+
+    let diff = run_mem_json(
+        &home_dir,
+        &mem_home,
+        &db_path,
+        &["diff", "--scope", scope, "--since", "0"],
+    );
+    let events = diff["events"].as_array().unwrap();
+    let rules = events.iter().find(|e| e["title"] == "Rules").unwrap();
+    assert_eq!(
+        rules["meta"]["anchor"]["ref_json"]["heading"], "##   Rules ##",
+        "heading must be the original line, trimmed of surrounding whitespace only"
+    );
+    let intro = events.iter().find(|e| e["title"] == "Style Guide").unwrap();
+    assert_eq!(
+        intro["meta"]["anchor"]["ref_json"]["heading"],
+        "#  Style Guide #"
+    );
+}
+
+#[test]
+fn markdown_watcher_watch_retries_files_whose_sections_failed_ingest() {
+    if !tool_available("python3") || !tool_available("bash") {
+        eprintln!(
+            "skipping markdown_watcher_watch_retries_files_whose_sections_failed_ingest: python3/bash unavailable"
+        );
+        return;
+    }
+
+    let tmp = TempDir::new().unwrap();
+    let root = fs::canonicalize(tmp.path()).unwrap();
+    let vault = root.join("vault");
+    fs::create_dir_all(&vault).unwrap();
+    fs::write(vault.join("flaky.md"), "## Flaky\nRetry me.\n").unwrap();
+
+    // Stub `mem`: the first ingest reports a per-line error (exit 0, like non-strict `mem ingest`),
+    // later ingests succeed. Every invocation logs its argv and stdin.
+    let log = root.join("stub.log");
+    let count = root.join("stub.count");
+    let stub = root.join("stub-mem.sh");
+    fs::write(
+        &stub,
+        r#"#!/usr/bin/env bash
+echo "ARGS: $*" >> "$STUB_LOG"
+cat >> "$STUB_LOG"
+n=$(cat "$STUB_COUNT" 2>/dev/null || echo 0)
+n=$((n + 1))
+echo "$n" > "$STUB_COUNT"
+if [ "$n" -eq 1 ]; then
+  echo '{"ingested":0,"deduplicated":0,"content_mismatch":0,"skipped_echo_only":0,"redactions":0,"errors":[{"line":1,"code":"ERR_STORAGE","message":"boom"}]}'
+else
+  echo '{"ingested":1,"deduplicated":0,"content_mismatch":0,"skipped_echo_only":0,"redactions":0,"errors":[]}'
+fi
+"#,
+    )
+    .unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    let mut child = Command::new("python3")
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("STUB_LOG", &log)
+        .env("STUB_COUNT", &count)
+        .arg(connector_path("markdown-watcher.py"))
+        .arg("--mem")
+        .arg(&stub)
+        .arg("--root")
+        .arg(&vault)
+        .arg("--watch")
+        .arg("--interval")
+        .arg("0.1")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("markdown-watcher --watch must spawn");
+
+    let read_count = || -> u32 {
+        fs::read_to_string(&count)
+            .ok()
+            .and_then(|s| s.trim().parse().ok())
+            .unwrap_or(0)
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline && read_count() < 2 {
+        thread::sleep(Duration::from_millis(50));
+    }
+    // Once the retry succeeded the file is marked seen: no further ingest calls.
+    thread::sleep(Duration::from_millis(800));
+    let final_count = read_count();
+    let _ = child.kill();
+    let _ = child.wait();
+
+    assert_eq!(
+        final_count, 2,
+        "failed file must be retried exactly once, then marked seen"
+    );
+    let logged = fs::read_to_string(&log).unwrap();
+    assert_eq!(
+        logged.matches("\"title\":\"Flaky\"").count(),
+        2,
+        "the same section must be re-sent after the reported error:\n{logged}"
+    );
+    assert!(
+        logged
+            .lines()
+            .filter(|l| l.starts_with("ARGS:"))
+            .all(|l| l.contains("--json")),
+        "watcher must run `mem ingest` with --json to inspect errors:\n{logged}"
     );
 }

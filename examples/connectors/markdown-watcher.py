@@ -12,13 +12,25 @@ file's `#` title or filename stem) and emits one Event per section:
   - title:        <heading>
   - entities:     <relpath>
   - meta.anchor:  {"verifier": "markdown_section",
-                   "ref_json": {"path": "<relpath>", "heading": "## <heading>"}}
+                   "ref_json": {"path": "<relpath>", "heading": "<heading line>"}}
+
+`meta.anchor` is advisory: verifiable Anchors exist only on curated Items in M2.
+`ref_json.heading` is the original heading line as written (trimmed of surrounding
+whitespace only, e.g. `##   Rules ##`), so it matches the `markdown_section`
+verifier's exact trimmed-line comparison. Promote one with
+`mem save --anchor '<that meta.anchor JSON>'`.
 
 Guardrails:
   - Skips hidden directories/files (`.obsidian/`, `.git/`, `.env`, etc.)
   - Skips symlinks that escape `--root` (or are broken / cyclic)
   - Skips non-regular files and files > 1 MiB (1,048,576 bytes)
   - Skips secret-like paths (`.env*`, `*.pem`, `*.key`, `id_rsa*`, `*credentials*`, `secrets.*`)
+  - Skips files that are not valid UTF-8 (never ingests U+FFFD-replaced text)
+  - Never truncates (INV-01): a section whose body exceeds 256 KiB, or whose heading
+    exceeds 4 KiB, is skipped with a stderr warning and counted as `skipped_oversized`
+
+Runs `mem ingest --json` and inspects its `errors`. In `--watch` mode a file whose sections
+were reported in `errors` is not marked seen, so the next poll retries it.
 """
 
 from __future__ import annotations
@@ -34,7 +46,7 @@ import subprocess
 import sys
 import time
 from pathlib import Path
-from typing import Dict, List, Optional, Sequence, Set, Tuple
+from typing import Dict, List, NamedTuple, Optional, Sequence, Set, Tuple
 
 MAX_FILE_BYTES = 1_048_576  # 1 MiB (CON-13, ANC-02)
 MAX_EXTREF_BYTES = 512      # EXTREF_MAX_BYTES in cz-core
@@ -44,6 +56,10 @@ MAX_BODY_BYTES = 262_144    # BODY_MAX_BYTES in cz-core
 H1_RE = re.compile(r"^#[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 H2_RE = re.compile(r"^##[ \t]+(.+?)(?:[ \t]+#+)?[ \t]*$")
 FENCE_RE = re.compile(r"^[ ]{0,3}(`{3,}|~{3,})")
+
+
+def warn(message: str) -> None:
+    print(f"warning: {message}", file=sys.stderr)
 
 
 def truncate_utf8(text: str, max_bytes: int) -> str:
@@ -77,7 +93,10 @@ def is_hidden_segment(name: str) -> bool:
 
 
 def is_secret_like_path(rel_posix: str) -> bool:
-    norm = rel_posix.replace("\\", "/").lstrip("./").lower()
+    norm = rel_posix.replace("\\", "/")
+    while norm.startswith("./"):  # literal prefix only: `.env` must stay `.env`
+        norm = norm[2:]
+    norm = norm.lower()
     if not norm:
         return True
     parts = norm.split("/")
@@ -196,11 +215,18 @@ def read_capped_text(path: str) -> Optional[str]:
         return None
     if b"\x00" in data:
         return None
-    return data.decode("utf-8", errors="replace")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError:
+        warn(f"skipping {path}: not valid UTF-8 (refusing lossy decode)")
+        return None
 
 
 def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str]]:
     """Split markdown text into (heading_title, anchor_heading, section_body) tuples.
+
+    `anchor_heading` is the exact original heading line (trimmed of surrounding
+    whitespace only), or a synthetic `## <stem>` for a preamble with no `#` heading.
 
     Content before the first `##` heading is the preamble section keyed by the
     document's `#` H1 title (or filename stem if no H1 is present). If the
@@ -211,8 +237,8 @@ def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str
     lines = normalized.split("\n")
 
     preamble_lines: List[str] = []
-    h2_sections: List[Tuple[str, List[str]]] = []
-    current_h2: Optional[Tuple[str, List[str]]] = None
+    h2_sections: List[Tuple[str, str, List[str]]] = []
+    current_h2: Optional[Tuple[str, str, List[str]]] = None
 
     fence_char: Optional[str] = None
     fence_len = 0
@@ -234,13 +260,13 @@ def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str
             if h2_match:
                 if current_h2 is not None:
                     h2_sections.append(current_h2)
-                current_h2 = (h2_match.group(1).strip(), [])
+                current_h2 = (h2_match.group(1).strip(), line.strip(), [])
                 continue
 
         if current_h2 is None:
             preamble_lines.append(line)
         else:
-            current_h2[1].append(line)
+            current_h2[2].append(line)
 
     if current_h2 is not None:
         h2_sections.append(current_h2)
@@ -275,7 +301,7 @@ def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str
     if h1_title is not None and h1_idx is not None:
         body_lines = preamble_lines[:h1_idx] + preamble_lines[h1_idx + 1 :]
         preamble_title = h1_title
-        preamble_anchor = f"# {h1_title}"
+        preamble_anchor = preamble_lines[h1_idx].strip()
     else:
         body_lines = preamble_lines
         preamble_title = file_stem
@@ -287,33 +313,50 @@ def split_markdown_sections(relpath: str, text: str) -> List[Tuple[str, str, str
     if preamble_body or (not h2_sections and raw_preamble):
         sections.append((preamble_title, preamble_anchor, preamble_body))
 
-    for heading, sec_lines in h2_sections:
+    for heading, heading_line, sec_lines in h2_sections:
         sec_body = "\n".join(sec_lines).strip()
-        sections.append((heading, f"## {heading}", sec_body))
+        sections.append((heading, heading_line, sec_body))
 
     return sections
 
 
-def build_envelopes(
-    files: Sequence[Tuple[str, str, os.stat_result]],
-) -> List[Dict[str, object]]:
+class Built(NamedTuple):
+    envelopes: List[Dict[str, object]]
+    owners: List[str]  # owners[i] is the relpath of envelopes[i] (stdin line i + 1)
+    skipped_oversized: int
+
+
+def build_envelopes(files: Sequence[Tuple[str, str, os.stat_result]]) -> Built:
     envelopes: List[Dict[str, object]] = []
+    owners: List[str] = []
+    skipped_oversized = 0
     for relpath, full_path, st in files:
         text = read_capped_text(full_path)
         if text is None:
             continue
         event_time = max(0, int(st.st_mtime * 1000))
         for heading, anchor_heading, body in split_markdown_sections(relpath, text):
+            body_bytes = len(body.encode("utf-8"))
+            title_bytes = len(heading.encode("utf-8"))
+            if body_bytes > MAX_BODY_BYTES or title_bytes > MAX_TITLE_BYTES:
+                skipped_oversized += 1
+                over = (
+                    f"body {body_bytes} B > {MAX_BODY_BYTES} B"
+                    if body_bytes > MAX_BODY_BYTES
+                    else f"heading {title_bytes} B > {MAX_TITLE_BYTES} B"
+                )
+                warn(
+                    f"skipping oversized section {relpath}#{heading[:80]!r} ({over}); "
+                    "refusing to truncate"
+                )
+                continue
             body_hash = hashlib.sha256(body.encode("utf-8")).hexdigest()[:12]
-            ext_ref = make_external_ref(relpath, heading, body_hash)
-            title = truncate_utf8(heading, MAX_TITLE_BYTES)
-            bounded_body = truncate_utf8(body, MAX_BODY_BYTES)
             envelopes.append(
                 {
-                    "external_ref": ext_ref,
+                    "external_ref": make_external_ref(relpath, heading, body_hash),
                     "kind": "note",
-                    "title": title,
-                    "body": bounded_body,
+                    "title": heading,
+                    "body": body,
                     "entities": relpath,
                     "event_time": event_time,
                     "meta": {
@@ -327,13 +370,12 @@ def build_envelopes(
                     },
                 }
             )
-    return envelopes
+            owners.append(relpath)
+    return Built(envelopes, owners, skipped_oversized)
 
 
 def build_mem_ingest_cmd(args: argparse.Namespace) -> List[str]:
-    cmd: List[str] = [args.mem]
-    if args.json:
-        cmd.append("--json")
+    cmd: List[str] = [args.mem, "--json"]  # always JSON: the summary's `errors` are inspected
     if args.db:
         cmd.extend(["--db", args.db])
     if args.author:
@@ -353,22 +395,62 @@ def build_mem_ingest_cmd(args: argparse.Namespace) -> List[str]:
 
 
 def ingest_envelopes(
-    args: argparse.Namespace, envelopes: Sequence[Dict[str, object]]
-) -> int:
+    args: argparse.Namespace, built: Built
+) -> Tuple[int, Optional[Dict[str, object]]]:
+    """Run `mem ingest --json`; return (exit code, parsed summary or None) and print the report."""
     cmd = build_mem_ingest_cmd(args)
     payload = "".join(
         json.dumps(env, separators=(",", ":"), ensure_ascii=False) + "\n"
-        for env in envelopes
+        for env in built.envelopes
     )
     try:
-        proc = subprocess.run(cmd, input=payload, text=True, check=False)
+        proc = subprocess.run(
+            cmd, input=payload, text=True, stdout=subprocess.PIPE, check=False
+        )
     except FileNotFoundError:
         print(f"error: mem binary not found: {args.mem}", file=sys.stderr)
-        return 127
+        return 127, None
     except OSError as exc:
         print(f"error: failed executing {args.mem}: {exc}", file=sys.stderr)
-        return 1
-    return proc.returncode
+        return 1, None
+    if proc.returncode != 0:
+        sys.stdout.write(proc.stdout)
+        return proc.returncode, None
+    try:
+        summary = json.loads(proc.stdout)
+        if not isinstance(summary, dict) or not isinstance(summary.get("errors"), list):
+            raise ValueError("missing `errors` array")
+    except ValueError as exc:
+        warn(f"unparseable `mem ingest --json` output ({exc}): {proc.stdout.strip()!r}")
+        return 1, None
+
+    summary["skipped_oversized"] = built.skipped_oversized
+    for err in summary["errors"]:
+        line = err.get("line") if isinstance(err, dict) else None
+        owner = built.owners[line - 1] if isinstance(line, int) and 0 < line <= len(built.owners) else "?"
+        warn(f"mem ingest rejected a section of {owner}: {err}")
+    if args.json:
+        print(json.dumps(summary, separators=(",", ":")), flush=True)
+    else:
+        print(
+            " ".join(
+                f"{key}={len(val) if key == 'errors' else val}"
+                for key, val in summary.items()
+            ),
+            flush=True,
+        )
+    return 0, summary
+
+
+def failed_files(summary: Dict[str, object], built: Built) -> Optional[Set[str]]:
+    """Files owning reported errors; None when an error cannot be attributed to a file."""
+    failed: Set[str] = set()
+    for err in summary["errors"]:  # type: ignore[union-attr]
+        line = err.get("line") if isinstance(err, dict) else None
+        if not isinstance(line, int) or not 0 < line <= len(built.owners):
+            return None
+        failed.add(built.owners[line - 1])
+    return failed
 
 
 def parse_args(argv: Sequence[str]) -> argparse.Namespace:
@@ -448,8 +530,8 @@ def parse_args(argv: Sequence[str]) -> argparse.Namespace:
 
 def run_once(args: argparse.Namespace) -> int:
     files = walk_markdown_files(args.root)
-    envelopes = build_envelopes(files)
-    return ingest_envelopes(args, envelopes)
+    rc, _summary = ingest_envelopes(args, build_envelopes(files))
+    return rc
 
 
 def run_watch(args: argparse.Namespace) -> int:
@@ -479,12 +561,18 @@ def run_watch(args: argparse.Namespace) -> int:
         ]
 
         if changed or first_pass:
-            envelopes = build_envelopes(changed)
-            if envelopes or first_pass:
-                rc = ingest_envelopes(args, envelopes)
-                if rc == 0:
+            built = build_envelopes(changed)
+            if built.envelopes or first_pass:
+                rc, summary = ingest_envelopes(args, built)
+                if rc == 0 and summary is not None:
+                    # Files with rejected sections stay un-seen so the next poll retries them.
+                    failed = failed_files(summary, built)
                     for rel, _, st in changed:
+                        if failed is None or rel in failed:
+                            continue
                         seen_state[rel] = (st.st_mtime_ns, st.st_size)
+                    if failed is None or failed:
+                        warn("some sections were rejected; their files will be retried")
                 else:
                     print(
                         f"warning: mem ingest exited with status {rc}; will retry changed files",
