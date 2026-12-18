@@ -484,3 +484,80 @@ fn record_op_trace_resume_conflicts_on_any_emitted_id_no_longer_visible() {
         "conflicting attempts must not persist a trace"
     );
 }
+
+#[test]
+fn purge_scrubs_target_from_undecodable_trace_id_lists() {
+    // ADR-0007: Purge must leave no copy of the target ID in `traces`. A list column that no
+    // longer decodes as `[String]` (written by an older or out-of-band writer) is scrubbed, not
+    // left in place, matching how `cited_ids_json` and `candidates_json` are already handled.
+    let (_dir, kernel) = open_test_kernel("claude-sonnet-4");
+    let scope = ensure_scope(&kernel, "ws:purge-undecodable", None);
+    let ctx = ctx_for("ws:purge-undecodable", "sess_purge_bad", "mcp-tool");
+    let target = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: scope.clone(),
+            kind: "checkpoint".to_owned(),
+            title: "Purge target with undecodable trace row".to_owned(),
+            body: "body".to_owned(),
+            tags: String::new(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: Some(approval()),
+        })
+        .unwrap()
+        .item
+        .id;
+    let tid = kernel
+        .record_op_trace(RecordOpTraceRequest {
+            ctx,
+            scope_chain: ScopeChainRequest::single(scope),
+            latency_ms: 1.0,
+            model_id: None,
+            payload: OpTracePayload::Resume(ResumeTracePayload {
+                checkpoint_id: None,
+                emitted_ids: vec![target.as_str().to_owned()],
+                token_count: 10,
+                has_workspace_snapshot: false,
+            }),
+        })
+        .unwrap();
+
+    let conn = rusqlite::Connection::open(&kernel.config().db_path).unwrap();
+    let undecodable = json!({ "legacy": [target.as_str()] }).to_string();
+    conn.execute(
+        "UPDATE traces SET emitted_ids_json = ?2 WHERE trace_id = ?1",
+        rusqlite::params![tid.as_str(), undecodable],
+    )
+    .unwrap();
+
+    kernel
+        .forget(
+            TombstoneTarget::Item(target.clone()),
+            ForgetMode::Purge,
+            "purge through an undecodable trace row",
+            approval(),
+        )
+        .unwrap();
+
+    let row: (Option<String>, Option<String>, Option<String>) = conn
+        .query_row(
+            "SELECT emitted_ids_json, cited_ids_json, candidates_json FROM traces
+             WHERE trace_id = ?1",
+            [tid.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+        )
+        .unwrap();
+    for column in [&row.0, &row.1, &row.2].into_iter().flatten() {
+        assert!(
+            !column.contains(target.as_str()),
+            "purged id survived in a trace column: {column}"
+        );
+    }
+}

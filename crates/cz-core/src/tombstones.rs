@@ -394,6 +394,7 @@ fn scrub_purged_target_from_traces(
         cand_raw,
     } in matching
     {
+        // An undecodable list may still hold `target_id`; scrub it to NULL rather than keep it.
         let new_emitted: Option<String> = emitted_raw
             .as_deref()
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
@@ -437,7 +438,7 @@ fn scrub_purged_target_from_traces(
 
         tx.execute(
             "UPDATE traces
-             SET emitted_ids_json = COALESCE(?2, emitted_ids_json),
+             SET emitted_ids_json = ?2,
                  cited = ?3,
                  cited_ids_json = ?4,
                  candidates_json = ?5
