@@ -2,8 +2,8 @@
 //! strict-priority tier packing for `CodingHarness::resume`.
 
 use cz_core::{
-    AnchorStatus, AuthorId, EpochMs, EventRecord, KernelError, ScopeId, TokenCount,
-    WorkspaceSnapshot, compact_snippet, verify_invariant,
+    AnchorStatus, EpochMs, EventRecord, KernelError, ScopeId, TokenCount, WorkspaceSnapshot,
+    compact_snippet, verify_invariant,
 };
 use serde_json::Value;
 
@@ -20,7 +20,10 @@ const MAX_WORKSPACE_BRANCH_BYTES: usize = 80;
 const MAX_WORKSPACE_STATUS_LINE_BYTES: usize = 120;
 const MAX_WORKSPACE_TESTS_BYTES: usize = 120;
 const MAX_EMITTED_L2_POINTERS: usize = 32;
+const MAX_SOURCE_REF_BYTES: usize = 512;
+const MAX_AUTHOR_BYTES: usize = 128;
 const CUT_MARKER: &str = "...[cut by kernel]";
+const WRAPPER_TAG: &str = "mem-recall";
 const WRAPPER_CLOSE: &str = "</mem-recall>";
 
 /// Inputs assembled by `resume::resume` for pure `RES-02`/`RES-03` rendering.
@@ -186,11 +189,17 @@ pub(super) fn event_pointer_title(ev: &EventRecord) -> String {
     if !ev.body.trim().is_empty() {
         return sanitize_inline(&ev.body, MAX_EVENT_TITLE_BYTES);
     }
-    ev.kind.clone()
+    sanitize_inline(&ev.kind, MAX_EVENT_TITLE_BYTES)
 }
 
+/// Fold caller text onto one line (`RES-03`): whitespace and control characters collapse to single
+/// spaces, so interpolated text can never start a new header line.
 pub(super) fn sanitize_inline(text: &str, max_bytes: usize) -> String {
-    let collapsed = text.split_whitespace().collect::<Vec<_>>().join(" ");
+    let collapsed = text
+        .split(|c: char| c.is_whitespace() || c.is_control())
+        .filter(|part| !part.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
     if collapsed.len() <= max_bytes {
         collapsed
     } else {
@@ -198,8 +207,42 @@ pub(super) fn sanitize_inline(text: &str, max_bytes: usize) -> String {
     }
 }
 
+/// Normalize a multi-line body: every vertical break becomes `\n` (so `format_indented_body` indents
+/// it) and every other control character becomes a space.
 pub(super) fn normalize_multiline(text: &str) -> String {
-    text.replace("\r\n", "\n").trim().to_owned()
+    text.replace("\r\n", "\n")
+        .chars()
+        .map(|c| match c {
+            '\r' | '\u{0b}' | '\u{0c}' | '\u{85}' | '\u{2028}' | '\u{2029}' => '\n',
+            c if c.is_control() && c != '\n' => ' ',
+            c => c,
+        })
+        .collect::<String>()
+        .trim()
+        .to_owned()
+}
+
+/// Escape the `<` of every `<mem-recall` / `</mem-recall` (ASCII case-insensitive) in interpolated
+/// text so it can neither close nor reopen the packet wrapper; re-ingest stays echo-only (`P1`).
+fn neutralize_wrapper_tags(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(pos) = rest.find('<') {
+        out.push_str(&rest[..pos]);
+        let after = &rest[pos + 1..];
+        let name = after.strip_prefix('/').unwrap_or(after);
+        if name
+            .get(..WRAPPER_TAG.len())
+            .is_some_and(|n| n.eq_ignore_ascii_case(WRAPPER_TAG))
+        {
+            out.push_str("&lt;");
+        } else {
+            out.push('<');
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
 }
 
 pub(super) fn truncate_body_to_tokens(text: &str, max_tokens: u32) -> String {
@@ -268,10 +311,10 @@ fn format_indented_body(body: &str) -> String {
 }
 
 fn render_checkpoint_block(summary: &ItemSummary, now_ms: EpochMs) -> String {
-    let author = summary
-        .author_id
-        .as_ref()
-        .map_or("unknown", AuthorId::as_str);
+    let author = summary.author_id.as_ref().map_or_else(
+        || "unknown".to_owned(),
+        |a| sanitize_inline(a.as_str(), MAX_AUTHOR_BYTES),
+    );
     let age = format_relative_age(now_ms, summary.updated_at);
     let anchor_suffix = match summary.anchor_status {
         None | Some(AnchorStatus::Current) => "",
@@ -332,7 +375,10 @@ fn render_last_turn_block(ev: &EventRecord, body: &str, now_ms: EpochMs) -> Stri
     let header = format!(
         "[CHECKPOINT] none (showing last recorded turn; unverified)\n\
          [LAST RECORDED TURN · {} · author: {} · {}{}]",
-        ev.id, ev.author_id, age, prompt_tag
+        ev.id,
+        sanitize_inline(ev.author_id.as_str(), MAX_AUTHOR_BYTES),
+        age,
+        prompt_tag
     );
     let title_line = format!("  Title: {}", event_pointer_title(ev));
     let body_block = format_indented_body(body);
@@ -485,7 +531,7 @@ fn format_anti_pattern_bullet(summary: &ItemSummary, source_ref: Option<&str>) -
         Some(AnchorStatus::Unknown) => format!("[{} · anchor: unknown]", summary.id),
         Some(AnchorStatus::Missing) => format!("[{} · missing]", summary.id),
     };
-    match source_ref {
+    match source_ref.map(|src| sanitize_inline(src, MAX_SOURCE_REF_BYTES)) {
         Some(src) => format!("  - {tag} {} ({src})", summary.title),
         None => format!("  - {tag} {}", summary.title),
     }
@@ -503,7 +549,8 @@ fn format_l2_pointer_bullet(ptr: &EventPointer) -> String {
 }
 
 fn assemble_packet(wrapper_open: &str, sections: &[String]) -> String {
-    format!("{wrapper_open}{}\n{WRAPPER_CLOSE}", sections.join("\n"))
+    let body = neutralize_wrapper_tags(&sections.join("\n"));
+    format!("{wrapper_open}{body}\n{WRAPPER_CLOSE}")
 }
 
 fn fits_with_section(
