@@ -325,14 +325,15 @@ fn extract_markdown_section<'a>(
 
 /// O(lines) rolling-hash relocation over at most `MAX_RELOCATION_LINES` lines (`ANC-03`).
 ///
-/// Confirms every rolling-hash hit with full SHA-256 and selects the match nearest `orig_start`
-/// (tie-breaking on lower 1-based start line).
+/// Collects rolling-hash hits in one pass, then confirms them nearest-first (distance from
+/// `orig_start`, tie → lower 1-based start line) and stops at the first hit `confirm` accepts,
+/// so repeated spans cost one full SHA-256 confirmation instead of one per hit.
 fn relocate_code_span(
     lines: &[&str],
     span_len: usize,
     orig_start: usize,
     target_rolling: u64,
-    fingerprint: &Sha256Hex,
+    mut confirm: impl FnMut(usize) -> bool,
 ) -> Option<usize> {
     let scan_len = lines.len().min(MAX_RELOCATION_LINES);
     if span_len == 0 || span_len > scan_len {
@@ -347,15 +348,11 @@ fn relocate_code_span(
         acc = acc.wrapping_mul(ROLLING_BASE).wrapping_add(h);
     }
 
-    let mut best: Option<(usize, usize)> = None;
+    let mut hits: Vec<usize> = Vec::new();
     let last_start = scan_len - span_len;
     for i in 0..=last_start {
-        if acc == target_rolling && sha256_lines(&lines[i..(i + span_len)]) == *fingerprint {
-            let cand_start = i + 1;
-            let dist = cand_start.abs_diff(orig_start);
-            if best.is_none_or(|b| (dist, cand_start) < b) {
-                best = Some((dist, cand_start));
-            }
+        if acc == target_rolling {
+            hits.push(i + 1);
         }
         if i < last_start {
             acc = acc
@@ -365,7 +362,8 @@ fn relocate_code_span(
         }
     }
 
-    best.map(|(_, start_line)| start_line)
+    hits.sort_unstable_by_key(|&start| (start.abs_diff(orig_start), start));
+    hits.into_iter().find(|&start| confirm(start - 1))
 }
 
 pub(super) fn verify_one_anchor<F: WorkspaceFs>(
@@ -460,13 +458,10 @@ fn verify_code_span<F: WorkspaceFs>(
 
     // 3. Relocate with O(lines) rolling hash when `"rolling"` is present.
     if let Some(target_rolling) = spec.rolling
-        && let Some(new_start) = relocate_code_span(
-            &lines,
-            span_len,
-            spec.start_line,
-            target_rolling,
-            fingerprint,
-        )
+        && let Some(new_start) =
+            relocate_code_span(&lines, span_len, spec.start_line, target_rolling, |i| {
+                sha256_lines(&lines[i..(i + span_len)]) == *fingerprint
+            })
     {
         let new_end = new_start + span_len - 1;
         let shifted_to = if new_start == spec.start_line && new_end == spec.end_line {
@@ -591,4 +586,23 @@ pub(super) fn fingerprint_markdown_section<F: WorkspaceFs>(
         return;
     };
     anchor.fingerprint = Some(sha256_lines(body));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relocation_confirms_nearest_hit_first_and_stops_at_first_match() {
+        let lines = vec!["dup"; 5_000];
+        let target = rolling_hash_lines(&lines[..3]);
+        let mut confirmations = Vec::new();
+        let found = relocate_code_span(&lines, 3, 2_500, target, |i| {
+            confirmations.push(i);
+            i + 1 != 2_500
+        });
+        // The exact original start is rejected; 2,499 and 2,501 tie and the lower line wins.
+        assert_eq!(found, Some(2_499));
+        assert_eq!(confirmations, vec![2_499, 2_498]);
+    }
 }
