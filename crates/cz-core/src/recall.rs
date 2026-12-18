@@ -230,16 +230,19 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     }
 }
 
-/// RAII writer `busy_timeout` override: sets `min(25, configured)` and restores `configured` on drop,
-/// so every exit path (`Ok`, `Busy`, `Conflict`, `Storage`, panic unwind) leaves the writer as configured.
-struct CommitBusyTimeout<'c> {
+/// RAII writer `busy_timeout` override for latency-bounded writes (recall/Zone 1 commits and anchor
+/// cache persistence): sets `min(25, configured)` and restores `configured` on drop, so every exit path (`Ok`, `Busy`, `Conflict`, `Storage`, panic unwind) leaves the writer as configured.
+pub(crate) struct CommitBusyTimeout<'c> {
     conn: &'c mut Connection,
     configured_ms: u32,
     overridden: bool,
 }
 
 impl<'c> CommitBusyTimeout<'c> {
-    fn install(conn: &'c mut Connection, configured_ms: u32) -> Result<Self, KernelError> {
+    pub(crate) fn install(
+        conn: &'c mut Connection,
+        configured_ms: u32,
+    ) -> Result<Self, KernelError> {
         let commit_ms = configured_ms.min(COMMIT_BUSY_TIMEOUT_MS);
         let overridden = commit_ms != configured_ms;
         if overridden {
@@ -252,7 +255,7 @@ impl<'c> CommitBusyTimeout<'c> {
         })
     }
 
-    fn conn(&mut self) -> &mut Connection {
+    pub(crate) fn conn(&mut self) -> &mut Connection {
         self.conn
     }
 }

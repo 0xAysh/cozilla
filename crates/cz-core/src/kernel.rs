@@ -12,6 +12,7 @@ use crate::error::KernelError;
 use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
 use crate::os_adapters::ensure_db_parent_dir;
+use crate::recall::CommitBusyTimeout;
 use crate::sandbox::SandboxedReadHandle;
 use crate::sanitize::EchoStripper;
 use crate::scopes::{ensure_scope_in_tx, gc_ephemeral_scopes_in_tx};
@@ -637,13 +638,16 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// Atomically upsert per-worktree `anchor_cache` entries (`CON-06`, `ANC-04`).
     ///
     /// Entries whose `anchor_id` no longer exists (e.g. purged concurrently) are silently skipped.
+    /// Waits at most `min(25, config.busy_timeout_ms)` for the writer lock, returning `Busy`
+    /// otherwise, so best-effort cache persistence never stalls a latency-bounded caller.
     pub fn upsert_anchor_cache(&self, entries: &[AnchorCacheWrite]) -> Result<(), KernelError> {
         let validated = anchors::upsert_anchor_cache_validate(entries)?;
         if validated.is_empty() {
             return Ok(());
         }
-        let mut conn = self.lock_writer()?;
-        anchors::upsert_anchor_cache_in_conn(&mut conn, &validated)
+        let mut writer = self.lock_writer()?;
+        let mut busy = CommitBusyTimeout::install(&mut writer, self.config.busy_timeout_ms)?;
+        anchors::upsert_anchor_cache_in_conn(busy.conn(), &validated)
     }
 
     // ------------------------------------------------------------------------

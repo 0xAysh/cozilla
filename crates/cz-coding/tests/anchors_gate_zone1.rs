@@ -1235,3 +1235,116 @@ fn search_verifies_only_top_12_item_hits_and_skips_13th() {
         .count();
     assert_eq!(verified_count, 12);
 }
+
+// ============================================================================
+// Bounded, best-effort anchor cache persistence (CON-06a Busy fallback)
+// ============================================================================
+
+#[test]
+#[allow(clippy::disallowed_methods)] // wall-clock bound: 25 ms commit cap vs 5,000 ms default
+fn gate_cache_write_under_writer_contention_falls_back_to_busy_snapshot() {
+    let dir = TempDir::new().unwrap();
+    let db_path = dir.path().join("store.db");
+    let kernel = open(&db_path, 401);
+    assert_eq!(kernel.config().busy_timeout_ms, 5_000);
+    ensure_scope(&kernel, "ws:busycache");
+
+    let root = WorkspaceRoot::parse("/work/repo-busycache").unwrap();
+    let ctx = ctx_with_root(Some("sess_busycache"), chain("ws:busycache"), Some(&root));
+    kernel
+        .fs()
+        .write_file(&root, "src/lock.rs", b"fn lock() {}\n", START_MS);
+    let item_id = save_item(
+        &kernel,
+        &ctx,
+        "ws:busycache",
+        "anti_pattern",
+        "Never hold busyCacheToken across awaits",
+        "Release the guard before yielding.",
+        "busyCacheToken",
+        false,
+        vec![file_exists_anchor("src/lock.rs")],
+    );
+
+    // A second Kernel pauses inside its write transaction, holding the SQLite writer lock.
+    let (locked, ready) = std::sync::mpsc::channel();
+    let (release, resume) = std::sync::mpsc::channel();
+    struct PausedEntropy {
+        locked: std::sync::mpsc::Sender<()>,
+        resume: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    }
+    impl cz_core::Entropy for PausedEntropy {
+        fn fill(&self, buf: &mut [u8]) {
+            self.locked.send(()).unwrap();
+            self.resume
+                .lock()
+                .unwrap()
+                .recv_timeout(std::time::Duration::from_secs(10))
+                .unwrap();
+            SimEntropy::new(7).fill(buf);
+        }
+    }
+    let competing = std::thread::spawn(move || {
+        let writer = Kernel::open(
+            coding_kernel_config(db_path),
+            SimClock::new(START_MS),
+            SimWorkspaceFs::new(),
+            PausedEntropy {
+                locked,
+                resume: std::sync::Mutex::new(resume),
+            },
+        )
+        .unwrap();
+        writer
+            .ingest(vec![IngestRequest {
+                scope: ScopeId::parse("ws:busycache").unwrap(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse("cli").unwrap(),
+                event_time: EpochMs(START_MS),
+                author: AuthorId::parse("other").unwrap(),
+                session_id: None,
+                bound_session_id: None,
+                external_ref: None,
+                entities: String::new(),
+                title: "Concurrent write".to_owned(),
+                body: String::new(),
+                raw: String::new(),
+                kind: "turn".to_owned(),
+                root_id: None,
+                meta: json!({}),
+            }])
+            .unwrap();
+    });
+    ready
+        .recv_timeout(std::time::Duration::from_secs(5))
+        .unwrap();
+
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let started = std::time::Instant::now();
+    let resp = harness
+        .run_gate(GateRequest {
+            ctx: ctx.clone(),
+            scope_chain: chain("ws:busycache"),
+            prompt: "How do we handle busyCacheToken?".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: None,
+            turn_cursor: None,
+        })
+        .expect("cache persistence under contention must not fail the Gate");
+    let elapsed = started.elapsed();
+    release.send(()).unwrap();
+    competing.join().unwrap();
+
+    assert!(
+        elapsed < std::time::Duration::from_millis(1_000),
+        "anchor cache write must use the bounded commit busy_timeout, waited {elapsed:?}"
+    );
+    assert!(
+        resp.trace_id.is_none(),
+        "Busy fallback renders without a trace"
+    );
+    assert_eq!(resp.emitted_ids, vec![item_id.as_str().to_owned()]);
+}

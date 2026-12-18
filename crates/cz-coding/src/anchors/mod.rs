@@ -179,9 +179,13 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
         );
     }
 
-    if !cache_writes.is_empty() {
-        for chunk in cache_writes.chunks(ANCHOR_CACHE_BATCH) {
-            kernel.upsert_anchor_cache(chunk)?;
+    // Cache persistence is best-effort: under writer contention the bounded upsert returns `Busy`
+    // and the deltas are simply recomputed on a later pass (`CON-06a`).
+    for chunk in cache_writes.chunks(ANCHOR_CACHE_BATCH) {
+        match kernel.upsert_anchor_cache(chunk) {
+            Ok(()) => {}
+            Err(KernelError::Busy(_)) => break,
+            Err(err) => return Err(err),
         }
     }
 
