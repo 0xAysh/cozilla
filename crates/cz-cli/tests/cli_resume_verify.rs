@@ -175,3 +175,55 @@ fn malformed_and_excess_anchors_return_invalid_input() {
         assert_eq!(error["code"], "ERR_INVALID_INPUT");
     }
 }
+
+#[test]
+fn relative_workspace_roots_are_canonicalized_per_checkout() {
+    let tmp = TempDir::new().unwrap();
+    let home = tmp.path();
+    let past = std::time::SystemTime::now() - std::time::Duration::from_secs(3_600);
+    for (name, body) in [("a", "const a = 1;\n"), ("b", "const b = 2;\n")] {
+        let checkout = home.join(name);
+        fs::create_dir(&checkout).unwrap();
+        fs::write(checkout.join("app.ts"), body).unwrap();
+        fs::File::options()
+            .write(true)
+            .open(checkout.join("app.ts"))
+            .unwrap()
+            .set_modified(past)
+            .unwrap();
+    }
+    let run_in = |cwd: &str, root: &str, args: &[&str], code: i32| {
+        let output = Command::new(env!("CARGO_BIN_EXE_mem"))
+            .env_clear()
+            .env("MEM_HOME", home)
+            .env("MEM_SESSION_ID", "sess_cli")
+            .env("MEM_AUTHOR", "alice:agent")
+            .env("MEM_SCOPE", "ws:shared")
+            .current_dir(home.join(cwd))
+            .args(["--workspace-root", root])
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(code), "{args:?} {output:?}");
+        String::from_utf8(output.stdout).unwrap()
+    };
+    let run = |cwd: &str, args: &[&str], code: i32| run_in(cwd, ".", args, code);
+    let saved: Value = serde_json::from_str(&run(
+        "a",
+        &[
+            "save", "--json", "--kind", "fact", "--title", "Span", "--body", "A only", "--anchor",
+            SPAN,
+        ],
+        0,
+    ))
+    .unwrap();
+    let id = saved["item"]["id"].as_str().unwrap();
+
+    assert_eq!(run("a", &["verify", id], 0), format!("{id} current\n"));
+    // Same size and mtime, different bytes: checkout `b` must not reuse `a`'s racy-clean cache.
+    assert_eq!(run("b", &["verify", id], 0), format!("{id} drifted\n"));
+
+    let error: Value =
+        serde_json::from_str(&run_in("a", "./missing", &["verify", id, "--json"], 2)).unwrap();
+    assert_eq!(error["code"], "ERR_INVALID_INPUT");
+}

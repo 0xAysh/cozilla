@@ -461,10 +461,13 @@ fn hook_user_prompt_submit_writes_pid_session_runs_gate_and_sets_cursor() {
 
 #[test]
 fn hook_post_tool_use_taints_session_and_records_watchlist() {
-    let (_dir, mut launch, kernel) = open_sim_kernel("claude-sonnet-4", 1002);
+    let (dir, mut launch, kernel) = open_sim_kernel("claude-sonnet-4", 1002);
     let scope = ScopeId::parse("repo:hook_taint").unwrap();
     let author = AuthorId::parse("local:human").unwrap();
-    launch.workspace_root = Some(WorkspaceRoot::parse("/workspace/app").unwrap());
+    // A real directory: CLI RequestContexts canonicalize the bound root (CON-04).
+    let root = std::fs::canonicalize(dir.path()).unwrap();
+    let root = root.to_str().unwrap();
+    launch.workspace_root = Some(WorkspaceRoot::parse(root).unwrap());
 
     let mut tty = ScriptedTtyApproval::interactive("");
 
@@ -473,7 +476,7 @@ fn hook_post_tool_use_taints_session_and_records_watchlist() {
         "session_id": "sess_safe_read",
         "tool_name": "Read",
         "tool_input": {
-            "file_path": "/workspace/app/src/auth.rs"
+            "file_path": format!("{root}/src/auth.rs")
         }
     });
     let (code, io) = run_cli(
@@ -502,7 +505,7 @@ fn hook_post_tool_use_taints_session_and_records_watchlist() {
     assert!(
         safe_state
             .watched_resources
-            .contains(&ResourceKey::parse("file:/workspace/app/src/auth.rs").unwrap()),
+            .contains(&ResourceKey::parse(format!("file:{root}/src/auth.rs")).unwrap()),
         "watched_resources={:?}",
         safe_state.watched_resources
     );
@@ -540,7 +543,7 @@ fn hook_post_tool_use_taints_session_and_records_watchlist() {
         "tool_name": "WebFetch",
         "tool_input": {
             "url": "https://untrusted.example/docs",
-            "file_path": "/workspace/app/src/external.rs"
+            "file_path": format!("{root}/src/external.rs")
         }
     });
     let (code, io) = run_cli(
@@ -569,7 +572,7 @@ fn hook_post_tool_use_taints_session_and_records_watchlist() {
     assert!(
         dirty_state
             .watched_resources
-            .contains(&ResourceKey::parse("file:/workspace/app/src/external.rs").unwrap()),
+            .contains(&ResourceKey::parse(format!("file:{root}/src/external.rs")).unwrap()),
         "watched_resources={:?}",
         dirty_state.watched_resources
     );

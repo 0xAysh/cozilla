@@ -321,12 +321,13 @@ impl LaunchConfig {
         session_override: Option<SessionId>,
         workspace_override: Option<WorkspaceRoot>,
     ) -> Result<RequestContext, KernelError> {
+        let workspace_root = workspace_override.or_else(|| self.workspace_root.clone());
         Ok(RequestContext::new(
             session_override.or_else(|| self.session_id.clone()),
             self.author_or_default()?,
             channel,
             scope_chain,
-            workspace_override.or_else(|| self.workspace_root.clone()),
+            canonical_workspace_root(workspace_root.as_ref())?,
         ))
     }
 
@@ -449,7 +450,7 @@ impl LaunchConfig {
             author_id,
             ChannelName::parse("mcp-tool")?,
             binding.chain.clone(),
-            self.workspace_root.clone(),
+            canonical_workspace_root(self.workspace_root.as_ref())?,
         );
         Ok((binding, ctx))
     }
@@ -531,6 +532,29 @@ fn ensure_scope_preserving_existing<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Canonicalize the bound workspace root before it enters a `RequestContext` (`CON-04`), so a
+/// relative (`.`) or symlinked root never lets two checkouts share `anchor_cache` keys.
+fn canonical_workspace_root(
+    root: Option<&WorkspaceRoot>,
+) -> Result<Option<WorkspaceRoot>, KernelError> {
+    let Some(root) = root else {
+        return Ok(None);
+    };
+    let canonical = std::fs::canonicalize(root.as_str()).map_err(|err| {
+        KernelError::InvalidInput(format!(
+            "cannot canonicalize workspace root '{}': {err}",
+            root.as_str()
+        ))
+    })?;
+    let raw = canonical.to_str().ok_or_else(|| {
+        KernelError::InvalidInput(format!(
+            "canonical workspace root '{}' is not valid UTF-8",
+            canonical.display()
+        ))
+    })?;
+    WorkspaceRoot::parse(raw).map(Some)
 }
 
 fn non_empty(raw: Option<String>) -> Option<String> {

@@ -1253,8 +1253,20 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
         "scratch:fc3b64840421"
     );
 
-    // When both are set, build_mcp_context succeeds with channel forced to mcp-tool.
-    let mcp_ctx = cfg_env.build_mcp_context().unwrap();
+    // An uncanonicalizable workspace root fails closed before any RequestContext exists (CON-04).
+    let err_root = cfg_env.build_mcp_context().unwrap_err();
+    assert_eq!(err_root.wire_code(), "ERR_INVALID_INPUT");
+
+    // When both are set, build_mcp_context succeeds with channel forced to mcp-tool and the
+    // workspace root canonicalized.
+    let mut bound_cfg = cfg_env.clone();
+    bound_cfg.workspace_root =
+        Some(WorkspaceRoot::parse(auto_dir.path().join(".").to_str().unwrap()).unwrap());
+    let mcp_ctx = bound_cfg.build_mcp_context().unwrap();
+    assert_eq!(
+        mcp_ctx.workspace_root().map(WorkspaceRoot::as_str),
+        std::fs::canonicalize(auto_dir.path()).unwrap().to_str()
+    );
     assert_eq!(mcp_ctx.channel().as_str(), "mcp-tool");
     assert_eq!(mcp_ctx.author_id().as_str(), "env:author");
     assert_eq!(mcp_ctx.binding().primary.as_str(), "repo:primary");
