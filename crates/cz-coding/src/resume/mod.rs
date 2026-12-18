@@ -5,6 +5,8 @@
 //! and `cz-coding::anchors::verify_freshness`.
 
 mod render;
+#[cfg(test)]
+mod tests;
 
 use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
@@ -12,18 +14,19 @@ use std::collections::{BTreeMap, BTreeSet};
 use cz_core::{
     AnchorStatus, AuthorId, Clock, Entropy, EventId, EventRecord, GetEventsRequest, ItemId,
     ItemRecord, Kernel, KernelError, ListEventsRequest, ListItemsRequest, OpTracePayload,
-    RecordOpTraceRequest, RequestContext, ResumeTracePayload, ScopeChainRequest, ScopeId,
-    WorkspaceFs,
+    RecordOpTraceRequest, RequestContext, ResumeTracePayload, ScopeChainRequest, ScopeId, TraceId,
+    WorkspaceFs, WorkspaceSnapshot,
 };
 use serde_json::Value;
 
 use crate::anchors::{ItemFreshness, verify_freshness};
 use crate::types::{EventPointer, ItemSummary, ResumeRequest, ResumeResponse, WorkspaceSource};
+use crate::zones::MAX_CONFLICT_RETRIES;
 
 use self::render::{
     CHECKPOINT_BODY_MAX_TOKENS, MAX_ANTI_PATTERN_TITLE_BYTES, MAX_TITLE_BYTES, RenderInputs,
-    WITHHELD_CHECKPOINT_BODY, event_pointer_title, is_prompt_only_event, normalize_multiline,
-    render_resume_packet, sanitize_inline, truncate_body_to_tokens,
+    RenderedResume, WITHHELD_CHECKPOINT_BODY, event_pointer_title, is_prompt_only_event,
+    normalize_multiline, render_resume_packet, sanitize_inline, truncate_body_to_tokens,
 };
 
 const MAX_ANCHOR_VERIFY_ITEMS: usize = 12;
@@ -39,7 +42,105 @@ pub(crate) fn resume<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     req: ResumeRequest,
 ) -> Result<ResumeResponse, KernelError> {
+    resume_attempts(kernel, &req, |_, trace_req| {
+        kernel.record_op_trace(trace_req)
+    })
+}
+
+/// Test-only seam between compilation and the trace commit: `hook(attempt, &request)` may mutate
+/// the store (racing writer) and/or return an error that replaces the real commit result.
+#[cfg(test)]
+fn resume_with_hooks<C, F, E, Hook>(
+    kernel: &Kernel<C, F, E>,
+    req: &ResumeRequest,
+    mut hook: Hook,
+) -> Result<ResumeResponse, KernelError>
+where
+    C: Clock,
+    F: WorkspaceFs,
+    E: Entropy,
+    Hook: FnMut(usize, &RecordOpTraceRequest) -> Option<KernelError>,
+{
+    resume_attempts(kernel, req, |attempt, trace_req| {
+        match hook(attempt, &trace_req) {
+            Some(err) => Err(err),
+            None => kernel.record_op_trace(trace_req),
+        }
+    })
+}
+
+/// Compile + record loop (`CON-06a`, `ENG-04`): `record_op_trace` revalidates every emitted ID, and a
+/// `Conflict` drops the compiled packet unreturned and recompiles from fresh reads (at most
+/// `MAX_CONFLICT_RETRIES` retries, then `Conflict`), so resume never returns an invisible record.
+fn resume_attempts<C, F, E, Record>(
+    kernel: &Kernel<C, F, E>,
+    req: &ResumeRequest,
+    mut record: Record,
+) -> Result<ResumeResponse, KernelError>
+where
+    C: Clock,
+    F: WorkspaceFs,
+    E: Entropy,
+    Record: FnMut(usize, RecordOpTraceRequest) -> Result<TraceId, KernelError>,
+{
     let start_us = kernel.clock().monotonic_us();
+    let mut attempt = 0;
+    loop {
+        let staged = compile(kernel, req)?;
+        let elapsed_ms = kernel.clock().monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
+        let trace_req = RecordOpTraceRequest {
+            ctx: req.ctx.clone(),
+            scope_chain: req.scope_chain.clone(),
+            latency_ms: elapsed_ms,
+            model_id: None,
+            payload: OpTracePayload::Resume(ResumeTracePayload {
+                checkpoint_id: staged.rendered.checkpoint.as_ref().map(|c| c.id.clone()),
+                emitted_ids: staged.emitted_ids.clone(),
+                token_count: staged.rendered.token_count.0,
+                has_workspace_snapshot: staged.workspace.is_some(),
+            }),
+        };
+        match record(attempt, trace_req) {
+            Ok(trace_id) => {
+                let StagedResume {
+                    rendered,
+                    workspace,
+                    workspace_source,
+                    ..
+                } = staged;
+                return Ok(ResumeResponse {
+                    packet_xml: rendered.packet_xml,
+                    token_count: rendered.token_count,
+                    checkpoint: rendered.checkpoint,
+                    anti_patterns: rendered.anti_patterns,
+                    workspace,
+                    workspace_source,
+                    l2_pointers: rendered.l2_pointers,
+                    trace_id,
+                });
+            }
+            Err(KernelError::Conflict(_)) if attempt < MAX_CONFLICT_RETRIES => {
+                drop(staged);
+                attempt += 1;
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// One compiled, not-yet-recorded Resume Packet and the IDs it emits.
+struct StagedResume {
+    rendered: RenderedResume,
+    workspace: Option<WorkspaceSnapshot>,
+    workspace_source: Option<WorkspaceSource>,
+    emitted_ids: Vec<String>,
+}
+
+/// Compile one Resume Packet from fresh reads (`RES-01`..`RES-03`).
+fn compile<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    req: &ResumeRequest,
+) -> Result<StagedResume, KernelError> {
     let primary_scope = req.scope_chain.primary.clone();
 
     // 1. Select latest visible `kind = "checkpoint"` Item strictly in `scope_chain.primary`.
@@ -113,7 +214,7 @@ pub(crate) fn resume<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     // 6. Workspace reality (`RES-01` step 2): reported snapshot takes precedence with 0 FS calls;
     //    else `kernel.fs().workspace_snapshot(root)` when `ctx.workspace_root()` is bound.
-    let (workspace, workspace_source) = match req.workspace_snapshot {
+    let (workspace, workspace_source) = match req.workspace_snapshot.clone() {
         Some(snap) => (Some(snap), Some(WorkspaceSource::Reported)),
         None => match req.ctx.workspace_root() {
             Some(root) => match kernel.fs().workspace_snapshot(root)? {
@@ -157,7 +258,7 @@ pub(crate) fn resume<C: Clock, F: WorkspaceFs, E: Entropy>(
         l2_pointers: l2_pointer_candidates,
     })?;
 
-    // 9. Collect deduplicated emitted IDs and record `TraceOpKind::Resume`.
+    // 9. Collect deduplicated emitted IDs for the `TraceOpKind::Resume` revalidation.
     let mut emitted_ids: Vec<String> = Vec::new();
     let mut seen_emitted: BTreeSet<String> = BTreeSet::new();
     let mut push_emitted = |id: &str| {
@@ -177,31 +278,11 @@ pub(crate) fn resume<C: Clock, F: WorkspaceFs, E: Entropy>(
         push_emitted(ptr.event_id.as_str());
     }
 
-    let checkpoint_id = rendered.checkpoint.as_ref().map(|c| c.id.clone());
-    let has_workspace_snapshot = workspace.is_some();
-    let elapsed_ms = kernel.clock().monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
-    let trace_id = kernel.record_op_trace(RecordOpTraceRequest {
-        ctx: req.ctx,
-        scope_id: primary_scope,
-        latency_ms: elapsed_ms,
-        model_id: None,
-        payload: OpTracePayload::Resume(ResumeTracePayload {
-            checkpoint_id,
-            emitted_ids,
-            token_count: rendered.token_count.0,
-            has_workspace_snapshot,
-        }),
-    })?;
-
-    Ok(ResumeResponse {
-        packet_xml: rendered.packet_xml,
-        token_count: rendered.token_count,
-        checkpoint: rendered.checkpoint,
-        anti_patterns: rendered.anti_patterns,
+    Ok(StagedResume {
+        rendered,
         workspace,
         workspace_source,
-        l2_pointers: rendered.l2_pointers,
-        trace_id,
+        emitted_ids,
     })
 }
 

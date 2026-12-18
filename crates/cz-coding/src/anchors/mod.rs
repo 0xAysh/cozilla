@@ -287,7 +287,7 @@ pub(crate) fn verify_items<C: Clock, F: WorkspaceFs, E: Entropy>(
     let elapsed_ms = kernel.clock().monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
     let trace_id = kernel.record_op_trace(RecordOpTraceRequest {
         ctx: req.ctx,
-        scope_id: req.scope_chain.primary,
+        scope_chain: req.scope_chain,
         latency_ms: elapsed_ms,
         model_id: None,
         payload: OpTracePayload::Verify(VerifyTracePayload {

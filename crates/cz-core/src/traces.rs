@@ -7,21 +7,21 @@ use serde::Deserialize;
 use serde_json::Value;
 
 use crate::error::KernelError;
-use crate::scopes::validate_scope_in_binding;
+use crate::sandbox::WriterVisibility;
+use crate::scopes::resolve_and_validate_narrowing;
 use crate::seams::{Clock, Entropy};
 use crate::sessions::append_session_turn_trace_in_tx;
 use crate::tombstones::filter_tombstoned_ids_in_tx;
 use crate::types::{
-    ChannelName, EpochMs, FeedbackReceipt, LatencySummary, OpTracePayload, RecordOpTraceRequest,
-    ScopeId, SearchTraceCandidate, SearchTracePayload, SessionId, SliceTracePayload,
-    TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats,
-    TurnOutcomeReceipt,
+    ChannelName, EpochMs, EventId, FeedbackReceipt, ItemId, LatencySummary, OpTracePayload,
+    RecordOpTraceRequest, ResumeTracePayload, ScopeId, SearchTraceCandidate, SearchTracePayload,
+    SessionId, SliceTracePayload, TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind,
+    TraceRecord, TraceStats, TurnOutcomeReceipt,
 };
 
 const MS_PER_DAY: i64 = 86_400_000;
 const MAX_RESUME_EMITTED_IDS: usize = 64;
 const MAX_VERIFY_TRACE_ITEMS: usize = 50;
-const MAX_OP_TRACE_ID_BYTES: usize = 128;
 
 pub(crate) struct NewTrace<'a> {
     pub scope_id: &'a ScopeId,
@@ -146,9 +146,10 @@ pub(crate) fn commit_read_trace(
 
 /// Record a vertical operation trace for `TraceOpKind::Resume` or `TraceOpKind::Verify` (`CON-06`, `TRC-01`).
 ///
-/// Rejects all other `TraceOpKind` variants, validates scope narrowing against `ctx.binding()`,
-/// strips any concurrently tombstoned IDs inside `BEGIN IMMEDIATE` so purged records are never
-/// resurrected in telemetry, and registers the trace on the active `session_turns` row when bound.
+/// Validates `scope_chain` narrowing against `ctx.binding()` inside `BEGIN IMMEDIATE`, then
+/// revalidates every `Resume` emitted ID through the scoped visibility SQL (`Conflict` if any is no
+/// longer visible, so `cz-coding` re-plans from fresh reads), strips concurrently tombstoned IDs
+/// from a `Verify` payload, and registers the trace on the active `session_turns` row when bound.
 pub(crate) fn record_op_trace(
     conn: &mut Connection,
     req: RecordOpTraceRequest,
@@ -184,12 +185,10 @@ pub(crate) fn record_op_trace(
                 )));
             }
             if p.emitted_ids.iter().any(|id| {
-                id.is_empty()
-                    || id.len() > MAX_OP_TRACE_ID_BYTES
-                    || id.chars().any(char::is_control)
+                EventId::parse(id.as_str()).is_err() && ItemId::parse(id.as_str()).is_err()
             }) {
                 return Err(KernelError::InvalidInput(
-                    "resume trace emitted_ids must be 1..=128 non-control characters".to_owned(),
+                    "resume trace emitted_ids must be Event or Item IDs".to_owned(),
                 ));
             }
         }
@@ -204,43 +203,22 @@ pub(crate) fn record_op_trace(
         }
     }
 
-    validate_scope_in_binding(conn, &req.scope_id, req.ctx.binding())?;
-
     let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-
-    let check_ids: Vec<String> = match &req.payload {
-        OpTracePayload::Resume(p) => {
-            let mut ids = p.emitted_ids.clone();
-            if let Some(cp) = &p.checkpoint_id {
-                ids.push(cp.as_str().to_owned());
-            }
-            ids
-        }
-        OpTracePayload::Verify(p) => {
-            let mut ids: Vec<String> = p.item_ids.iter().map(|id| id.as_str().to_owned()).collect();
-            ids.extend(p.statuses.keys().map(|id| id.as_str().to_owned()));
-            ids
-        }
-    };
-    let tombstoned = filter_tombstoned_ids_in_tx(&tx, &check_ids)?;
+    let resolved = resolve_and_validate_narrowing(&tx, &req.scope_chain, req.ctx.binding())?;
 
     let op_kind = req.payload.op_kind();
     let (emitted_ids, injected_tokens, candidates_json) = match req.payload {
-        OpTracePayload::Resume(mut p) => {
-            if p.checkpoint_id
-                .as_ref()
-                .is_some_and(|id| tombstoned.contains(id.as_str()))
-            {
-                p.checkpoint_id = None;
-            }
-            p.emitted_ids.retain(|id| !tombstoned.contains(id));
-            let emitted = p.emitted_ids.clone();
-            let tokens = p.token_count;
+        OpTracePayload::Resume(p) => {
+            revalidate_resume_ids(&tx, &resolved, &p)?;
             let json = serde_json::to_string(&p)?;
-            (emitted, tokens, json)
+            (p.emitted_ids, p.token_count, json)
         }
         OpTracePayload::Verify(mut p) => {
+            let mut check_ids: Vec<String> =
+                p.item_ids.iter().map(|id| id.as_str().to_owned()).collect();
+            check_ids.extend(p.statuses.keys().map(|id| id.as_str().to_owned()));
+            let tombstoned = filter_tombstoned_ids_in_tx(&tx, &check_ids)?;
             p.item_ids.retain(|id| !tombstoned.contains(id.as_str()));
             p.statuses.retain(|id, _| !tombstoned.contains(id.as_str()));
             let json = serde_json::to_string(&p)?;
@@ -251,7 +229,7 @@ pub(crate) fn record_op_trace(
     let trace_id = insert_trace(
         &tx,
         NewTrace {
-            scope_id: &req.scope_id,
+            scope_id: &req.scope_chain.primary,
             channel: req.ctx.channel(),
             model_id: &model_id,
             op_kind,
@@ -273,6 +251,34 @@ pub(crate) fn record_op_trace(
     tx.commit()?;
     purge_expired_traces(conn, retention_days, now_ms)?;
     Ok(trace_id)
+}
+
+/// Every emitted Resume ID (and the checkpoint) must still be visible through `resolved` via the
+/// same SQL source as the scoped read views (`CON-06a`, `ENG-04`); otherwise `Conflict`.
+fn revalidate_resume_ids(
+    tx: &Transaction<'_>,
+    resolved: &[(ScopeId, usize)],
+    payload: &ResumeTracePayload,
+) -> Result<(), KernelError> {
+    let mut vis = WriterVisibility::bind(tx, resolved)?;
+    let ids = payload
+        .emitted_ids
+        .iter()
+        .map(String::as_str)
+        .chain(payload.checkpoint_id.iter().map(ItemId::as_str));
+    for id in ids {
+        let visible = if id.starts_with("ev_") {
+            vis.event(id)?.is_some()
+        } else {
+            vis.item(id)?.is_some()
+        };
+        if !visible {
+            return Err(KernelError::Conflict(format!(
+                "resume emitted id '{id}' is no longer visible; re-plan from fresh reads"
+            )));
+        }
+    }
+    vis.release()
 }
 
 /// Persist a Trace row inside the caller's active transaction (`TRC-01`).

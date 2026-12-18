@@ -4,9 +4,9 @@ use std::collections::BTreeMap;
 
 use cz_core::{
     AnchorStatus, AuthorId, ChannelName, Clock, EnsureScopeRequest, ForgetMode, HumanApproval,
-    Kernel, KernelConfig, KernelError, OpTracePayload, OsClock, RecordOpTraceRequest,
-    RequestContext, ResumeTracePayload, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
-    SessionId, TombstoneTarget, TraceOpKind, VerifyTracePayload,
+    IngestRequest, Kernel, KernelConfig, KernelError, OpTracePayload, OsClock,
+    RecordOpTraceRequest, RequestContext, ResumeTracePayload, SaveItemRequest, ScopeChainRequest,
+    ScopeId, SearchRequest, SessionId, TombstoneTarget, TraceOpKind, VerifyTracePayload,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
@@ -236,7 +236,7 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
         let err = kernel
             .record_op_trace(RecordOpTraceRequest {
                 ctx: ctx.clone(),
-                scope_id: scope.clone(),
+                scope_chain: ScopeChainRequest::single(scope.clone()),
                 latency_ms: bad_latency,
                 model_id: None,
                 payload: OpTracePayload::Verify(VerifyTracePayload {
@@ -252,7 +252,7 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
     let widened = kernel
         .record_op_trace(RecordOpTraceRequest {
             ctx: ctx.clone(),
-            scope_id: other_scope,
+            scope_chain: ScopeChainRequest::single(other_scope),
             latency_ms: 1.0,
             model_id: None,
             payload: OpTracePayload::Resume(ResumeTracePayload {
@@ -269,7 +269,7 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
     let resume_tid = kernel
         .record_op_trace(RecordOpTraceRequest {
             ctx: ctx.clone(),
-            scope_id: scope.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
             latency_ms: 8.5,
             model_id: None,
             payload: OpTracePayload::Resume(ResumeTracePayload {
@@ -287,7 +287,7 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
     let verify_tid = kernel
         .record_op_trace(RecordOpTraceRequest {
             ctx: ctx.clone(),
-            scope_id: scope.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
             latency_ms: 3.25,
             model_id: Some("custom-model".to_owned()),
             payload: OpTracePayload::Verify(VerifyTracePayload {
@@ -391,7 +391,7 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
     let late_tid = kernel
         .record_op_trace(RecordOpTraceRequest {
             ctx,
-            scope_id: scope.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
             latency_ms: 1.5,
             model_id: None,
             payload: OpTracePayload::Verify(VerifyTracePayload {
@@ -407,4 +407,108 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
     let late_payload = late_trace.verify_payload().unwrap();
     assert_eq!(late_payload.item_ids, vec![item_keep.clone()]);
     assert!(!late_payload.statuses.contains_key(&item_purge));
+}
+
+#[test]
+fn record_op_trace_resume_conflicts_on_any_emitted_id_no_longer_visible() {
+    let (_dir, kernel) = open_test_kernel("claude-sonnet-4");
+    let scope = ensure_scope(&kernel, "ws:op-conflict");
+    let foreign = ensure_scope(&kernel, "ws:op-foreign");
+    let ctx = ctx_for("ws:op-conflict", "sess_c", "sdk");
+    let save = |scope: &ScopeId, title: &str| {
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: RequestContext::new(
+                    None,
+                    AuthorId::parse("alice:human").unwrap(),
+                    ChannelName::parse("sdk").unwrap(),
+                    ScopeChainRequest::single(scope.clone()),
+                    None,
+                ),
+                scope: scope.clone(),
+                kind: "checkpoint".to_owned(),
+                title: title.to_owned(),
+                body: format!("Body for {title}"),
+                tags: String::new(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({}),
+                approval: Some(approval()),
+            })
+            .unwrap()
+            .item
+            .id
+    };
+    let kept = save(&scope, "Kept checkpoint");
+    let hidden = save(&scope, "Forgotten mid-compile");
+    let outside = save(&foreign, "Sibling scope checkpoint");
+    let event = kernel
+        .ingest(vec![IngestRequest {
+            scope: scope.clone(),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("sdk").unwrap(),
+            event_time: cz_core::EpochMs(1),
+            author: AuthorId::parse("alice:human").unwrap(),
+            session_id: None,
+            bound_session_id: None,
+            external_ref: Some("op-conflict:1".to_owned()),
+            entities: String::new(),
+            title: "turn".to_owned(),
+            body: "Recorded turn".to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        }])
+        .unwrap()[0]
+        .event_id
+        .clone()
+        .unwrap();
+    for target in [
+        TombstoneTarget::Item(hidden.clone()),
+        TombstoneTarget::Event(event.clone()),
+    ] {
+        kernel
+            .forget(target, ForgetMode::Hide, "race", approval())
+            .unwrap();
+    }
+
+    let resume = |emitted: Vec<String>| {
+        kernel.record_op_trace(RecordOpTraceRequest {
+            ctx: ctx.clone(),
+            scope_chain: ScopeChainRequest::single(scope.clone()),
+            latency_ms: 1.0,
+            model_id: None,
+            payload: OpTracePayload::Resume(ResumeTracePayload {
+                checkpoint_id: Some(kept.clone()),
+                emitted_ids: emitted,
+                token_count: 100,
+                has_workspace_snapshot: false,
+            }),
+        })
+    };
+    for invisible in [hidden.as_str(), event.as_str(), outside.as_str()] {
+        let err = resume(vec![kept.as_str().to_owned(), invisible.to_owned()]).unwrap_err();
+        assert!(
+            matches!(err, KernelError::Conflict(_)),
+            "{invisible}: {err:?}"
+        );
+    }
+    let bogus = resume(vec!["not-a-record-id".to_owned()]).unwrap_err();
+    assert!(matches!(bogus, KernelError::InvalidInput(_)), "{bogus:?}");
+    let before = kernel.list_traces(100, Some(&scope)).unwrap().len();
+    let tid = resume(vec![kept.as_str().to_owned()]).unwrap();
+    let stored = kernel.get_trace(&tid).unwrap();
+    assert_eq!(stored.emitted_ids, vec![kept.as_str().to_owned()]);
+    assert_eq!(
+        kernel.list_traces(100, Some(&scope)).unwrap().len(),
+        before + 1,
+        "conflicting attempts must not persist a trace"
+    );
 }

@@ -434,8 +434,9 @@ pub struct FinalizeTurnReceipt {
 pub struct RecordOpTraceRequest {
     /// Transport-bound caller identity.
     pub ctx: RequestContext,
-    /// Primary scope of the operation (must lie within `ctx.binding()`).
-    pub scope_id: ScopeId,
+    /// Scope Chain the operation read through (must narrow `ctx.binding()`); its primary scope
+    /// owns the trace and a `Resume` payload's emitted IDs are revalidated against it.
+    pub scope_chain: ScopeChainRequest,
     /// Measured operation latency in milliseconds (must be finite and `>= 0.0`).
     pub latency_ms: f64,
     /// Optional model ID override (defaults to `KernelConfig::default_model_id` when `None`).
