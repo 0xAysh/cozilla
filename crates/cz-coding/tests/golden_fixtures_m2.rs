@@ -6,22 +6,74 @@
 //! `SimWorkspaceFs`, and `SimEntropy`, asserting spec invariants directly and locking golden
 //! outputs with `insta`.
 
-#[allow(dead_code)]
-mod support;
-
 use std::collections::{BTreeMap, BTreeSet};
 
-use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest};
+use std::path::Path;
+
+use cz_coding::{CodingHarness, GatePolicy, GateRequest, ReplayRequest, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, Clock, EpochMs, FinalizeTurnRequest, GetEventsRequest, IngestRequest,
+    AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, FinalizeTurnRequest,
+    GetEventsRequest, HumanApproval, IngestRequest, Kernel, KernelConfig, RequestContext,
     SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
 };
+use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use regex::Regex;
 use serde::Serialize;
 use serde_json::json;
 use tempfile::TempDir;
 
-use support::{START_MS, SimKernel, approval, chain, ctx, ensure_scope, open};
+type SimKernel = Kernel<SimClock, SimWorkspaceFs, SimEntropy>;
+
+const START_MS: i64 = 1_765_000_000_000;
+
+fn config(db: &Path) -> KernelConfig {
+    let mut config = coding_kernel_config(db);
+    config.default_model_id = "claude-opus-5-5".to_owned();
+    config
+}
+
+fn open(db: &Path, now_ms: i64, seed: u64) -> SimKernel {
+    Kernel::open(
+        config(db),
+        SimClock::new(now_ms),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(seed),
+    )
+    .unwrap()
+}
+
+fn ensure_scope(kernel: &SimKernel, id: &str, parent: Option<&str>) {
+    kernel.clock().advance_ms(2);
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: ScopeId::parse(id).unwrap(),
+            parent_id: parent.map(|p| ScopeId::parse(p).unwrap()),
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+}
+
+fn chain(primary: &str, extras: &[&str]) -> ScopeChainRequest {
+    ScopeChainRequest {
+        primary: ScopeId::parse(primary).unwrap(),
+        extra_roots: extras.iter().map(|s| ScopeId::parse(*s).unwrap()).collect(),
+    }
+}
+
+fn ctx(session: Option<&str>, binding: ScopeChainRequest) -> RequestContext {
+    RequestContext::new(
+        session.map(|s| SessionId::parse(s).unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        binding,
+        None,
+    )
+}
+
+fn approval() -> HumanApproval {
+    HumanApproval::from_explicit_human(AuthorId::parse("alice:human").unwrap(), "pv2a").unwrap()
+}
 
 const FIXTURE5_SEED: u64 = 0x0000_00F5_2026_0005;
 const TURN_GAP_MS: i64 = 120_000; // 120 s < cold_cache_ttl_sec (300 s); 19 gaps = 2280 s > 300 s.
