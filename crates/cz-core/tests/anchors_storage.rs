@@ -554,14 +554,14 @@ fn rt37_forget_hide_and_purge_clear_anchors_and_cache() {
 
     assert_eq!(
         kernel
-            .read_anchor_cache(&purge_anchor_ids, &root_a)
+            .read_anchor_cache(&ctx, &chain, &purge_anchor_ids, &root_a)
             .unwrap()
             .len(),
         2
     );
     assert_eq!(
         kernel
-            .read_anchor_cache(&purge_anchor_ids, &root_b)
+            .read_anchor_cache(&ctx, &chain, &purge_anchor_ids, &root_b)
             .unwrap()
             .len(),
         1
@@ -600,13 +600,13 @@ fn rt37_forget_hide_and_purge_clear_anchors_and_cache() {
     );
     assert!(
         kernel
-            .read_anchor_cache(&purge_anchor_ids, &root_a)
+            .read_anchor_cache(&ctx, &chain, &purge_anchor_ids, &root_a)
             .unwrap()
             .is_empty()
     );
     assert!(
         kernel
-            .read_anchor_cache(&purge_anchor_ids, &root_b)
+            .read_anchor_cache(&ctx, &chain, &purge_anchor_ids, &root_b)
             .unwrap()
             .is_empty()
     );
@@ -625,7 +625,7 @@ fn rt37_forget_hide_and_purge_clear_anchors_and_cache() {
         .unwrap();
     assert!(
         kernel
-            .read_anchor_cache(&purge_anchor_ids, &root_a)
+            .read_anchor_cache(&ctx, &chain, &purge_anchor_ids, &root_a)
             .unwrap()
             .is_empty()
     );
@@ -756,7 +756,9 @@ fn list_anchors_enforces_scope_isolation_narrowing_bounds_and_chunking() {
         })
         .collect();
     kernel.upsert_anchor_cache(&cache_writes).unwrap();
-    let cached = kernel.read_anchor_cache(&all_anchor_ids, &root).unwrap();
+    let cached = kernel
+        .read_anchor_cache(&ctx_a, &chain_a, &all_anchor_ids, &root)
+        .unwrap();
     assert_eq!(cached.len(), 131);
 
     // Superseding an item shadows it in scoped_items -> its anchors are no longer returned.
@@ -852,7 +854,12 @@ fn anchor_cache_upsert_read_overwrite_skip_missing_and_bounds() {
         .unwrap();
 
     let got = kernel
-        .read_anchor_cache(&[anchor_id.clone(), missing_anchor.clone()], &root)
+        .read_anchor_cache(
+            &ctx,
+            &chain,
+            &[anchor_id.clone(), missing_anchor.clone()],
+            &root,
+        )
         .unwrap();
     assert_eq!(got.len(), 1);
     let entry = got.get(&anchor_id).unwrap();
@@ -876,7 +883,7 @@ fn anchor_cache_upsert_read_overwrite_skip_missing_and_bounds() {
         .unwrap();
 
     let updated = kernel
-        .read_anchor_cache(std::slice::from_ref(&anchor_id), &root)
+        .read_anchor_cache(&ctx, &chain, std::slice::from_ref(&anchor_id), &root)
         .unwrap();
     let entry2 = updated.get(&anchor_id).unwrap();
     assert_eq!(entry2.status, AnchorStatus::Drifted);
@@ -902,7 +909,7 @@ fn anchor_cache_upsert_read_overwrite_skip_missing_and_bounds() {
         .unwrap_err();
     assert!(matches!(err, KernelError::InvalidInput(_)));
     let unchanged = kernel
-        .read_anchor_cache(std::slice::from_ref(&anchor_id), &root)
+        .read_anchor_cache(&ctx, &chain, std::slice::from_ref(&anchor_id), &root)
         .unwrap();
     assert_eq!(
         unchanged.get(&anchor_id).unwrap().status,
@@ -927,14 +934,91 @@ fn anchor_cache_upsert_read_overwrite_skip_missing_and_bounds() {
     // > 1,000 read IDs fails with InvalidInput.
     let too_many_reads: Vec<AnchorId> = (0..1001).map(|_| anchor_id.clone()).collect();
     let err = kernel
-        .read_anchor_cache(&too_many_reads, &root)
+        .read_anchor_cache(&ctx, &chain, &too_many_reads, &root)
         .unwrap_err();
     assert!(matches!(err, KernelError::InvalidInput(_)));
 
     // Empty read/upsert succeed cleanly.
     assert_eq!(
-        kernel.read_anchor_cache(&[], &root).unwrap(),
+        kernel.read_anchor_cache(&ctx, &chain, &[], &root).unwrap(),
         BTreeMap::new()
     );
     kernel.upsert_anchor_cache(&[]).unwrap();
+}
+
+#[test]
+fn read_anchor_cache_returns_only_rows_of_items_visible_to_the_caller() {
+    let (_dir, kernel) = open_test_kernel();
+    let ws = ensure_scope(&kernel, "ws:cache-vis", None);
+    let other = ensure_scope(&kernel, "ws:cache-other", None);
+    let chain = ScopeChainRequest::single(ws.clone());
+    let ctx = ctx_for(chain.clone(), Some("sess_v"), "cli");
+    let other_chain = ScopeChainRequest::single(other);
+    let other_ctx = ctx_for(other_chain.clone(), Some("sess_o"), "cli");
+    let root = WorkspaceRoot::parse("/tmp/wt-cache-vis").unwrap();
+
+    let item = save_with_anchors(
+        &kernel,
+        ctx.clone(),
+        &ws,
+        "Cached then quarantined",
+        false,
+        vec![AnchorInput {
+            verifier: "file_exists".to_owned(),
+            ref_json: json!({"path": "src/vis.rs"}),
+            fingerprint: None,
+        }],
+        Some(approval()),
+    )
+    .unwrap()
+    .item
+    .id;
+    let anchor_id = kernel
+        .list_anchors_for_items(&ctx, &chain, std::slice::from_ref(&item))
+        .unwrap()
+        .remove(&item)
+        .unwrap()[0]
+        .id
+        .clone();
+    kernel
+        .upsert_anchor_cache(&[AnchorCacheWrite {
+            anchor_id: anchor_id.clone(),
+            workspace_root: root.clone(),
+            status: AnchorStatus::Current,
+            cached_mtime_ms: Some(EpochMs(10)),
+            cached_size: Some(1),
+            shifted_ref_json: None,
+            checked_at: EpochMs(5_000),
+        }])
+        .unwrap();
+    let ids = std::slice::from_ref(&anchor_id);
+    assert_eq!(
+        kernel
+            .read_anchor_cache(&ctx, &chain, ids, &root)
+            .unwrap()
+            .len(),
+        1
+    );
+
+    // A caller bound to an unrelated Scope cannot read the row even with the AnchorId.
+    assert!(
+        kernel
+            .read_anchor_cache(&other_ctx, &other_chain, ids, &root)
+            .unwrap()
+            .is_empty()
+    );
+    // Narrowing outside the binding is rejected like every scoped read.
+    assert!(matches!(
+        kernel.read_anchor_cache(&other_ctx, &chain, ids, &root),
+        Err(KernelError::PrivilegeViolation(_))
+    ));
+
+    // Quarantine hides the owning Item, so its cache row disappears too.
+    kernel.quarantine_item(&item, "rt-cache-vis").unwrap();
+    assert!(
+        kernel
+            .read_anchor_cache(&ctx, &chain, ids, &root)
+            .unwrap()
+            .is_empty()
+    );
 }

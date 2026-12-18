@@ -34,11 +34,15 @@ WHERE i.id IN (\
 ) \
 ORDER BY a.created_at ASC, a.id ASC";
 
+/// Cache rows are returned only for anchors whose owning Item is visible in `scoped_items` (`INV-04`).
 const SQL_ANCHOR_CACHE_BY_IDS: &str = "\
-SELECT anchor_id, workspace_root, status, cached_mtime_ms, cached_size, shifted_ref_json, checked_at \
-FROM anchor_cache \
-WHERE workspace_root = ?1 \
-  AND anchor_id IN (\
+SELECT c.anchor_id, c.workspace_root, c.status, c.cached_mtime_ms, c.cached_size, \
+  c.shifted_ref_json, c.checked_at \
+FROM anchor_cache c \
+JOIN anchors a ON a.id = c.anchor_id \
+JOIN scoped_items i ON i.id = a.item_id \
+WHERE c.workspace_root = ?1 \
+  AND c.anchor_id IN (\
     ?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,?21,\
     ?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,?41,\
     ?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60,?61\
@@ -165,7 +169,8 @@ pub(crate) fn validate_cache_read_count(len: usize) -> Result<(), KernelError> {
     Ok(())
 }
 
-/// Read cached freshness entries for `anchor_ids` in `root` on a read-only WAL snapshot.
+/// Read cached freshness entries for `anchor_ids` in `root` on an already-scoped `SandboxedReadHandle`,
+/// omitting rows whose owning Item is invisible to the caller.
 pub(crate) fn read_anchor_cache(
     handle: &SandboxedReadHandle,
     anchor_ids: &[AnchorId],

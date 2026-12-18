@@ -17,7 +17,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cz_core::{
     AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorInput, AnchorRecord, AnchorStatus, Clock,
     Entropy, EpochMs, ItemId, Kernel, KernelError, OpTracePayload, RecordOpTraceRequest,
-    RequestContext, VerifyTracePayload, WorkspaceFs,
+    RequestContext, ScopeChainRequest, VerifyTracePayload, WorkspaceFs,
 };
 
 use crate::types::{AnchorVerification, ItemVerificationResult, VerifyRequest, VerifyResponse};
@@ -92,6 +92,7 @@ fn needs_cache_write(
 pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
     listed: BTreeMap<ItemId, Vec<AnchorRecord>>,
 ) -> Result<BTreeMap<ItemId, ItemFreshness>, KernelError> {
     let anchors_by_item: BTreeMap<ItemId, Vec<AnchorRecord>> = listed
@@ -131,7 +132,7 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
         .collect();
     let mut cache_map: BTreeMap<AnchorId, AnchorCacheEntry> = BTreeMap::new();
     for chunk in all_anchor_ids.chunks(ANCHOR_CACHE_BATCH) {
-        let partial = kernel.read_anchor_cache(chunk, root)?;
+        let partial = kernel.read_anchor_cache(ctx, scope_chain, chunk, root)?;
         cache_map.extend(partial);
     }
 
@@ -254,7 +255,7 @@ pub(crate) fn verify_items<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     let listed = kernel.list_anchors_for_items(&req.ctx, &req.scope_chain, &deduped_ids)?;
     let visible: BTreeSet<ItemId> = listed.keys().cloned().collect();
-    let mut freshness = verify_freshness(kernel, &req.ctx, listed)?;
+    let mut freshness = verify_freshness(kernel, &req.ctx, &req.scope_chain, listed)?;
 
     let mut results = Vec::with_capacity(deduped_ids.len());
     let mut trace_item_ids = Vec::with_capacity(deduped_ids.len());

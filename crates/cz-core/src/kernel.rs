@@ -619,17 +619,18 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     }
 
     /// Read per-worktree `anchor_cache` entries for `anchor_ids` at `root` (`CON-06`, `OPEN-03`).
+    ///
+    /// Validates `scope_chain` narrowing against `ctx.binding()` and returns only rows whose owning
+    /// Item is visible to the caller (`INV-04`); other IDs are omitted identically.
     pub fn read_anchor_cache(
         &self,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
         anchor_ids: &[AnchorId],
         root: &WorkspaceRoot,
     ) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError> {
         anchors::validate_cache_read_count(anchor_ids.len())?;
-        if anchor_ids.is_empty() {
-            return Ok(BTreeMap::new());
-        }
-        let handle =
-            SandboxedReadHandle::open_readonly(&self.config.db_path, self.config.busy_timeout_ms)?;
+        let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
         anchors::read_anchor_cache(&handle, anchor_ids, root)
     }
 

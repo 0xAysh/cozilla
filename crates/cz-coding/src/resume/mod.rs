@@ -309,7 +309,7 @@ fn verify_resume_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
         return Ok(BTreeMap::new());
     }
     let listed = kernel.list_anchors_for_items(ctx, scope_chain, &item_ids)?;
-    verify_freshness(kernel, ctx, listed)
+    verify_freshness(kernel, ctx, scope_chain, listed)
 }
 
 fn load_checkpoint_source_events<C: Clock, F: WorkspaceFs, E: Entropy>(

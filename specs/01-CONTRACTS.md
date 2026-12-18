@@ -428,7 +428,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
     // Anchors Storage Ops (M2 — used by cz-coding::anchors over v3 `anchors` + `anchor_cache`)
     pub fn list_anchors_for_items(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, item_ids: &[ItemId]) -> Result<BTreeMap<ItemId, Vec<AnchorRecord>>, KernelError>;
-    pub fn read_anchor_cache(&self, anchor_ids: &[AnchorId], root: &WorkspaceRoot) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError>;
+    pub fn read_anchor_cache(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, anchor_ids: &[AnchorId], root: &WorkspaceRoot) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError>;
     pub fn upsert_anchor_cache(&self, entries: &[AnchorCacheWrite]) -> Result<(), KernelError>;
 
     // Durable Change Log (M3 — schema v4, powers cz-embed and M5 sync)
@@ -503,7 +503,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
   - Public types exported from `cz-core`: `AnchorId`, `AnchorRecord { id: AnchorId, item_id: ItemId, verifier: String, ref_json: Value, fingerprint: Option<Sha256Hex>, created_at: EpochMs }`, `AnchorCacheEntry { anchor_id: AnchorId, workspace_root: WorkspaceRoot, status: AnchorStatus, cached_mtime_ms: Option<EpochMs>, cached_size: Option<u64>, shifted_ref_json: Option<Value>, checked_at: EpochMs }`, and `AnchorCacheWrite` (same fields as `AnchorCacheEntry`).
   - `save_item` validates all `anchors` atomically before/within one `BEGIN IMMEDIATE` transaction: `<= 16` anchors per Item, `verifier` `1..=64` ASCII `[a-z0-9_]`, `ref_json` is a JSON object (`<= 127` nesting levels, serialized `<= 4 KiB`), `fingerprint: Option<Sha256Hex>`. Multiple anchors targeting the same file are permitted; any violation returns `ERR_INVALID_INPUT` and writes nothing; any DB failure rolls back the Item, anchors, and save trace together.
   - `list_anchors_for_items`: accepts `<= 500` `ItemId`s (chunked `<= 60` bind params under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`), validates `scope_chain` narrowing against `ctx.binding()` even when empty, joins `scoped_items` in a single `read_snapshot` (every visible Item maps to its anchors, an empty list when unanchored; invisible/nonexistent IDs omitted identically), and orders each Item's anchors by `(created_at ASC, id ASC)`.
-  - `read_anchor_cache`: accepts `<= 1,000` `AnchorId`s (chunked `<= 60` bind params on a read-only WAL snapshot) keyed by `root: &WorkspaceRoot`.
+  - `read_anchor_cache`: accepts `<= 1,000` `AnchorId`s (chunked `<= 60` bind params in a single `read_snapshot`) keyed by `root: &WorkspaceRoot`. Validates `scope_chain` narrowing against `ctx.binding()` even when empty and joins `anchor_cache → anchors → scoped_items` on the scoped `SandboxedReadHandle`, so rows of Items invisible to the caller (quarantined, tombstoned, shadowed, out-of-scope) are omitted identically to nonexistent IDs (`INV-04`).
   - `upsert_anchor_cache`: accepts `<= 1,000` `AnchorCacheWrite`s (validating `shifted_ref_json` as a JSON object `<= 4 KiB` / depth `<= 127` and `cached_size <= i64::MAX`), runs in one `BEGIN IMMEDIATE` transaction, and silently skips entries whose `anchor_id` no longer exists (e.g., purged concurrently).
 - **Anchors Verification & Fingerprinting (`cz-coding`, `M2`, `ANC-01`..`ANC-04`, `RT-19`)**:
   - Public types exported from `cz-coding` (all response types `Serialize`/`Deserialize` for the MCP wire):

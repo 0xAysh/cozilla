@@ -723,7 +723,7 @@ fn code_span_shift_relocation_caches_shifted_ref_and_hits_cached_shift() {
     // Verify anchor_cache persisted shifted_ref_json.
     let anchor_id = first.results[0].anchors[0].anchor_id.clone();
     let cache = kernel
-        .read_anchor_cache(std::slice::from_ref(&anchor_id), &root)
+        .read_anchor_cache(&ctx, &sc, std::slice::from_ref(&anchor_id), &root)
         .unwrap();
     let entry = cache.get(&anchor_id).expect("cache entry persisted");
     assert_eq!(entry.status, AnchorStatus::Current);

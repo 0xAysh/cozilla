@@ -67,7 +67,7 @@ pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 
     let listed = kernel.list_anchors_for_items(ctx, scope_chain, &top_item_ids)?;
-    let freshness = verify_freshness(kernel, ctx, listed)?;
+    let freshness = verify_freshness(kernel, ctx, scope_chain, listed)?;
     if freshness.is_empty() {
         return Ok(());
     }
@@ -118,7 +118,7 @@ pub(crate) fn verify_pin_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
         return Ok(BTreeMap::new());
     }
     let listed = kernel.list_anchors_for_items(ctx, scope_chain, capped)?;
-    let freshness = verify_freshness(kernel, ctx, listed)?;
+    let freshness = verify_freshness(kernel, ctx, scope_chain, listed)?;
     Ok(freshness
         .into_iter()
         .map(|(id, item)| (id, item.status))
@@ -154,7 +154,7 @@ pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 
     let listed = kernel.list_anchors_for_items(&ctx, &scope_chain, &top_item_ids)?;
-    let freshness = verify_freshness(kernel, &ctx, listed)?;
+    let freshness = verify_freshness(kernel, &ctx, &scope_chain, listed)?;
     if freshness.is_empty() {
         return Ok(resp);
     }
