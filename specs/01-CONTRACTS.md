@@ -375,6 +375,8 @@ pub trait WorkspaceFs: Send + Sync {
 }
 ```
 
+`OsWorkspaceFs` path containment (`ANC-02`, `RT-19`): `stat` and `read_capped` apply the lexical path and secret checks, then canonicalize the root and the joined path. A target that resolves outside the canonical root, or whose resolved root-relative path matches a secret pattern, is withheld without being opened (`FileMeta { exists: false, is_secret_path: true, .. }` / `ReadOutcome::SecretWithheld`). Only regular files are opened; any other file type (directory, FIFO, device) reads as `ReadOutcome::NotFound` and stats as `exists: false`.
+
 ### 3.3 Deep `cz-core` Kernel & Layer 2 `cz-coding` Interfaces (`CON-06`)
 
 ```rust

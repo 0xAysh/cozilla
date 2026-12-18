@@ -96,29 +96,70 @@ impl OsWorkspaceFs {
     }
 }
 
-impl WorkspaceFs for OsWorkspaceFs {
-    #[allow(clippy::disallowed_methods)]
-    fn stat(&self, root: &WorkspaceRoot, rel_path: &str) -> Result<FileMeta, KernelError> {
-        if !is_safe_relative_path(rel_path) {
-            return Ok(FileMeta {
-                exists: false,
-                size_bytes: 0,
-                mtime_ms: EpochMs(0),
-                is_secret_path: false,
-            });
-        }
-        if is_secret_path(rel_path) {
-            return Ok(FileMeta {
-                exists: false,
-                size_bytes: 0,
-                mtime_ms: EpochMs(0),
-                is_secret_path: true,
-            });
-        }
+/// Containment verdict for a workspace-relative path (`ANC-02`, `RT-19`).
+enum Resolved {
+    /// Lexically unsafe (`..`, absolute, drive prefix, NUL).
+    Unsafe,
+    /// Secret pattern (requested or resolved) or a target resolving outside the root.
+    Withheld,
+    /// Nothing at the resolved location.
+    Absent,
+    /// Canonical in-root target (no symbolic links left) and its metadata.
+    Found(PathBuf, fs::Metadata),
+}
 
-        let full = Path::new(root.as_str()).join(rel_path);
-        match fs::metadata(&full) {
-            Ok(meta) => {
+/// Resolve `rel_path` under `root`, following symbolic links only while the canonical target
+/// stays inside the canonical root and does not match a secret pattern.
+#[allow(clippy::disallowed_methods)]
+fn resolve_contained(root: &WorkspaceRoot, rel_path: &str) -> Result<Resolved, KernelError> {
+    if !is_safe_relative_path(rel_path) {
+        return Ok(Resolved::Unsafe);
+    }
+    if is_secret_path(rel_path) {
+        return Ok(Resolved::Withheld);
+    }
+    let storage = |what: &str, path: &Path, err: std::io::Error| {
+        KernelError::Storage(format!("{what} failed for {}: {err}", path.display()))
+    };
+    let canonical = |path: &Path| match fs::canonicalize(path) {
+        Ok(p) => Ok(Some(p)),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(storage("canonicalize", path, err)),
+    };
+    let root_path = Path::new(root.as_str());
+    let Some(canon_root) = canonical(root_path)? else {
+        return Ok(Resolved::Absent);
+    };
+    let Some(target) = canonical(&canon_root.join(rel_path))? else {
+        return Ok(Resolved::Absent);
+    };
+    let Ok(inside) = target.strip_prefix(&canon_root) else {
+        return Ok(Resolved::Withheld);
+    };
+    let resolved_rel = inside
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy())
+        .collect::<Vec<_>>()
+        .join("/");
+    if is_secret_path(&resolved_rel) {
+        return Ok(Resolved::Withheld);
+    }
+    let meta = fs::metadata(&target).map_err(|err| storage("metadata", &target, err))?;
+    Ok(Resolved::Found(target, meta))
+}
+
+impl WorkspaceFs for OsWorkspaceFs {
+    fn stat(&self, root: &WorkspaceRoot, rel_path: &str) -> Result<FileMeta, KernelError> {
+        let absent = |is_secret_path| FileMeta {
+            exists: false,
+            size_bytes: 0,
+            mtime_ms: EpochMs(0),
+            is_secret_path,
+        };
+        match resolve_contained(root, rel_path)? {
+            Resolved::Unsafe | Resolved::Absent => Ok(absent(false)),
+            Resolved::Withheld => Ok(absent(true)),
+            Resolved::Found(_, meta) => {
                 let mtime_ms = meta
                     .modified()
                     .ok()
@@ -132,16 +173,6 @@ impl WorkspaceFs for OsWorkspaceFs {
                     is_secret_path: false,
                 })
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(FileMeta {
-                exists: false,
-                size_bytes: 0,
-                mtime_ms: EpochMs(0),
-                is_secret_path: false,
-            }),
-            Err(err) => Err(KernelError::Storage(format!(
-                "stat failed for {}: {err}",
-                full.display()
-            ))),
         }
     }
 
@@ -152,26 +183,15 @@ impl WorkspaceFs for OsWorkspaceFs {
         rel_path: &str,
         max_bytes: usize,
     ) -> Result<ReadOutcome, KernelError> {
-        if !is_safe_relative_path(rel_path) {
+        let (full, meta) = match resolve_contained(root, rel_path)? {
+            Resolved::Unsafe | Resolved::Absent => return Ok(ReadOutcome::NotFound),
+            Resolved::Withheld => return Ok(ReadOutcome::SecretWithheld),
+            Resolved::Found(full, meta) => (full, meta),
+        };
+        // Open regular files only: a FIFO or device could block or stream unbounded bytes.
+        if !meta.is_file() {
             return Ok(ReadOutcome::NotFound);
         }
-        if is_secret_path(rel_path) {
-            return Ok(ReadOutcome::SecretWithheld);
-        }
-
-        let full = Path::new(root.as_str()).join(rel_path);
-        let meta = match fs::metadata(&full) {
-            Ok(m) => m,
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                return Ok(ReadOutcome::NotFound);
-            }
-            Err(err) => {
-                return Err(KernelError::Storage(format!(
-                    "metadata failed for {}: {err}",
-                    full.display()
-                )));
-            }
-        };
 
         let cap_u64 = u64::try_from(max_bytes).unwrap_or(u64::MAX);
         if meta.len() > cap_u64 {
@@ -383,6 +403,69 @@ mod tests {
 
     fn ws_root(path: &Path) -> WorkspaceRoot {
         WorkspaceRoot::parse(path.to_str().unwrap()).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_reads_contain_symlink_targets_inside_the_root() {
+        use std::os::unix::fs::symlink;
+        let dir = TempDir::new().unwrap();
+        let repo = dir.path().join("repo");
+        fs::create_dir_all(repo.join("keys")).unwrap();
+        fs::write(repo.join("plain"), "ok").unwrap();
+        fs::write(repo.join("keys/dummy.pem"), "placeholder, not a key").unwrap();
+        fs::write(dir.path().join("outside"), "outside bytes").unwrap();
+        symlink("plain", repo.join("allowed")).unwrap();
+        symlink("../outside", repo.join("escape")).unwrap();
+        symlink("keys/dummy.pem", repo.join("alias")).unwrap();
+
+        let root = ws_root(&repo);
+        let fs = OsWorkspaceFs;
+        let allowed = fs.stat(&root, "allowed").unwrap();
+        assert!(allowed.exists && !allowed.is_secret_path);
+        assert_eq!(
+            fs.read_capped(&root, "allowed", 16).unwrap(),
+            ReadOutcome::Bytes(b"ok".to_vec())
+        );
+        for path in ["escape", "alias"] {
+            let meta = fs.stat(&root, path).unwrap();
+            assert!(
+                meta.is_secret_path && !meta.exists,
+                "{path} must be withheld"
+            );
+            assert_eq!(meta.size_bytes, 0);
+            assert_eq!(
+                fs.read_capped(&root, path, 1024).unwrap(),
+                ReadOutcome::SecretWithheld,
+                "{path} must be withheld without reading"
+            );
+        }
+        assert_eq!(
+            fs.read_capped(&root, "keys", 1024).unwrap(),
+            ReadOutcome::NotFound
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn workspace_reads_never_open_a_fifo() {
+        let dir = TempDir::new().unwrap();
+        let fifo = dir.path().join("pipe");
+        let made = std::process::Command::new("mkfifo").arg(&fifo).status();
+        if !made.is_ok_and(|s| s.success()) {
+            return; // mkfifo unavailable on this host
+        }
+        let root = ws_root(dir.path());
+        assert!(!OsWorkspaceFs.stat(&root, "pipe").unwrap().exists);
+        // Opening a FIFO without a writer blocks forever, so read on a thread with a deadline.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(OsWorkspaceFs.read_capped(&root, "pipe", 1024));
+        });
+        let outcome = rx
+            .recv_timeout(std::time::Duration::from_secs(2))
+            .expect("read_capped must not open a FIFO");
+        assert_eq!(outcome.unwrap(), ReadOutcome::NotFound);
     }
 
     #[test]
