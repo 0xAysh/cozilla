@@ -266,7 +266,13 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                     }
                 }
             }
-            Ok(serde_json::to_value(resp)?)
+            // `hybrid_used` is always `false` until `cz-embed` fusion lands in `M3` (`CON-08`).
+            Ok(json!({
+                "hits": resp.hits,
+                "total_candidates": resp.total_candidates,
+                "hybrid_used": false,
+                "trace_id": resp.trace_id,
+            }))
         }
         "memory_slice" => {
             let args: MemorySliceArgs = parse_args(tool_name, raw_args)?;

@@ -252,6 +252,19 @@ fn mcp_02_save_search_slice_and_no_self_pinning() {
     let search_body: Value =
         serde_json::from_str(search["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
     assert!(!search_body["hits"].as_array().unwrap().is_empty());
+    // CON-08 output is exactly `{hits, total_candidates, hybrid_used, trace_id}` (hybrid in M3).
+    let mut keys: Vec<&str> = search_body
+        .as_object()
+        .unwrap()
+        .keys()
+        .map(String::as_str)
+        .collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        ["hits", "hybrid_used", "total_candidates", "trace_id"]
+    );
+    assert_eq!(search_body["hybrid_used"], json!(false));
 
     // memory_slice retrieves the center event.
     let slice = call_rpc(
