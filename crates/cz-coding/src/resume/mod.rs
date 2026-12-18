@@ -14,7 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use cz_core::{
     AnchorStatus, AuthorId, Clock, Entropy, EventId, EventRecord, GetEventsRequest, ItemId,
     ItemRecord, Kernel, KernelError, ListEventsRequest, ListItemsRequest, OpTracePayload,
-    RecordOpTraceRequest, RequestContext, ResumeTracePayload, ScopeChainRequest, ScopeId, TraceId,
+    RecordOpTraceRequest, RequestContext, ResumeTracePayload, ScopeChainRequest, TraceId,
     WorkspaceFs, WorkspaceSnapshot,
 };
 use serde_json::Value;
@@ -33,8 +33,6 @@ const MAX_ANCHOR_VERIFY_ITEMS: usize = 12;
 const MAX_ANTI_PATTERNS: usize = 3;
 const MAX_RECENT_PRIMARY_EVENTS: usize = 3;
 const MAX_CHECKPOINT_SOURCE_EVENTS: usize = 128;
-const EVENT_SCAN_PAGE_SIZE: usize = 50;
-const MAX_EVENT_SCAN_PAGES: usize = 10;
 const RESUME_EVENT_KINDS: &[&str] = &["diff", "file_change", "outcome", "turn"];
 
 /// Compile a bounded (`<= 650` tokens) Zone-2 Resume Packet (`RES-01`..`RES-04`).
@@ -233,8 +231,7 @@ fn compile<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
     let checkpoint_source_events =
         load_checkpoint_source_events(kernel, &req.ctx, &req.scope_chain, &checkpoint_source_ids)?;
-    let recent_primary_events =
-        load_recent_primary_events(kernel, &req.ctx, &req.scope_chain, &primary_scope)?;
+    let recent_primary_events = load_recent_primary_events(kernel, &req.ctx, &req.scope_chain)?;
 
     let last_recorded_turn: Option<&EventRecord> = if checkpoint_summary.is_none() {
         recent_primary_events.first()
@@ -418,37 +415,17 @@ fn load_recent_primary_events<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
     scope_chain: &ScopeChainRequest,
-    primary_scope: &ScopeId,
 ) -> Result<Vec<EventRecord>, KernelError> {
-    let kinds: Vec<String> = RESUME_EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect();
-    let mut collected: Vec<EventRecord> = Vec::with_capacity(MAX_RECENT_PRIMARY_EVENTS);
-    let mut cursor = None;
-
-    for _ in 0..MAX_EVENT_SCAN_PAGES {
-        let page = kernel.list_events(ListEventsRequest {
+    Ok(kernel
+        .list_events(ListEventsRequest {
             ctx: ctx.clone(),
             scope_chain: scope_chain.clone(),
-            kinds: kinds.clone(),
-            cursor,
-            limit: EVENT_SCAN_PAGE_SIZE,
-        })?;
-        for ev in page.events {
-            if ev.scope_id == *primary_scope {
-                collected.push(ev);
-                if collected.len() >= MAX_RECENT_PRIMARY_EVENTS {
-                    return Ok(collected);
-                }
-            }
-        }
-        if !page.has_more {
-            break;
-        }
-        cursor = page.next_cursor;
-        if cursor.is_none() {
-            break;
-        }
-    }
-    Ok(collected)
+            kinds: RESUME_EVENT_KINDS.iter().map(|k| (*k).to_owned()).collect(),
+            primary_scope_only: true,
+            cursor: None,
+            limit: MAX_RECENT_PRIMARY_EVENTS,
+        })?
+        .events)
 }
 
 fn merge_l2_pointers(

@@ -250,3 +250,55 @@ fn resume_last_recorded_turn_author_and_body_cannot_break_the_wrapper() {
     assert_eq!(headers.len(), 4, "{packet}");
     assert_echo_safe(&kernel, "ws:inject-turn", packet);
 }
+
+#[test]
+fn resume_finds_primary_last_turn_behind_500_newer_parent_events() {
+    let dir = TempDir::new().unwrap();
+    let kernel = open(&dir);
+    ensure_scope(&kernel, "repo:busy", None);
+    ensure_scope(&kernel, "ws:quiet", Some("repo:busy"));
+    let primary_turn = ingest(
+        &kernel,
+        "ws:quiet",
+        "alice:codex",
+        "Primary turn",
+        "Wired the refresh mutex",
+        "ev:primary-turn",
+    )
+    .event_id
+    .unwrap();
+    for i in 0..500 {
+        ingest(
+            &kernel,
+            "repo:busy",
+            "bob:claude",
+            "Parent turn",
+            &format!("Parent activity {i}"),
+            &format!("ev:parent-{i}"),
+        );
+    }
+
+    let scope_chain = ScopeChainRequest {
+        primary: ScopeId::parse("ws:quiet").unwrap(),
+        extra_roots: Vec::new(),
+    };
+    let resp = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
+        .resume(ResumeRequest {
+            ctx: ctx("ws:quiet"),
+            scope_chain,
+            workspace_snapshot: None,
+        })
+        .unwrap();
+
+    assert!(resp.checkpoint.is_none());
+    assert!(
+        resp.packet_xml.contains(&format!(
+            "[LAST RECORDED TURN · {primary_turn} · author: alice:codex"
+        )),
+        "{}",
+        resp.packet_xml
+    );
+    let pointers: Vec<_> = resp.l2_pointers.iter().map(|p| &p.event_id).collect();
+    assert_eq!(pointers, vec![&primary_turn]);
+}

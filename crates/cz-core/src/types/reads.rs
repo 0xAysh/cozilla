@@ -24,6 +24,8 @@ pub struct ListEventsRequest {
     pub scope_chain: ScopeChainRequest,
     /// Optional exact-match `kind` allowlist applied BEFORE `LIMIT` (empty = all kinds; max 16, each validated).
     pub kinds: Vec<String>,
+    /// When `true`, only Events stored in `scope_chain.primary` match, filtered BEFORE `LIMIT`.
+    pub primary_scope_only: bool,
     /// Optional exclusive descending cursor `(lamport_ts, event_id)`.
     pub cursor: Option<EventCursor>,
     /// Page size (`1..=100`; `0` or `> 100` returns `ERR_INVALID_INPUT`).

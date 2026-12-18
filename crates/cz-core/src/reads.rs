@@ -30,10 +30,12 @@ const MAX_LIST_ITEMS_LIMIT: usize = 500;
 /// Bind parameters per `IN (...)` batch; the read handle caps `SQLITE_LIMIT_VARIABLE_NUMBER` at 64.
 const IN_CHUNK: usize = 60;
 
-/// `?1` cursor lamport (nullable), `?2` cursor id, `?3` kind-filter flag, `?4` limit, `?5..=?20` kinds (NULL padded).
+/// `?1` cursor lamport (nullable), `?2` cursor id, `?3` kind-filter flag, `?4` limit, `?5..=?20` kinds
+/// (NULL padded), `?21` primary scope filter (nullable).
 const SQL_LIST_EVENTS: &str = scoped_events_sql!(
     "WHERE (?1 IS NULL OR lamport_ts < ?1 OR (lamport_ts = ?1 AND id < ?2)) \
        AND (?3 = 0 OR kind IN (?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20)) \
+       AND (?21 IS NULL OR scope_id = ?21) \
      ORDER BY lamport_ts DESC, id DESC LIMIT ?4"
 );
 
@@ -152,7 +154,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
         let (handle, _resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
 
-        let mut binds: Vec<SqlValue> = Vec::with_capacity(4 + MAX_LIST_EVENT_KINDS);
+        let mut binds: Vec<SqlValue> = Vec::with_capacity(5 + MAX_LIST_EVENT_KINDS);
         match &req.cursor {
             Some(c) => {
                 binds.push(SqlValue::Integer(
@@ -176,6 +178,11 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                     .map_or(SqlValue::Null, |k| SqlValue::Text(k.clone())),
             );
         }
+        binds.push(if req.primary_scope_only {
+            SqlValue::Text(req.scope_chain.primary.as_str().to_owned())
+        } else {
+            SqlValue::Null
+        });
 
         let mut events: Vec<EventRecord> = Vec::with_capacity(req.limit + 1);
         {

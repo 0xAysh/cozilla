@@ -1560,6 +1560,7 @@ fn stop_rejects_conflicting_external_ref_when_turn_id_resolves_and_honours_it_wh
             ctx: ctx.clone(),
             scope_chain: ScopeChainRequest::single(scope.clone()),
             kinds: Vec::new(),
+            primary_scope_only: false,
             cursor: None,
             limit: 50,
         })

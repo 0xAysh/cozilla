@@ -224,6 +224,7 @@ impl EventFixture {
             ctx: self.ctx.clone(),
             scope_chain: chain("ws:a"),
             kinds: kinds.iter().map(|s| (*s).to_owned()).collect(),
+            primary_scope_only: false,
             cursor,
             limit,
         })
@@ -271,6 +272,7 @@ fn rt41_scope_widening_fails_with_privilege_violation_even_for_empty_inputs() {
             ctx: fx.ctx.clone(),
             scope_chain: w.clone(),
             kinds: Vec::new(),
+            primary_scope_only: false,
             cursor: None,
             limit: 10,
         });
@@ -474,6 +476,55 @@ fn rt41_list_events_kinds_filter_applies_before_limit() {
     // A kind that matches nothing is an empty page, not an error.
     let none = fx.list(&["nonexistent_kind"], None, 5).unwrap();
     assert!(none.events.is_empty() && !none.has_more && none.next_cursor.is_none());
+}
+
+#[test]
+fn rt41_list_events_primary_scope_only_filters_before_limit() {
+    let fx = event_fixture();
+    let page = |cursor: Option<EventCursor>, limit: usize| {
+        fx.kernel
+            .list_events(ListEventsRequest {
+                ctx: fx.ctx.clone(),
+                scope_chain: chain("ws:a"),
+                kinds: vec!["turn".to_owned()],
+                primary_scope_only: true,
+                cursor,
+                limit,
+            })
+            .unwrap()
+    };
+    let mut expected = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = fx.list(&["turn"], cursor, 100).unwrap();
+        expected.extend(
+            p.events
+                .iter()
+                .filter(|e| e.scope_id.as_str() == "ws:a")
+                .map(|e| e.id.clone()),
+        );
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert!(expected.len() > 5);
+
+    let first = page(None, 5);
+    assert_eq!(ids(&first.events), expected[..5].to_vec());
+    assert!(first.has_more);
+    let mut collected = Vec::new();
+    let mut cursor = None;
+    loop {
+        let p = page(cursor, 4);
+        assert!(p.events.iter().all(|e| e.scope_id.as_str() == "ws:a"));
+        collected.extend(ids(&p.events));
+        match p.next_cursor {
+            Some(c) => cursor = Some(c),
+            None => break,
+        }
+    }
+    assert_eq!(collected, expected);
 }
 
 #[test]
@@ -933,6 +984,7 @@ fn rt41_reads_decode_stored_identities_with_surrounding_whitespace() {
             ctx,
             scope_chain: chain("ws:a"),
             kinds: Vec::new(),
+            primary_scope_only: false,
             cursor: None,
             limit: 10,
         })
@@ -1125,6 +1177,7 @@ fn rt41_event_reads_tolerate_stored_meta_that_cannot_be_decoded() {
             ctx: ctx_for("ws:a", None),
             scope_chain: chain("ws:a"),
             kinds: Vec::new(),
+            primary_scope_only: false,
             cursor: None,
             limit: 10,
         })

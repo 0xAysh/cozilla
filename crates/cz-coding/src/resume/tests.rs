@@ -1,8 +1,8 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 use cz_core::{
-    ChannelName, EnsureScopeRequest, ForgetMode, HumanApproval, SaveItemRequest, SessionId,
-    TombstoneTarget,
+    ChannelName, EnsureScopeRequest, ForgetMode, HumanApproval, SaveItemRequest, ScopeId,
+    SessionId, TombstoneTarget,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::json;
