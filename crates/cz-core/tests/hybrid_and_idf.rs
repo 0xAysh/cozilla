@@ -134,9 +134,12 @@ mod hybrid {
             .unwrap();
     }
 
+    /// Relative comparison within 16 ulps: absorbs the last-ulp `log()` differences between
+    /// macOS and Linux libm, yet still rejects any real scoring change, even on tiny magnitudes.
     fn assert_close(actual: f64, expected: f64, label: &str) {
+        let tolerance = 16.0 * f64::EPSILON * actual.abs().max(expected.abs());
         assert!(
-            (actual - expected).abs() < 1e-12,
+            (actual - expected).abs() <= tolerance,
             "{label}: expected {expected}, got {actual}"
         );
     }
@@ -337,7 +340,7 @@ mod hybrid {
 
     /// Lexical-only scores frozen from the pre-`SRC-05` implementation (commit `a68c376`, before
     /// fusion existed): an empty `external_candidates` list must reproduce them. Compared within
-    /// `1e-12` because SQLite's `bm25()` uses the platform `log()`, whose last ulp differs between
+    /// 16 ulps (relative) because SQLite's `bm25()` uses the platform `log()`, whose last ulp differs between
     /// macOS and Linux; on one platform the lexical path is bit-identical by construction.
     #[test]
     fn empty_external_candidates_reproduce_pre_fusion_scores() {
