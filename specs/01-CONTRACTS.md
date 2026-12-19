@@ -235,6 +235,8 @@ CREATE INDEX IF NOT EXISTS idx_session_turns_session_active ON session_turns(ses
 | **`v5`** | `M4b` | `ALTER TABLE claims ADD COLUMN generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1);` + `CREATE TABLE claim_seq (id INTEGER PRIMARY KEY CHECK (id = 1), next_gen INTEGER NOT NULL CHECK (next_gen >= 1));` | Guarantees strictly increasing lease generations across expiry, release, and reacquisition (`CLM-01`, `RT-38`, resolving `PRV-09/10`). |
 | **`v6`** | `M5` | `ALTER TABLE events ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE items ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE tombstones ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `CREATE TABLE sync_watermarks (replica_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, updated_at INTEGER NOT NULL);` | Multi-device encrypted delta sync causal tie-breaker (`(lamport_ts, replica_id, id)`, `STO-03`, `SYN-01`). |
 
+The `3 → 4` migration backfills one `upsert` per existing Event and Item in the migration transaction, Events first and then Items, each in ascending `rowid` order and stamped with the migration's `clock.now_ms()`. Fresh stores start with an empty `change_log`.
+
 ### 2.3 Per-Connection Scoped `TEMP` Views (`CON-03`)
 
 Materialized on every read-only `SandboxedReadHandle` before `PRAGMA query_only = ON`. `<nonce>` is a fresh per-connection 128-bit `Entropy`-sourced lowercase hex string (32 chars).
@@ -492,7 +494,23 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
 
 ### 3.4 Key Behavioral Contracts on `Kernel` (`CON-06a`)
 
-- **Ordering & Concurrency**: Every write runs inside one atomic `BEGIN IMMEDIATE` WAL transaction assigning strictly increasing `lamport_ts` (for Events) and appending `change_log` entries (from `M3`). Every read runs inside a per-request `SandboxedReadHandle` (`SBX-05`) so readers never block writers and writers never block readers. Multi-statement reads (`get_events`, `list_items`, `scope_stats`, `citation_counts_for_items`) execute inside one deferred read transaction.
+- **Ordering & Concurrency**: Every write runs inside one atomic `BEGIN IMMEDIATE` WAL transaction. Event inserts assign strictly increasing `lamport_ts`. Mutations listed in the Durable Change Log contract append entries inside that same transaction. Every read runs inside a per-request `SandboxedReadHandle` (`SBX-05`) so readers never block writers and writers never block readers. Multi-statement reads (`get_events`, `list_items`, `scope_stats`, `citation_counts_for_items`, `read_untainted_index_records`) execute inside one deferred read transaction.
+- **Durable Change Log (`M3`, `STO-10`, `SRC-05`)**:
+  - `cz-core` exports `ChangeTargetKind { Event, Item }` and `ChangeOp { Upsert, Tombstone, Purge, Quarantine, Retire }` as snake-case serde enums. `ChangeLogEntry { seq: u64, target_kind: ChangeTargetKind, target_id: String, scope_id: ScopeId, op: ChangeOp, updated_at: EpochMs }` carries cursor metadata. `IndexableRecord { id: String, target_kind: ChangeTargetKind, scope_id: ScopeId, kind: String, text: String, updated_at: EpochMs }` carries the stored kind and whole-record text. All four types implement `Serialize`, `Deserialize`, `Clone`, `Debug`, and `PartialEq`.
+  - `read_change_log(after_seq, limit)` reads metadata only on a read-only connection, with `seq > after_seq` in ascending sequence order. `limit` outside `1..=500` returns `ERR_INVALID_INPUT`. An undecodable stored `target_kind`, `op`, or `scope_id` returns `KernelError::Storage`.
+  - `read_untainted_index_records(ids)` accepts up to 500 input IDs and reads chunks of at most 60 IDs and at most 60 bind parameters under the SQLite variable cap of 64, in one deferred read transaction. It returns deduplicated input order and omits malformed, nonexistent, tainted, tombstoned, and inactive records identically. Text is stored `title + "\n" + body + "\n" + tags` for active Items and `title + "\n" + body + "\n" + entities` for Events. Event `raw` is excluded. The timestamp is Item `updated_at` or Event `event_time`. The two sidecar reads are Scope-agnostic. Query-time candidate revalidation through the active `SandboxedReadHandle` enforces Scope Binding, visibility, and CoW shadowing (`SRC-05`).
+  - Append only the following entries, with `updated_at = clock.now_ms()` for the transaction and deterministic ordering within that transaction:
+
+    | Mutation | Target kind and operation |
+    | :--- | :--- |
+    | Event insert, including Session Events and kernel-generated audits | Event `upsert` per inserted Event. Deduplication adds no row. |
+    | `save_item` | Item `upsert` for the new Item, including saves into Quarantine. Other Items that change status during the save emit `retire` or `quarantine` as applicable. |
+    | `approve_item` | Item `upsert` followed by the audit Event's `upsert`. |
+    | `quarantine_item` | Item `quarantine` for the target, then Item `retire` for echo copies that retire, then Item `quarantine` for dependents that newly enter Quarantine. |
+    | Other Item retirement | Item `retire` if the transition has no Tombstone or Purge entry. |
+    | `forget` with `Hide` | Event or Item `tombstone` only when the Tombstone is new. |
+    | `forget` with `Purge` | Event or Item `purge` even if already hidden, followed by `upsert` if the audit Event was newly inserted. |
+    | `gc_ephemeral_scopes` | Event or Item `tombstone` per new Tombstone, ordered by Scope, then Events before Items, then target ID. |
 - **Policy Configuration Seams (`PRV-07`)**: `KernelConfig` carries neutral defaults (`scoring_profile: ScoringProfile` with zero kind bonuses, `mmr_lambda = 0.70`, `use_scope_local_idf = false` until calibrated in `M3`; `echo_markers: Vec<EchoMarker>` empty by default). `cz-coding` supplies `coding_scoring_profile()` and `coding_echo_markers()` via `apply_coding_policy`.
 - **Bounded Scoped Reads (`PRV-06`, `RT-41`)**:
   - `list_events`: `(lamport_ts DESC, id DESC)`, exclusive `EventCursor`, optional `kinds <= 16` and `primary_scope_only` (only Events stored in `scope_chain.primary`) both applied before `LIMIT`, `limit` in `1..=100`.
@@ -750,7 +768,7 @@ Single source of truth for every numeric limit enforced across the kit. If any o
 | Item & Event `meta` | Item `meta_json <= 64 KiB`; JSON nesting `<= 127` levels for both (checked before sanitizing); undecodable stored `meta_json` reads back as `null` | `ING-03`, `ZON-01` |
 | Gate `commit_recall` & `commit_zone1` | `<= 50` candidates; serialized `candidates_json <= 992 KiB`; all `f64` finite; `trigger_candidate_id` in payload; `rendered_pin_ids`, `zone1_update.pinned_ids`, `referenced_source_ids` each `<= 256`; max 4 attempts (3 replans); per-commit `busy_timeout = min(25, config.busy_timeout_ms)` | `CON-06`, `GAT-02`, `TRC-01` |
 | Scoped reads | `list_events`: `1..=100`, `kinds <= 16`; `get_events`: `<= 128` (chunked `<= 60` under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`); `list_items`: `1..=500`; `retrieve_recall_candidates`: `1..=50` | `CON-06a`, `RT-41` |
-| External semantic candidates (`M3`) | `<= 64` `ExternalCandidate`s per search/Gate; `cz-embed` query timeout `<= 12 ms`; `read_change_log` limit `1..=500` | `SRC-05` |
+| External semantic candidates (`M3`) | `<= 64` `ExternalCandidate`s per search/Gate; `cz-embed` query timeout `<= 12 ms`; `read_change_log` limit `1..=500`; `read_untainted_index_records` `<= 500` IDs, chunked `<= 60` | `SRC-05`, `STO-10` |
 | Catch-up & `Stop` transcript scan (`M1`) | max `2 MiB` (`2,097,152` bytes) read from tail window `[max(transcript_offset, len - 2 MiB), len)`; never reads before `transcript_offset` or rewinds to byte `0` on truncation | `CLI-05`, `CLI-06c` |
 | PID session file (`M1`) | max `4 KiB` (`4,096` bytes) read cap; file mode `0600` (no group/other bits) in `0700` same-UID directory | `CLI-05` |
 | Scope hierarchy | depth `<= 16`; bound chain `<= 32` scopes | `STO-05`, `STO-06` |

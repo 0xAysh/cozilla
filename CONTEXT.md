@@ -1,6 +1,6 @@
 # Cozilla
 
-Cozilla helps developers resume interrupted coding work across agents and worktrees. The embedded Memory Kernel is the foundation. This glossary covers both the current v3 implementation and the proposed architecture in [ADR-0009](docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md). See the [roadmap](specs/09-WORK-PACKETS.md) for availability.
+Cozilla helps developers resume interrupted coding work across agents and worktrees. The embedded Memory Kernel is the foundation. This glossary covers both the current v4 implementation and the proposed architecture in [ADR-0009](docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md). See the [roadmap](specs/09-WORK-PACKETS.md) for availability.
 
 ## Language
 

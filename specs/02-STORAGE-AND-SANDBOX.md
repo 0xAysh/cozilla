@@ -72,7 +72,7 @@ Normative DDL, interfaces, and limits live in [01-CONTRACTS.md](01-CONTRACTS.md)
     4. Runs under `PRAGMA secure_delete = ON` (restored via RAII) + `PRAGMA wal_checkpoint(TRUNCATE)`.
     5. Appends `change_log` `op = 'purge'` (`M3`) and a payload-free `kind = "purged"` audit `Event` (`external_ref = "audit:purge:<target_id>"`).
 - **`STO-10` (Durable `change_log` Cursor — `M3`, Schema `v4`)**:
-  - Inside the same `BEGIN IMMEDIATE` transaction as every `Event` insert, `Item` save/approve/quarantine/retire, `Tombstone`, `Purge`, or `gc_ephemeral_scopes`, insert one `change_log(target_kind, target_id, scope_id, op, updated_at)` row.
+  - Append `change_log(target_kind, target_id, scope_id, op, updated_at)` inside the mutation's `BEGIN IMMEDIATE` transaction, with one entry per applicable target and operation in the [Durable Change Log contract](01-CONTRACTS.md#34-key-behavioral-contracts-on-kernel-con-06a).
   - `Kernel::read_change_log(after_seq, limit)` (`1..=500`) returns ordered `(seq, target_kind, target_id, scope_id, op, updated_at)` metadata with zero payload bytes.
   - `Kernel::read_untainted_index_records(ids)` returns text strictly for non-tombstoned, `trust_tier != 'tainted'`, active `Items` and untainted `Events` (never exposing tainted, quarantined, retired, or tombstoned payloads to `cz-embed` or other projectors).
 
