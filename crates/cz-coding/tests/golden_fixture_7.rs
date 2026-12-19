@@ -30,7 +30,7 @@ use cz_core::{
     IngestRequest, ItemId, KernelConfig, RequestContext, SaveItemRequest, ScopeId, SearchRequest,
     SessionId, TombstoneTarget, TraceRecord, WorkspaceRoot,
 };
-use cz_embed::{DegradeReason, EmbedError, Embedder, QueryOutcome, VectorIndex};
+use cz_embed::{EmbedError, Embedder, QueryOutcome, VectorIndex};
 use cz_testkit::kernel_fixtures::{
     START_MS, SimKernel, approval, chain, ctx_on_channel, ctx_with_root, ensure_scope_ticking,
     item_request, open_sim_kernel,
@@ -647,30 +647,28 @@ fn to_candidates(neighbors: Vec<cz_embed::Neighbor>) -> Vec<ExternalCandidate> {
         .collect()
 }
 
-/// Real sidecar query. A timeout (12 ms cap on a loaded CI box) is retried; any other degradation
-/// fails the fixture.
+/// Generous wall-clock budget for fixture queries. Fixture 7 proves the hybrid pipeline, not the
+/// `12 ms` latency cap (covered by `cz-embed`'s own degradation tests), so a loaded CI box must not
+/// turn it into a flaky timeout.
+const FIXTURE_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Real sidecar query; any degradation fails the fixture.
 fn sidecar(index: &VectorIndex, prompt: &str, scopes: &[&str]) -> Vec<cz_embed::Neighbor> {
     let scope_ids: Vec<ScopeId> = scopes
         .iter()
         .copied()
         .map(|scope| ScopeId::parse(scope).unwrap())
         .collect();
-    let mut outcome = Err(DegradeReason::Timeout);
-    for _ in 0..5 {
-        outcome = match index.query(
-            &ConceptEmbedder,
-            prompt,
-            &scope_ids,
-            32,
-            cz_embed::DEFAULT_QUERY_BUDGET,
-        ) {
-            QueryOutcome::Candidates(neighbors) => Ok(neighbors),
-            QueryOutcome::Degraded(reason) => Err(reason),
-        };
-        if !matches!(outcome, Err(DegradeReason::Timeout)) {
-            break;
-        }
-    }
+    let outcome = match index.query(
+        &ConceptEmbedder,
+        prompt,
+        &scope_ids,
+        32,
+        FIXTURE_QUERY_BUDGET,
+    ) {
+        QueryOutcome::Candidates(neighbors) => Ok(neighbors),
+        QueryOutcome::Degraded(reason) => Err(reason),
+    };
     outcome.expect("sidecar must return candidates")
 }
 
