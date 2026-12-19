@@ -87,6 +87,7 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let z1 = g1.zone1.expect("first turn must compile Zone 1");
@@ -105,6 +106,7 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(g2.zone1.is_none());
@@ -131,6 +133,7 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let z1_recompiled = g3
@@ -225,6 +228,7 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(gate.gate_fired);
@@ -397,6 +401,7 @@ fn gate_replay_parity_pin_exclusion_and_scoped_source_ids() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(
@@ -493,6 +498,7 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(!g_margin.gate_fired);
@@ -574,6 +580,7 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(!g_budget.gate_fired);
@@ -658,6 +665,7 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(gate.gate_fired);
@@ -849,6 +857,7 @@ fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(search.hits.len(), 1);
@@ -879,6 +888,7 @@ fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(gate.gate_fired);

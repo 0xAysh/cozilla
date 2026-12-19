@@ -79,6 +79,7 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(g1.gate_fired);
@@ -119,6 +120,7 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(!g2.gate_fired);
@@ -141,6 +143,7 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(!g3.gate_fired);
@@ -245,6 +248,7 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(g1.gate_fired);
@@ -307,6 +311,7 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let rep_mixed = CodingHarness::with_default_policy(&kernel)
@@ -470,6 +475,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
                 force_cold_refresh: false,
                 turn_id: None,
                 turn_cursor: Some(json!(["not", "an", "object"])),
+                external_candidates: Vec::new(),
             }),
         Err(KernelError::InvalidInput(_))
     ));
@@ -485,6 +491,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
                 force_cold_refresh: false,
                 turn_id: None,
                 turn_cursor: Some(json!({"blob": "x".repeat(4200)})),
+                external_candidates: Vec::new(),
             }),
         Err(KernelError::PayloadTooLarge(_))
     ));
@@ -502,6 +509,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: Some(cursor.clone()),
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(gate.gate_fired);
@@ -519,6 +527,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let slice_resp = kernel
@@ -637,6 +646,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(kernel.get_turn(&tainted_sid, None).unwrap().is_some());
@@ -654,6 +664,7 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(kernel.get_turn(&orphan_sid, None).unwrap().is_some());
@@ -797,6 +808,7 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let search = kernel
@@ -810,6 +822,7 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let save_traces = kernel

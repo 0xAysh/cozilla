@@ -95,6 +95,7 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(!resp.hits.is_empty());
@@ -116,6 +117,7 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(gate_hit.gate_fired);
@@ -145,6 +147,7 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(!gate_silent.gate_fired);
@@ -186,6 +189,7 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(
@@ -206,6 +210,7 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(other_gate.gate_fired);
@@ -569,6 +574,7 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
             include_items: true,
             verify_anchors: false,
             compact: false,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(search.hits.len(), 1);
@@ -596,6 +602,7 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(gate.gate_fired);
@@ -716,6 +723,7 @@ fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
             force_cold_refresh: false,
             turn_id: Some("turn_busy_1".to_owned()),
             turn_cursor: Some(json!({"offset": 12})),
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let elapsed = started.elapsed();
@@ -753,6 +761,7 @@ fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
             force_cold_refresh: false,
             turn_id: Some("turn_busy_2".to_owned()),
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(after.gate_fired);
@@ -833,6 +842,7 @@ fn gate_completes_under_50ms_on_seeded_store() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap();
 
@@ -862,6 +872,7 @@ fn gate_completes_under_50ms_on_seeded_store() {
                 force_cold_refresh: false,
                 turn_id: Some(format!("perf_turn_{idx}")),
                 turn_cursor: None,
+                external_candidates: Vec::new(),
             })
             .unwrap();
         durations_ms.push(start.elapsed().as_secs_f64() * 1000.0);

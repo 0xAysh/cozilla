@@ -382,6 +382,7 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         force_cold_refresh: args.force_cold,
         turn_id: None,
         turn_cursor: None,
+        external_candidates: Vec::new(),
     })?;
 
     if env.as_json {
@@ -413,6 +414,7 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         include_items: args.include_items,
         verify_anchors: false,
         compact: args.compact,
+        external_candidates: Vec::new(),
     })?;
 
     if env.as_json {

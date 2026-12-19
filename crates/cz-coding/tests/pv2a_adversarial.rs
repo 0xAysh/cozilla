@@ -55,6 +55,7 @@ fn mcp_search(kernel: &SimKernel, session: &str, scope: &str, query: &str) {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
 }
@@ -399,6 +400,7 @@ fn rt40_threaded_writer_racing_gate_never_renders_unpersisted_ids() {
                 force_cold_refresh: false,
                 turn_id: Some(format!("stress_{n}")),
                 turn_cursor: None,
+                external_candidates: Vec::new(),
             }));
             n += 1;
         }

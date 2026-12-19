@@ -243,6 +243,23 @@ pub struct SearchRequest {
     pub verify_anchors: bool,
     /// Compact output flag.
     pub compact: bool,
+    /// Optional out-of-core semantic candidates fused by RRF after scoped revalidation (`SRC-05`,
+    /// `RT-43`; at most 64; empty = lexical-only search).
+    pub external_candidates: Vec<ExternalCandidate>,
+}
+
+/// One whole-record nearest-neighbour hint from an out-of-core vector sidecar (`SRC-05`, `RT-43`).
+///
+/// Untrusted input: `cz-core` re-reads every `id` through the per-request `SandboxedReadHandle` and
+/// silently drops anything the caller cannot see, so a hint never leaks a row or its existence.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ExternalCandidate {
+    /// `EventId` or `ItemId` string; unparseable or invisible IDs are dropped, never an error.
+    pub id: String,
+    /// 1-based sidecar rank (`>= 1`; lower is nearer).
+    pub rank: u32,
+    /// Cosine-style similarity, finite and in `0.0..=1.0`.
+    pub similarity: f64,
 }
 
 /// Scored candidate returned by `Kernel::search`.

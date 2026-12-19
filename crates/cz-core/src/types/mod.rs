@@ -26,11 +26,11 @@ pub use ids::{
     SessionId, Sha256Hex, TokenCount, TraceId, WorkspaceRoot,
 };
 pub use ops::{
-    AnchorCacheWrite, AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, FeedbackReceipt,
-    FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest, IngestReceipt,
-    IngestRequest, PruneReport, QuarantineReport, RecordOpTraceRequest, SaveItemReceipt,
-    SaveItemRequest, SearchHit, SearchRequest, SearchResponse, SliceRequest, SliceResponse,
-    TurnOutcomeReceipt,
+    AnchorCacheWrite, AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, ExternalCandidate,
+    FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest,
+    IngestReceipt, IngestRequest, PruneReport, QuarantineReport, RecordOpTraceRequest,
+    SaveItemReceipt, SaveItemRequest, SearchHit, SearchRequest, SearchResponse, SliceRequest,
+    SliceResponse, TurnOutcomeReceipt,
 };
 pub use reads::{
     EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,

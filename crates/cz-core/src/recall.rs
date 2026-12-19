@@ -11,7 +11,7 @@ use crate::kernel::Kernel;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql, WriterVisibility};
 use crate::scopes::{resolve_and_validate_narrowing, scope_chain_hash};
 use crate::seams::{Clock, Entropy, WorkspaceFs};
-use crate::search::{RetrieveOptions, retrieve_scored_candidates};
+use crate::search::{RetrieveOptions, retrieve_scored_candidates, validate_external_candidates};
 use crate::sessions::{
     Zone1WriteUpdate, apply_zone1_update_in_tx, read_warm_zone1, start_session_turn_in_tx,
     touch_last_turn_at_in_tx, validate_turn_cursor, validate_turn_id,
@@ -89,6 +89,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 "recall candidate limit must be in 1..={MAX_RECALL_CANDIDATES}"
             )));
         }
+        validate_external_candidates(&req.external_candidates)?;
         let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
         let exclude_session_id = if req.exclude_caller_session_events {
             req.ctx.session_id()

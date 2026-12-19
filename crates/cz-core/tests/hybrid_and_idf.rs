@@ -1,3 +1,133 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+//! M3 hybrid recall seams: external-candidate RRF fusion with fail-closed scoped revalidation
+//! (`SRC-05`, `RT-43`) and scope-local BM25 IDF (`SRC-06`, `RT-43b`).
+
+mod hybrid {
+    use cz_core::{
+        ExternalCandidate, KernelConfig, KernelError, RecallCandidatesRequest, RequestContext,
+        ScopeChainRequest, SearchRequest,
+    };
+    use cz_testkit::kernel_fixtures::{SimKernel, chain, ctx, ensure_scope, temp_sim_kernel};
+    use tempfile::TempDir;
+
+    fn open() -> (TempDir, SimKernel) {
+        temp_sim_kernel(KernelConfig::for_db)
+    }
+
+    fn ext(id: &str, rank: u32, similarity: f64) -> ExternalCandidate {
+        ExternalCandidate {
+            id: id.to_owned(),
+            rank,
+            similarity,
+        }
+    }
+
+    fn search_req(
+        ctx: &RequestContext,
+        chain: ScopeChainRequest,
+        query: &str,
+        external_candidates: Vec<ExternalCandidate>,
+    ) -> SearchRequest {
+        SearchRequest {
+            ctx: ctx.clone(),
+            scope_chain: chain,
+            query: query.to_owned(),
+            kind: None,
+            limit: 25,
+            include_events: true,
+            include_items: true,
+            verify_anchors: false,
+            compact: false,
+            external_candidates,
+        }
+    }
+
+    fn recall_req(
+        ctx: &RequestContext,
+        chain: ScopeChainRequest,
+        query: &str,
+        external_candidates: Vec<ExternalCandidate>,
+    ) -> RecallCandidatesRequest {
+        RecallCandidatesRequest {
+            ctx: ctx.clone(),
+            scope_chain: chain,
+            query: query.to_owned(),
+            kind: None,
+            include_events: true,
+            include_items: true,
+            compact: false,
+            exclude_caller_session_events: false,
+            exclude_pinned_items: false,
+            limit: 50,
+            external_candidates,
+        }
+    }
+
+    #[test]
+    fn malformed_external_candidate_lists_are_invalid_input_on_search_and_recall() {
+        let (_dir, kernel) = open();
+        ensure_scope(&kernel, "repo:active", None);
+        let c = ctx(None, chain("repo:active", &[]));
+        let ok_id = "it_01J8ZZZZZZZZZZZZZZZZZZZZZZ";
+
+        let too_many: Vec<ExternalCandidate> = (0..65_u32)
+            .map(|i| ext(&format!("it_{i:026}"), i + 1, 0.9))
+            .collect();
+        let cases: Vec<(&str, Vec<ExternalCandidate>)> = vec![
+            ("65 candidates", too_many),
+            ("rank 0", vec![ext(ok_id, 0, 0.9)]),
+            ("NaN similarity", vec![ext(ok_id, 1, f64::NAN)]),
+            ("infinite similarity", vec![ext(ok_id, 1, f64::INFINITY)]),
+            ("similarity 1.5", vec![ext(ok_id, 1, 1.5)]),
+            ("negative similarity", vec![ext(ok_id, 1, -0.01)]),
+            ("duplicate id", vec![ext(ok_id, 1, 0.9), ext(ok_id, 2, 0.8)]),
+        ];
+        for (label, list) in cases {
+            let err = kernel
+                .search(search_req(
+                    &c,
+                    chain("repo:active", &[]),
+                    "auth",
+                    list.clone(),
+                ))
+                .unwrap_err();
+            assert!(
+                matches!(err, KernelError::InvalidInput(_)),
+                "{label}: {err:?}"
+            );
+            let err = kernel
+                .retrieve_recall_candidates(recall_req(&c, chain("repo:active", &[]), "auth", list))
+                .unwrap_err();
+            assert!(
+                matches!(err, KernelError::InvalidInput(_)),
+                "{label}: {err:?}"
+            );
+        }
+
+        // Boundaries are accepted: exactly 64 candidates, similarity 0.0 and 1.0, malformed ids.
+        let sixty_four: Vec<ExternalCandidate> = (0..64_u32)
+            .map(|i| ext(&format!("not-an-id-{i}"), i + 1, f64::from(i % 2)))
+            .collect();
+        kernel
+            .search(search_req(
+                &c,
+                chain("repo:active", &[]),
+                "auth",
+                sixty_four.clone(),
+            ))
+            .unwrap();
+        kernel
+            .retrieve_recall_candidates(recall_req(
+                &c,
+                chain("repo:active", &[]),
+                "auth",
+                sixty_four,
+            ))
+            .unwrap();
+    }
+}
+
 mod change_log {
     #![allow(clippy::unwrap_used)]
 

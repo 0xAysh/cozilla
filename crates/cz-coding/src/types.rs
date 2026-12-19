@@ -5,8 +5,9 @@
 //! stored JSON, CLI output, and the PV2-A parity golden stay byte-identical.
 
 use cz_core::{
-    AnchorId, AnchorStatus, AuthorId, EpochMs, EventId, ItemId, KernelError, RequestContext,
-    ResourceKey, ScopeChainRequest, Sha256Hex, TokenCount, TraceId, WorkspaceSnapshot,
+    AnchorId, AnchorStatus, AuthorId, EpochMs, EventId, ExternalCandidate, ItemId, KernelError,
+    RequestContext, ResourceKey, ScopeChainRequest, Sha256Hex, TokenCount, TraceId,
+    WorkspaceSnapshot,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -133,6 +134,9 @@ pub struct GateRequest {
     pub turn_id: Option<String>,
     /// Optional opaque harness cursor JSON object (`<= 4096` bytes), stored atomically with the turn ledger.
     pub turn_cursor: Option<Value>,
+    /// Optional `cz-embed` nearest-neighbour hints passed straight to
+    /// `Kernel::retrieve_recall_candidates` (`SRC-05`, `GAT-02`; revalidated and fused in `cz-core`).
+    pub external_candidates: Vec<ExternalCandidate>,
 }
 
 /// Response from `CodingHarness::run_gate` (`GAT-02`, `GAT-03`).

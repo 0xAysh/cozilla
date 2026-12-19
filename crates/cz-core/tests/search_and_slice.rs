@@ -60,6 +60,7 @@ proptest! {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         });
         prop_assert!(res.is_ok(), "search must never fail with FTS5 syntax error: {:?}", res.err());
     }
@@ -114,6 +115,7 @@ fn events_cold_start_fallback_discovers_sixth_token_and_caps_at_ten() {
             include_items: false,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(sixth_resp.hits.len(), 1);
@@ -173,6 +175,7 @@ fn events_cold_start_fallback_discovers_sixth_token_and_caps_at_ten() {
             include_items: false,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(
@@ -257,6 +260,7 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(item_resp.hits.len(), 1);
@@ -316,6 +320,7 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
             include_items: false,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(ev_resp.hits.len(), 1);
@@ -439,6 +444,7 @@ fn src_01_df_drop_is_strictly_scope_local() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let hit_ids: Vec<&str> = resp.hits.iter().map(|h| h.id.as_str()).collect();

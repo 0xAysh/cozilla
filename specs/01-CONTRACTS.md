@@ -564,7 +564,9 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
   - `cz-coding` handles `ERR_CONFLICT` by dropping the rejected snapshot and replanning from fresh reads up to 3 retries (4 attempts total). On `Busy`, renders the current attempt's unrejected snapshot with `trace_id: None, turn_id: None`.
   - `M4b` extends `commit_recall` with optional `watch_cursor_advance: Option<LamportTs>` so Watchlist cursor updates commit atomically with the Gate Trace and `session_turns` (`WCH-02`).
 - **External Semantic Candidates (`M3`, `SRC-05`)**:
-  - `ExternalCandidate { id: String, rank: u32, similarity: f64 }` (at most `64` per request, `rank >= 1`, `similarity` finite in `[0.0, 1.0]`). Passed on `SearchRequest` and `RecallCandidatesRequest`; revalidated strictly through `SandboxedReadHandle` before RRF fusion.
+  - `ExternalCandidate { id: String, rank: u32, similarity: f64 }` (`Serialize`/`Deserialize`/`Clone`/`Debug`/`PartialEq`, exported from `cz-core`; at most `64` per request, `rank >= 1`, `similarity` finite in `[0.0, 1.0]`). Passed as `external_candidates: Vec<ExternalCandidate>` on `SearchRequest`, `RecallCandidatesRequest`, and `cz_coding::GateRequest` (handed unchanged to `retrieve_recall_candidates`; `CodingHarness::search` passes `SearchRequest` through unchanged). An empty list is the lexical-only path. Revalidated strictly through `SandboxedReadHandle` before RRF fusion.
+  - Validation runs before any read (and before `ERR_PRIVILEGE_VIOLATION` narrowing checks): more than `64` entries, `rank == 0`, non-finite or out-of-range `similarity`, or a duplicate `id` → `ERR_INVALID_INPUT`. An `id` that does not parse as an `EventId`/`ItemId` is NOT an error: it is dropped exactly like a nonexistent or invisible ID (zero existence oracle).
+  - `ScoringProfile` gains `min_semantic_similarity: f64` (default `0.55`, validated finite in `[0.0, 1.0]`, `#[serde(default)]`) and `use_scope_local_idf: bool` (default `false`, `#[serde(default)]`; `SRC-06`).
 
 ---
 

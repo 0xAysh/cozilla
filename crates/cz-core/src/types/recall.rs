@@ -6,8 +6,8 @@ use std::collections::BTreeSet;
 use serde_json::Value;
 
 use super::{
-    EpochMs, GateCandidatesPayload, ItemId, RequestContext, ScopeChainRequest, ScopeId, SearchHit,
-    Sha256Hex, TokenCount, TraceId,
+    EpochMs, ExternalCandidate, GateCandidatesPayload, ItemId, RequestContext, ScopeChainRequest,
+    ScopeId, SearchHit, Sha256Hex, TokenCount, TraceId,
 };
 
 /// Snapshot of a Session's previously compiled Zone 1 cache metadata (`ZON-02`).
@@ -77,6 +77,9 @@ pub struct RecallCandidatesRequest {
     pub exclude_pinned_items: bool,
     /// Maximum candidates returned (`1..=50`).
     pub limit: usize,
+    /// Optional out-of-core semantic candidates fused by RRF after scoped revalidation (`SRC-05`,
+    /// `RT-43`; at most 64; empty = lexical-only retrieval).
+    pub external_candidates: Vec<ExternalCandidate>,
 }
 
 /// Response from `Kernel::retrieve_recall_candidates`.

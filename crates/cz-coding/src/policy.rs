@@ -19,6 +19,8 @@ pub fn coding_scoring_profile() -> ScoringProfile {
             .map(|kind| (kind.to_owned(), 0.04))
             .collect(),
         mmr_lambda: 0.70,
+        min_semantic_similarity: 0.55,
+        use_scope_local_idf: false,
     }
 }
 

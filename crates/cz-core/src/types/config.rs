@@ -302,6 +302,21 @@ pub struct ScoringProfile {
     pub event_kind_bonuses: BTreeMap<String, f64>,
     /// Lexical MMR relevance/diversity trade-off used by `Kernel::search` (`0.0..=1.0`, default `0.70`).
     pub mmr_lambda: f64,
+    /// Minimum `similarity` a semantic-only external candidate (no lexical match) needs to be scored
+    /// (`SRC-05`; finite, `0.0..=1.0`, default `0.55`).
+    #[serde(default = "default_min_semantic_similarity")]
+    pub min_semantic_similarity: f64,
+    /// Compute BM25 IDF from rows visible in the active Scope Chain only, instead of FTS5's global
+    /// IDF (`SRC-06`, `RT-43b`; default `false`, the neutral v3 ranking).
+    #[serde(default)]
+    pub use_scope_local_idf: bool,
+}
+
+/// Default `ScoringProfile::min_semantic_similarity` (`SRC-05`).
+const DEFAULT_MIN_SEMANTIC_SIMILARITY: f64 = 0.55;
+
+fn default_min_semantic_similarity() -> f64 {
+    DEFAULT_MIN_SEMANTIC_SIMILARITY
 }
 
 impl Default for ScoringProfile {
@@ -312,13 +327,15 @@ impl Default for ScoringProfile {
             event_base_bonus: 0.0,
             event_kind_bonuses: BTreeMap::new(),
             mmr_lambda: 0.70,
+            min_semantic_similarity: DEFAULT_MIN_SEMANTIC_SIMILARITY,
+            use_scope_local_idf: false,
         }
     }
 }
 
 impl ScoringProfile {
     /// Reject bonuses outside `0.0..=10.0` (so every effective `base + kind` sum stays finite), invalid
-    /// `kind` keys, and an out-of-range `mmr_lambda`.
+    /// `kind` keys, and an out-of-range `mmr_lambda` or `min_semantic_similarity`.
     pub fn validate(&self) -> Result<(), KernelError> {
         check_bonus("item_base_bonus", self.item_base_bonus)?;
         check_bonus("event_base_bonus", self.event_base_bonus)?;
@@ -335,6 +352,14 @@ impl ScoringProfile {
             return Err(KernelError::InvalidInput(format!(
                 "scoring mmr_lambda must be finite and in 0.0..=1.0, got {}",
                 self.mmr_lambda
+            )));
+        }
+        if !self.min_semantic_similarity.is_finite()
+            || !(0.0..=1.0).contains(&self.min_semantic_similarity)
+        {
+            return Err(KernelError::InvalidInput(format!(
+                "scoring min_semantic_similarity must be finite and in 0.0..=1.0, got {}",
+                self.min_semantic_similarity
             )));
         }
         Ok(())

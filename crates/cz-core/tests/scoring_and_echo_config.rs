@@ -96,6 +96,7 @@ fn search(
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap()
         .hits
@@ -314,6 +315,8 @@ fn search_kind_bonus_follows_the_configured_scoring_profile() {
                 ("anti_pattern".to_owned(), 0.90),
             ]),
             mmr_lambda: 0.70,
+            min_semantic_similarity: 0.55,
+            use_scope_local_idf: false,
         };
     });
     let custom = kind_bonuses(&kernel);

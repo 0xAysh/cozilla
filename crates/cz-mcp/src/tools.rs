@@ -256,6 +256,7 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 include_items: args.include_items,
                 verify_anchors: args.verify_anchors,
                 compact: args.compact,
+                external_candidates: Vec::new(),
             })?;
             // Prefix Missing hit titles with `[STALE · MISSING] ` only in the MCP output layer (`CON-08`).
             for hit in &mut resp.hits {

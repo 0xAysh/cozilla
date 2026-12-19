@@ -253,6 +253,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 force_cold_refresh: false,
                 turn_id: payload_turn_id,
                 turn_cursor: Some(turn_cursor),
+                external_candidates: Vec::new(),
             })?;
 
             if let Some(pid) = launch.harness_pid

@@ -338,6 +338,7 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         exclude_caller_session_events: true,
         exclude_pinned_items: true,
         limit: GATE_RETRIEVE_CANDIDATES,
+        external_candidates: req.external_candidates.clone(),
     })?;
     let mut candidates: Vec<RecallCandidate> = retrieved.candidates;
     anchors::apply_gate_anchors(kernel, &req.ctx, &req.scope_chain, &mut candidates)?;

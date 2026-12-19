@@ -541,6 +541,7 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(visible.hits.len(), 1);
@@ -600,6 +601,7 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert!(after_hide.hits.is_empty());

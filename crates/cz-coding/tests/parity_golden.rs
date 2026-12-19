@@ -63,6 +63,7 @@ impl CodingEntry for Coding {
                     force_cold_refresh: turn.force_cold,
                     turn_id: turn.turn_id.map(str::to_owned),
                     turn_cursor: turn.cursor.clone(),
+                    external_candidates: Vec::new(),
                 })
                 .unwrap()
         )

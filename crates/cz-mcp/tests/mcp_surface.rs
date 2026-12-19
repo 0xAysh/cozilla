@@ -590,6 +590,7 @@ fn mcp_search_registers_trace_in_shared_turn_ledger_and_stop_consumes_idempotent
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: Some(expected_cursor.clone()),
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let gate_turn_id = gate_resp.turn_id.clone().expect("bound session turn_id");

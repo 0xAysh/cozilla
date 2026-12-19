@@ -234,6 +234,7 @@ fn retrieve(kernel: &SimKernel, limit: usize) -> RecallCandidatesResponse {
             exclude_caller_session_events: true,
             exclude_pinned_items: true,
             limit,
+            external_candidates: Vec::new(),
         })
         .unwrap()
 }
@@ -459,6 +460,7 @@ fn retrieve_recall_candidates_reproduces_gate_trace_candidates() {
                 exclude_caller_session_events: true,
                 exclude_pinned_items: true,
                 limit,
+                external_candidates: Vec::new(),
             })
             .unwrap_err();
         assert!(matches!(err, KernelError::InvalidInput(_)), "{err:?}");
@@ -476,6 +478,7 @@ fn retrieve_recall_candidates_reproduces_gate_trace_candidates() {
             exclude_caller_session_events: true,
             exclude_pinned_items: true,
             limit: 10,
+            external_candidates: Vec::new(),
         })
         .unwrap_err();
     assert!(matches!(err, KernelError::PrivilegeViolation(_)), "{err:?}");
@@ -1042,6 +1045,7 @@ fn mid_turn_search(kernel: &SimKernel, sid: &str) {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
 }

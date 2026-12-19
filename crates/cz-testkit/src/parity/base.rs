@@ -905,6 +905,7 @@ pub(super) fn run(entry: &dyn CodingEntry) -> Value {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(over_search.hits.len(), 20, "search must surface every pin");
@@ -941,6 +942,7 @@ pub(super) fn run(entry: &dyn CodingEntry) -> Value {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     tick(kernel);

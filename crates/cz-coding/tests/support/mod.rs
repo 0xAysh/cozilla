@@ -44,6 +44,7 @@ pub(crate) fn run_gate(kernel: &SimKernel, turn: &Turn) -> Value {
                 force_cold_refresh: turn.force_cold_refresh,
                 turn_id: turn.turn_id.clone(),
                 turn_cursor: turn.turn_cursor.clone(),
+                external_candidates: Vec::new(),
             })
             .unwrap(),
     )

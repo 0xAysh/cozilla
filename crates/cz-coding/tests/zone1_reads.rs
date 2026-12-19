@@ -370,6 +370,7 @@ fn inspect_zone1_state_reports_warm_state_and_pulls_rendered_pins() {
         force_cold_refresh: false,
         turn_id: None,
         turn_cursor: None,
+        external_candidates: Vec::new(),
     };
     let cold = kernel.inspect_zone1_state(&ctx, &chain).unwrap();
     assert_eq!(cold.resolved_scopes, vec![(scope(primary), 0)]);

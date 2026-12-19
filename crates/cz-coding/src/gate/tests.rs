@@ -430,6 +430,7 @@ fn gate_req(session: &str, turn_id: &str) -> GateRequest {
         force_cold_refresh: false,
         turn_id: Some(turn_id.to_owned()),
         turn_cursor: None,
+        external_candidates: Vec::new(),
     }
 }
 
@@ -748,6 +749,7 @@ fn mcp_search(kernel: &SimKernel, session: &str) {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
 }

@@ -365,6 +365,7 @@ fn search_json(
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     json!({

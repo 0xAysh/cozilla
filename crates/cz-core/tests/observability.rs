@@ -107,6 +107,7 @@ fn save_trace_drops_freeform_kind_hides_quarantined_id_and_purge_scrubs_search_a
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(s.hits.len(), 1);

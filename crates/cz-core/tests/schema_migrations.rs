@@ -478,6 +478,7 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
                 include_items: true,
                 verify_anchors: false,
                 compact: true,
+                external_candidates: Vec::new(),
             })
             .unwrap()
             .hits;

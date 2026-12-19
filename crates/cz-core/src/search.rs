@@ -11,7 +11,9 @@ use crate::tokenizer::{
     QueryTokens, extract_citation_tokens, extract_query_tokens, fts5_escape_term,
     fts5_phrase_for_compound, haystack_token_set, jaccard_similarity, lexical_word_set,
 };
-use crate::types::{EpochMs, HitSource, ScopeId, ScoringProfile, SearchHit, SessionId, TrustTier};
+use crate::types::{
+    EpochMs, ExternalCandidate, HitSource, ScopeId, ScoringProfile, SearchHit, SessionId, TrustTier,
+};
 use crate::verify_invariant;
 
 const MAX_FTS_QUERY_TERMS: usize = 24;
@@ -21,6 +23,42 @@ const FALLBACK_MAX_CODE_TOKENS: usize = 8;
 const FALLBACK_CANDIDATE_LIMIT: i64 = 10;
 const FALLBACK_CANDIDATE_CAP: usize = 10;
 const MIN_ROWS_FOR_DF_DROP: i64 = 8;
+/// Maximum external candidates accepted per request (`SRC-05`).
+const MAX_EXTERNAL_CANDIDATES: usize = 64;
+
+/// Reject an out-of-contract external candidate list before any read (`SRC-05`): more than 64
+/// entries, `rank == 0`, a non-finite or out-of-range `similarity`, or a duplicate `id`.
+///
+/// IDs that are not Kernel ids are NOT rejected here: they are dropped during revalidation exactly
+/// like nonexistent or invisible ids, so the error surface never depends on what the store holds.
+pub(crate) fn validate_external_candidates(
+    candidates: &[ExternalCandidate],
+) -> Result<(), KernelError> {
+    if candidates.len() > MAX_EXTERNAL_CANDIDATES {
+        return Err(KernelError::InvalidInput(format!(
+            "external_candidates must hold at most {MAX_EXTERNAL_CANDIDATES} entries"
+        )));
+    }
+    let mut seen: BTreeSet<&str> = BTreeSet::new();
+    for cand in candidates {
+        if cand.rank == 0 {
+            return Err(KernelError::InvalidInput(
+                "external candidate rank must be >= 1".to_owned(),
+            ));
+        }
+        if !cand.similarity.is_finite() || !(0.0..=1.0).contains(&cand.similarity) {
+            return Err(KernelError::InvalidInput(
+                "external candidate similarity must be finite and in 0.0..=1.0".to_owned(),
+            ));
+        }
+        if !seen.insert(cand.id.as_str()) {
+            return Err(KernelError::InvalidInput(
+                "external candidate ids must be unique".to_owned(),
+            ));
+        }
+    }
+    Ok(())
+}
 
 /// Ranking and tie-breaking key shared by live search MMR and Gate/replay MMR.
 #[derive(Clone, Copy, Debug)]

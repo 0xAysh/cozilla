@@ -762,6 +762,7 @@ fn commit_item_recall(
             exclude_caller_session_events: true,
             exclude_pinned_items: true,
             limit: 1,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     let payload = recall::payload_from(&candidates);

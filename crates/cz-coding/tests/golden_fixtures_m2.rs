@@ -613,6 +613,7 @@ fn fixture5_20_turn_kv_stability_and_gate_silence() {
                 force_cold_refresh: false,
                 turn_id: Some(turn_id.clone()),
                 turn_cursor: None,
+                external_candidates: Vec::new(),
             })
             .unwrap();
 
@@ -1358,6 +1359,7 @@ fn fixture_item_search(ctx: &cz_core::RequestContext, query: &str) -> cz_core::S
         include_items: true,
         verify_anchors: true,
         compact: true,
+        external_candidates: Vec::new(),
     }
 }
 
@@ -1371,6 +1373,7 @@ fn fixture_gate(ctx: &cz_core::RequestContext, prompt: &str) -> GateRequest {
         force_cold_refresh: false,
         turn_id: None,
         turn_cursor: None,
+        external_candidates: Vec::new(),
     }
 }
 

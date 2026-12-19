@@ -498,6 +498,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError> {
         let start_us = self.clock.monotonic_us();
         let limit = req.limit.clamp(1, 25);
+        search::validate_external_candidates(&req.external_candidates)?;
         let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
 
         let deduped = search::retrieve_scored_candidates(

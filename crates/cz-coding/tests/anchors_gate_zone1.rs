@@ -85,6 +85,7 @@ fn run_gate(
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .unwrap()
 }
@@ -1019,6 +1020,7 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(kernel.fs().stat_calls(), stats_before);
@@ -1045,6 +1047,7 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
             include_items: true,
             verify_anchors: true,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(verified.hits.len(), 4);
@@ -1095,6 +1098,7 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
             include_items: true,
             verify_anchors: true,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     assert_eq!(kernel.fs().stat_calls(), stats_u);
@@ -1165,6 +1169,7 @@ fn search_verifies_top_12_anchored_hits_and_excludes_the_rest() {
             include_items: true,
             verify_anchors: true,
             compact: true,
+            external_candidates: Vec::new(),
         })
         .unwrap();
     // The 13th and 14th anchored hits exceed the verification budget and are excluded rather
@@ -1284,6 +1289,7 @@ fn gate_cache_write_under_writer_contention_falls_back_to_busy_snapshot() {
             force_cold_refresh: false,
             turn_id: None,
             turn_cursor: None,
+            external_candidates: Vec::new(),
         })
         .expect("cache persistence under contention must not fail the Gate");
     let elapsed = started.elapsed();
@@ -1489,6 +1495,7 @@ fn search_with_all_current_anchors_preserves_kernel_mmr_order() {
                 include_items: true,
                 verify_anchors,
                 compact: true,
+                external_candidates: Vec::new(),
             })
             .unwrap()
     };
