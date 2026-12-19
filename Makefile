@@ -21,6 +21,14 @@ check-boundary:
 	  if echo "$$TREE" | grep -E "(^|[^[:alnum:]_-])(tokio|reqwest|hyper|axum|cz-coding|cz-daemon|cz-mcp|cz-cli)([^[:alnum:]_-]|$$)" >/dev/null; then \
 	    echo "Forbidden dependency found in cz-core (ENG-01)!"; exit 1; \
 	  fi; \
+	  FORBIDDEN="(^|[^[:alnum:]_-])(cz-embed|ureq|reqwest|hyper|tokio|ort|onnxruntime|candle(-[[:alnum:]_-]+)?|tch)([^[:alnum:]_-]|$$)"; \
+	  if echo "$$TREE" | grep -E "$$FORBIDDEN" >/dev/null; then \
+	    echo "Forbidden sidecar, vector, ML, or HTTP dependency in cz-core (ENG-01)!"; exit 1; \
+	  fi; \
+	  CODING_TREE=$$(cargo tree -p cz-coding -e normal $(CARGO_FLAGS)); \
+	  if echo "$$CODING_TREE" | grep -E "$$FORBIDDEN" >/dev/null; then \
+	    echo "Forbidden sidecar, vector, ML, or HTTP dependency in cz-coding (ENG-01)!"; exit 1; \
+	  fi; \
 	  for crate in cz-coding cz-mcp cz-cli; do \
 	    DIRECT=$$(cargo tree -p "$$crate" --depth 1 $(CARGO_FLAGS)); \
 	    if echo "$$DIRECT" | grep -E "(^|[^[:alnum:]_-])rusqlite([^[:alnum:]_-]|$$)" >/dev/null; then \
@@ -34,7 +42,10 @@ check-boundary:
 	    echo "Forbidden HumanApproval reference outside cz-coding test modules (ADR-0008)!"; exit 1; \
 	  fi; \
 	  if grep -rn "" crates/cz-coding crates/cz-mcp crates/cz-cli | sed "s|//.*||" | grep -E "(^|[^[:alnum:]_])rusqlite([^[:alnum:]_]|$$)" >/dev/null; then \
-	    echo "Forbidden rusqlite reference outside cz-core (ENG-01)!"; exit 1; \
+	    echo "Forbidden rusqlite reference outside cz-core and cz-embed (ENG-01)!"; exit 1; \
+	  fi; \
+	  if grep -rnF "store.db" crates/cz-embed/src; then \
+	    echo "Forbidden Kernel database reference in cz-embed/src (ENG-01)!"; exit 1; \
 	  fi; \
 	  if grep -rn "" crates/cz-core/src crates/cz-coding/src | sed "s|//.*||" | grep -E "env::var(_os)?[[:space:]]*\(" >/dev/null; then \
 	    echo "Forbidden env::var call inside cz-core/src or cz-coding/src (ENG-02)!"; exit 1; \
