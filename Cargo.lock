@@ -279,6 +279,7 @@ name = "cz-coding"
 version = "0.1.0"
 dependencies = [
  "cz-core",
+ "cz-embed",
  "cz-testkit",
  "insta",
  "proptest",
