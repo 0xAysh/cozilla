@@ -1066,6 +1066,162 @@ mod scope_local_idf {
         assert_ne!(before.1, after.1);
     }
 
+    const WIDE_QUERY: &str = "alpha beta";
+
+    /// More than 40 scoped matches per table (`SRC-06` exactness above the `LIMIT 40`
+    /// pre-selection): 30 `alpha`-heavy and 30 `beta` rows per table plus non-matching filler, so
+    /// neither term crosses the `SRC-01` 50%-df drop and global `bm25()` order depends on the
+    /// relative global IDF of `alpha` vs `beta`.
+    fn seed_wide_active(kernel: &SimKernel, c: &RequestContext) {
+        for i in 0..30 {
+            let alpha_body = format!(
+                "{} words{}",
+                "alpha ".repeat(1 + i % 5),
+                " pad".repeat(i % 7)
+            );
+            let beta_body = format!(
+                "{} words{}",
+                "beta ".repeat(1 + i % 3),
+                " pad".repeat(i % 4)
+            );
+            for (title, body, tags) in [
+                (format!("Alpha note {i}"), alpha_body.clone(), "alpha"),
+                (format!("Beta note {i}"), beta_body.clone(), "beta"),
+            ] {
+                save_item_after(
+                    kernel,
+                    1,
+                    cz_core::SaveItemRequest {
+                        body,
+                        tags: tags.to_owned(),
+                        ..item_request(c, "repo:active", &title)
+                    },
+                );
+            }
+            ingest(
+                kernel,
+                "repo:active",
+                &format!("Alpha event {i}"),
+                &alpha_body,
+                "",
+            );
+            ingest(
+                kernel,
+                "repo:active",
+                &format!("Beta event {i}"),
+                &beta_body,
+                "",
+            );
+        }
+        for i in 0..70 {
+            save_item_after(
+                kernel,
+                1,
+                cz_core::SaveItemRequest {
+                    body: format!("filler body {i}"),
+                    tags: "filler".to_owned(),
+                    ..item_request(c, "repo:active", &format!("Filler item {i}"))
+                },
+            );
+            ingest(
+                kernel,
+                "repo:active",
+                &format!("Filler event {i}"),
+                "nothing",
+                "",
+            );
+        }
+    }
+
+    /// 1,000 sibling rows that only contain `alpha`, collapsing its global IDF (`RT-43b`).
+    fn flood_sibling_alpha(kernel: &SimKernel, c: &RequestContext) {
+        for i in 0..500 {
+            ingest(
+                kernel,
+                "repo:other",
+                &format!("Other alpha {i}"),
+                "alpha alpha",
+                "",
+            );
+            save_item_after(
+                kernel,
+                1,
+                cz_core::SaveItemRequest {
+                    body: "alpha alpha".to_owned(),
+                    tags: "alpha".to_owned(),
+                    ..item_request(c, "repo:other", &format!("Other alpha item {i}"))
+                },
+            );
+        }
+    }
+
+    fn observe_wide(kernel: &SimKernel, c: &RequestContext) -> (Scores, Scores) {
+        let search = kernel
+            .search(SearchRequest {
+                ctx: c.clone(),
+                scope_chain: chain("repo:active", &[]),
+                query: WIDE_QUERY.to_owned(),
+                kind: None,
+                limit: 25,
+                include_events: true,
+                include_items: true,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| (h.id, h.score, h.bm25_norm, h.raw_bm25))
+            .collect();
+        let recall = kernel
+            .retrieve_recall_candidates(RecallCandidatesRequest {
+                ctx: c.clone(),
+                scope_chain: chain("repo:active", &[]),
+                query: WIDE_QUERY.to_owned(),
+                kind: None,
+                include_events: true,
+                include_items: true,
+                compact: true,
+                exclude_caller_session_events: true,
+                exclude_pinned_items: true,
+                limit: 50,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|c| (c.hit.id, c.hit.score, c.hit.bm25_norm, c.hit.raw_bm25))
+            .collect();
+        (search, recall)
+    }
+
+    #[test]
+    fn rt43b_is_exact_with_more_than_40_scoped_matches_per_table() {
+        let (_dir, kernel, c) = open(true);
+        seed_wide_active(&kernel, &c);
+        let before = observe_wide(&kernel, &c);
+        assert_eq!(before.0.len(), 25, "{:?}", before.0);
+        assert_eq!(before.1.len(), 50, "{:?}", before.1);
+        flood_sibling_alpha(&kernel, &c);
+        let after = observe_wide(&kernel, &c);
+        assert_eq!(
+            before, after,
+            "cross-Scope drift above the LIMIT 40 pre-selection"
+        );
+    }
+
+    #[test]
+    fn rt43b_control_above_40_matches_drifts_with_global_fts5_idf() {
+        let (_dir, kernel, c) = open(false);
+        seed_wide_active(&kernel, &c);
+        let before = observe_wide(&kernel, &c);
+        flood_sibling_alpha(&kernel, &c);
+        let after = observe_wide(&kernel, &c);
+        assert_ne!(before.0, after.0, "global FTS5 IDF must drift");
+        assert_ne!(before.1, after.1);
+    }
+
     #[test]
     fn scope_local_bm25_matches_a_hand_computed_src06_example() {
         let (_dir, kernel, c) = open(true);
