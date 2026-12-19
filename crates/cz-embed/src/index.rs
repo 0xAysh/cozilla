@@ -1,8 +1,11 @@
 use std::collections::HashSet;
+use std::io::ErrorKind;
 use std::path::Path;
 use std::time::{Duration, Instant};
 
-use cz_core::{ChangeOp, ChangeTargetKind, Clock, Entropy, Kernel, ScopeId, WorkspaceFs};
+use cz_core::{
+    ChangeOp, ChangeTargetKind, Clock, Entropy, ExternalCandidate, Kernel, ScopeId, WorkspaceFs,
+};
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 
 use crate::embedder::{check_batch, normalize, now, remaining, validate_model};
@@ -32,6 +35,11 @@ const SCHEMA: &str = "
 pub struct VectorIndex {
     conn: Connection,
     status: EmbedStatus,
+}
+
+/// Read-only query handle for an existing index.
+pub struct VectorReader {
+    conn: Connection,
 }
 
 /// Changes committed by this synchronization call.
@@ -75,18 +83,9 @@ pub enum DegradeReason {
 impl VectorIndex {
     /// Open or create a private SQLite WAL index at the given path.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EmbedError> {
-        let path = path.as_ref();
-        if path.file_name().is_none_or(|name| name != "vectors.db") {
-            return Err(EmbedError::Config(
-                "expected a path to vectors.db".to_owned(),
-            ));
-        }
-        // SQLite NOFOLLOW also rejects symlinked parent directories (for example /tmp on macOS).
-        let parent = path
-            .parent()
-            .filter(|parent| !parent.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let path = parent.canonicalize()?.join("vectors.db");
+        let path = index_parent(path.as_ref())?
+            .canonicalize()?
+            .join("vectors.db");
         prepare_file(&path)?;
         let mut conn = Connection::open_with_flags(
             path,
@@ -267,94 +266,187 @@ impl VectorIndex {
         k: usize,
         budget: Duration,
     ) -> QueryOutcome {
-        let deadline = now() + budget.min(DEFAULT_QUERY_BUDGET);
-        let result = self.neighbors(embedder, text, scope_ids, k.min(MAX_K), deadline);
-        if remaining(Some(deadline)).is_err() {
-            return QueryOutcome::Degraded(DegradeReason::Timeout);
+        query(
+            &self.conn,
+            embedder,
+            text,
+            scope_ids,
+            k,
+            now() + budget.min(DEFAULT_QUERY_BUDGET),
+        )
+    }
+}
+
+impl VectorReader {
+    /// Open an existing regular vector file read-only, without initializing or migrating it.
+    pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, EmbedError> {
+        let path = match index_parent(path.as_ref())?.canonicalize() {
+            Ok(parent) => parent.join("vectors.db"),
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
+        };
+        match path.symlink_metadata() {
+            Ok(metadata) if metadata.is_file() => (),
+            Ok(_) => {
+                return Err(EmbedError::Storage(
+                    "expected a regular vector file".to_owned(),
+                ));
+            }
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(error) => return Err(error.into()),
         }
-        match result {
-            Ok(neighbors) if neighbors.is_empty() => QueryOutcome::Degraded(DegradeReason::Empty),
-            Ok(neighbors) => QueryOutcome::Candidates(neighbors),
-            Err(EmbedError::Timeout) => QueryOutcome::Degraded(DegradeReason::Timeout),
-            Err(error) => QueryOutcome::Degraded(DegradeReason::Error(error.to_string())),
-        }
+        let conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        conn.busy_timeout(Duration::ZERO)?;
+        Ok(Some(Self { conn }))
     }
 
-    fn neighbors(
-        &self,
+    /// Query existing vectors without a busy wait, up to the supplied deadline or 12 ms.
+    pub fn query(
+        &mut self,
         embedder: &dyn Embedder,
         text: &str,
         scope_ids: &[ScopeId],
         k: usize,
         deadline: Instant,
-    ) -> Result<Vec<Neighbor>, EmbedError> {
-        remaining(Some(deadline))?;
-        if scope_ids.is_empty() || k == 0 {
-            return Ok(Vec::new());
+    ) -> QueryOutcome {
+        let deadline = deadline.min(now() + DEFAULT_QUERY_BUDGET);
+        if let Err(error) = self
+            .conn
+            .progress_handler(1000, Some(move || now() >= deadline))
+        {
+            return QueryOutcome::Degraded(DegradeReason::Error(error.to_string()));
         }
-        if scope_ids.len() > MAX_SCOPES {
-            return Err(EmbedError::Config(
-                "query accepts at most 32 Scopes".to_owned(),
-            ));
+        query(&self.conn, embedder, text, scope_ids, k, deadline)
+    }
+}
+
+impl QueryOutcome {
+    /// Convert similarity-ordered neighbors into untrusted, one-based RRF inputs.
+    pub fn into_external_candidates(self) -> Vec<ExternalCandidate> {
+        match self {
+            Self::Candidates(neighbors) => (1..=u32::MAX)
+                .zip(neighbors)
+                .map(|(rank, Neighbor { id, similarity })| ExternalCandidate {
+                    id,
+                    rank,
+                    similarity,
+                })
+                .collect(),
+            Self::Degraded(_) => Vec::new(),
         }
-        let model_id = embedder.model_id();
-        let dims = embedder.dims();
-        validate_model(model_id, dims)?;
-        let placeholders = vec!["?"; scope_ids.len()].join(", ");
-        let mut stmt = self.conn.prepare(&format!(
+    }
+}
+
+fn query(
+    conn: &Connection,
+    embedder: &dyn Embedder,
+    text: &str,
+    scope_ids: &[ScopeId],
+    k: usize,
+    deadline: Instant,
+) -> QueryOutcome {
+    let result = neighbors(conn, embedder, text, scope_ids, k.min(MAX_K), deadline);
+    if remaining(Some(deadline)).is_err() {
+        return QueryOutcome::Degraded(DegradeReason::Timeout);
+    }
+    match result {
+        Ok(neighbors) if neighbors.is_empty() => QueryOutcome::Degraded(DegradeReason::Empty),
+        Ok(neighbors) => QueryOutcome::Candidates(neighbors),
+        Err(EmbedError::Timeout) => QueryOutcome::Degraded(DegradeReason::Timeout),
+        Err(error) => QueryOutcome::Degraded(DegradeReason::Error(error.to_string())),
+    }
+}
+
+fn neighbors(
+    conn: &Connection,
+    embedder: &dyn Embedder,
+    text: &str,
+    scope_ids: &[ScopeId],
+    k: usize,
+    deadline: Instant,
+) -> Result<Vec<Neighbor>, EmbedError> {
+    remaining(Some(deadline))?;
+    if scope_ids.is_empty() || k == 0 {
+        return Ok(Vec::new());
+    }
+    if scope_ids.len() > MAX_SCOPES {
+        return Err(EmbedError::Config(
+            "query accepts at most 32 Scopes".to_owned(),
+        ));
+    }
+    let model_id = embedder.model_id();
+    let dims = embedder.dims();
+    validate_model(model_id, dims)?;
+    let placeholders = vec!["?"; scope_ids.len()].join(", ");
+    let mut stmt = conn.prepare(&format!(
             "SELECT id, vec FROM vectors WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders})"
         ))?;
-        let mut params = vec![
-            rusqlite::types::Value::Text(model_id.to_owned()),
-            rusqlite::types::Value::Integer(dims as i64),
-        ];
-        params.extend(
-            scope_ids
-                .iter()
-                .map(|scope| scope.as_str().to_owned().into()),
-        );
-        let mut rows = stmt.query(params_from_iter(params))?;
-        let Some(mut row) = rows.next()? else {
-            return Ok(Vec::new());
-        };
+    let mut params = vec![
+        rusqlite::types::Value::Text(model_id.to_owned()),
+        rusqlite::types::Value::Integer(dims as i64),
+    ];
+    params.extend(
+        scope_ids
+            .iter()
+            .map(|scope| scope.as_str().to_owned().into()),
+    );
+    let mut rows = stmt.query(params_from_iter(params))?;
+    let Some(mut row) = rows.next()? else {
+        return Ok(Vec::new());
+    };
 
-        remaining(Some(deadline))?;
-        let mut vectors = embedder.embed(&[text], Some(deadline))?;
-        remaining(Some(deadline))?;
-        check_batch(&vectors, 1)?;
-        let vector = &mut vectors[0];
-        normalize(vector, dims)?;
+    remaining(Some(deadline))?;
+    let mut vectors = embedder.embed(&[text], Some(deadline))?;
+    remaining(Some(deadline))?;
+    check_batch(&vectors, 1)?;
+    let vector = &mut vectors[0];
+    normalize(vector, dims)?;
 
-        let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
-        loop {
-            remaining(Some(deadline))?;
-            let id: String = row.get(0)?;
-            let blob = row
-                .get_ref(1)?
-                .as_blob()
-                .map_err(|error| EmbedError::Storage(error.to_string()))?;
-            if blob.len() % 4 != 0 || blob.len() / 4 != dims {
-                return Err(EmbedError::InvalidVector(
-                    "invalid stored vector length".to_owned(),
-                ));
-            }
-            let similarity = dot(vector, blob)?;
-            let position = neighbors.partition_point(|other| {
-                other.similarity > similarity || (other.similarity == similarity && other.id < id)
-            });
-            if position < k {
-                if neighbors.len() == k {
-                    neighbors.pop();
-                }
-                neighbors.insert(position, Neighbor { id, similarity });
-            }
-            let Some(next) = rows.next()? else {
-                break;
-            };
-            row = next;
+    let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
+    loop {
+        remaining(Some(deadline))?;
+        let id: String = row.get(0)?;
+        let blob = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|error| EmbedError::Storage(error.to_string()))?;
+        if blob.len() % 4 != 0 || blob.len() / 4 != dims {
+            return Err(EmbedError::InvalidVector(
+                "invalid stored vector length".to_owned(),
+            ));
         }
-        Ok(neighbors)
+        let similarity = dot(vector, blob)?;
+        let position = neighbors.partition_point(|other| {
+            other.similarity > similarity || (other.similarity == similarity && other.id < id)
+        });
+        if position < k {
+            if neighbors.len() == k {
+                neighbors.pop();
+            }
+            neighbors.insert(position, Neighbor { id, similarity });
+        }
+        let Some(next) = rows.next()? else {
+            break;
+        };
+        row = next;
     }
+    Ok(neighbors)
+}
+
+fn index_parent(path: &Path) -> Result<&Path, EmbedError> {
+    if path.file_name().is_none_or(|name| name != "vectors.db") {
+        return Err(EmbedError::Config(
+            "expected a path to vectors.db".to_owned(),
+        ));
+    }
+    // SQLite NOFOLLOW also rejects symlinked parent directories (for example /tmp on macOS).
+    Ok(path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new(".")))
 }
 
 fn dot(vector: &[f32], blob: &[u8]) -> Result<f64, EmbedError> {
@@ -442,4 +534,26 @@ fn prepare_file(path: &Path) -> Result<(), EmbedError> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod reader_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use cz_core::KernelConfig;
+    use cz_testkit::kernel_fixtures::temp_sim_kernel;
+
+    use super::{VectorIndex, VectorReader};
+
+    #[test]
+    fn open_existing_leaves_missing_index_absent() {
+        let (dir, _) = temp_sim_kernel(KernelConfig::for_db);
+        let path = dir.path().join("vectors.db");
+        assert!(VectorReader::open_existing(&path).unwrap().is_none());
+        assert!(!path.exists());
+
+        let writer = VectorIndex::open(&path).unwrap();
+        assert!(VectorReader::open_existing(&path).unwrap().is_some());
+        assert_eq!(writer.status().vector_count, 0);
+    }
 }

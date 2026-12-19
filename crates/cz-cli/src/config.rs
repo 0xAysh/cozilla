@@ -3,11 +3,14 @@
 use std::path::{Path, PathBuf};
 
 use cz_core::{
-    AuthorId, BrandConfig, ChannelName, Clock, EnsureScopeRequest, Entropy, Kernel, KernelConfig,
-    KernelError, RequestContext, ScopeChainRequest, ScopeId, SessionId, WorkspaceFs, WorkspaceRoot,
+    AuthorId, BrandConfig, ChannelName, Clock, EnsureScopeRequest, Entropy, ExternalCandidate,
+    Kernel, KernelConfig, KernelError, RequestContext, ScopeChainRequest, ScopeId, SessionId,
+    WorkspaceFs, WorkspaceRoot,
 };
+use cz_embed::SemanticQuery;
 
 use crate::auto_scope::{BindingSource, resolve_workspace_scope};
+use crate::embedding::EmbeddingConfig;
 use crate::pid_session::{
     current_parent_pid, read_pid_session_file, resolve_harness_pid_from, resolve_mem_home_from,
 };
@@ -51,6 +54,7 @@ pub struct LaunchBinding {
 /// Unified launch configuration parsed once at the process edge or constructed deterministically in tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchConfig {
+    pub(crate) embedding: Option<EmbeddingConfig>,
     /// Resolved `$MEM_HOME` directory.
     pub mem_home: PathBuf,
     /// Resolved SQLite database path.
@@ -95,6 +99,31 @@ pub struct LaunchConfig {
 }
 
 impl LaunchConfig {
+    pub(crate) fn semantic_candidates<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &self,
+        kernel: &Kernel<C, F, E>,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+        text: &str,
+    ) -> Result<Vec<ExternalCandidate>, KernelError> {
+        Ok(self.semantic_query()?.map_or_else(Vec::new, |query| {
+            query.candidates(kernel, ctx, scope_chain, text)
+        }))
+    }
+
+    pub(crate) fn semantic_query(&self) -> Result<Option<SemanticQuery>, KernelError> {
+        self.embedding
+            .as_ref()
+            .map(|config| {
+                Ok(SemanticQuery::new(
+                    self.mem_home.join("vectors.db"),
+                    config.embedder()?,
+                    config.timeout,
+                ))
+            })
+            .transpose()
+    }
+
     /// Load launch configuration from CLI overrides and the current process environment.
     ///
     /// This is the ONLY `std::env::var` / `std::env::current_dir` / `std::env::current_exe` call site in `cz-cli`.
@@ -182,6 +211,7 @@ impl LaunchConfig {
         let codex_home = non_empty(get_env("CODEX_HOME")).map(PathBuf::from);
 
         Ok(Self {
+            embedding: EmbeddingConfig::from_lookup(&get_env)?,
             mem_home,
             db_path,
             explicit_author,
@@ -206,6 +236,7 @@ impl LaunchConfig {
     /// Construct a minimal deterministic `LaunchConfig` for in-process tests.
     pub fn for_test(mem_home: PathBuf, db_path: PathBuf) -> Self {
         Self {
+            embedding: None,
             mem_home,
             db_path,
             explicit_author: None,

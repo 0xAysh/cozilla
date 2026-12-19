@@ -9,6 +9,7 @@ use cz_core::{
     RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SliceRequest,
     WorkspaceFs, WorkspaceSnapshot,
 };
+use cz_embed::SemanticQuery;
 
 /// Return the MCP `tools/list` schema array advertising the 5 `M2` tools (`MCP-01`).
 pub fn list_tools_json() -> Value {
@@ -225,6 +226,16 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
     tool_name: &str,
     raw_args: Value,
 ) -> Result<Value, KernelError> {
+    dispatch_with_semantic_query(kernel, ctx, tool_name, raw_args, None)
+}
+
+pub(crate) fn dispatch_with_semantic_query<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    tool_name: &str,
+    raw_args: Value,
+    semantic_query: Option<&SemanticQuery>,
+) -> Result<Value, KernelError> {
     // Reject caller-supplied `trust_tier` with ERR_PRIVILEGE_VIOLATION before serde (MCP-01, CON-07).
     if let Some(obj) = raw_args.as_object() {
         if obj.contains_key("trust_tier") {
@@ -245,6 +256,13 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 return Err(KernelError::InvalidInput("limit must be 1..=25".to_owned()));
             }
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
+            let external_candidates = semantic_query.map_or_else(Vec::new, |semantic| {
+                semantic.candidates(kernel, ctx, &scope_chain, &args.query)
+            });
+            let external_ids: Vec<_> = external_candidates
+                .iter()
+                .map(|candidate| candidate.id.clone())
+                .collect();
             let harness = CodingHarness::with_default_policy(kernel)?;
             let mut resp = harness.search(SearchRequest {
                 ctx: ctx.clone(),
@@ -256,7 +274,7 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 include_items: args.include_items,
                 verify_anchors: args.verify_anchors,
                 compact: args.compact,
-                external_candidates: Vec::new(),
+                external_candidates,
             })?;
             // Prefix Missing hit titles with `[STALE · MISSING] ` only in the MCP output layer (`CON-08`).
             for hit in &mut resp.hits {
@@ -267,11 +285,12 @@ pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                     }
                 }
             }
-            // `hybrid_used` is always `false` until `cz-embed` fusion lands in `M3` (`CON-08`).
+            // Only acknowledge hints for hits already revalidated and present in the response.
+            let hybrid_used = resp.hits.iter().any(|hit| external_ids.contains(&hit.id));
             Ok(json!({
                 "hits": resp.hits,
                 "total_candidates": resp.total_candidates,
-                "hybrid_used": false,
+                "hybrid_used": hybrid_used,
                 "trace_id": resp.trace_id,
             }))
         }

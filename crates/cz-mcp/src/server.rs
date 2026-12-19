@@ -6,8 +6,9 @@ use std::io::{BufRead, Write};
 use cz_core::{
     ChannelName, Clock, Entropy, Kernel, KernelError, RequestContext, SessionId, WorkspaceFs,
 };
+use cz_embed::SemanticQuery;
 
-use crate::tools::{dispatch_tool_call, list_tools_json};
+use crate::tools::{dispatch_with_semantic_query, list_tools_json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -29,6 +30,7 @@ pub struct McpServer<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
     kernel: &'a Kernel<C, F, E>,
     base_ctx: RequestContext,
     session_resolver: SessionResolver,
+    semantic_query: Option<SemanticQuery>,
     debug: bool,
 }
 
@@ -41,6 +43,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             kernel,
             base_ctx,
             session_resolver: resolver,
+            semantic_query: None,
             debug: false,
         })
     }
@@ -62,6 +65,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             kernel,
             base_ctx,
             session_resolver: resolver,
+            semantic_query: None,
             debug: false,
         })
     }
@@ -69,6 +73,12 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
     /// Enable or disable structured JSON diagnostics on `stderr` (never `stdout`, `MCP-04`).
     pub fn with_debug(mut self, enabled: bool) -> Self {
         self.debug = enabled;
+        self
+    }
+
+    /// Configure optional semantic lookup from the transport's launch settings (MCP-03).
+    pub fn with_semantic_query(mut self, query: Option<SemanticQuery>) -> Self {
+        self.semantic_query = query;
         self
     }
 
@@ -203,7 +213,13 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             .unwrap_or_else(|| json!({}));
         let ctx = self.current_context();
 
-        match dispatch_tool_call(self.kernel, &ctx, name, args) {
+        match dispatch_with_semantic_query(
+            self.kernel,
+            &ctx,
+            name,
+            args,
+            self.semantic_query.as_ref(),
+        ) {
             Ok(result_val) => {
                 let duration_ms = self
                     .kernel

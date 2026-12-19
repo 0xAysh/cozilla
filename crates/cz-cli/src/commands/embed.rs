@@ -1,0 +1,120 @@
+//! Explicit vector index maintenance (CON-11, SRC-05).
+
+use clap::Subcommand;
+use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
+use cz_embed::{EmbedError, EmbedStatus, Embedder, SyncReport, VectorIndex};
+use serde_json::json;
+
+use super::{CommandEnv, write_line};
+use crate::embedding::embed_error;
+
+/// Subcommands under `mem embed`.
+#[derive(Debug, Subcommand)]
+pub enum EmbedCommands {
+    /// Synchronize the index with the Kernel change log.
+    Sync {
+        /// Maximum number of change-log entries to process (default: all pending).
+        #[arg(long)]
+        max: Option<usize>,
+    },
+    /// Report whether embeddings are enabled and how far the index has caught up.
+    Status,
+    /// Reset the index and replay the change log with the configured model.
+    Rebuild,
+}
+
+pub(crate) fn cmd_embed<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    command: EmbedCommands,
+) -> Result<i32, KernelError> {
+    match command {
+        EmbedCommands::Status => status(env),
+        EmbedCommands::Sync { max } => {
+            if max == Some(0) {
+                return Err(KernelError::InvalidInput(
+                    "embed sync --max must be positive".to_owned(),
+                ));
+            }
+            update(env, |index, kernel, embedder| {
+                index.sync(kernel, embedder, max.unwrap_or(usize::MAX))
+            })
+        }
+        EmbedCommands::Rebuild => update(env, VectorIndex::rebuild),
+    }
+}
+
+fn status<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+) -> Result<i32, KernelError> {
+    let enabled = env.launch.embedding.is_some();
+    let status = if enabled {
+        let index = open_index(env)?;
+        index.status_with_kernel(env.kernel).map_err(embed_error)?
+    } else {
+        EmbedStatus::default()
+    };
+    let output = if env.as_json {
+        serde_json::to_string(&json!({
+            "enabled": enabled,
+            "model_id": status.model_id,
+            "dims": status.dims,
+            "last_seq": status.last_seq,
+            "vector_count": status.vector_count,
+            "pending": status.pending,
+        }))?
+    } else if enabled {
+        format!(
+            "Embeddings enabled, {} vectors, cursor {}, {} pending",
+            status.vector_count,
+            status.last_seq,
+            status.pending.unwrap_or_default()
+        )
+    } else {
+        "Embeddings disabled".to_owned()
+    };
+    write_line(env.io.stdout, &output)?;
+    Ok(0)
+}
+
+fn update<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    run: impl FnOnce(
+        &mut VectorIndex,
+        &Kernel<C, F, E>,
+        &dyn Embedder,
+    ) -> Result<SyncReport, EmbedError>,
+) -> Result<i32, KernelError> {
+    let config = env.launch.embedding.as_ref().ok_or_else(|| {
+        KernelError::InvalidInput(
+            "embeddings are disabled; set MEM_EMBED_BACKEND to hash or ollama".to_owned(),
+        )
+    })?;
+    let embedder = config.embedder()?;
+    let report = run(&mut open_index(env)?, env.kernel, embedder.as_ref()).map_err(embed_error)?;
+    let output = if env.as_json {
+        serde_json::to_string(&json!({
+            "enabled": true,
+            "model_id": embedder.model_id(),
+            "dims": embedder.dims(),
+            "processed": report.entries,
+            "upserted": report.upserted,
+            "deleted": report.deleted,
+            "last_seq": report.last_seq,
+        }))?
+    } else {
+        format!(
+            "Processed {} changes, upserted {}, deleted {}, cursor {}",
+            report.entries, report.upserted, report.deleted, report.last_seq
+        )
+    };
+    write_line(env.io.stdout, &output)?;
+    Ok(0)
+}
+
+fn open_index<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &CommandEnv<'_, '_, C, F, E>,
+) -> Result<VectorIndex, KernelError> {
+    let home = &env.launch.mem_home;
+    crate::init::ensure_mem_home(home)?;
+    VectorIndex::open(home.join("vectors.db")).map_err(embed_error)
+}

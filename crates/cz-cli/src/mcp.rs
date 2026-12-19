@@ -39,6 +39,7 @@ pub(crate) fn run_mcp_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
         _ => McpServer::new(kernel, ctx)?,
     }
-    .with_debug(launch.debug);
+    .with_debug(launch.debug)
+    .with_semantic_query(launch.semantic_query()?);
     server.serve_io(&mut io.stdin, &mut io.stdout)
 }

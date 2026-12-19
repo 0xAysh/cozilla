@@ -264,6 +264,7 @@ dependencies = [
  "clap",
  "cz-coding",
  "cz-core",
+ "cz-embed",
  "cz-mcp",
  "cz-testkit",
  "rustix",
@@ -325,6 +326,7 @@ version = "0.1.0"
 dependencies = [
  "cz-coding",
  "cz-core",
+ "cz-embed",
  "cz-testkit",
  "serde",
  "serde_json",

@@ -3,14 +3,16 @@
 mod embedder;
 mod index;
 mod ollama;
+mod semantic_query;
 
 pub use embedder::{Embedder, HashEmbedder};
 pub use index::{
     DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, DegradeReason, EmbedStatus, Neighbor, QueryOutcome,
-    SyncReport, VectorIndex,
+    SyncReport, VectorIndex, VectorReader,
 };
 
 pub use ollama::{EmbedConfig, OllamaEmbedder};
+pub use semantic_query::SemanticQuery;
 
 use cz_core::KernelError;
 use thiserror::Error;
@@ -43,5 +45,41 @@ impl From<rusqlite::Error> for EmbedError {
 impl From<std::io::Error> for EmbedError {
     fn from(error: std::io::Error) -> Self {
         Self::Storage(error.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cz_core::ExternalCandidate;
+
+    use super::{Neighbor, QueryOutcome};
+
+    #[test]
+    fn external_candidates_preserve_similarity_order_with_one_based_rank() {
+        let neighbors = vec![
+            Neighbor {
+                id: "second".to_owned(),
+                similarity: 0.9,
+            },
+            Neighbor {
+                id: "first".to_owned(),
+                similarity: 0.6,
+            },
+        ];
+        assert_eq!(
+            QueryOutcome::Candidates(neighbors).into_external_candidates(),
+            vec![
+                ExternalCandidate {
+                    id: "second".to_owned(),
+                    rank: 1,
+                    similarity: 0.9
+                },
+                ExternalCandidate {
+                    id: "first".to_owned(),
+                    rank: 2,
+                    similarity: 0.6
+                },
+            ]
+        );
     }
 }

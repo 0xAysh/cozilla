@@ -4,6 +4,7 @@ mod auto_scope;
 mod catchup;
 mod commands;
 mod config;
+mod embedding;
 mod hooks;
 mod init;
 mod io;
@@ -24,6 +25,7 @@ use cz_core::{
 };
 
 pub use crate::auto_scope::BindingSource;
+pub use crate::commands::embed::EmbedCommands;
 pub use crate::config::{CliOverrides, LaunchBinding, LaunchConfig};
 pub use crate::hooks::{HookEvent, parse_hook_stdin, run_hook_with_payload};
 pub use crate::init::Harness;
@@ -89,6 +91,11 @@ pub enum ScopeCommands {
 /// Supported `mem` subcommands.
 #[derive(Debug, Subcommand)]
 pub enum Commands {
+    /// Manage the optional local whole-record vector index.
+    Embed {
+        #[command(subcommand)]
+        command: EmbedCommands,
+    },
     /// Initialize `$MEM_HOME`, verify `mem`, report canonical binding, and optionally configure a harness (`CON-11`, `CLI-06a`).
     Init {
         /// Coding harness to configure at user level (`claude`, `codex`, `t3`).
@@ -461,6 +468,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
 
     match cli.command {
+        Commands::Embed { command } => commands::embed::cmd_embed(&mut env, command),
         Commands::Init { harness, print } => {
             init::cmd_init(env.launch, harness, print, env.as_json, env.io)
         }

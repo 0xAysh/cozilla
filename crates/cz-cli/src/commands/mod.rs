@@ -1,5 +1,6 @@
 //! `mem` CLI subcommand implementations (`CON-11`, `CLI-01`..`CLI-05`).
 
+pub(crate) mod embed;
 pub(crate) mod trace;
 
 use std::fs::File;
@@ -373,6 +374,9 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         .unwrap_or_default();
 
     let (ctx, scope_chain) = read_context(env, args.binding)?;
+    let external_candidates =
+        env.launch
+            .semantic_candidates(env.kernel, &ctx, &scope_chain, &prompt)?;
     let resp = CodingHarness::with_default_policy(env.kernel)?.run_gate(GateRequest {
         ctx,
         scope_chain,
@@ -382,7 +386,7 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         force_cold_refresh: args.force_cold,
         turn_id: None,
         turn_cursor: None,
-        external_candidates: Vec::new(),
+        external_candidates,
     })?;
 
     if env.as_json {
@@ -404,6 +408,9 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
     args: SearchArgs,
 ) -> Result<i32, KernelError> {
     let (ctx, scope_chain) = read_context(env, args.binding)?;
+    let external_candidates =
+        env.launch
+            .semantic_candidates(env.kernel, &ctx, &scope_chain, &args.query)?;
     let resp = env.kernel.search(SearchRequest {
         ctx,
         scope_chain,
@@ -414,7 +421,7 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         include_items: args.include_items,
         verify_anchors: false,
         compact: args.compact,
-        external_candidates: Vec::new(),
+        external_candidates,
     })?;
 
     if env.as_json {

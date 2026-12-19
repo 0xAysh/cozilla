@@ -15,24 +15,33 @@ pub trait Embedder: Send + Sync {
 /// Deterministic lexical feature hashing for offline tests and smoke runs.
 pub struct HashEmbedder {
     dims: usize,
+    model_id: String,
 }
 
 impl Default for HashEmbedder {
     fn default() -> Self {
-        Self { dims: 256 }
+        Self {
+            dims: 256,
+            model_id: "hash-fnv1a-v1".to_owned(),
+        }
     }
 }
 
 impl HashEmbedder {
     pub fn new(dims: usize) -> Result<Self, EmbedError> {
-        validate_model("hash-fnv1a-v1", dims)?;
-        Ok(Self { dims })
+        Self::with_model_id("hash-fnv1a-v1".to_owned(), dims)
+    }
+
+    /// Label the same deterministic adapter with the caller's configured model ID.
+    pub fn with_model_id(model_id: String, dims: usize) -> Result<Self, EmbedError> {
+        validate_model(&model_id, dims)?;
+        Ok(Self { dims, model_id })
     }
 }
 
 impl Embedder for HashEmbedder {
     fn model_id(&self) -> &str {
-        "hash-fnv1a-v1"
+        &self.model_id
     }
 
     fn dims(&self) -> usize {
