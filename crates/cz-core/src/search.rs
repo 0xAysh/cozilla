@@ -3,7 +3,8 @@
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::types::Value;
+use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use crate::error::KernelError;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
@@ -12,7 +13,8 @@ use crate::tokenizer::{
     fts5_phrase_for_compound, haystack_token_set, jaccard_similarity, lexical_word_set,
 };
 use crate::types::{
-    EpochMs, ExternalCandidate, HitSource, ScopeId, ScoringProfile, SearchHit, SessionId, TrustTier,
+    EpochMs, EventId, ExternalCandidate, HitSource, ItemId, ScopeId, ScoringProfile, SearchHit,
+    SessionId, TrustTier,
 };
 use crate::verify_invariant;
 
@@ -128,152 +130,49 @@ pub(crate) struct RetrieveOptions<'a> {
     pub exclude_session_id: Option<&'a SessionId>,
     pub exclude_pinned_items: bool,
     pub scoring: &'a ScoringProfile,
+    /// Validated out-of-core semantic candidates (`SRC-05`); empty = lexical-only.
+    pub external_candidates: &'a [ExternalCandidate],
 }
 
-/// Retrieve, score (`SRC-03`), and root-deduplicate (`SRC-04` step 1) candidates.
+/// One lexically retrieved row: an FTS5 hit (`fts = true`) or a substring-fallback hit.
+struct LexicalRow {
+    raw: RawCandidate,
+    fts: bool,
+}
+
+/// Retrieve, score (`SRC-03`, `SRC-05`), and root-deduplicate (`SRC-04` step 1) candidates.
 pub(crate) fn retrieve_scored_candidates(
     handle: &SandboxedReadHandle,
     opts: &RetrieveOptions<'_>,
 ) -> Result<Vec<ScoredCandidate>, KernelError> {
     let qt = extract_query_tokens(opts.query);
-    if qt.raw_terms.is_empty() && qt.code_tokens.is_empty() {
+    let has_lexical_query = !(qt.raw_terms.is_empty() && qt.code_tokens.is_empty());
+    if !has_lexical_query && opts.external_candidates.is_empty() {
         return Ok(Vec::new());
     }
 
-    let mut raw_candidates: Vec<ScoredCandidate> = Vec::new();
-    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let lexical = if has_lexical_query {
+        retrieve_lexical(handle, &qt, opts)?
+    } else {
+        Vec::new()
+    };
+    let external = revalidate_external_candidates(handle, opts)?;
+    let fusion = fuse_semantic(&lexical, external, opts.scoring.min_semantic_similarity);
 
-    // 1. Items retrieval (3 slots: tags=4.0, title=3.0, body=2.0).
-    // Apply Pin exclusion in SQL BEFORE LIMIT (`GAT-02`).
-    if opts.include_items {
-        let excl_pins_i = i64::from(opts.exclude_pinned_items);
-        let item_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, true)?;
-        let mut fts_item_count = 0usize;
-        if let Some(ref expr) = item_match {
-            let mut stmt = handle.prepare_trusted(TrustedSql(
-                "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
-                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at,
-                        bm25(items_fts, 0.0, 4.0, 3.0, 2.0) AS raw_bm25
-                 FROM items_fts f
-                 JOIN scoped_items i ON i.id = f.id
-                 WHERE items_fts MATCH ?1
-                   AND (?2 IS NULL OR i.kind = ?2)
-                   AND (?4 = 0 OR i.pinned = 0)
-                 ORDER BY raw_bm25 ASC, i.id ASC
-                 LIMIT ?3",
-            ))?;
-            let rows = stmt.query_map(
-                params![expr, opts.kind, FTS_CANDIDATE_LIMIT, excl_pins_i],
-                |r| map_item_row(r, true),
-            )?;
-            for row in rows {
-                let raw = row?;
-                if seen_ids.insert(raw.id.clone()) {
-                    fts_item_count += 1;
-                    raw_candidates.push(build_candidate(handle, raw, &qt, opts)?);
-                }
-            }
-        }
-
-        // Cold-start substring fallback for punctuation-heavy code_tokens (SRC-02).
-        if fts_item_count < FALLBACK_FTS_THRESHOLD && !qt.code_tokens.is_empty() {
-            let mut stmt = handle.prepare_trusted(TrustedSql(
-                "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
-                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
-                 FROM scoped_items i
-                 WHERE instr(lower(i.tags || ' ' || i.title), ?1) > 0
-                   AND (?2 IS NULL OR i.kind = ?2)
-                   AND (?4 = 0 OR i.pinned = 0)
-                 ORDER BY i.scope_depth ASC, i.updated_at DESC, i.id ASC
-                 LIMIT ?3",
-            ))?;
-            let mut fallback_added = 0usize;
-            for code_tok in qt.code_tokens.iter().take(FALLBACK_MAX_CODE_TOKENS) {
-                if fallback_added >= FALLBACK_CANDIDATE_CAP {
-                    break;
-                }
-                let rows = stmt.query_map(
-                    params![code_tok, opts.kind, FALLBACK_CANDIDATE_LIMIT, excl_pins_i],
-                    |r| map_item_row(r, false),
-                )?;
-                for row in rows {
-                    if fallback_added >= FALLBACK_CANDIDATE_CAP {
-                        break;
-                    }
-                    let raw = row?;
-                    if seen_ids.insert(raw.id.clone()) {
-                        raw_candidates.push(build_candidate(handle, raw, &qt, opts)?);
-                        fallback_added += 1;
-                    }
-                }
-            }
-        }
+    let mut raw_candidates: Vec<ScoredCandidate> =
+        Vec::with_capacity(lexical.len() + fusion.semantic_only.len());
+    for row in lexical {
+        let semantic_norm = fusion.semantic_norm_by_id.get(&row.raw.id).copied();
+        raw_candidates.push(build_candidate(handle, row.raw, &qt, opts, semantic_norm)?);
     }
-
-    // 2. Events retrieval (4 salience slots: entities=5.0, title=3.0, body=2.0, raw=0.5).
-    if opts.include_events {
-        let ev_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, false)?;
-        let excl_sid = opts.exclude_session_id.map(SessionId::as_str);
-        let mut fts_ev_count = 0usize;
-        if let Some(ref expr) = ev_match {
-            let mut stmt = handle.prepare_trusted(TrustedSql(
-                "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
-                        e.entities, e.title, e.body, e.event_time,
-                        bm25(events_fts, 0.0, 5.0, 3.0, 2.0, 0.5) AS raw_bm25
-                 FROM events_fts f
-                 JOIN scoped_events e ON e.id = f.id
-                 WHERE events_fts MATCH ?1
-                   AND (?2 IS NULL OR e.kind = ?2)
-                   AND (?3 IS NULL OR e.session_id IS NULL OR e.session_id != ?3)
-                 ORDER BY raw_bm25 ASC, e.id ASC
-                 LIMIT ?4",
-            ))?;
-            let rows = stmt.query_map(
-                params![expr, opts.kind, excl_sid, FTS_CANDIDATE_LIMIT],
-                |r| map_event_row(r, true),
-            )?;
-            for row in rows {
-                let raw = row?;
-                if seen_ids.insert(raw.id.clone()) {
-                    fts_ev_count += 1;
-                    raw_candidates.push(build_candidate(handle, raw, &qt, opts)?);
-                }
-            }
-        }
-
-        // Cold-start substring fallback for events (SRC-02).
-        if fts_ev_count < FALLBACK_FTS_THRESHOLD && !qt.code_tokens.is_empty() {
-            let mut stmt = handle.prepare_trusted(TrustedSql(
-                "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
-                        e.entities, e.title, e.body, e.event_time
-                 FROM scoped_events e
-                 WHERE instr(lower(e.entities || ' ' || e.title), ?1) > 0
-                   AND (?2 IS NULL OR e.kind = ?2)
-                   AND (?3 IS NULL OR e.session_id IS NULL OR e.session_id != ?3)
-                 ORDER BY e.scope_depth ASC, e.event_time DESC, e.id ASC
-                 LIMIT ?4",
-            ))?;
-            let mut fallback_added = 0usize;
-            for code_tok in qt.code_tokens.iter().take(FALLBACK_MAX_CODE_TOKENS) {
-                if fallback_added >= FALLBACK_CANDIDATE_CAP {
-                    break;
-                }
-                let rows = stmt.query_map(
-                    params![code_tok, opts.kind, excl_sid, FALLBACK_CANDIDATE_LIMIT],
-                    |r| map_event_row(r, false),
-                )?;
-                for row in rows {
-                    if fallback_added >= FALLBACK_CANDIDATE_CAP {
-                        break;
-                    }
-                    let raw = row?;
-                    if seen_ids.insert(raw.id.clone()) {
-                        raw_candidates.push(build_candidate(handle, raw, &qt, opts)?);
-                        fallback_added += 1;
-                    }
-                }
-            }
-        }
+    for (raw, semantic_norm) in fusion.semantic_only {
+        raw_candidates.push(build_candidate(
+            handle,
+            raw,
+            &qt,
+            opts,
+            Some(semantic_norm),
+        )?);
     }
 
     // Always-on security invariant (ENG-04): zero tainted hits.
@@ -319,6 +218,327 @@ pub(crate) fn retrieve_scored_candidates(
     let mut deduped: Vec<ScoredCandidate> = best_by_root.into_values().collect();
     deduped.sort_by(cmp_score_desc);
     Ok(deduped)
+}
+
+/// Scoped FTS5 retrieval plus the cold-start substring fallback (`SRC-01`, `SRC-02`).
+fn retrieve_lexical(
+    handle: &SandboxedReadHandle,
+    qt: &QueryTokens,
+    opts: &RetrieveOptions<'_>,
+) -> Result<Vec<LexicalRow>, KernelError> {
+    let mut lexical: Vec<LexicalRow> = Vec::new();
+    let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+
+    // 1. Items retrieval (3 slots: tags=4.0, title=3.0, body=2.0).
+    // Apply Pin exclusion in SQL BEFORE LIMIT (`GAT-02`).
+    if opts.include_items {
+        let excl_pins_i = i64::from(opts.exclude_pinned_items);
+        let item_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, true)?;
+        let mut fts_item_count = 0usize;
+        if let Some(ref expr) = item_match {
+            let mut stmt = handle.prepare_trusted(TrustedSql(
+                "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
+                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at,
+                        bm25(items_fts, 0.0, 4.0, 3.0, 2.0) AS raw_bm25
+                 FROM items_fts f
+                 JOIN scoped_items i ON i.id = f.id
+                 WHERE items_fts MATCH ?1
+                   AND (?2 IS NULL OR i.kind = ?2)
+                   AND (?4 = 0 OR i.pinned = 0)
+                 ORDER BY raw_bm25 ASC, i.id ASC
+                 LIMIT ?3",
+            ))?;
+            let rows = stmt.query_map(
+                params![expr, opts.kind, FTS_CANDIDATE_LIMIT, excl_pins_i],
+                |r| map_item_row(r, true),
+            )?;
+            for row in rows {
+                let raw = row?;
+                if seen_ids.insert(raw.id.clone()) {
+                    fts_item_count += 1;
+                    lexical.push(LexicalRow { raw, fts: true });
+                }
+            }
+        }
+
+        // Cold-start substring fallback for punctuation-heavy code_tokens (SRC-02).
+        if fts_item_count < FALLBACK_FTS_THRESHOLD && !qt.code_tokens.is_empty() {
+            let mut stmt = handle.prepare_trusted(TrustedSql(
+                "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
+                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
+                 FROM scoped_items i
+                 WHERE instr(lower(i.tags || ' ' || i.title), ?1) > 0
+                   AND (?2 IS NULL OR i.kind = ?2)
+                   AND (?4 = 0 OR i.pinned = 0)
+                 ORDER BY i.scope_depth ASC, i.updated_at DESC, i.id ASC
+                 LIMIT ?3",
+            ))?;
+            let mut fallback_added = 0usize;
+            for code_tok in qt.code_tokens.iter().take(FALLBACK_MAX_CODE_TOKENS) {
+                if fallback_added >= FALLBACK_CANDIDATE_CAP {
+                    break;
+                }
+                let rows = stmt.query_map(
+                    params![code_tok, opts.kind, FALLBACK_CANDIDATE_LIMIT, excl_pins_i],
+                    |r| map_item_row(r, false),
+                )?;
+                for row in rows {
+                    if fallback_added >= FALLBACK_CANDIDATE_CAP {
+                        break;
+                    }
+                    let raw = row?;
+                    if seen_ids.insert(raw.id.clone()) {
+                        lexical.push(LexicalRow { raw, fts: false });
+                        fallback_added += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Events retrieval (4 salience slots: entities=5.0, title=3.0, body=2.0, raw=0.5).
+    if opts.include_events {
+        let ev_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, false)?;
+        let excl_sid = opts.exclude_session_id.map(SessionId::as_str);
+        let mut fts_ev_count = 0usize;
+        if let Some(ref expr) = ev_match {
+            let mut stmt = handle.prepare_trusted(TrustedSql(
+                "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
+                        e.entities, e.title, e.body, e.event_time,
+                        bm25(events_fts, 0.0, 5.0, 3.0, 2.0, 0.5) AS raw_bm25
+                 FROM events_fts f
+                 JOIN scoped_events e ON e.id = f.id
+                 WHERE events_fts MATCH ?1
+                   AND (?2 IS NULL OR e.kind = ?2)
+                   AND (?3 IS NULL OR e.session_id IS NULL OR e.session_id != ?3)
+                 ORDER BY raw_bm25 ASC, e.id ASC
+                 LIMIT ?4",
+            ))?;
+            let rows = stmt.query_map(
+                params![expr, opts.kind, excl_sid, FTS_CANDIDATE_LIMIT],
+                |r| map_event_row(r, true),
+            )?;
+            for row in rows {
+                let raw = row?;
+                if seen_ids.insert(raw.id.clone()) {
+                    fts_ev_count += 1;
+                    lexical.push(LexicalRow { raw, fts: true });
+                }
+            }
+        }
+
+        // Cold-start substring fallback for events (SRC-02).
+        if fts_ev_count < FALLBACK_FTS_THRESHOLD && !qt.code_tokens.is_empty() {
+            let mut stmt = handle.prepare_trusted(TrustedSql(
+                "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
+                        e.entities, e.title, e.body, e.event_time
+                 FROM scoped_events e
+                 WHERE instr(lower(e.entities || ' ' || e.title), ?1) > 0
+                   AND (?2 IS NULL OR e.kind = ?2)
+                   AND (?3 IS NULL OR e.session_id IS NULL OR e.session_id != ?3)
+                 ORDER BY e.scope_depth ASC, e.event_time DESC, e.id ASC
+                 LIMIT ?4",
+            ))?;
+            let mut fallback_added = 0usize;
+            for code_tok in qt.code_tokens.iter().take(FALLBACK_MAX_CODE_TOKENS) {
+                if fallback_added >= FALLBACK_CANDIDATE_CAP {
+                    break;
+                }
+                let rows = stmt.query_map(
+                    params![code_tok, opts.kind, excl_sid, FALLBACK_CANDIDATE_LIMIT],
+                    |r| map_event_row(r, false),
+                )?;
+                for row in rows {
+                    if fallback_added >= FALLBACK_CANDIDATE_CAP {
+                        break;
+                    }
+                    let raw = row?;
+                    if seen_ids.insert(raw.id.clone()) {
+                        lexical.push(LexicalRow { raw, fts: false });
+                        fallback_added += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(lexical)
+}
+
+/// SQLite bind slots used for IDs in one revalidation chunk (`?3..?62`; `?1`/`?2` are filters), so
+/// every statement stays under the sandbox's `SQLITE_LIMIT_VARIABLE_NUMBER = 64` (`SBX-01`).
+const EXTERNAL_ID_CHUNK: usize = 60;
+
+/// Revalidate external `Item` IDs through `scoped_items` with the lexical path's filters (`RT-43`).
+const EXTERNAL_ITEMS_SQL: TrustedSql = TrustedSql(
+    "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
+            i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
+     FROM scoped_items i
+     WHERE i.id IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
+       AND (?1 IS NULL OR i.kind = ?1)
+       AND (?2 = 0 OR i.pinned = 0)",
+);
+
+/// Revalidate external `Event` IDs through `scoped_events` with the lexical path's filters (`RT-43`).
+const EXTERNAL_EVENTS_SQL: TrustedSql = TrustedSql(
+    "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
+            e.entities, e.title, e.body, e.event_time
+     FROM scoped_events e
+     WHERE e.id IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
+       AND (?1 IS NULL OR e.kind = ?1)
+       AND (?2 IS NULL OR e.session_id IS NULL OR e.session_id != ?2)",
+);
+
+/// Fetch every external candidate ONLY through the per-request `SandboxedReadHandle`, applying the
+/// same `include_*`, `kind`, Pin and caller-session filters as the lexical path (`SRC-05`, `RT-43`).
+///
+/// Unparseable, nonexistent, out-of-scope, tainted, quarantined, retired, shadowed, tombstoned and
+/// purged IDs are simply not returned, so they are dropped without any observable difference.
+fn revalidate_external_candidates<'c>(
+    handle: &SandboxedReadHandle,
+    opts: &RetrieveOptions<'c>,
+) -> Result<Vec<(RawCandidate, &'c ExternalCandidate)>, KernelError> {
+    if opts.external_candidates.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut by_id: BTreeMap<&str, &'c ExternalCandidate> = BTreeMap::new();
+    let mut event_ids: Vec<&str> = Vec::new();
+    let mut item_ids: Vec<&str> = Vec::new();
+    for cand in opts.external_candidates {
+        let id = cand.id.as_str();
+        if opts.include_events && EventId::parse(id).is_ok() {
+            event_ids.push(id);
+        } else if opts.include_items && ItemId::parse(id).is_ok() {
+            item_ids.push(id);
+        } else {
+            continue;
+        }
+        by_id.insert(id, cand);
+    }
+
+    let mut rows: Vec<RawCandidate> = Vec::new();
+    let kind = opts.kind.map_or(Value::Null, |k| Value::Text(k.to_owned()));
+    if !item_ids.is_empty() {
+        let mut stmt = handle.prepare_trusted(EXTERNAL_ITEMS_SQL)?;
+        let excl_pins = Value::Integer(i64::from(opts.exclude_pinned_items));
+        for chunk in item_ids.chunks(EXTERNAL_ID_CHUNK) {
+            let binds = chunk_binds(kind.clone(), excl_pins.clone(), chunk);
+            for row in stmt.query_map(params_from_iter(binds), |r| map_item_row(r, false))? {
+                rows.push(row?);
+            }
+        }
+    }
+    if !event_ids.is_empty() {
+        let mut stmt = handle.prepare_trusted(EXTERNAL_EVENTS_SQL)?;
+        let excl_sid = opts
+            .exclude_session_id
+            .map_or(Value::Null, |sid| Value::Text(sid.as_str().to_owned()));
+        for chunk in event_ids.chunks(EXTERNAL_ID_CHUNK) {
+            let binds = chunk_binds(kind.clone(), excl_sid.clone(), chunk);
+            for row in stmt.query_map(params_from_iter(binds), |r| map_event_row(r, false))? {
+                rows.push(row?);
+            }
+        }
+    }
+
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| {
+            let cand = by_id.get(raw.id.as_str()).copied()?;
+            Some((raw, cand))
+        })
+        .collect())
+}
+
+/// `[?1, ?2, ids..., NULL padding]` for one revalidation chunk (`NULL` never matches `IN`).
+fn chunk_binds(first: Value, second: Value, ids: &[&str]) -> Vec<Value> {
+    let mut binds = Vec::with_capacity(2 + EXTERNAL_ID_CHUNK);
+    binds.push(first);
+    binds.push(second);
+    binds.extend(ids.iter().map(|id| Value::Text((*id).to_owned())));
+    binds.resize(2 + EXTERNAL_ID_CHUNK, Value::Null);
+    binds
+}
+
+/// RRF smoothing constant and fusion weights (`SRC-05`).
+const RRF_K: f64 = 60.0;
+const W_LEX: f64 = 1.0;
+const W_VEC: f64 = 1.0;
+/// Share of `sem_norm` given to normalized RRF; the rest is raw `similarity` (`SRC-05`).
+const RRF_SHARE: f64 = 0.65;
+const SIMILARITY_SHARE: f64 = 0.35;
+
+/// Output of RRF fusion: `sem_norm` for externally matched lexical rows, and the semantic-only rows.
+struct SemanticFusion {
+    semantic_norm_by_id: BTreeMap<String, f64>,
+    semantic_only: Vec<(RawCandidate, f64)>,
+}
+
+/// Reciprocal Rank Fusion of revalidated external candidates with the lexical ranking (`SRC-05`).
+///
+/// `r_lex` ranks lexical rows by `(FTS5 before fallback, bm25_norm DESC, id ASC)`; `r_vec` ranks the
+/// surviving external candidates (after revalidation and the `min_semantic_similarity` drop of
+/// semantic-only ones) by `(rank ASC, id ASC)`, so a dropped ID never shifts another's rank.
+fn fuse_semantic(
+    lexical: &[LexicalRow],
+    external: Vec<(RawCandidate, &ExternalCandidate)>,
+    min_semantic_similarity: f64,
+) -> SemanticFusion {
+    let mut fusion = SemanticFusion {
+        semantic_norm_by_id: BTreeMap::new(),
+        semantic_only: Vec::new(),
+    };
+    if external.is_empty() {
+        return fusion;
+    }
+
+    let mut lex_order: Vec<(bool, f64, &str)> = lexical
+        .iter()
+        .map(|row| (!row.fts, bm25_norm(row.raw.raw_bm25), row.raw.id.as_str()))
+        .collect();
+    lex_order.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| b.1.total_cmp(&a.1))
+            .then_with(|| a.2.cmp(b.2))
+    });
+    let r_lex: BTreeMap<&str, usize> = lex_order
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, id))| (*id, i + 1))
+        .collect();
+
+    let mut survivors: Vec<(RawCandidate, &ExternalCandidate)> = external
+        .into_iter()
+        .filter(|(raw, cand)| {
+            r_lex.contains_key(raw.id.as_str()) || cand.similarity >= min_semantic_similarity
+        })
+        .collect();
+    survivors.sort_by(|a, b| a.1.rank.cmp(&b.1.rank).then_with(|| a.1.id.cmp(&b.1.id)));
+
+    let rrf_max = 1.0 / (RRF_K + 1.0) + 1.0 / (RRF_K + 1.0);
+    for (i, (raw, cand)) in survivors.into_iter().enumerate() {
+        let r_vec = (i + 1) as f64;
+        let lex_rank = r_lex.get(raw.id.as_str()).copied();
+        let mut rrf_raw = 0.0;
+        if let Some(r) = lex_rank {
+            rrf_raw += W_LEX / (RRF_K + r as f64);
+        }
+        rrf_raw += W_VEC / (RRF_K + r_vec);
+        let semantic_norm =
+            (rrf_raw / rrf_max * RRF_SHARE + SIMILARITY_SHARE * cand.similarity).min(1.0);
+        if lex_rank.is_some() {
+            fusion.semantic_norm_by_id.insert(raw.id, semantic_norm);
+        } else {
+            fusion.semantic_only.push((raw, semantic_norm));
+        }
+    }
+    fusion
+}
+
+/// `SRC-03` step 1: positive-is-better BM25 normalization of a raw (negative) FTS5 score.
+fn bm25_norm(raw_bm25: f64) -> f64 {
+    let bm25_mag = (-raw_bm25).max(0.0);
+    bm25_mag / (bm25_mag + 4.0)
 }
 
 /// Apply greedy lexical MMR diversification over index space (`SRC-04` step 2).
@@ -563,6 +783,7 @@ fn build_candidate(
     raw: RawCandidate,
     qt: &QueryTokens,
     opts: &RetrieveOptions<'_>,
+    semantic_norm: Option<f64>,
 ) -> Result<ScoredCandidate, KernelError> {
     let scope_id = ScopeId::parse(raw.scope_raw)?;
     let scope_depth = usize::try_from(raw.depth_i.max(0)).unwrap_or(0);
@@ -584,6 +805,7 @@ fn build_candidate(
 
     let breakdown = compute_score(
         raw.raw_bm25,
+        semantic_norm,
         &haystack,
         qt,
         scope_depth,
@@ -641,17 +863,19 @@ fn kind_bonus(profile: &ScoringProfile, source: HitSource, kind: &str) -> f64 {
     }
 }
 
-/// Exact positive-is-better `SRC-03` scoring formula.
+/// Exact positive-is-better `SRC-03` scoring formula; an externally matched candidate uses
+/// `max(bm25_norm, sem_norm)` in place of `bm25_norm` (`SRC-05`).
 fn compute_score(
     raw_bm25: f64,
+    semantic_norm: Option<f64>,
     haystack: &BTreeSet<String>,
     qt: &QueryTokens,
     scope_depth: usize,
     kind_bonus: f64,
     trust_tier: TrustTier,
 ) -> ScoreBreakdown {
-    let bm25_mag = (-raw_bm25).max(0.0);
-    let bm25_norm = bm25_mag / (bm25_mag + 4.0);
+    let lexical_norm = bm25_norm(raw_bm25);
+    let bm25_norm = semantic_norm.map_or(lexical_norm, |s| lexical_norm.max(s));
 
     let has_code_hit = qt
         .code_tokens

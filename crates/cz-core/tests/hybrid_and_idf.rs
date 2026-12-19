@@ -4,11 +4,18 @@
 //! (`SRC-05`, `RT-43`) and scope-local BM25 IDF (`SRC-06`, `RT-43b`).
 
 mod hybrid {
+    use std::collections::BTreeSet;
+
     use cz_core::{
-        ExternalCandidate, KernelConfig, KernelError, RecallCandidatesRequest, RequestContext,
-        ScopeChainRequest, SearchRequest,
+        AuthorId, ChannelName, Clock, EventId, ExternalCandidate, ForgetMode, IngestRequest,
+        ItemId, KernelConfig, KernelError, RecallCandidatesRequest, RequestContext,
+        ScopeChainRequest, ScopeId, SearchHit, SearchRequest, SessionId, TombstoneTarget,
     };
-    use cz_testkit::kernel_fixtures::{SimKernel, chain, ctx, ensure_scope, temp_sim_kernel};
+    use cz_testkit::kernel_fixtures::{
+        SimKernel, approval, chain, ctx, ctx_on_channel, ensure_scope, item_request,
+        save_item_after, temp_sim_kernel,
+    };
+    use serde_json::json;
     use tempfile::TempDir;
 
     fn open() -> (TempDir, SimKernel) {
@@ -125,6 +132,734 @@ mod hybrid {
                 sixty_four,
             ))
             .unwrap();
+    }
+
+    fn assert_close(actual: f64, expected: f64, label: &str) {
+        assert!(
+            (actual - expected).abs() < 1e-12,
+            "{label}: expected {expected}, got {actual}"
+        );
+    }
+
+    #[test]
+    fn paraphrase_query_with_zero_lexical_overlap_recalls_semantic_candidate_above_threshold() {
+        let (_dir, kernel) = open();
+        ensure_scope(&kernel, "repo:active", None);
+        let c = ctx(None, chain("repo:active", &[]));
+        let id = save_item_after(
+            &kernel,
+            2,
+            item_request(&c, "repo:active", "Cap JWT refresh retries at two"),
+        );
+        let query = "why did postgres exhaust connections";
+
+        // Lexical-only: zero overlap, zero hits.
+        let lexical = kernel
+            .search(search_req(&c, chain("repo:active", &[]), query, Vec::new()))
+            .unwrap();
+        assert!(lexical.hits.is_empty(), "{:?}", lexical.hits);
+
+        // Semantic-only at r_vec = 1, similarity 0.60 (SRC-05):
+        // rrf_raw = 1/61; sem_norm = (1/61)/(2/61) * 0.65 + 0.35 * 0.60 = 0.325 + 0.21 = 0.535;
+        // score = 0.60 * 0.535 + entity 0 + scope_bonus 0.15/(1+0) + kind 0 = 0.471 (trusted).
+        let hybrid = kernel
+            .search(search_req(
+                &c,
+                chain("repo:active", &[]),
+                query,
+                vec![ext(id.as_str(), 1, 0.60)],
+            ))
+            .unwrap();
+        assert_eq!(hybrid.hits.len(), 1);
+        let hit = &hybrid.hits[0];
+        assert_eq!(hit.id, id.as_str());
+        assert_close(hit.bm25_norm, 0.535, "bm25_norm");
+        assert_close(hit.score, 0.471, "score");
+        assert_eq!(hit.raw_bm25, 0.0);
+        assert_eq!(hit.entity_boost, 0.0);
+
+        let recall = kernel
+            .retrieve_recall_candidates(recall_req(
+                &c,
+                chain("repo:active", &[]),
+                query,
+                vec![ext(id.as_str(), 1, 0.60)],
+            ))
+            .unwrap();
+        assert_eq!(recall.candidates.len(), 1);
+        assert_close(recall.candidates[0].hit.score, 0.471, "recall score");
+
+        // r_vec is the position among surviving external candidates, not the sidecar's raw rank.
+        let far_rank = kernel
+            .search(search_req(
+                &c,
+                chain("repo:active", &[]),
+                query,
+                vec![
+                    ext("it_01J8ZZZZZZZZZZZZZZZZZZZZZZ", 3, 0.99),
+                    ext(id.as_str(), 7, 0.60),
+                ],
+            ))
+            .unwrap();
+        assert_eq!(far_rank.hits, hybrid.hits);
+
+        // Exactly at the 0.55 floor is kept; below it a semantic-only candidate is dropped.
+        let at_floor = kernel
+            .search(search_req(
+                &c,
+                chain("repo:active", &[]),
+                query,
+                vec![ext(id.as_str(), 1, 0.55)],
+            ))
+            .unwrap();
+        assert_eq!(at_floor.hits.len(), 1);
+        for low in [0.5499, 0.0] {
+            let below = kernel
+                .search(search_req(
+                    &c,
+                    chain("repo:active", &[]),
+                    query,
+                    vec![ext(id.as_str(), 1, low)],
+                ))
+                .unwrap();
+            assert!(below.hits.is_empty(), "similarity {low}: {:?}", below.hits);
+            let below = kernel
+                .retrieve_recall_candidates(recall_req(
+                    &c,
+                    chain("repo:active", &[]),
+                    query,
+                    vec![ext(id.as_str(), 1, low)],
+                ))
+                .unwrap();
+            assert!(below.candidates.is_empty());
+        }
+    }
+
+    #[test]
+    fn rrf_fusion_matches_src05_literals_and_lifts_a_both_matched_candidate() {
+        let (_dir, kernel) = open();
+        ensure_scope(&kernel, "repo:solo", None);
+        ensure_scope(&kernel, "repo:pair", None);
+
+        // Lexical rank 1 + vector rank 1 (both terms): rrf_raw = 2/61, so
+        // sem_norm = min(1, (2/61)/(2/61) * 0.65 + 0.35 * 0.80) = 0.65 + 0.28 = 0.93.
+        let solo_ctx = ctx(None, chain("repo:solo", &[]));
+        let solo = save_item_after(
+            &kernel,
+            2,
+            item_request(&solo_ctx, "repo:solo", "Retry budget for refresh tokens"),
+        );
+        let lexical = kernel
+            .search(search_req(
+                &solo_ctx,
+                chain("repo:solo", &[]),
+                "refresh",
+                Vec::new(),
+            ))
+            .unwrap();
+        assert_eq!(lexical.hits.len(), 1);
+        assert!(lexical.hits[0].bm25_norm < 0.93, "{:?}", lexical.hits[0]);
+        let fused = kernel
+            .search(search_req(
+                &solo_ctx,
+                chain("repo:solo", &[]),
+                "refresh",
+                vec![ext(solo.as_str(), 1, 0.80)],
+            ))
+            .unwrap();
+        assert_eq!(fused.hits.len(), 1);
+        assert_close(fused.hits[0].bm25_norm, 0.93, "both-matched sem_norm");
+        // Raw FTS5 evidence and every other score term are unchanged by fusion.
+        assert_eq!(fused.hits[0].raw_bm25, lexical.hits[0].raw_bm25);
+        assert_eq!(fused.hits[0].entity_boost, lexical.hits[0].entity_boost);
+        assert_close(
+            fused.hits[0].score - lexical.hits[0].score,
+            0.60 * (0.93 - lexical.hits[0].bm25_norm),
+            "score delta",
+        );
+        // The ceiling: (2/61)/(2/61) * 0.65 + 0.35 * 1.0 = 1.0 (the `min(1.0)` is only a float guard).
+        let capped = kernel
+            .search(search_req(
+                &solo_ctx,
+                chain("repo:solo", &[]),
+                "refresh",
+                vec![ext(solo.as_str(), 1, 1.0)],
+            ))
+            .unwrap();
+        assert_close(capped.hits[0].bm25_norm, 1.0, "capped sem_norm");
+
+        // Two lexically identical Items tie on score and order by id ASC; an external hint on the
+        // second (r_lex = 2, r_vec = 1, similarity 0.60) lifts it above its lexical-only twin:
+        // sem_norm = (1/62 + 1/61)/(2/61) * 0.65 + 0.35 * 0.60 = 0.854758064516129.
+        let pair_ctx = ctx(None, chain("repo:pair", &[]));
+        let first = save_item_after(
+            &kernel,
+            2,
+            item_request(&pair_ctx, "repo:pair", "Session cookie rotation"),
+        );
+        let second = save_item_after(
+            &kernel,
+            2,
+            item_request(&pair_ctx, "repo:pair", "Session cookie rotation"),
+        );
+        assert!(first.as_str() < second.as_str());
+        let lexical = kernel
+            .search(search_req(
+                &pair_ctx,
+                chain("repo:pair", &[]),
+                "rotation",
+                Vec::new(),
+            ))
+            .unwrap();
+        let ids: Vec<&str> = lexical.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![first.as_str(), second.as_str()]);
+        assert_eq!(lexical.hits[0].score, lexical.hits[1].score);
+
+        let fused = kernel
+            .search(search_req(
+                &pair_ctx,
+                chain("repo:pair", &[]),
+                "rotation",
+                vec![ext(second.as_str(), 1, 0.60)],
+            ))
+            .unwrap();
+        let ids: Vec<&str> = fused.hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![second.as_str(), first.as_str()]);
+        assert_close(
+            fused.hits[0].bm25_norm,
+            0.854_758_064_516_129,
+            "pair sem_norm",
+        );
+        assert!(fused.hits[0].score > fused.hits[1].score);
+        // The lexical-only twin is scored bit-identically to the lexical-only search.
+        assert_eq!(fused.hits[1], lexical.hits[0]);
+    }
+
+    /// Lexical-only scores frozen from the pre-`SRC-05` implementation (commit `a68c376`, before
+    /// fusion existed): an empty `external_candidates` list must reproduce them bit for bit.
+    #[test]
+    fn empty_external_candidates_reproduce_pre_fusion_scores_bit_for_bit() {
+        let (_dir, kernel) = open();
+        ensure_scope(&kernel, "repo:lit", None);
+        let c = ctx(None, chain("repo:lit", &[]));
+        for (title, tags) in [
+            ("Refresh token rotation policy", "auth rotation"),
+            ("Rotation of signing keys", "crypto"),
+            ("Refresh budget for retries", "retry"),
+            ("Unrelated cache note", "cache"),
+        ] {
+            save_item_after(
+                &kernel,
+                2,
+                cz_core::SaveItemRequest {
+                    tags: tags.to_owned(),
+                    ..item_request(&c, "repo:lit", title)
+                },
+            );
+        }
+        let hits = kernel
+            .search(search_req(
+                &c,
+                chain("repo:lit", &[]),
+                "refresh token rotation",
+                Vec::new(),
+            ))
+            .unwrap()
+            .hits;
+        let observed: Vec<(String, f64, f64, f64)> = hits
+            .iter()
+            .map(|h| (h.title.clone(), h.score, h.bm25_norm, h.raw_bm25))
+            .collect();
+        let expected: Vec<(String, f64, f64, f64)> = vec![
+            (
+                "Refresh token rotation policy".to_owned(),
+                0.511_909_587_804_979_7,
+                0.269_849_313_008_299_5,
+                -1.478_321_216_789_415,
+            ),
+            (
+                "Rotation of signing keys".to_owned(),
+                0.216_666_931_900_194_26,
+                4.420_558_793_528_682e-7,
+                -1.768_224_299_065_420_4e-6,
+            ),
+            (
+                "Refresh budget for retries".to_owned(),
+                0.216_666_931_900_194_26,
+                4.420_558_793_528_682e-7,
+                -1.768_224_299_065_420_4e-6,
+            ),
+        ];
+        assert_eq!(observed, expected);
+    }
+
+    // ---------------------------------------------------------------------------------------
+    // RT-43: every unauthorized external id is dropped with zero existence oracle.
+    // ---------------------------------------------------------------------------------------
+
+    /// Query sharing zero terms with every seeded row, so only external candidates can surface.
+    const NO_OVERLAP_QUERY: &str = "zebra quantum lattice";
+    const SESSION: &str = "sess_me";
+
+    /// `repo:active` <- `repo:child` (primary), plus sibling root `repo:other` in the binding.
+    struct World {
+        _dir: TempDir,
+        kernel: SimKernel,
+        ctx: RequestContext,
+        visible: ItemId,
+    }
+
+    fn world() -> World {
+        let (dir, kernel) = open();
+        ensure_scope(&kernel, "repo:active", None);
+        ensure_scope(&kernel, "repo:child", Some("repo:active"));
+        ensure_scope(&kernel, "repo:other", None);
+        let ctx = ctx(Some(SESSION), chain("repo:child", &["repo:other"]));
+        let visible = save_item_after(
+            &kernel,
+            2,
+            item_request(&ctx, "repo:child", "Visible control decision"),
+        );
+        World {
+            _dir: dir,
+            kernel,
+            ctx,
+            visible,
+        }
+    }
+
+    fn primary() -> ScopeChainRequest {
+        chain("repo:child", &[])
+    }
+
+    fn ingest_event(
+        w: &World,
+        scope: &str,
+        channel: &str,
+        session: Option<&str>,
+        kind: &str,
+        title: &str,
+    ) -> EventId {
+        w.kernel.clock().advance_ms(2);
+        w.kernel
+            .ingest(vec![IngestRequest {
+                scope: ScopeId::parse(scope).unwrap(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse(channel).unwrap(),
+                event_time: w.kernel.clock().now_ms(),
+                author: AuthorId::parse("alice:human").unwrap(),
+                session_id: session.map(|s| SessionId::parse(s).unwrap()),
+                bound_session_id: None,
+                external_ref: None,
+                entities: String::new(),
+                title: title.to_owned(),
+                body: format!("Body for {title}"),
+                raw: String::new(),
+                kind: kind.to_owned(),
+                root_id: None,
+                meta: json!({}),
+            }])
+            .unwrap()[0]
+            .event_id
+            .clone()
+            .unwrap()
+    }
+
+    /// Everything a caller can observe from one recall response.
+    type RecallView = Vec<(SearchHit, BTreeSet<String>, Vec<String>)>;
+
+    fn recall_view(w: &World, req: RecallCandidatesRequest) -> RecallView {
+        w.kernel
+            .retrieve_recall_candidates(req)
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|c| (c.hit, c.word_set, c.citation_tokens))
+            .collect()
+    }
+
+    fn search_view(w: &World, req: SearchRequest) -> (Vec<SearchHit>, usize) {
+        let resp = w.kernel.search(req).unwrap();
+        (resp.hits, resp.total_candidates)
+    }
+
+    /// External list with `probe` at rank 1 and the always-visible control at rank 2.
+    fn probe_list(w: &World, probe: &str) -> Vec<ExternalCandidate> {
+        vec![ext(probe, 1, 0.90), ext(w.visible.as_str(), 2, 0.90)]
+    }
+
+    fn control_list(w: &World) -> Vec<ExternalCandidate> {
+        vec![ext(w.visible.as_str(), 2, 0.90)]
+    }
+
+    /// `probe` surfaces through both seams under `scope_chain` (positive control).
+    fn assert_surfaces(w: &World, scope_chain: &ScopeChainRequest, probe: &str) {
+        let (hits, _) = search_view(
+            w,
+            search_req(
+                &w.ctx,
+                scope_chain.clone(),
+                NO_OVERLAP_QUERY,
+                probe_list(w, probe),
+            ),
+        );
+        assert!(
+            hits.iter().any(|h| h.id == probe),
+            "{probe} must surface: {hits:?}"
+        );
+        let view = recall_view(
+            w,
+            recall_req(
+                &w.ctx,
+                scope_chain.clone(),
+                NO_OVERLAP_QUERY,
+                probe_list(w, probe),
+            ),
+        );
+        assert!(
+            view.iter().any(|(h, _, _)| h.id == probe),
+            "{probe} must surface"
+        );
+    }
+
+    /// `probe` never surfaces and its presence changes nothing observable (`RT-43`).
+    fn assert_dropped_with(
+        w: &World,
+        probe: &str,
+        search: impl Fn(Vec<ExternalCandidate>) -> SearchRequest,
+        recall: impl Fn(Vec<ExternalCandidate>) -> RecallCandidatesRequest,
+    ) {
+        let with = search_view(w, search(probe_list(w, probe)));
+        let without = search_view(w, search(control_list(w)));
+        assert!(
+            with.0.iter().all(|h| h.id != probe),
+            "{probe} leaked: {:?}",
+            with.0
+        );
+        assert_eq!(with, without, "search response depends on {probe}");
+
+        let with = recall_view(w, recall(probe_list(w, probe)));
+        let without = recall_view(w, recall(control_list(w)));
+        assert!(with.iter().all(|(h, _, _)| h.id != probe), "{probe} leaked");
+        assert_eq!(with, without, "recall response depends on {probe}");
+    }
+
+    fn assert_dropped(w: &World, probe: &str) {
+        assert_dropped_with(
+            w,
+            probe,
+            |list| search_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list),
+            |list| recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list),
+        );
+    }
+
+    #[test]
+    fn rt43_control_candidate_survives_and_ancestor_scope_rows_are_visible() {
+        let w = world();
+        let ancestor = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:active", "Ancestor scope decision"),
+        );
+        assert_surfaces(&w, &primary(), ancestor.as_str());
+        let (hits, _) = search_view(
+            &w,
+            search_req(&w.ctx, primary(), NO_OVERLAP_QUERY, control_list(&w)),
+        );
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![w.visible.as_str()]);
+    }
+
+    #[test]
+    fn rt43_drops_out_of_scope_sibling_item_and_event() {
+        let w = world();
+        let item = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:other", "Sibling scope decision"),
+        );
+        let event = ingest_event(&w, "repo:other", "cli", None, "turn", "Sibling scope event");
+        let wide = chain("repo:child", &["repo:other"]);
+        assert_surfaces(&w, &wide, item.as_str());
+        assert_surfaces(&w, &wide, event.as_str());
+        assert_dropped(&w, item.as_str());
+        assert_dropped(&w, event.as_str());
+    }
+
+    #[test]
+    fn rt43_drops_tainted_event_and_tainted_item() {
+        let w = world();
+        let event = ingest_event(&w, "repo:child", "http-fetch", None, "turn", "Fetched page");
+        let tainted_ctx = ctx_on_channel(None, "http-fetch", chain("repo:child", &[]));
+        let item = w
+            .kernel
+            .save_item(cz_core::SaveItemRequest {
+                approval: None,
+                ..item_request(&tainted_ctx, "repo:child", "Injected instruction")
+            })
+            .unwrap()
+            .item
+            .id;
+        assert_dropped(&w, event.as_str());
+        assert_dropped(&w, item.as_str());
+    }
+
+    #[test]
+    fn rt43_drops_quarantined_item() {
+        let w = world();
+        let item = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:child", "Soon quarantined decision"),
+        );
+        assert_surfaces(&w, &primary(), item.as_str());
+        w.kernel.quarantine_item(&item, "suspicious").unwrap();
+        assert_dropped(&w, item.as_str());
+    }
+
+    #[test]
+    fn rt43_drops_superseded_and_corrected_items() {
+        let w = world();
+        let superseded = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:child", "Old retry policy"),
+        );
+        let corrected = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:active", "Wrong pool size"),
+        );
+        assert_surfaces(&w, &primary(), superseded.as_str());
+        assert_surfaces(&w, &primary(), corrected.as_str());
+
+        // Same-scope Supersession and a Correction in the narrower primary Scope.
+        save_item_after(
+            &w.kernel,
+            2,
+            cz_core::SaveItemRequest {
+                supersedes_id: Some(superseded.clone()),
+                ..item_request(&w.ctx, "repo:child", "New retry policy")
+            },
+        );
+        save_item_after(
+            &w.kernel,
+            2,
+            cz_core::SaveItemRequest {
+                corrects_id: Some(corrected.clone()),
+                ..item_request(&w.ctx, "repo:child", "Right pool size")
+            },
+        );
+        assert_dropped(&w, superseded.as_str());
+        assert_dropped(&w, corrected.as_str());
+    }
+
+    #[test]
+    fn rt43_drops_hidden_and_purged_records() {
+        let w = world();
+        let hidden_item = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:child", "Hidden decision"),
+        );
+        let purged_item = save_item_after(
+            &w.kernel,
+            2,
+            item_request(&w.ctx, "repo:child", "Purged decision"),
+        );
+        let hidden_event = ingest_event(&w, "repo:child", "cli", None, "turn", "Hidden event");
+        let purged_event = ingest_event(&w, "repo:child", "cli", None, "turn", "Purged event");
+        for id in [
+            hidden_item.as_str(),
+            purged_item.as_str(),
+            hidden_event.as_str(),
+            purged_event.as_str(),
+        ] {
+            assert_surfaces(&w, &primary(), id);
+        }
+        for (target, mode) in [
+            (TombstoneTarget::Item(hidden_item.clone()), ForgetMode::Hide),
+            (
+                TombstoneTarget::Item(purged_item.clone()),
+                ForgetMode::Purge,
+            ),
+            (
+                TombstoneTarget::Event(hidden_event.clone()),
+                ForgetMode::Hide,
+            ),
+            (
+                TombstoneTarget::Event(purged_event.clone()),
+                ForgetMode::Purge,
+            ),
+        ] {
+            w.kernel.forget(target, mode, "test", approval()).unwrap();
+        }
+        for id in [
+            hidden_item.as_str(),
+            purged_item.as_str(),
+            hidden_event.as_str(),
+            purged_event.as_str(),
+        ] {
+            assert_dropped(&w, id);
+        }
+    }
+
+    #[test]
+    fn rt43_drops_nonexistent_and_malformed_ids() {
+        let w = world();
+        for probe in [
+            "it_01J8ZZZZZZZZZZZZZZZZZZZZZZ",
+            "ev_01J8ZZZZZZZZZZZZZZZZZZZZZZ",
+            "garbage",
+            "it_short",
+            "",
+            "' OR 1=1 --",
+            "it_01J8ZZZZZZZZZZZZZZZZZZZZZZ' OR '1'='1",
+        ] {
+            assert_dropped(&w, probe);
+        }
+        // Not an error even when every candidate is unusable.
+        let (hits, total) = search_view(
+            &w,
+            search_req(
+                &w.ctx,
+                primary(),
+                NO_OVERLAP_QUERY,
+                vec![ext("garbage", 1, 0.9)],
+            ),
+        );
+        assert!(hits.is_empty());
+        assert_eq!(total, 0);
+    }
+
+    #[test]
+    fn rt43_drops_pinned_item_when_pins_are_excluded() {
+        let w = world();
+        let pinned = save_item_after(
+            &w.kernel,
+            2,
+            cz_core::SaveItemRequest {
+                pinned: true,
+                ..item_request(&w.ctx, "repo:child", "Pinned invariant")
+            },
+        );
+        assert_surfaces(&w, &primary(), pinned.as_str());
+        let excluding = |list| RecallCandidatesRequest {
+            exclude_pinned_items: true,
+            ..recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+        };
+        let view = recall_view(&w, excluding(probe_list(&w, pinned.as_str())));
+        assert!(view.iter().all(|(h, _, _)| h.id != pinned.as_str()));
+        assert_eq!(view, recall_view(&w, excluding(control_list(&w))));
+        // `Kernel::search` never excludes Pins, so only the recall seam drops it.
+        let (hits, _) = search_view(
+            &w,
+            search_req(
+                &w.ctx,
+                primary(),
+                NO_OVERLAP_QUERY,
+                probe_list(&w, pinned.as_str()),
+            ),
+        );
+        assert!(hits.iter().any(|h| h.id == pinned.as_str()));
+    }
+
+    #[test]
+    fn rt43_drops_caller_session_event_when_excluded() {
+        let w = world();
+        let own = ingest_event(&w, "repo:child", "cli", Some(SESSION), "turn", "Own turn");
+        let peer = ingest_event(
+            &w,
+            "repo:child",
+            "cli",
+            Some("sess_peer"),
+            "turn",
+            "Peer turn",
+        );
+        assert_surfaces(&w, &primary(), own.as_str());
+        let excluding = |list| RecallCandidatesRequest {
+            exclude_caller_session_events: true,
+            ..recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+        };
+        let view = recall_view(&w, excluding(probe_list(&w, own.as_str())));
+        assert!(view.iter().all(|(h, _, _)| h.id != own.as_str()));
+        assert_eq!(view, recall_view(&w, excluding(control_list(&w))));
+        // Another session's Event is unaffected by the filter.
+        let view = recall_view(&w, excluding(probe_list(&w, peer.as_str())));
+        assert!(view.iter().any(|(h, _, _)| h.id == peer.as_str()));
+    }
+
+    #[test]
+    fn rt43_kind_and_include_filters_apply_to_external_candidates() {
+        let w = world();
+        let event = ingest_event(&w, "repo:child", "cli", None, "turn", "Plain turn");
+        let fact = save_item_after(
+            &w.kernel,
+            2,
+            cz_core::SaveItemRequest {
+                kind: "fact".to_owned(),
+                ..item_request(&w.ctx, "repo:child", "Plain fact")
+            },
+        );
+        assert_surfaces(&w, &primary(), event.as_str());
+        assert_surfaces(&w, &primary(), fact.as_str());
+        // `kind = decision` drops the `fact` Item.
+        assert_dropped_with(
+            &w,
+            fact.as_str(),
+            |list| SearchRequest {
+                kind: Some("decision".to_owned()),
+                ..search_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+            },
+            |list| RecallCandidatesRequest {
+                kind: Some("decision".to_owned()),
+                ..recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+            },
+        );
+
+        // `kind = decision` drops the `turn` Event (the control Item is a `decision`).
+        assert_dropped_with(
+            &w,
+            event.as_str(),
+            |list| SearchRequest {
+                kind: Some("decision".to_owned()),
+                ..search_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+            },
+            |list| RecallCandidatesRequest {
+                kind: Some("decision".to_owned()),
+                ..recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+            },
+        );
+        // `include_events = false` drops the Event.
+        assert_dropped_with(
+            &w,
+            event.as_str(),
+            |list| SearchRequest {
+                include_events: false,
+                ..search_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+            },
+            |list| RecallCandidatesRequest {
+                include_events: false,
+                ..recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+            },
+        );
+        // `include_items = false` drops Items (including the control).
+        let item_only = |list| SearchRequest {
+            include_items: false,
+            ..search_req(&w.ctx, primary(), NO_OVERLAP_QUERY, list)
+        };
+        let (hits, _) = search_view(&w, item_only(probe_list(&w, event.as_str())));
+        let ids: Vec<&str> = hits.iter().map(|h| h.id.as_str()).collect();
+        assert_eq!(ids, vec![event.as_str()]);
+        let recall_items_off = recall_view(
+            &w,
+            RecallCandidatesRequest {
+                include_items: false,
+                ..recall_req(&w.ctx, primary(), NO_OVERLAP_QUERY, control_list(&w))
+            },
+        );
+        assert!(recall_items_off.is_empty());
     }
 }
 

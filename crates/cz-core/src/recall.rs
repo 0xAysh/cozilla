@@ -107,6 +107,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 exclude_session_id,
                 exclude_pinned_items: req.exclude_pinned_items,
                 scoring: &self.config().scoring_profile,
+                external_candidates: &req.external_candidates,
             },
         )?;
         drop(handle);
