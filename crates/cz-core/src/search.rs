@@ -35,9 +35,14 @@ const MAX_EXTERNAL_CANDIDATES: usize = 64;
 ///
 /// IDs that are not Kernel ids are NOT rejected here: they are dropped during revalidation exactly
 /// like nonexistent or invisible ids, so the error surface never depends on what the store holds.
-pub(crate) fn validate_external_candidates(
-    candidates: &[ExternalCandidate],
-) -> Result<(), KernelError> {
+///
+/// `Kernel::search` and `Kernel::retrieve_recall_candidates` call this first; verticals that read
+/// before delegating (e.g. `cz_coding::CodingHarness::run_gate`) call it before their own reads.
+///
+/// # Errors
+///
+/// `KernelError::InvalidInput` for any out-of-contract list.
+pub fn validate_external_candidates(candidates: &[ExternalCandidate]) -> Result<(), KernelError> {
     if candidates.len() > MAX_EXTERNAL_CANDIDATES {
         return Err(KernelError::InvalidInput(format!(
             "external_candidates must hold at most {MAX_EXTERNAL_CANDIDATES} entries"

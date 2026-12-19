@@ -2,7 +2,7 @@
 
 use cz_core::{
     AnchorInput, Clock, Entropy, Kernel, KernelError, RequestContext, SearchRequest,
-    SearchResponse, WorkspaceFs,
+    SearchResponse, WorkspaceFs, validate_external_candidates,
 };
 
 use crate::types::{
@@ -48,7 +48,11 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// Renders `<mem-recall>` only from ids accepted by `Kernel::commit_recall`; a concurrent
     /// visibility change re-plans from fresh reads. If the writer stays busy past the short commit
     /// budget the read-consistent card is returned with `trace_id: None, turn_id: None`.
+    ///
+    /// `external_candidates` are validated before any read or `ERR_PRIVILEGE_VIOLATION` narrowing
+    /// check (`SRC-05`), so an out-of-contract list is always `ERR_INVALID_INPUT`.
     pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError> {
+        validate_external_candidates(&req.external_candidates)?;
         gate::run_gate(self.kernel, &self.gate_policy, &req)
     }
 

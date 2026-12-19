@@ -6,8 +6,8 @@
 
 use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
 use cz_core::{
-    AuthorId, ChannelName, Clock, ExternalCandidate, IngestRequest, ItemId, RequestContext,
-    SaveItemRequest, ScopeId, TraceRecord,
+    AuthorId, ChannelName, Clock, ExternalCandidate, IngestRequest, ItemId, KernelError,
+    RequestContext, SaveItemRequest, ScopeId, TraceRecord,
 };
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx, ensure_scope, item_request, save_item_after, temp_sim_kernel,
@@ -275,4 +275,60 @@ fn rt43b_gate_decision_is_unchanged_by_a_sibling_flood_with_scope_local_idf() {
             .unwrap();
     }
     assert_eq!(before, run("t2"));
+}
+
+#[test]
+fn out_of_contract_external_candidates_fail_before_any_read_or_narrowing_check() {
+    let s = seed();
+    let too_many: Vec<ExternalCandidate> = (0..65_u32)
+        .map(|i| ext(&format!("it_{i:026}"), i + 1, 0.9))
+        .collect();
+    let gate_req = |scope_chain, external_candidates| GateRequest {
+        ctx: s.ctx.clone(),
+        scope_chain,
+        prompt: PROMPT.to_owned(),
+        open_files: Vec::new(),
+        active_resources: Vec::new(),
+        force_cold_refresh: false,
+        turn_id: Some("t_invalid".to_owned()),
+        turn_cursor: None,
+        external_candidates,
+    };
+    let harness = CodingHarness::with_default_policy(&s.kernel).unwrap();
+    let traces_before = s.kernel.list_traces(1_000, None).unwrap().len();
+
+    // Sensitivity: the over-broad chain alone is a privilege violation.
+    let broad = || chain("repo:active", &["repo:other"]);
+    assert!(matches!(
+        harness.run_gate(gate_req(broad(), Vec::new())),
+        Err(KernelError::PrivilegeViolation(_))
+    ));
+
+    // Validation runs first (specs/01 `SRC-05`): 65 candidates are ERR_INVALID_INPUT even with an
+    // over-broad chain, and so are rank 0 / out-of-range similarity / duplicate ids.
+    let invalid_lists = [
+        too_many,
+        vec![ext(s.paraphrase.as_str(), 0, 0.9)],
+        vec![ext(s.paraphrase.as_str(), 1, 1.5)],
+        vec![
+            ext(s.paraphrase.as_str(), 1, 0.9),
+            ext(s.paraphrase.as_str(), 2, 0.8),
+        ],
+    ];
+    for list in invalid_lists {
+        let err = harness.run_gate(gate_req(broad(), list)).unwrap_err();
+        assert!(matches!(err, KernelError::InvalidInput(_)), "{err:?}");
+    }
+
+    // Nothing was read into or written for this Session: no Trace, no Zone 1 state.
+    assert_eq!(
+        s.kernel.list_traces(1_000, None).unwrap().len(),
+        traces_before
+    );
+    let zone1 = s
+        .kernel
+        .inspect_zone1_state(&s.ctx, &chain("repo:active", &[]))
+        .unwrap();
+    assert!(zone1.warm.is_none());
+    assert!(zone1.observed_zone1_compiled_at.is_none());
 }

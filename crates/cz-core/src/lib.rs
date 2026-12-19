@@ -26,7 +26,7 @@ mod types;
 
 // PV2-A typed recall seams + pure lexical/digest helpers for the coding vertical (`CON-06`, `PRV-04`).
 mod recall;
-pub use search::{MmrKey, compact_snippet, select_mmr_indices};
+pub use search::{MmrKey, compact_snippet, select_mmr_indices, validate_external_candidates};
 pub use tokenizer::jaccard_similarity as lexical_jaccard;
 pub use types::{
     CommitRecallReceipt, CommitRecallRequest, CommitZone1Request, RecallCandidate,
