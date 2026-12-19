@@ -1,0 +1,179 @@
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
+
+//! `CodingHarness::run_gate` passes `external_candidates` straight to
+//! `Kernel::retrieve_recall_candidates` (`SRC-05`, `GAT-02`), so a paraphrase hint can fire the
+//! Gate while an unauthorized hint never reaches the card or the Trace (`RT-43`).
+
+use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
+use cz_core::{ExternalCandidate, ItemId, RequestContext, SaveItemRequest, TraceRecord};
+use cz_testkit::kernel_fixtures::{
+    SimKernel, chain, ctx, ensure_scope, item_request, save_item_after, temp_sim_kernel,
+};
+use tempfile::TempDir;
+
+/// Shares no term with any seeded Item.
+const PROMPT: &str = "why did postgres exhaust its connections overnight";
+
+struct Seeded {
+    _dir: TempDir,
+    kernel: SimKernel,
+    ctx: RequestContext,
+    paraphrase: ItemId,
+    sibling: ItemId,
+}
+
+fn seed() -> Seeded {
+    let (dir, kernel) = temp_sim_kernel(coding_kernel_config);
+    ensure_scope(&kernel, "repo:active", None);
+    ensure_scope(&kernel, "repo:other", None);
+    let ctx = ctx(Some("sess_gate"), chain("repo:active", &[]));
+    let paraphrase = save_item_after(
+        &kernel,
+        2,
+        SaveItemRequest {
+            kind: "anti_pattern".to_owned(),
+            ..item_request(&ctx, "repo:active", "Never add three JWT refresh retries")
+        },
+    );
+    let other_ctx = ctx_other();
+    let sibling = save_item_after(
+        &kernel,
+        2,
+        SaveItemRequest {
+            kind: "anti_pattern".to_owned(),
+            ..item_request(&other_ctx, "repo:other", "Sibling secret runbook")
+        },
+    );
+    Seeded {
+        _dir: dir,
+        kernel,
+        ctx,
+        paraphrase,
+        sibling,
+    }
+}
+
+fn ctx_other() -> RequestContext {
+    ctx(Some("sess_other"), chain("repo:other", &[]))
+}
+
+fn gate(s: &Seeded, turn: &str, external_candidates: Vec<ExternalCandidate>) -> TraceRecord {
+    let resp = CodingHarness::with_default_policy(&s.kernel)
+        .unwrap()
+        .run_gate(GateRequest {
+            ctx: s.ctx.clone(),
+            scope_chain: chain("repo:active", &[]),
+            prompt: PROMPT.to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: Some(turn.to_owned()),
+            turn_cursor: None,
+            external_candidates,
+        })
+        .unwrap();
+    let trace = s.kernel.get_trace(resp.trace_id.as_ref().unwrap()).unwrap();
+    assert_eq!(trace.emitted_ids, resp.emitted_ids);
+    assert_eq!(trace.gate_fired, resp.gate_fired);
+    trace
+}
+
+fn ext(id: &str, rank: u32, similarity: f64) -> ExternalCandidate {
+    ExternalCandidate {
+        id: id.to_owned(),
+        rank,
+        similarity,
+    }
+}
+
+fn trace_candidate_ids(trace: &TraceRecord) -> Vec<String> {
+    trace
+        .gate_payload()
+        .unwrap()
+        .candidates
+        .into_iter()
+        .map(|c| c.id)
+        .collect()
+}
+
+#[test]
+fn paraphrase_external_candidate_fires_the_gate_without_lexical_overlap() {
+    let s = seed();
+
+    // Lexical-only: silence, no candidates.
+    let silent = gate(&s, "t1", Vec::new());
+    assert!(!silent.gate_fired);
+    assert!(trace_candidate_ids(&silent).is_empty());
+
+    // Semantic-only anti_pattern at r_vec = 1, similarity 0.95 (coding profile):
+    // sem_norm = 0.325 + 0.35 * 0.95 = 0.6575; score = 0.60 * 0.6575 + 0.15 + 0.10 + 0.08 = 0.7245
+    // >= score_threshold 0.52 with a single candidate, so the Gate fires (GAT-02).
+    let fired = gate(&s, "t2", vec![ext(s.paraphrase.as_str(), 1, 0.95)]);
+    assert!(fired.gate_fired);
+    assert_eq!(fired.emitted_ids, vec![s.paraphrase.as_str().to_owned()]);
+    let payload = fired.gate_payload().unwrap();
+    assert_eq!(payload.candidates.len(), 1);
+    assert!((payload.candidates[0].score - 0.7245).abs() < 1e-12);
+    assert!((payload.candidates[0].bm25_norm - 0.6575).abs() < 1e-12);
+
+    // Below min_semantic_similarity the semantic-only hint is dropped: silence again.
+    let dropped = gate(&s, "t3", vec![ext(s.paraphrase.as_str(), 1, 0.50)]);
+    assert!(!dropped.gate_fired);
+    assert!(trace_candidate_ids(&dropped).is_empty());
+}
+
+#[test]
+fn unauthorized_external_candidate_never_reaches_the_card_or_the_trace() {
+    let s = seed();
+    let leaked = gate(
+        &s,
+        "t1",
+        vec![
+            ext(s.sibling.as_str(), 1, 0.99),
+            ext(s.paraphrase.as_str(), 2, 0.95),
+        ],
+    );
+    let clean = gate(&s, "t2", vec![ext(s.paraphrase.as_str(), 2, 0.95)]);
+    for trace in [&leaked, &clean] {
+        assert!(trace.emitted_ids.iter().all(|id| id != s.sibling.as_str()));
+        assert!(
+            trace_candidate_ids(trace)
+                .iter()
+                .all(|id| id != s.sibling.as_str())
+        );
+        let raw = serde_json::to_string(&trace.candidates_json).unwrap();
+        assert!(!raw.contains(s.sibling.as_str()), "{raw}");
+    }
+    assert_eq!(leaked.emitted_ids, clean.emitted_ids);
+    // Same candidates and decision (only the first turn's Zone 1 recompile flag differs).
+    let (leaked_payload, clean_payload) = (
+        leaked.gate_payload().unwrap(),
+        clean.gate_payload().unwrap(),
+    );
+    assert_eq!(leaked_payload.candidates, clean_payload.candidates);
+    assert_eq!(
+        leaked_payload.decision_reason,
+        clean_payload.decision_reason
+    );
+    assert_eq!(
+        leaked_payload.trigger_candidate_id,
+        clean_payload.trigger_candidate_id
+    );
+
+    // Positive control: the sibling Item fires a Gate bound to its own Scope.
+    let resp = CodingHarness::with_default_policy(&s.kernel)
+        .unwrap()
+        .run_gate(GateRequest {
+            ctx: ctx_other(),
+            scope_chain: chain("repo:other", &[]),
+            prompt: PROMPT.to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: Some("t3".to_owned()),
+            turn_cursor: None,
+            external_candidates: vec![ext(s.sibling.as_str(), 1, 0.99)],
+        })
+        .unwrap();
+    assert_eq!(resp.emitted_ids, vec![s.sibling.as_str().to_owned()]);
+}
