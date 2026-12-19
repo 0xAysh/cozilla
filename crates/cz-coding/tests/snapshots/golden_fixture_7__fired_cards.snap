@@ -1,0 +1,27 @@
+---
+source: crates/cz-coding/tests/golden_fixture_7.rs
+expression: "cards.join(\"\\n\\n\")"
+---
+<mem-recall op="gate" scope="repo:active">
+[RECALL · <it:retry_cap> · CURRENT] anti_pattern: Cap token refresh retries at two (Unbounded retries on the session endpoint starve workers.)
+</mem-recall>
+
+<mem-recall op="gate" scope="repo:active">
+[RECALL · <it:db_pooling> · CURRENT] rule: Route services through pgbouncer transaction pooling (Direct postgres sockets exceed server capacity.)
+</mem-recall>
+
+<mem-recall op="gate" scope="repo:active">
+[RECALL · <it:cache_stampede> · CURRENT] anti_pattern: Guard cold redis lookups with singleflight (Simultaneous misses after expiry hammer upstream inventory.)
+</mem-recall>
+
+<mem-recall op="gate" scope="repo:active">
+[RECALL · <it:webhook_hmac>] warning: Verify signature over raw bytes (Re-serialized payload breaks callback validation.)
+</mem-recall>
+
+<mem-recall op="gate" scope="repo:active">
+[RECALL · <it:schema_ddl>] rule: Build indexes concurrently (Blocking ddl on ledger table stalls checkout.)
+</mem-recall>
+
+<mem-recall op="gate" scope="repo:active">
+[RECALL · <it:dotenv>] rule: Never commit dotenv files (Keep vault material outside tracked paths.)
+</mem-recall>

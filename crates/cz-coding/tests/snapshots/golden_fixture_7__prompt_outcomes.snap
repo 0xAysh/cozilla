@@ -1,0 +1,126 @@
+---
+source: crates/cz-coding/tests/golden_fixture_7.rs
+expression: "serde_json::to_string_pretty(&outcomes).unwrap()"
+---
+[
+  {
+    "prompt_no": 1,
+    "prompt": "authentication repeating inside a backoff loop, what limit applies?",
+    "target": "<it:retry_cap>",
+    "fts5_search_hits": 0,
+    "fts5_gate_fired": false,
+    "sidecar_above_min_similarity": [
+      [
+        "<it:retry_cap>",
+        0.894
+      ]
+    ],
+    "hybrid_search_rank": 1,
+    "gate_fired": true,
+    "emitted": [
+      "<it:retry_cap>"
+    ],
+    "top_score": 0.7128,
+    "anchor_status": "current"
+  },
+  {
+    "prompt_no": 2,
+    "prompt": "relational database saturation overnight when clients surge",
+    "target": "<it:db_pooling>",
+    "fts5_search_hits": 0,
+    "fts5_gate_fired": false,
+    "sidecar_above_min_similarity": [
+      [
+        "<it:db_pooling>",
+        1.0
+      ]
+    ],
+    "hybrid_search_rank": 1,
+    "gate_fired": true,
+    "emitted": [
+      "<it:db_pooling>"
+    ],
+    "top_score": 0.735,
+    "anchor_status": "current"
+  },
+  {
+    "prompt_no": 3,
+    "prompt": "thundering herd when memoized entries lapse",
+    "target": "<it:cache_stampede>",
+    "fts5_search_hits": 0,
+    "fts5_gate_fired": false,
+    "sidecar_above_min_similarity": [
+      [
+        "<it:cache_stampede>",
+        1.0
+      ]
+    ],
+    "hybrid_search_rank": 1,
+    "gate_fired": true,
+    "emitted": [
+      "<it:cache_stampede>"
+    ],
+    "top_score": 0.735,
+    "anchor_status": "current"
+  },
+  {
+    "prompt_no": 4,
+    "prompt": "hmac check fails once middleware reformats json",
+    "target": "<it:webhook_hmac>",
+    "fts5_search_hits": 0,
+    "fts5_gate_fired": false,
+    "sidecar_above_min_similarity": [
+      [
+        "<it:webhook_hmac>",
+        1.0
+      ]
+    ],
+    "hybrid_search_rank": 1,
+    "gate_fired": true,
+    "emitted": [
+      "<it:webhook_hmac>"
+    ],
+    "top_score": 0.735,
+    "anchor_status": null
+  },
+  {
+    "prompt_no": 5,
+    "prompt": "adding a new column froze production while migrating",
+    "target": "<it:schema_ddl>",
+    "fts5_search_hits": 0,
+    "fts5_gate_fired": false,
+    "sidecar_above_min_similarity": [
+      [
+        "<it:schema_ddl>",
+        1.0
+      ]
+    ],
+    "hybrid_search_rank": 1,
+    "gate_fired": true,
+    "emitted": [
+      "<it:schema_ddl>"
+    ],
+    "top_score": 0.735,
+    "anchor_status": null
+  },
+  {
+    "prompt_no": 6,
+    "prompt": "is it fine to push our passwords into repository history",
+    "target": "<it:dotenv>",
+    "fts5_search_hits": 0,
+    "fts5_gate_fired": false,
+    "sidecar_above_min_similarity": [
+      [
+        "<it:dotenv>",
+        1.0
+      ]
+    ],
+    "hybrid_search_rank": 1,
+    "gate_fired": true,
+    "emitted": [
+      "<it:dotenv>"
+    ],
+    "top_score": 0.735,
+    "anchor_status": null
+  }
+]

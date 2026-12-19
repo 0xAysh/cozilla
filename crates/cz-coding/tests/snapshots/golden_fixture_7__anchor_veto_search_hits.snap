@@ -1,0 +1,30 @@
+---
+source: crates/cz-coding/tests/golden_fixture_7.rs
+expression: "serde_json::to_string_pretty(&snapshot).unwrap()"
+---
+{
+  "gate_after_delete": {
+    "candidates": 0,
+    "emitted": [],
+    "fired": false
+  },
+  "prompt": "relational database saturation overnight when clients surge",
+  "search_verify_anchors_false": [
+    {
+      "anchor_mult": 1.0,
+      "anchor_status": null,
+      "id": "<it:db_pooling>",
+      "score": 0.735,
+      "stale_badge": null
+    }
+  ],
+  "search_verify_anchors_true": [
+    {
+      "anchor_mult": 0.25,
+      "anchor_status": "missing",
+      "id": "<it:db_pooling>",
+      "score": 0.1838,
+      "stale_badge": "[STALE · MISSING]"
+    }
+  ]
+}
