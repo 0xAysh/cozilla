@@ -2,6 +2,7 @@
 
 mod anchors;
 mod brand;
+mod change_log;
 mod diff;
 mod doctor;
 mod error;
@@ -60,6 +61,7 @@ pub use types::{
     TurnOutcomeReceipt, UnboundSessionPolicy, VerifyTracePayload, WorkspaceRoot,
 };
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
+pub use types::{ChangeLogEntry, ChangeOp, ChangeTargetKind, IndexableRecord};
 pub use types::{
     EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,
     ListItemsRequest, ScopeStats, ScopeStatsReport,

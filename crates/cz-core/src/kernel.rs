@@ -37,7 +37,7 @@ use crate::types::{
 use crate::verify_invariant;
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 3;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
 
 /// Ordered forward-only schema migrations applied sequentially from `user_version` (`STO-01`).
 const MIGRATIONS: &[(i64, &str)] = &[
@@ -75,6 +75,18 @@ const MIGRATIONS: &[(i64, &str)] = &[
          CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
          CREATE INDEX IF NOT EXISTS idx_session_turns_session_active
            ON session_turns(session_id, finalized, created_at DESC);",
+    ),
+    (
+        4,
+        "CREATE TABLE change_log (
+           seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+           target_kind TEXT NOT NULL CHECK (target_kind IN ('event','item')),
+           target_id   TEXT NOT NULL,
+           scope_id    TEXT NOT NULL,
+           op          TEXT NOT NULL CHECK (op IN ('upsert','tombstone','purge','quarantine','retire')),
+           updated_at  INTEGER NOT NULL
+         );
+         CREATE INDEX idx_change_log_target ON change_log(target_id);",
     ),
 ];
 
@@ -145,6 +157,19 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 for &(target_ver, sql) in MIGRATIONS {
                     if locked_ver < target_ver {
                         tx.execute_batch(sql)?;
+                        if target_ver == 4 {
+                            let now_ms = clock.now_ms().0;
+                            tx.execute(
+                                "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
+                                 SELECT 'event', id, scope_id, 'upsert', ?1 FROM events ORDER BY rowid ASC",
+                                [now_ms],
+                            )?;
+                            tx.execute(
+                                "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
+                                 SELECT 'item', id, scope_id, 'upsert', ?1 FROM items ORDER BY rowid ASC",
+                                [now_ms],
+                            )?;
+                        }
                         tx.execute_batch(&format!("PRAGMA user_version = {target_ver};"))?;
                         locked_ver = target_ver;
                     }

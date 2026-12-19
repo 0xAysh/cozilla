@@ -199,3 +199,13 @@ CREATE TABLE IF NOT EXISTS session_turns (
 CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
 CREATE INDEX IF NOT EXISTS idx_session_turns_session_active
   ON session_turns(session_id, finalized, created_at DESC);
+
+CREATE TABLE change_log (
+  seq         INTEGER PRIMARY KEY AUTOINCREMENT,
+  target_kind TEXT NOT NULL CHECK (target_kind IN ('event','item')),
+  target_id   TEXT NOT NULL,
+  scope_id    TEXT NOT NULL,
+  op          TEXT NOT NULL CHECK (op IN ('upsert','tombstone','purge','quarantine','retire')),
+  updated_at  INTEGER NOT NULL
+);
+CREATE INDEX idx_change_log_target ON change_log(target_id);

@@ -10,6 +10,7 @@
 //! stores were initialized with while `CURRENT_SCHEMA_VERSION = 2`. No v1 DDL was ever committed;
 //! the v1 store here is the v2 DDL minus `session_turns`, which is exactly what migration `1 → 2`
 //! adds.
+//! `fixtures/schema_v3.sql` is the fresh v3 DDL at commit `e6791f9`.
 //!
 //! When a new migration lands (e.g. `3 → 4` in `M3`), add the previous version's DDL as a
 //! fixture and extend `PRIOR_VERSIONS`; the fresh-store oracle updates itself.
@@ -19,7 +20,8 @@ use std::collections::BTreeMap;
 use std::path::Path;
 
 use cz_core::{
-    AuthorId, ChannelName, KernelConfig, KernelError, ScopeChainRequest, ScopeId, SearchRequest,
+    AuthorId, ChangeLogEntry, ChangeOp, ChangeTargetKind, ChannelName, EpochMs, KernelConfig,
+    KernelError, ScopeChainRequest, ScopeId, SearchRequest,
 };
 use cz_testkit::kernel_fixtures::{chain, ctx, open_sim_kernel};
 use rusqlite::Connection;
@@ -27,6 +29,7 @@ use rusqlite::types::Value;
 use tempfile::TempDir;
 
 const SCHEMA_V2: &str = include_str!("fixtures/schema_v2.sql");
+const SCHEMA_V3: &str = include_str!("fixtures/schema_v3.sql");
 
 const SCOPE: &str = "repo:migration";
 const EVENT_ID: &str = "ev_01JF0000000000000000000001";
@@ -74,11 +77,14 @@ fn schema_v1() -> &'static str {
 }
 
 /// Prior schema versions that `Kernel::open` must migrate forward.
-const PRIOR_VERSIONS: &[i64] = &[1, 2];
+const PRIOR_VERSIONS: &[i64] = &[1, 2, 3];
 
 fn prior_ddl(version: i64) -> &'static str {
     if version == 1 {
         return schema_v1();
+    }
+    if version == 3 {
+        return SCHEMA_V3;
     }
     assert_eq!(version, 2, "no DDL fixture for schema v{version}");
     SCHEMA_V2
@@ -126,11 +132,18 @@ fn populate_prior_store(path: &Path, version: i64) {
     )
     .unwrap();
     if version >= 2 {
+        let insert_turn = if version == 3 {
+            "INSERT INTO session_turns(session_id, turn_id, trace_ids_json, cursor_json,
+                                       finalized, updated_at, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)"
+        } else {
+            "INSERT INTO session_turns(session_id, turn_id, trace_ids_json, cursor_json,
+                                       finalized, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)"
+        };
         for &(sid, tid, traces, cursor, finalized, updated_at) in TURNS {
             conn.execute(
-                "INSERT INTO session_turns(session_id, turn_id, trace_ids_json, cursor_json,
-                                           finalized, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                insert_turn,
                 rusqlite::params![sid, tid, traces, cursor, finalized, updated_at],
             )
             .unwrap();
@@ -245,6 +258,13 @@ fn fresh_store() -> (TempDir, std::path::PathBuf) {
 }
 
 #[test]
+fn v4_schema_is_current_and_has_an_empty_change_log_on_fresh_stores() {
+    let (_dir, fresh) = fresh_store();
+    assert_eq!(user_version(&fresh), 4);
+    assert_eq!(table_rows(&fresh, &[]).get("change_log"), Some(&vec![]));
+}
+
+#[test]
 fn every_prior_version_migrates_to_the_fresh_schema() {
     let (_fresh_dir, fresh) = fresh_store();
     let current = user_version(&fresh);
@@ -284,6 +304,75 @@ fn every_prior_version_migrates_to_the_fresh_schema() {
 }
 
 #[test]
+fn backfill_lists_events_then_items_in_insertion_order_for_every_prior_version() {
+    for &version in PRIOR_VERSIONS {
+        let dir = TempDir::new().unwrap();
+        let path = dir.path().join(format!("order-v{version}.db"));
+        create_prior_store(&path, version);
+        populate_prior_store(&path, version);
+        // Insert the lexicographically smaller IDs last so ID order differs from insertion order.
+        let later_event = "ev_01JF0000000000000000000000";
+        let later_item = "it_01JF0000000000000000000000";
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO events(id, scope_id, lamport_ts, root_id, author_id, channel,
+                                trust_tier, kind, event_time, ingested_at)
+             VALUES (?1, ?2, 2, ?1, 'alice:human', 'cli', 'tainted', 'turn', 1150, 1150)",
+            [later_event, SCOPE],
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO items(id, scope_id, kind, status, trust_tier, root_id, title, body,
+                               updated_at)
+             VALUES (?1, ?2, 'rule', 'retired', 'tainted', ?1, 'Retired record', 'body', 1250)",
+            [later_item, SCOPE],
+        )
+        .unwrap();
+        drop(conn);
+
+        let kernel = open_kernel(&path);
+        let order: Vec<_> = kernel
+            .read_change_log(0, 500)
+            .unwrap()
+            .into_iter()
+            .map(|entry| (entry.seq, entry.target_kind, entry.target_id, entry.op))
+            .collect();
+        assert_eq!(
+            order,
+            vec![
+                (
+                    1,
+                    ChangeTargetKind::Event,
+                    EVENT_ID.to_owned(),
+                    ChangeOp::Upsert
+                ),
+                (
+                    2,
+                    ChangeTargetKind::Event,
+                    later_event.to_owned(),
+                    ChangeOp::Upsert
+                ),
+                (
+                    3,
+                    ChangeTargetKind::Item,
+                    ITEM_ID.to_owned(),
+                    ChangeOp::Upsert
+                ),
+                (
+                    4,
+                    ChangeTargetKind::Item,
+                    later_item.to_owned(),
+                    ChangeOp::Upsert
+                ),
+            ],
+            "v{version}: backfill is events then items, each by insertion order, ineligible rows included"
+        );
+        let report = kernel.doctor().unwrap();
+        assert!(report.ok, "v{version}: doctor failed: {report:?}");
+    }
+}
+
+#[test]
 fn populated_prior_stores_keep_every_row_and_stay_servable() {
     for &version in PRIOR_VERSIONS {
         let dir = TempDir::new().unwrap();
@@ -302,7 +391,30 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
             "v{version}: doctor failed after migration: {report:?}"
         );
 
-        let after = table_rows(&path, &["session_turns"]);
+        let scope_id = ScopeId::parse(SCOPE).unwrap();
+        assert_eq!(
+            kernel.read_change_log(0, 500).unwrap(),
+            vec![
+                ChangeLogEntry {
+                    seq: 1,
+                    target_kind: ChangeTargetKind::Event,
+                    target_id: EVENT_ID.to_owned(),
+                    scope_id: scope_id.clone(),
+                    op: ChangeOp::Upsert,
+                    updated_at: EpochMs(1_765_000_000_000),
+                },
+                ChangeLogEntry {
+                    seq: 2,
+                    target_kind: ChangeTargetKind::Item,
+                    target_id: ITEM_ID.to_owned(),
+                    scope_id,
+                    op: ChangeOp::Upsert,
+                    updated_at: EpochMs(1_765_000_000_000),
+                },
+            ],
+            "v{version}: migration must backfill exactly one upsert per record"
+        );
+        let after = table_rows(&path, &["session_turns", "change_log"]);
         assert_eq!(
             after, before,
             "v{version}: migration changed pre-existing rows"

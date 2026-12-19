@@ -2,12 +2,14 @@
 
 use std::collections::BTreeSet;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use sha2::{Digest, Sha256};
 
+use crate::change_log;
 use crate::error::KernelError;
 use crate::types::{
-    EnsureScopeRequest, EpochMs, GcReport, ScopeChainRequest, ScopeId, ScopeRecord, Sha256Hex,
+    ChangeOp, ChangeTargetKind, EnsureScopeRequest, EpochMs, GcReport, ScopeChainRequest, ScopeId,
+    ScopeRecord, Sha256Hex,
 };
 
 /// Maximum allowed scope ancestor depth (`CON-13`, `STO-05`).
@@ -232,14 +234,14 @@ pub(crate) fn scope_chain_hash(resolved: &[(ScopeId, usize)]) -> Sha256Hex {
 
 /// Garbage-collect eligible ephemeral scopes without EVER deleting `session_state` (`STO-07`, `RT-27`).
 pub(crate) fn gc_ephemeral_scopes_in_tx(
-    conn: &Connection,
+    tx: &Transaction<'_>,
     older_than_ms: EpochMs,
     now_ms: EpochMs,
 ) -> Result<GcReport, KernelError> {
     let mut report = GcReport::default();
 
     let eligible_scopes: Vec<String> = {
-        let mut stmt = conn.prepare(
+        let mut stmt = tx.prepare(
             "SELECT s.id
              FROM scopes s
              WHERE s.ephemeral = 1
@@ -264,44 +266,52 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
         let scope_id = ScopeId::parse(&scope_raw)?;
 
         // 1. Tombstone non-tombstoned events in this scope.
-        let ev_count = conn.execute(
+        let ev_count = tombstone_for_gc(
+            tx,
             "INSERT OR IGNORE INTO tombstones(target_id, deleted_at, reason)
              SELECT e.id, ?2, 'ephemeral_scope_gc'
              FROM events e
              LEFT JOIN tombstones t ON t.target_id = e.id
-             WHERE e.scope_id = ?1 AND t.target_id IS NULL",
-            params![scope_id.as_str(), now_ms.0],
+             WHERE e.scope_id = ?1 AND t.target_id IS NULL
+             RETURNING target_id",
+            ChangeTargetKind::Event,
+            &scope_id,
+            now_ms,
         )?;
 
         // 2. Tombstone non-tombstoned items in this scope.
-        let it_count = conn.execute(
+        let it_count = tombstone_for_gc(
+            tx,
             "INSERT OR IGNORE INTO tombstones(target_id, deleted_at, reason)
              SELECT i.id, ?2, 'ephemeral_scope_gc'
              FROM items i
              LEFT JOIN tombstones t ON t.target_id = i.id
-             WHERE i.scope_id = ?1 AND t.target_id IS NULL",
-            params![scope_id.as_str(), now_ms.0],
+             WHERE i.scope_id = ?1 AND t.target_id IS NULL
+             RETURNING target_id",
+            ChangeTargetKind::Item,
+            &scope_id,
+            now_ms,
         )?;
 
         // 3. Delete claims and anchors (cascades to anchor_cache) bound to this scope.
-        conn.execute(
+        tx.execute(
             "DELETE FROM claims WHERE scope_id = ?1",
             params![scope_id.as_str()],
         )?;
-        conn.execute(
+        tx.execute(
             "DELETE FROM anchors WHERE item_id IN (SELECT id FROM items WHERE scope_id = ?1)",
             params![scope_id.as_str()],
         )?;
 
         // 4. Mark tombstoned active items retired (leave quarantined items quarantined per STO-07 / OPEN-04).
-        conn.execute(
+        tx.execute(
             "UPDATE items SET status = 'retired', pinned = 0, updated_at = ?2
              WHERE scope_id = ?1 AND status = 'active'",
             params![scope_id.as_str(), now_ms.0],
         )?;
 
         // 5. Delete the scope row ONLY if nothing FK-references it (including session_state!).
-        let has_refs: i64 = conn.query_row(
+        let has_refs: i64 = tx.query_row(
             "SELECT
                (SELECT COUNT(*) FROM events WHERE scope_id = ?1)
              + (SELECT COUNT(*) FROM items WHERE scope_id = ?1)
@@ -310,7 +320,7 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
             |row| row.get(0),
         )?;
         if has_refs == 0 {
-            conn.execute(
+            tx.execute(
                 "DELETE FROM scopes WHERE id = ?1",
                 params![scope_id.as_str()],
             )?;
@@ -322,4 +332,25 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
     }
 
     Ok(report)
+}
+
+fn tombstone_for_gc(
+    tx: &Transaction<'_>,
+    insert_sql: &str,
+    kind: ChangeTargetKind,
+    scope_id: &ScopeId,
+    now_ms: EpochMs,
+) -> Result<usize, KernelError> {
+    let mut stmt = tx.prepare(insert_sql)?;
+    let mut inserted = stmt
+        .query_map(params![scope_id.as_str(), now_ms.0], |row| {
+            row.get::<_, String>(0)
+        })?
+        .collect::<Result<Vec<_>, _>>()?;
+    // SQLite does not guarantee RETURNING order.
+    inserted.sort_unstable();
+    for id in &inserted {
+        change_log::append(tx, kind, id, scope_id.as_str(), ChangeOp::Tombstone, now_ms)?;
+    }
+    Ok(inserted.len())
 }

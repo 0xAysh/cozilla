@@ -3,6 +3,7 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
+use crate::change_log;
 use crate::error::KernelError;
 use crate::sanitize::{
     EchoStripper, ensure_meta_depth, redact_secrets_json, redact_secrets_str, truncate_raw,
@@ -12,8 +13,9 @@ use crate::seams::{Clock, Entropy};
 use crate::sessions::{is_session_tainted_in_tx, mark_session_tainted_in_tx};
 use crate::tokenizer::enrich_entities;
 use crate::types::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, EventId, IngestReceipt, IngestRequest,
-    KernelConfig, LamportTs, ResourceKey, ScopeId, SessionId, TrustTier,
+    AuthorId, ChangeOp, ChangeTargetKind, ChannelName, EnsureScopeRequest, EpochMs, EventId,
+    IngestReceipt, IngestRequest, KernelConfig, LamportTs, ResourceKey, ScopeId, SessionId,
+    TrustTier,
 };
 use crate::verify_invariant;
 
@@ -473,6 +475,15 @@ pub(crate) fn persist_envelopes(
             ],
         )?;
 
+        change_log::append(
+            &tx,
+            ChangeTargetKind::Event,
+            event_id.as_str(),
+            env.scope.as_str(),
+            ChangeOp::Upsert,
+            now_ms,
+        )?;
+
         for rk in &env.resources {
             tx.execute(
                 "INSERT OR IGNORE INTO event_resources(resource, event_id) VALUES (?1, ?2)",
@@ -567,6 +578,14 @@ pub(crate) fn append_audit_event_in_tx(
             event.meta_json,
             now_ms.0
         ],
+    )?;
+    change_log::append(
+        tx,
+        ChangeTargetKind::Event,
+        ev_id.as_str(),
+        event.scope_id,
+        ChangeOp::Upsert,
+        now_ms,
     )?;
     Ok(ev_id)
 }

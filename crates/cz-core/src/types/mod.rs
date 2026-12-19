@@ -1,5 +1,6 @@
 //! Frozen domain newtypes, configs, and request/response contracts (`CON-04`, `CON-06a`).
 
+mod change_log;
 mod config;
 mod context;
 mod ids;
@@ -9,6 +10,7 @@ mod recall;
 mod records;
 mod trace;
 
+pub use change_log::{ChangeLogEntry, ChangeOp, ChangeTargetKind, IndexableRecord};
 pub(crate) use config::MAX_ECHO_MARKERS;
 pub use config::{
     ChannelTrustPolicy, EchoMarker, KernelConfig, KernelFeatures, ScoringProfile, SynchronousLevel,

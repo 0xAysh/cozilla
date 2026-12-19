@@ -258,7 +258,7 @@ fn sto_01_init_doctor_and_scope_cycle_guard() {
     let doc = kernel.doctor().unwrap();
     assert!(doc.ok, "doctor errors: {:?}", doc.errors);
     assert_eq!(doc.journal_mode.to_lowercase(), "wal");
-    assert_eq!(doc.user_version, 3);
+    assert_eq!(doc.user_version, 4);
     assert!(doc.events_fts_ok);
     assert!(doc.items_fts_ok);
     assert!(doc.view_self_test_ok);
@@ -1026,7 +1026,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
             "doctor failed after v1->v3 migration: {:?}",
             doc.errors
         );
-        assert_eq!(doc.user_version, 3);
+        assert_eq!(doc.user_version, 4);
 
         // Verify seeded v1 rows are intact and readable.
         let scope = ScopeId::parse("repo:legacy").unwrap();
@@ -1092,7 +1092,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         .unwrap();
         let d2 = k2.doctor().unwrap();
         assert!(d2.ok, "doctor after v2->v3: {:?}", d2.errors);
-        assert_eq!(d2.user_version, 3);
+        assert_eq!(d2.user_version, 4);
         let preserved = k2
             .get_turn(
                 &SessionId::parse("sess_v2").unwrap(),
@@ -1104,10 +1104,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         assert_eq!(preserved.cursor, Some(json!({"offset": 7})));
     }
 
-    // 3. Future schema version (user_version = 4) MUST fail closed with KernelError::Storage.
+    // 3. Future schema version (user_version = 5) MUST fail closed with KernelError::Storage.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 4;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
     }
     let future_err = Kernel::open(
         KernelConfig::for_db(&db_path),
@@ -1116,10 +1116,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         SimEntropy::default(),
     )
     .err()
-    .expect("user_version = 4 must be rejected");
+    .expect("user_version = 5 must be rejected");
     assert!(
         matches!(future_err, KernelError::Storage(_)),
-        "expected Storage error for user_version=4, got {future_err:?}"
+        "expected Storage error for user_version=5, got {future_err:?}"
     );
 
     // 4. Negative schema version (user_version = -1) MUST also fail closed with KernelError::Storage.

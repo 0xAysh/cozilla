@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
 use crate::anchors::validate_anchor_inputs;
+use crate::change_log;
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
@@ -17,9 +18,9 @@ use crate::sessions::is_session_tainted_in_tx;
 use crate::tokenizer::{extract_query_tokens, fts5_escape_term};
 use crate::traces::{NewTrace, insert_trace, purge_expired_traces};
 use crate::types::{
-    AnchorId, EpochMs, HumanApproval, InboxRequest, ItemId, ItemRecord, ItemStatus, KernelConfig,
-    QuarantineReport, SaveItemReceipt, SaveItemRequest, SaveKindClass, SaveTracePayload, ScopeId,
-    SimilarItemHit, TraceOpKind, TrustTier, UnboundSessionPolicy,
+    AnchorId, ChangeOp, ChangeTargetKind, EpochMs, HumanApproval, InboxRequest, ItemId, ItemRecord,
+    ItemStatus, KernelConfig, QuarantineReport, SaveItemReceipt, SaveItemRequest, SaveKindClass,
+    SaveTracePayload, ScopeId, SimilarItemHit, TraceOpKind, TrustTier, UnboundSessionPolicy,
 };
 
 const MAX_LINEAGE_DEPTH: usize = 64;
@@ -336,6 +337,15 @@ pub(crate) fn save_item(
             meta_json,
             now_ms.0,
         ],
+    )?;
+
+    change_log::append(
+        &tx,
+        ChangeTargetKind::Item,
+        item_id.as_str(),
+        req.scope.as_str(),
+        ChangeOp::Upsert,
+        now_ms,
     )?;
 
     // Optional initial anchors persisted atomically in the same BEGIN IMMEDIATE transaction (`RT-37`).
@@ -675,6 +685,15 @@ pub(crate) fn approve_item(
         ],
     )?;
 
+    change_log::append(
+        &tx,
+        ChangeTargetKind::Item,
+        item.id.as_str(),
+        item.scope_id.as_str(),
+        ChangeOp::Upsert,
+        now_ms,
+    )?;
+
     // Record audit Event (`kind = "item_approved"`, `TNT-07`).
     let audit_body = format!("Approved item {} ({})", item.id, approval.reason());
     let audit_meta = serde_json::json!({
@@ -727,15 +746,16 @@ pub(crate) fn quarantine_item(
     let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-    let target_row: Option<(String, String, String)> = tx
+    let target_row: Option<(String, String, String, String)> = tx
         .query_row(
-            "SELECT root_id, source_ids, meta_json FROM items WHERE id = ?1
+            "SELECT root_id, source_ids, meta_json, scope_id FROM items WHERE id = ?1
                AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)",
             params![item_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some((target_root_id, target_sources_raw, target_meta_raw)) = target_row else {
+    let Some((target_root_id, target_sources_raw, target_meta_raw, target_scope)) = target_row
+    else {
         return Err(KernelError::ItemNotFound(item_id.to_string()));
     };
 
@@ -758,6 +778,14 @@ pub(crate) fn quarantine_item(
             serde_json::to_string(&target_meta)?,
             now_ms.0
         ],
+    )?;
+    change_log::append(
+        &tx,
+        ChangeTargetKind::Item,
+        item_id.as_str(),
+        &target_scope,
+        ChangeOp::Quarantine,
+        now_ms,
     )?;
 
     // 2. Retire same-root echo copies (`id != target.id`), excluding legitimate superseding items (TNT-07 step 5).
@@ -783,22 +811,48 @@ pub(crate) fn quarantine_item(
 
     let mut retired_copies = Vec::new();
     for cid in &copy_ids {
-        tx.execute(
-            "UPDATE items SET status = 'retired', pinned = 0, updated_at = ?2 WHERE id = ?1",
+        let scope_id: String = tx.query_row(
+            "UPDATE items SET status = 'retired', pinned = 0, updated_at = ?2 WHERE id = ?1
+             RETURNING scope_id",
             params![cid, now_ms.0],
+            |row| row.get(0),
+        )?;
+        change_log::append(
+            &tx,
+            ChangeTargetKind::Item,
+            cid,
+            &scope_id,
+            ChangeOp::Retire,
+            now_ms,
         )?;
         retired_copies.push(ItemId::parse(cid.clone())?);
     }
 
     // Load remaining candidate items for BFS relying-dependent discovery and evidence sibling flagging.
-    let all_items: Vec<(String, Option<String>, String, String)> = {
+    struct QuarantineCandidate {
+        id: String,
+        supersedes_id: Option<String>,
+        sources_json: String,
+        meta_json: String,
+        scope_id: String,
+        already_quarantined: bool,
+    }
+    let all_items = {
         let mut stmt = tx.prepare(
-            "SELECT id, supersedes_id, source_ids, meta_json FROM items WHERE id != ?1
+            "SELECT id, supersedes_id, source_ids, meta_json, scope_id, status = 'quarantined'
+             FROM items WHERE id != ?1
                AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![item_id.as_str()], |r| {
-            Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            Ok(QuarantineCandidate {
+                id: r.get(0)?,
+                supersedes_id: r.get(1)?,
+                sources_json: r.get(2)?,
+                meta_json: r.get(3)?,
+                scope_id: r.get(4)?,
+                already_quarantined: r.get(5)?,
+            })
         })?;
         let mut out = Vec::new();
         for r in rows {
@@ -825,14 +879,15 @@ pub(crate) fn quarantine_item(
         if depth >= MAX_QUARANTINE_BFS_DEPTH {
             continue;
         }
-        for (cand_id, supersedes_id, _srcs, meta_raw) in &all_items {
+        for candidate in &all_items {
+            let cand_id = &candidate.id;
             if affected.contains(cand_id) {
                 continue;
             }
-            if supersedes_id.as_deref() == Some(item_id.as_str()) {
+            if candidate.supersedes_id.as_deref() == Some(item_id.as_str()) {
                 continue;
             }
-            let Ok(meta_val) = serde_json::from_str::<Value>(meta_raw) else {
+            let Ok(meta_val) = serde_json::from_str::<Value>(&candidate.meta_json) else {
                 continue;
             };
             let relies = ["relies_on", "derived_from"].iter().any(|k| {
@@ -854,6 +909,16 @@ pub(crate) fn quarantine_item(
                      WHERE id = ?1",
                     params![cand_id, serde_json::to_string(&updated_meta)?, now_ms.0],
                 )?;
+                if !candidate.already_quarantined {
+                    change_log::append(
+                        &tx,
+                        ChangeTargetKind::Item,
+                        cand_id,
+                        &candidate.scope_id,
+                        ChangeOp::Quarantine,
+                        now_ms,
+                    )?;
+                }
                 affected.insert(cand_id.clone());
                 quarantined_dep_set.insert(cand_id.clone());
                 queue.push_back((cand_id.clone(), depth + 1));
@@ -864,16 +929,19 @@ pub(crate) fn quarantine_item(
     // 4. Evidence siblings (overlapping non-empty source_ids, not already affected or superseding target).
     let mut flagged_for_review = Vec::new();
     if !target_sources.is_empty() {
-        for (cand_id, supersedes_id, srcs_raw, meta_raw) in &all_items {
-            if affected.contains(cand_id) || supersedes_id.as_deref() == Some(item_id.as_str()) {
+        for candidate in &all_items {
+            let cand_id = &candidate.id;
+            if affected.contains(cand_id)
+                || candidate.supersedes_id.as_deref() == Some(item_id.as_str())
+            {
                 continue;
             }
-            let Ok(srcs) = serde_json::from_str::<Vec<String>>(srcs_raw) else {
+            let Ok(srcs) = serde_json::from_str::<Vec<String>>(&candidate.sources_json) else {
                 continue;
             };
             if srcs.iter().any(|s| target_sources.contains(s)) {
-                let mut updated_meta: Value =
-                    serde_json::from_str(meta_raw).unwrap_or_else(|_| Value::Object(Map::new()));
+                let mut updated_meta: Value = serde_json::from_str(&candidate.meta_json)
+                    .unwrap_or_else(|_| Value::Object(Map::new()));
                 if let Some(map) = updated_meta.as_object_mut() {
                     map.insert(
                         "review_cause".to_owned(),

@@ -4,14 +4,15 @@ use std::collections::BTreeSet;
 
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::change_log;
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
 use crate::sanitize::redact_secrets_str;
 use crate::seams::{Clock, Entropy};
 use crate::types::{
-    ForgetMode, ForgetTargetPreview, GateCandidatesPayload, HumanApproval, ItemStatus,
-    ResumeTracePayload, ScopeId, SearchTracePayload, SliceTracePayload, TombstoneRecord,
-    TombstoneTarget, TraceOpKind, TrustTier, VerifyTracePayload,
+    ChangeOp, ChangeTargetKind, ForgetMode, ForgetTargetPreview, GateCandidatesPayload,
+    HumanApproval, ItemStatus, ResumeTracePayload, ScopeId, SearchTracePayload, SliceTracePayload,
+    TombstoneRecord, TombstoneTarget, TraceOpKind, TrustTier, VerifyTracePayload,
 };
 
 /// Inspect an erasure target before Human Approval without revealing hidden content (`CLI-02`).
@@ -133,7 +134,7 @@ fn forget_target_inner(
     let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
 
-    let (target_scope_id, purge_audit_event_id) = match target {
+    let (target_kind, target_scope_id, tombstones_inserted) = match target {
         TombstoneTarget::Event(event_id) => {
             let row: Option<(i64, String, String, String, String, String)> = tx
                 .query_row(
@@ -156,7 +157,7 @@ fn forget_target_inner(
                 return Err(KernelError::EventNotFound(event_id.to_string()));
             };
 
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO tombstones(target_id, deleted_at, reason) VALUES (?1, ?2, ?3)
                  ON CONFLICT(target_id) DO NOTHING",
                 params![event_id.as_str(), now_ms.0, reason],
@@ -195,7 +196,7 @@ fn forget_target_inner(
                 tx.execute("INSERT INTO events_fts(events_fts) VALUES('optimize')", [])?;
             }
 
-            (scope_id, None)
+            (ChangeTargetKind::Event, scope_id, inserted)
         }
         TombstoneTarget::Item(item_id) => {
             let row: Option<(String, String)> = tx
@@ -210,7 +211,7 @@ fn forget_target_inner(
                 return Err(KernelError::ItemNotFound(item_id.to_string()));
             };
 
-            tx.execute(
+            let inserted = tx.execute(
                 "INSERT INTO tombstones(target_id, deleted_at, reason) VALUES (?1, ?2, ?3)
                  ON CONFLICT(target_id) DO NOTHING",
                 params![item_id.as_str(), now_ms.0, reason],
@@ -247,9 +248,25 @@ fn forget_target_inner(
                 )?;
             }
 
-            (scope_id, None)
+            (ChangeTargetKind::Item, scope_id, inserted)
         }
     };
+
+    let change_op = match mode {
+        ForgetMode::Hide if tombstones_inserted == 0 => None,
+        ForgetMode::Hide => Some(ChangeOp::Tombstone),
+        ForgetMode::Purge => Some(ChangeOp::Purge),
+    };
+    if let Some(op) = change_op {
+        change_log::append(
+            &tx,
+            target_kind,
+            target.as_str(),
+            &target_scope_id,
+            op,
+            now_ms,
+        )?;
+    }
 
     let audit_id = if mode == ForgetMode::Purge {
         // Scrub any trace rows referencing the purged target_id so leaked citation_tokens do not linger (ADR-0007).
@@ -277,7 +294,7 @@ fn forget_target_inner(
         )?;
         Some(ev_id)
     } else {
-        purge_audit_event_id
+        None
     };
 
     let deleted_at: i64 = tx.query_row(
