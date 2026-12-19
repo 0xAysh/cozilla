@@ -572,6 +572,16 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
 
 ---
 
+### 3.5 Optional Whole-Record Vector Sidecar (`M3`, `SRC-05`)
+
+- `Embedder: Send + Sync` supplies `model_id() -> &str`, `dims() -> usize`, and `embed(texts: &[&str], deadline: Option<Instant>) -> Result<Vec<Vec<f32>>, EmbedError>`. It returns one finite vector of the advertised dimension per input, in input order. `HashEmbedder` is deterministic lexical feature hashing with 256 dimensions by default. `OllamaEmbedder` uses an explicit `EmbedConfig { base_url: String, model_id: String, dims: usize }`. It accepts plain HTTP loopback addresses only and disables redirects and proxies. Its body limit is 32 bytes per requested coordinate plus 64 KiB for response metadata.
+- `VectorIndex::open(path)` opens or creates `vectors.db` (schema v1, WAL, Unix mode `0600`). `sync(kernel, embedder, max_entries)` consumes up to that many cursor entries in pages of at most 500. The last operation for each ID in a page wins. Eligible upserts embed exactly the Kernel's whole-record text. Missing records and removal operations delete the vector. Each page commits its writes and watermark atomically. A failed page can be retried, and a model ID or dimension change requires `rebuild(kernel, embedder)`, which commits an empty index with the new model and replays from sequence zero. `SyncReport` has `last_seq: u64`, `entries: usize`, `upserted: usize`, and `deleted: usize`, counting cursor entries, vector writes, and removed rows separately.
+- `status() -> EmbedStatus` reports the snapshot last observed by this handle. `status_with_kernel(kernel) -> Result<EmbedStatus, EmbedError>` reads the current index and sets `pending` to the latest observed Kernel sequence minus the watermark. Status fields are `last_seq: u64`, `vector_count: u64`, `model_id: Option<String>`, `dims: Option<usize>`, and `pending: Option<u64>`. Before the first committed page or rebuild, the model and dimensions are unset.
+- `query(embedder, text, scope_ids, k, budget) -> QueryOutcome` accepts up to 32 Scopes. The default `k` is 32, capped at 64. The default and maximum budget is 12 ms, including embedding and scanning. `Candidates(Vec<Neighbor>)` contains `Neighbor { id: String, similarity: f64 }` in descending cosine similarity clamped to `[0.0, 1.0]`, then ascending ID. The 1-based position gives rank. The caller's disabled path can report `Degraded(Disabled)`. An expired deadline, empty result or error yields `Degraded(Timeout | Empty | Error(String))`. Kernel revalidation is required before use in recall.
+- `EmbedError` distinguishes `Config(String)`, `Storage(String)`, `Http(String)`, `ModelMismatch`, `Kernel(KernelError)`, `InvalidVector(String)`, and `Timeout`.
+
+---
+
 ## 4. Wire Contracts (`CON-07`..`CON-11`)
 
 ### 4.1 Ingest Envelope (`POST /v1/ingest` & `mem ingest` JSONL, `CON-07`)

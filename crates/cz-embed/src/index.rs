@@ -1,0 +1,445 @@
+use std::collections::HashSet;
+use std::path::Path;
+use std::time::{Duration, Instant};
+
+use cz_core::{ChangeOp, ChangeTargetKind, Clock, Entropy, Kernel, ScopeId, WorkspaceFs};
+use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
+
+use crate::embedder::{check_batch, normalize, now, remaining, validate_model};
+use crate::{EmbedError, Embedder};
+
+pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(12);
+pub const DEFAULT_QUERY_K: usize = 32;
+
+const MAX_K: usize = 64;
+const MAX_SCOPES: usize = 32;
+const PAGE_SIZE: usize = 500;
+const SCHEMA: &str = "
+    CREATE TABLE vectors(
+        id TEXT PRIMARY KEY, target_kind TEXT NOT NULL, scope_id TEXT NOT NULL,
+        model_id TEXT NOT NULL, dims INTEGER NOT NULL, vec BLOB NOT NULL,
+        updated_at INTEGER NOT NULL
+    );
+    CREATE INDEX vectors_scope_idx ON vectors(scope_id);
+    CREATE TABLE sync_state(
+        id INTEGER PRIMARY KEY CHECK (id = 1), last_seq INTEGER NOT NULL,
+        model_id TEXT NOT NULL, dims INTEGER NOT NULL
+    );
+    PRAGMA user_version = 1;
+";
+
+/// Local, derived index of whole Event and Item vectors.
+pub struct VectorIndex {
+    conn: Connection,
+    status: EmbedStatus,
+}
+
+/// Changes committed by this synchronization call.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub struct SyncReport {
+    pub last_seq: u64,
+    pub entries: usize,
+    pub upserted: usize,
+    pub deleted: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct EmbedStatus {
+    pub last_seq: u64,
+    pub vector_count: u64,
+    pub model_id: Option<String>,
+    pub dims: Option<usize>,
+    pub pending: Option<u64>,
+}
+
+#[derive(Debug, PartialEq)]
+pub struct Neighbor {
+    pub id: String,
+    pub similarity: f64,
+}
+
+#[derive(Debug, PartialEq)]
+pub enum QueryOutcome {
+    Candidates(Vec<Neighbor>),
+    Degraded(DegradeReason),
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum DegradeReason {
+    Disabled,
+    Timeout,
+    Empty,
+    Error(String),
+}
+
+impl VectorIndex {
+    /// Open or create a private SQLite WAL index at the given path.
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, EmbedError> {
+        let path = path.as_ref();
+        if path.file_name().is_none_or(|name| name != "vectors.db") {
+            return Err(EmbedError::Config(
+                "expected a path to vectors.db".to_owned(),
+            ));
+        }
+        // SQLite NOFOLLOW also rejects symlinked parent directories (for example /tmp on macOS).
+        let parent = path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let path = parent.canonicalize()?.join("vectors.db");
+        prepare_file(&path)?;
+        let mut conn = Connection::open_with_flags(
+            path,
+            OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+        )?;
+        // No implicit SQLite wait on the query path.
+        conn.busy_timeout(Duration::ZERO)?;
+        let mode: String = conn.query_row("PRAGMA journal_mode = WAL", [], |row| row.get(0))?;
+        if mode != "wal" {
+            return Err(EmbedError::Storage("could not enable WAL".to_owned()));
+        }
+        conn.pragma_update(None, "secure_delete", true)?;
+
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        match version {
+            0 => tx.execute_batch(SCHEMA)?,
+            1 => (),
+            _ => {
+                return Err(EmbedError::Storage(format!(
+                    "unsupported vector schema {version}"
+                )));
+            }
+        }
+        let status = read_status(&tx)?;
+        tx.commit()?;
+        Ok(Self { conn, status })
+    }
+
+    /// Last status observed by this handle when opening or committing a change.
+    pub fn status(&self) -> EmbedStatus {
+        self.status.clone()
+    }
+
+    /// Read current status and measure the sequence lag against the Kernel.
+    pub fn status_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &self,
+        kernel: &Kernel<C, F, E>,
+    ) -> Result<EmbedStatus, EmbedError> {
+        let mut status = read_status(&self.conn)?;
+        let mut seq = status.last_seq;
+        loop {
+            let page = kernel.read_change_log(seq, PAGE_SIZE)?;
+            if let Some(last) = page.last() {
+                seq = last.seq;
+            }
+            if page.len() < PAGE_SIZE {
+                status.pending = Some(seq - status.last_seq);
+                return Ok(status);
+            }
+        }
+    }
+
+    /// Synchronize at most `max_entries` changes, committing a page at a time.
+    pub fn sync<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &mut self,
+        kernel: &Kernel<C, F, E>,
+        embedder: &dyn Embedder,
+        max_entries: usize,
+    ) -> Result<SyncReport, EmbedError> {
+        let model_id = embedder.model_id();
+        let dims = embedder.dims();
+        validate_model(model_id, dims)?;
+        let mut report = SyncReport::default();
+        loop {
+            // Serialize cursor reads and writes across handles, including rebuilds.
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let status = read_status(&tx)?;
+            if let Some(current_model) = &status.model_id
+                && (current_model != model_id || status.dims != Some(dims))
+            {
+                return Err(EmbedError::ModelMismatch);
+            }
+            report.last_seq = status.last_seq;
+            let limit = (max_entries - report.entries).min(PAGE_SIZE);
+            if limit == 0 {
+                self.status = status;
+                return Ok(report);
+            }
+
+            let page = kernel.read_change_log(status.last_seq, limit)?;
+            let Some(last) = page.last() else {
+                self.status = status;
+                return Ok(report);
+            };
+            let mut seen = HashSet::new();
+            let changes: Vec<_> = page
+                .iter()
+                .rev()
+                .filter(|change| seen.insert(change.target_id.as_str()))
+                .collect();
+            let ids: Vec<_> = changes
+                .iter()
+                .rev()
+                .filter(|change| change.op == ChangeOp::Upsert)
+                .map(|change| change.target_id.clone())
+                .collect();
+            let records = kernel.read_untainted_index_records(&ids)?;
+            let texts: Vec<_> = records.iter().map(|record| record.text.as_str()).collect();
+            let mut vectors = if texts.is_empty() {
+                Vec::new()
+            } else {
+                embedder.embed(&texts, None)?
+            };
+            check_batch(&vectors, records.len())?;
+            let mut indexed = records.into_iter().zip(&mut vectors).peekable();
+
+            for change in changes.into_iter().rev() {
+                let record = indexed.next_if(|(record, _)| record.id == change.target_id);
+                if let Some((record, vector)) = record {
+                    normalize(vector, dims)?;
+                    let blob: Vec<u8> = vector
+                        .iter()
+                        .flat_map(|value| value.to_le_bytes())
+                        .collect();
+                    let target_kind = match record.target_kind {
+                        ChangeTargetKind::Event => "event",
+                        ChangeTargetKind::Item => "item",
+                    };
+                    tx.execute(
+                        "INSERT OR REPLACE INTO vectors
+                         (id, target_kind, scope_id, model_id, dims, vec, updated_at)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        params![
+                            record.id,
+                            target_kind,
+                            record.scope_id.as_str(),
+                            model_id,
+                            dims as i64,
+                            blob,
+                            record.updated_at.0
+                        ],
+                    )?;
+                    report.upserted += 1;
+                } else {
+                    report.deleted +=
+                        tx.execute("DELETE FROM vectors WHERE id = ?1", [&change.target_id])?;
+                }
+            }
+            write_cursor(&tx, last.seq, model_id, dims)?;
+            let status = read_status(&tx)?;
+            tx.commit()?;
+            self.status = status;
+            report.last_seq = last.seq;
+            report.entries += page.len();
+            if page.len() < limit || report.entries == max_entries {
+                return Ok(report);
+            }
+        }
+    }
+
+    /// Reset the derived index and replay from the beginning with the supplied model.
+    pub fn rebuild<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &mut self,
+        kernel: &Kernel<C, F, E>,
+        embedder: &dyn Embedder,
+    ) -> Result<SyncReport, EmbedError> {
+        validate_model(embedder.model_id(), embedder.dims())?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        tx.execute("DELETE FROM vectors", [])?;
+        write_cursor(&tx, 0, embedder.model_id(), embedder.dims())?;
+        let status = read_status(&tx)?;
+        tx.commit()?;
+        self.status = status;
+        self.sync(kernel, embedder, usize::MAX)
+    }
+
+    /// Return ranked candidate IDs within the requested budget, capped at 12 ms.
+    pub fn query(
+        &self,
+        embedder: &dyn Embedder,
+        text: &str,
+        scope_ids: &[ScopeId],
+        k: usize,
+        budget: Duration,
+    ) -> QueryOutcome {
+        let deadline = now() + budget.min(DEFAULT_QUERY_BUDGET);
+        let result = self.neighbors(embedder, text, scope_ids, k.min(MAX_K), deadline);
+        if remaining(Some(deadline)).is_err() {
+            return QueryOutcome::Degraded(DegradeReason::Timeout);
+        }
+        match result {
+            Ok(neighbors) if neighbors.is_empty() => QueryOutcome::Degraded(DegradeReason::Empty),
+            Ok(neighbors) => QueryOutcome::Candidates(neighbors),
+            Err(EmbedError::Timeout) => QueryOutcome::Degraded(DegradeReason::Timeout),
+            Err(error) => QueryOutcome::Degraded(DegradeReason::Error(error.to_string())),
+        }
+    }
+
+    fn neighbors(
+        &self,
+        embedder: &dyn Embedder,
+        text: &str,
+        scope_ids: &[ScopeId],
+        k: usize,
+        deadline: Instant,
+    ) -> Result<Vec<Neighbor>, EmbedError> {
+        remaining(Some(deadline))?;
+        if scope_ids.is_empty() || k == 0 {
+            return Ok(Vec::new());
+        }
+        if scope_ids.len() > MAX_SCOPES {
+            return Err(EmbedError::Config(
+                "query accepts at most 32 Scopes".to_owned(),
+            ));
+        }
+        let model_id = embedder.model_id();
+        let dims = embedder.dims();
+        validate_model(model_id, dims)?;
+        let placeholders = vec!["?"; scope_ids.len()].join(", ");
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT id, vec FROM vectors WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders})"
+        ))?;
+        let mut params = vec![
+            rusqlite::types::Value::Text(model_id.to_owned()),
+            rusqlite::types::Value::Integer(dims as i64),
+        ];
+        params.extend(
+            scope_ids
+                .iter()
+                .map(|scope| scope.as_str().to_owned().into()),
+        );
+        let mut rows = stmt.query(params_from_iter(params))?;
+        let Some(mut row) = rows.next()? else {
+            return Ok(Vec::new());
+        };
+
+        remaining(Some(deadline))?;
+        let mut vectors = embedder.embed(&[text], Some(deadline))?;
+        remaining(Some(deadline))?;
+        check_batch(&vectors, 1)?;
+        let vector = &mut vectors[0];
+        normalize(vector, dims)?;
+
+        let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
+        loop {
+            remaining(Some(deadline))?;
+            let id: String = row.get(0)?;
+            let blob = row
+                .get_ref(1)?
+                .as_blob()
+                .map_err(|error| EmbedError::Storage(error.to_string()))?;
+            if blob.len() % 4 != 0 || blob.len() / 4 != dims {
+                return Err(EmbedError::InvalidVector(
+                    "invalid stored vector length".to_owned(),
+                ));
+            }
+            let similarity = dot(vector, blob)?;
+            let position = neighbors.partition_point(|other| {
+                other.similarity > similarity || (other.similarity == similarity && other.id < id)
+            });
+            if position < k {
+                if neighbors.len() == k {
+                    neighbors.pop();
+                }
+                neighbors.insert(position, Neighbor { id, similarity });
+            }
+            let Some(next) = rows.next()? else {
+                break;
+            };
+            row = next;
+        }
+        Ok(neighbors)
+    }
+}
+
+fn dot(vector: &[f32], blob: &[u8]) -> Result<f64, EmbedError> {
+    let mut sum = 0.0;
+    for (&value, &bytes) in vector.iter().zip(blob.as_chunks::<4>().0) {
+        let stored = f32::from_le_bytes(bytes);
+        sum += f64::from(value) * f64::from(stored);
+    }
+    if !sum.is_finite() {
+        return Err(EmbedError::InvalidVector(
+            "non-finite stored vector".to_owned(),
+        ));
+    }
+    Ok(sum.clamp(0.0, 1.0))
+}
+
+fn read_status(conn: &Connection) -> Result<EmbedStatus, EmbedError> {
+    // Fetch count and cursor in one snapshot, including before the model is initialized.
+    Ok(conn.query_row(
+        "SELECT (SELECT count(*) FROM vectors), s.last_seq, s.model_id, s.dims
+         FROM (SELECT 1 AS id) LEFT JOIN sync_state AS s USING (id)",
+        [],
+        |row| {
+            Ok(EmbedStatus {
+                vector_count: row.get::<_, i64>(0)? as u64,
+                last_seq: row.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64,
+                model_id: row.get(2)?,
+                dims: row.get::<_, Option<i64>>(3)?.map(|dims| dims as usize),
+                pending: None,
+            })
+        },
+    )?)
+}
+
+fn write_cursor(
+    conn: &Connection,
+    seq: u64,
+    model_id: &str,
+    dims: usize,
+) -> Result<(), EmbedError> {
+    conn.execute(
+        "INSERT OR REPLACE INTO sync_state (id, last_seq, model_id, dims) VALUES (1, ?1, ?2, ?3)",
+        params![seq as i64, model_id, dims as i64],
+    )?;
+    Ok(())
+}
+
+// File creation and permissions belong to the Layer 3 sidecar.
+#[allow(clippy::disallowed_methods)]
+fn prepare_file(path: &Path) -> Result<(), EmbedError> {
+    use std::fs::{self, OpenOptions};
+    use std::io::ErrorKind;
+
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = match options.open(path) {
+        Ok(file) => file,
+        Err(error) if error.kind() == ErrorKind::AlreadyExists => {
+            let metadata = fs::symlink_metadata(path)?;
+            if !metadata.is_file() {
+                return Err(EmbedError::Storage(
+                    "expected a regular vector file".to_owned(),
+                ));
+            }
+            OpenOptions::new().read(true).write(true).open(path)?
+        }
+        Err(error) => return Err(error.into()),
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+        let metadata = file.metadata()?;
+        if metadata.nlink() != 1 {
+            return Err(EmbedError::Storage(
+                "vector file must have one link".to_owned(),
+            ));
+        }
+        if metadata.mode() & 0o7777 != 0o600 {
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+    }
+    Ok(())
+}

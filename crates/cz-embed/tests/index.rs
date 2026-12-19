@@ -1,0 +1,441 @@
+#![allow(clippy::unwrap_used, clippy::disallowed_methods, clippy::panic)]
+
+use std::time::{Duration, Instant};
+
+use cz_core::{
+    AuthorId, ChannelName, EpochMs, ForgetMode, IngestRequest, KernelConfig, SaveItemRequest,
+    ScopeId, SessionId, TombstoneTarget,
+};
+use cz_embed::{
+    DEFAULT_QUERY_BUDGET, DegradeReason, EmbedError, Embedder, HashEmbedder, QueryOutcome,
+    VectorIndex,
+};
+use cz_testkit::kernel_fixtures::{
+    approval, chain, ctx, ensure_scope, item_request, temp_sim_kernel,
+};
+
+fn event(scope: &ScopeId, external_ref: &str) -> IngestRequest {
+    IngestRequest {
+        scope: scope.clone(),
+        parent_scope: None,
+        auto_create_scope: false,
+        channel: ChannelName::parse("cli").unwrap(),
+        event_time: EpochMs(1234),
+        author: AuthorId::parse("alice:human").unwrap(),
+        session_id: None,
+        bound_session_id: None,
+        external_ref: Some(external_ref.to_owned()),
+        entities: "ledger".to_owned(),
+        title: "Retry policy".to_owned(),
+        body: "Pool exhaustion under retries".to_owned(),
+        raw: "Raw sentinel must stay in the Kernel".to_owned(),
+        kind: "turn".to_owned(),
+        root_id: None,
+        meta: serde_json::json!({}),
+    }
+}
+
+#[test]
+fn synced_events_and_items_are_retrievable() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let event = kernel
+        .ingest(vec![event(&scope, "test:retry")])
+        .unwrap()
+        .remove(0);
+    let context = ctx(Some("session:ledger"), chain(scope.as_str(), &[]));
+    let item = kernel
+        .save_item(item_request(&context, scope.as_str(), "Retry cap"))
+        .unwrap()
+        .item;
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    let embedder = HashEmbedder::default();
+
+    let report = index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!(report.last_seq, 2);
+    assert_eq!(index.status().vector_count, 2);
+    let result = index.query(
+        &embedder,
+        "Retry cap",
+        &[scope],
+        2,
+        Duration::from_millis(12),
+    );
+    let QueryOutcome::Candidates(neighbors) = result else {
+        panic!("expected neighbors, got {result:?}");
+    };
+    assert_eq!(neighbors[0].id, item.id.as_str());
+    assert_eq!(neighbors[1].id, event.event_id.unwrap().as_str());
+}
+
+struct RecordingEmbedder {
+    hash: HashEmbedder,
+    texts: std::sync::Mutex<Vec<String>>,
+}
+
+impl RecordingEmbedder {
+    fn new() -> Self {
+        Self {
+            hash: HashEmbedder::default(),
+            texts: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+}
+
+impl Embedder for RecordingEmbedder {
+    fn model_id(&self) -> &str {
+        self.hash.model_id()
+    }
+
+    fn dims(&self) -> usize {
+        self.hash.dims()
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        self.texts
+            .lock()
+            .unwrap()
+            .extend(texts.iter().map(|text| (*text).to_owned()));
+        self.hash.embed(texts, deadline)
+    }
+}
+
+#[test]
+fn indexes_only_eligible_whole_records_and_resumes_after_reopen() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let clean = event(&scope, "test:clean");
+    let session = SessionId::parse("session:tainted").unwrap();
+    kernel
+        .mark_session_tainted(&session, &scope, &clean.author, "test")
+        .unwrap();
+    let tainted = IngestRequest {
+        session_id: Some(session.clone()),
+        bound_session_id: Some(session),
+        ..event(&scope, "test:tainted")
+    };
+    kernel.ingest(vec![clean, tainted]).unwrap();
+
+    let context = ctx(Some("session:ledger"), chain(scope.as_str(), &[]));
+    let item = item_request(&context, scope.as_str(), "Retry cap");
+    kernel.save_item(item.clone()).unwrap();
+    kernel
+        .save_item(SaveItemRequest {
+            title: "Quarantined sentinel".to_owned(),
+            pinned: true,
+            approval: None,
+            ..item
+        })
+        .unwrap();
+    let path = dir.path().join("vectors.db");
+    let embedder = RecordingEmbedder::new();
+
+    let mut index = VectorIndex::open(&path).unwrap();
+    assert_eq!(index.sync(&kernel, &embedder, 2).unwrap().last_seq, 2);
+    assert_eq!(index.status_with_kernel(&kernel).unwrap().pending, Some(2));
+    drop(index);
+
+    let mut index = VectorIndex::open(&path).unwrap();
+    let report = index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!((report.entries, report.last_seq), (2, 4));
+    assert_eq!(index.status().vector_count, 2);
+    assert_eq!(index.status_with_kernel(&kernel).unwrap().pending, Some(0));
+    assert_eq!(
+        *embedder.texts.lock().unwrap(),
+        [
+            "Retry policy\nPool exhaustion under retries\nledger Retry policy Pool exhaustion under retries",
+            "Retry cap\nBody for Retry cap\nauth"
+        ]
+    );
+}
+
+#[test]
+fn evicts_hidden_purged_quarantined_and_retired_vectors() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let other = ensure_scope(&kernel, "repo:other", None);
+    let mut events = kernel
+        .ingest(vec![
+            event(&scope, "test:hide"),
+            event(&scope, "test:purge"),
+        ])
+        .unwrap()
+        .into_iter();
+    let hidden = events.next().unwrap().event_id.unwrap();
+    let purged = events.next().unwrap().event_id.unwrap();
+    let context = ctx(
+        Some("session:ledger"),
+        chain(scope.as_str(), &[other.as_str()]),
+    );
+    let assertions = Some("test:wrong-assertion".to_owned());
+    let target = kernel
+        .save_item(SaveItemRequest {
+            root_id: assertions.clone(),
+            ..item_request(&context, scope.as_str(), "Wrong assertion")
+        })
+        .unwrap()
+        .item
+        .id;
+    let echo = kernel
+        .save_item(SaveItemRequest {
+            root_id: assertions,
+            ..item_request(&context, other.as_str(), "Echo of wrong assertion")
+        })
+        .unwrap()
+        .item
+        .id;
+    let embedder = RecordingEmbedder::new();
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!(index.status().vector_count, 4);
+
+    kernel
+        .forget(
+            TombstoneTarget::Event(hidden),
+            ForgetMode::Hide,
+            "hide",
+            approval(),
+        )
+        .unwrap();
+    kernel
+        .forget(
+            TombstoneTarget::Event(purged.clone()),
+            ForgetMode::Purge,
+            "purge",
+            approval(),
+        )
+        .unwrap();
+    kernel.quarantine_item(&target, "wrong assertion").unwrap();
+    let report = index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!(report.deleted, 4);
+    // The only remaining vector is the Kernel's payload-free Purge audit Event.
+    assert_eq!(report.upserted, 1);
+    assert_eq!(embedder.texts.lock().unwrap().len(), 5);
+    assert_eq!(index.status().vector_count, 1);
+    assert_eq!(
+        index.query(
+            &embedder.hash,
+            "Wrong assertion",
+            &[other],
+            32,
+            DEFAULT_QUERY_BUDGET
+        ),
+        QueryOutcome::Degraded(DegradeReason::Empty)
+    );
+    let result = index.query(
+        &embedder.hash,
+        "Retry policy",
+        &[scope],
+        32,
+        DEFAULT_QUERY_BUDGET,
+    );
+    let QueryOutcome::Candidates(neighbors) = result else {
+        panic!("expected the Purge audit Event, got {result:?}");
+    };
+    assert_eq!(neighbors.len(), 1);
+    for id in [purged.as_str(), target.as_str(), echo.as_str()] {
+        assert_ne!(neighbors[0].id, id);
+    }
+}
+
+#[test]
+fn refuses_a_new_model_until_rebuild() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    kernel.ingest(vec![event(&scope, "test:rebuild")]).unwrap();
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    index.sync(&kernel, &HashEmbedder::default(), 500).unwrap();
+
+    let replacement = HashEmbedder::new(64).unwrap();
+    assert!(matches!(
+        index.sync(&kernel, &replacement, 500),
+        Err(EmbedError::ModelMismatch)
+    ));
+    assert_eq!(index.status().dims, Some(256));
+    assert_eq!(
+        index.query(
+            &replacement,
+            "Retry",
+            std::slice::from_ref(&scope),
+            32,
+            DEFAULT_QUERY_BUDGET
+        ),
+        QueryOutcome::Degraded(DegradeReason::Empty)
+    );
+    assert_eq!(index.rebuild(&kernel, &replacement).unwrap().upserted, 1);
+    assert_eq!(index.status().dims, Some(64));
+    assert_eq!(index.status().vector_count, 1);
+}
+
+enum TestEmbedder {
+    Slow,
+    Error,
+    InvalidSecond,
+}
+
+impl Embedder for TestEmbedder {
+    fn model_id(&self) -> &str {
+        "test-model"
+    }
+
+    fn dims(&self) -> usize {
+        2
+    }
+
+    fn embed(&self, texts: &[&str], _: Option<Instant>) -> Result<Vec<Vec<f32>>, EmbedError> {
+        match self {
+            Self::Slow => {
+                std::thread::sleep(Duration::from_millis(30));
+                Ok(vec![vec![1.0, 0.0]; texts.len()])
+            }
+            Self::Error => Err(EmbedError::Http("backend unavailable".to_owned())),
+            Self::InvalidSecond => Ok(vec![vec![1.0, 0.0], vec![f32::NAN, 0.0]]),
+        }
+    }
+}
+
+#[test]
+fn invalid_embedding_rolls_back_the_page_and_watermark() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    kernel
+        .ingest(vec![event(&scope, "test:one"), event(&scope, "test:two")])
+        .unwrap();
+    let path = dir.path().join("vectors.db");
+    let mut index = VectorIndex::open(&path).unwrap();
+
+    assert!(matches!(
+        index.sync(&kernel, &TestEmbedder::InvalidSecond, 500),
+        Err(EmbedError::InvalidVector(_))
+    ));
+    drop(index);
+    let mut index = VectorIndex::open(&path).unwrap();
+    assert_eq!(index.status().last_seq, 0);
+    assert_eq!(index.status().vector_count, 0);
+    assert_eq!(
+        index
+            .sync(&kernel, &HashEmbedder::default(), 500)
+            .unwrap()
+            .upserted,
+        2
+    );
+}
+
+#[test]
+fn query_degrades_on_expired_budget_backend_failure_or_empty_scope() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let other = ensure_scope(&kernel, "repo:other", None);
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+
+    assert_eq!(
+        index.query(
+            &TestEmbedder::Error,
+            "Retry",
+            std::slice::from_ref(&scope),
+            32,
+            DEFAULT_QUERY_BUDGET
+        ),
+        QueryOutcome::Degraded(DegradeReason::Empty)
+    );
+    kernel.ingest(vec![event(&scope, "test:one")]).unwrap();
+    index.sync(&kernel, &TestEmbedder::Slow, 500).unwrap();
+    let scopes = std::slice::from_ref(&scope);
+    assert_eq!(
+        index.query(&TestEmbedder::Error, "Retry", scopes, 32, Duration::ZERO),
+        QueryOutcome::Degraded(DegradeReason::Timeout)
+    );
+    assert_eq!(
+        index.query(
+            &TestEmbedder::Slow,
+            "Retry",
+            scopes,
+            32,
+            DEFAULT_QUERY_BUDGET
+        ),
+        QueryOutcome::Degraded(DegradeReason::Timeout)
+    );
+    assert!(
+        matches!(index.query(&TestEmbedder::Error, "Retry", scopes, 32, DEFAULT_QUERY_BUDGET),
+        QueryOutcome::Degraded(DegradeReason::Error(message)) if message.contains("backend unavailable"))
+    );
+    assert_eq!(
+        index.query(
+            &TestEmbedder::Error,
+            "Retry",
+            &[other],
+            32,
+            DEFAULT_QUERY_BUDGET
+        ),
+        QueryOutcome::Degraded(DegradeReason::Empty)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn vector_file_is_private_on_create_and_reopen() {
+    use std::fs;
+    use std::os::unix::fs::PermissionsExt;
+
+    let (dir, _kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let path = dir.path().join("vectors.db");
+    drop(VectorIndex::open(&path).unwrap());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+    drop(VectorIndex::open(&path).unwrap());
+    assert_eq!(
+        fs::metadata(&path).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+}
+
+#[test]
+fn sync_pages_and_keeps_only_the_last_change_per_id_in_a_page() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let context = ctx(Some("session:ledger"), chain(scope.as_str(), &[]));
+    kernel
+        .ingest(
+            (0..500)
+                .map(|i| event(&scope, &format!("test:bulk:{i}")))
+                .collect(),
+        )
+        .unwrap();
+    let item = kernel
+        .save_item(item_request(&context, scope.as_str(), "Retry cap"))
+        .unwrap()
+        .item;
+    kernel.quarantine_item(&item.id, "review").unwrap();
+    kernel.approve_item(&item.id, false, approval()).unwrap();
+
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    let embedder = RecordingEmbedder::new();
+    let report = index.sync(&kernel, &embedder, 1_000).unwrap();
+    assert_eq!(
+        (
+            report.entries,
+            report.last_seq,
+            report.upserted,
+            report.deleted
+        ),
+        (504, 504, 502, 0)
+    );
+    assert_eq!(index.status().vector_count, 502);
+    assert_eq!(
+        embedder
+            .texts
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|text| text.starts_with("Retry cap\n"))
+            .count(),
+        1
+    );
+}
