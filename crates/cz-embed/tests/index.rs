@@ -439,3 +439,151 @@ fn sync_pages_and_keeps_only_the_last_change_per_id_in_a_page() {
         1
     );
 }
+
+#[test]
+fn raw_only_event_does_not_wedge_the_watermark_or_later_deletions() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let context = ctx(Some("session:ledger"), chain(scope.as_str(), &[]));
+    let purged = kernel
+        .save_item(item_request(&context, scope.as_str(), "Doomed ledger note"))
+        .unwrap()
+        .item
+        .id;
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    let embedder = HashEmbedder::default();
+    index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!(index.status().vector_count, 1);
+
+    // CON-07 accepts an Event carrying only `raw`; its whole-record text is blank.
+    let blank = kernel
+        .ingest(vec![IngestRequest {
+            entities: String::new(),
+            title: String::new(),
+            body: String::new(),
+            ..event(&scope, "test:raw-only")
+        }])
+        .unwrap()
+        .remove(0)
+        .event_id
+        .unwrap();
+    let kept = kernel
+        .save_item(item_request(&context, scope.as_str(), "Retry cap"))
+        .unwrap()
+        .item
+        .id;
+    kernel
+        .forget(
+            TombstoneTarget::Item(purged.clone()),
+            ForgetMode::Purge,
+            "purge",
+            approval(),
+        )
+        .unwrap();
+    let latest = kernel.read_change_log(0, 500).unwrap().last().unwrap().seq;
+
+    let report = index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!(report.last_seq, latest);
+    assert_eq!(index.status_with_kernel(&kernel).unwrap().pending, Some(0));
+    let result = index.query(
+        &embedder,
+        "Doomed ledger note Retry cap",
+        &[scope],
+        32,
+        DEFAULT_QUERY_BUDGET,
+    );
+    let QueryOutcome::Candidates(neighbors) = result else {
+        panic!("expected the kept Item, got {result:?}");
+    };
+    let ids: Vec<_> = neighbors
+        .iter()
+        .map(|neighbor| neighbor.id.as_str())
+        .collect();
+    assert!(ids.contains(&kept.as_str()), "{ids:?}");
+    assert!(!ids.contains(&purged.as_str()), "{ids:?}");
+    assert!(
+        !ids.contains(&blank.as_str()),
+        "blank text must not be embedded: {ids:?}"
+    );
+}
+
+/// Returns an all-zero vector for texts containing "zero", fails on blank text, and returns a
+/// fixed direction otherwise.
+struct ZeroForSomeEmbedder;
+
+impl Embedder for ZeroForSomeEmbedder {
+    fn model_id(&self) -> &str {
+        "zero-model"
+    }
+
+    fn dims(&self) -> usize {
+        2
+    }
+
+    fn embed(&self, texts: &[&str], _: Option<Instant>) -> Result<Vec<Vec<f32>>, EmbedError> {
+        if texts.iter().any(|text| text.trim().is_empty()) {
+            return Err(EmbedError::Http(
+                "blank text reached the backend".to_owned(),
+            ));
+        }
+        Ok(texts
+            .iter()
+            .map(|text| {
+                if text.contains("zero") {
+                    vec![0.0, 0.0]
+                } else {
+                    vec![1.0, 0.0]
+                }
+            })
+            .collect())
+    }
+}
+
+#[test]
+fn zero_vector_from_a_backend_is_not_embeddable_and_advances() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let mut events = kernel
+        .ingest(vec![
+            IngestRequest {
+                title: "zero".to_owned(),
+                ..event(&scope, "test:zero")
+            },
+            event(&scope, "test:kept"),
+        ])
+        .unwrap()
+        .into_iter();
+    let zero = events.next().unwrap().event_id.unwrap();
+    let kept = events.next().unwrap().event_id.unwrap();
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+
+    let report = index.sync(&kernel, &ZeroForSomeEmbedder, 500).unwrap();
+    assert_eq!((report.last_seq, report.upserted), (2, 1));
+    let result = index.query(
+        &ZeroForSomeEmbedder,
+        "Retry",
+        std::slice::from_ref(&scope),
+        32,
+        DEFAULT_QUERY_BUDGET,
+    );
+    let QueryOutcome::Candidates(neighbors) = result else {
+        panic!("expected the kept Event, got {result:?}");
+    };
+    let ids: Vec<_> = neighbors
+        .iter()
+        .map(|neighbor| neighbor.id.as_str())
+        .collect();
+    assert_eq!(ids, [kept.as_str()]);
+    assert_ne!(ids[0], zero.as_str());
+    // A blank query is not embeddable either, so the backend is never asked.
+    assert_eq!(
+        index.query(
+            &ZeroForSomeEmbedder,
+            " \n ",
+            std::slice::from_ref(&scope),
+            32,
+            DEFAULT_QUERY_BUDGET
+        ),
+        QueryOutcome::Degraded(DegradeReason::Empty)
+    );
+}

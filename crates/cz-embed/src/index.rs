@@ -8,7 +8,7 @@ use cz_core::{
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 
-use crate::embedder::{check_batch, normalize, now, remaining, validate_model};
+use crate::embedder::{check_batch, normalize, now, remaining, validate_model, validate_vector};
 use crate::{EmbedError, Embedder};
 
 pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(12);
@@ -185,7 +185,10 @@ impl VectorIndex {
                 .filter(|change| change.op == ChangeOp::Upsert)
                 .map(|change| change.target_id.clone())
                 .collect();
-            let records = kernel.read_untainted_index_records(&ids)?;
+            let mut records = kernel.read_untainted_index_records(&ids)?;
+            // Blank whole-record text (for example a raw-only Event) is not embeddable. It is
+            // handled like a record the Kernel did not return: any old vector is deleted.
+            records.retain(|record| !record.text.trim().is_empty());
             let texts: Vec<_> = records.iter().map(|record| record.text.as_str()).collect();
             let mut vectors = if texts.is_empty() {
                 Vec::new()
@@ -196,7 +199,15 @@ impl VectorIndex {
             let mut indexed = records.into_iter().zip(&mut vectors).peekable();
 
             for change in changes.into_iter().rev() {
-                let record = indexed.next_if(|(record, _)| record.id == change.target_id);
+                let mut record = indexed.next_if(|(record, _)| record.id == change.target_id);
+                if let Some((_, vector)) = &record {
+                    // Non-finite or wrongly sized vectors fail the page for a retry. A finite
+                    // all-zero vector has no direction to compare, so it is not embeddable.
+                    validate_vector(vector, dims)?;
+                    if vector.iter().all(|&value| value == 0.0) {
+                        record = None;
+                    }
+                }
                 if let Some((record, vector)) = record {
                     normalize(vector, dims)?;
                     let blob: Vec<u8> = vector
@@ -369,7 +380,7 @@ fn neighbors(
     deadline: Instant,
 ) -> Result<Vec<Neighbor>, EmbedError> {
     remaining(Some(deadline))?;
-    if scope_ids.is_empty() || k == 0 {
+    if scope_ids.is_empty() || k == 0 || text.trim().is_empty() {
         return Ok(Vec::new());
     }
     if scope_ids.len() > MAX_SCOPES {
