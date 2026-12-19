@@ -48,4 +48,4 @@ sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
-ureq = { version = "3", default-features = false }
+ureq = { version = "3.6.0", default-features = false }
