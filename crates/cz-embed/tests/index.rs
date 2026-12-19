@@ -669,3 +669,65 @@ fn sleeping_embedder_cannot_stretch_query_latency_past_the_budget() {
         QueryOutcome::Candidates(_)
     ));
 }
+
+/// Honors its deadline but needs 40 ms, longer than the 12 ms production cap.
+struct DeliberateEmbedder;
+
+impl Embedder for DeliberateEmbedder {
+    fn model_id(&self) -> &str {
+        "hash-fnv1a-v1"
+    }
+
+    fn dims(&self) -> usize {
+        HashEmbedder::default().dims()
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        if deadline.is_some() {
+            std::thread::sleep(Duration::from_millis(40));
+        }
+        HashEmbedder::default().embed(texts, None)
+    }
+}
+
+#[test]
+fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    kernel.ingest(vec![event(&scope, "test:budget")]).unwrap();
+    let path = dir.path().join("vectors.db");
+    let mut index = VectorIndex::open(&path).unwrap();
+    index.sync(&kernel, &DeliberateEmbedder, 500).unwrap();
+    let scopes = std::slice::from_ref(&scope);
+    let generous = Duration::from_secs(10);
+
+    assert!(matches!(
+        index.query(Arc::new(DeliberateEmbedder), "Retry", scopes, 32, generous),
+        QueryOutcome::Candidates(_)
+    ));
+    let mut reader = cz_embed::VectorReader::open_existing(&path)
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        reader.query(
+            Arc::new(DeliberateEmbedder),
+            "Retry",
+            scopes,
+            32,
+            Instant::now() + generous
+        ),
+        QueryOutcome::Candidates(_)
+    ));
+
+    // The launch-bound production adapter clamps any configured timeout to 12 ms (CON-13).
+    let semantic = cz_embed::SemanticQuery::new(path, Box::new(DeliberateEmbedder), generous);
+    let context = ctx(None, chain(scope.as_str(), &[]));
+    let started = Instant::now();
+    let hints = semantic.candidates(&kernel, &context, &chain(scope.as_str(), &[]), "Retry");
+    assert!(hints.is_empty());
+    assert!(started.elapsed() < DEFAULT_QUERY_BUDGET + Duration::from_millis(15));
+}

@@ -18,6 +18,9 @@ pub struct SemanticQuery {
 
 impl SemanticQuery {
     /// Configure query-only access. The index is opened lazily on each request.
+    ///
+    /// `timeout` is clamped to [`DEFAULT_QUERY_BUDGET`] (12 ms, CON-13) and covers the whole
+    /// request: opening the index, resolving the Scope Chain, embedding, and scanning.
     pub fn new(path: PathBuf, embedder: Box<dyn Embedder>, timeout: Duration) -> Self {
         Self {
             path,

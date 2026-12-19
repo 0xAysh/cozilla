@@ -271,7 +271,10 @@ impl VectorIndex {
         self.sync(kernel, embedder, usize::MAX)
     }
 
-    /// Return ranked candidate IDs within the requested budget, capped at 12 ms.
+    /// Return ranked candidate IDs within exactly the requested budget.
+    ///
+    /// The budget is not capped here: production callers enforce the 12 ms cap (CON-13), as
+    /// [`crate::SemanticQuery`] does, while offline fixtures may grant more time.
     ///
     /// The query text is embedded on a detached worker thread. When the deadline passes first,
     /// this returns `Degraded(Timeout)` at once and the worker finishes in the background, so
@@ -290,7 +293,7 @@ impl VectorIndex {
             text,
             scope_ids,
             k,
-            now() + budget.min(DEFAULT_QUERY_BUDGET),
+            deadline_after(budget),
         )
     }
 }
@@ -321,7 +324,7 @@ impl VectorReader {
         Ok(Some(Self { conn }))
     }
 
-    /// Query existing vectors without a busy wait, up to the supplied deadline or 12 ms.
+    /// Query existing vectors without a busy wait, up to exactly the supplied deadline.
     ///
     /// Embedding runs on a detached worker thread exactly as in [`VectorIndex::query`].
     pub fn query(
@@ -332,7 +335,6 @@ impl VectorReader {
         k: usize,
         deadline: Instant,
     ) -> QueryOutcome {
-        let deadline = deadline.min(now() + DEFAULT_QUERY_BUDGET);
         if let Err(error) = self
             .conn
             .progress_handler(1000, Some(move || now() >= deadline))
@@ -452,6 +454,15 @@ fn neighbors(
         row = next;
     }
     Ok(neighbors)
+}
+
+/// Absolute deadline `budget` from now, saturating far in the future instead of overflowing.
+fn deadline_after(budget: Duration) -> Instant {
+    let start = now();
+    start
+        .checked_add(budget)
+        .or_else(|| start.checked_add(Duration::from_secs(86_400)))
+        .unwrap_or(start)
 }
 
 /// Embed one query text on a detached worker thread and wait for it until `deadline` at most.
