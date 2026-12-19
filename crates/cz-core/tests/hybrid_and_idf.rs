@@ -863,6 +863,308 @@ mod hybrid {
     }
 }
 
+mod scope_local_idf {
+    use cz_core::{
+        AuthorId, ChannelName, Clock, IngestRequest, KernelConfig, RecallCandidatesRequest,
+        RequestContext, ScopeId, SearchRequest,
+    };
+    use cz_testkit::kernel_fixtures::{
+        SimKernel, chain, ctx, ensure_scope, item_request, save_item_after, temp_sim_kernel,
+    };
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    const QUERY: &str = "pgbouncer exhaustion retries";
+
+    fn open(use_scope_local_idf: bool) -> (TempDir, SimKernel, RequestContext) {
+        let (dir, kernel) = temp_sim_kernel(|path| {
+            let mut config = KernelConfig::for_db(path);
+            config.scoring_profile.use_scope_local_idf = use_scope_local_idf;
+            config
+        });
+        ensure_scope(&kernel, "repo:active", None);
+        ensure_scope(&kernel, "repo:other", None);
+        let c = ctx(None, chain("repo:active", &["repo:other"]));
+        (dir, kernel, c)
+    }
+
+    fn ingest(kernel: &SimKernel, scope: &str, title: &str, body: &str, raw: &str) {
+        kernel.clock().advance_ms(1);
+        kernel
+            .ingest(vec![IngestRequest {
+                scope: ScopeId::parse(scope).unwrap(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse("cli").unwrap(),
+                event_time: kernel.clock().now_ms(),
+                author: AuthorId::parse("alice:human").unwrap(),
+                session_id: None,
+                bound_session_id: None,
+                external_ref: None,
+                entities: String::new(),
+                title: title.to_owned(),
+                body: body.to_owned(),
+                raw: raw.to_owned(),
+                kind: "turn".to_owned(),
+                root_id: None,
+                meta: json!({}),
+            }])
+            .unwrap();
+    }
+
+    /// Active-scope corpus with varied term frequencies, columns and lengths.
+    fn seed_active(kernel: &SimKernel, c: &RequestContext) {
+        for (title, body, tags) in [
+            (
+                "PgBouncer exhaustion from refresh retries",
+                "Three retries per refresh exhausted PgBouncer; cap retries at two.",
+                "pgbouncer retries",
+            ),
+            (
+                "Connection pool sizing",
+                "Size the pool for pgbouncer transaction mode.",
+                "pool",
+            ),
+            (
+                "Retry jitter",
+                "Add jitter to retries so clients do not stampede.",
+                "retries",
+            ),
+            ("Logging levels", "Keep info logging in production.", "logs"),
+            ("Cache warmup", "Warm the cache on deploy.", "cache"),
+        ] {
+            save_item_after(
+                kernel,
+                2,
+                cz_core::SaveItemRequest {
+                    body: body.to_owned(),
+                    tags: tags.to_owned(),
+                    ..item_request(c, "repo:active", title)
+                },
+            );
+        }
+        ingest(
+            kernel,
+            "repo:active",
+            "Incident: pgbouncer exhaustion",
+            "Retries piled up behind pgbouncer until exhaustion.",
+            "log: pgbouncer pgbouncer pgbouncer exhaustion",
+        );
+        ingest(
+            kernel,
+            "repo:active",
+            "Deploy notes",
+            "Rolled out the retries change.",
+            "",
+        );
+        ingest(kernel, "repo:active", "Standup", "Nothing notable.", "");
+    }
+
+    /// 1,000 sibling-scope rows sharing the query terms (`RT-43b`).
+    fn flood_sibling(kernel: &SimKernel, c: &RequestContext) {
+        for i in 0..900 {
+            ingest(
+                kernel,
+                "repo:other",
+                &format!("Other pgbouncer note {i}"),
+                "pgbouncer retries elsewhere",
+                "",
+            );
+        }
+        for i in 0..100 {
+            save_item_after(
+                kernel,
+                1,
+                cz_core::SaveItemRequest {
+                    body: "pgbouncer exhaustion retries in another repo".to_owned(),
+                    tags: "pgbouncer".to_owned(),
+                    ..item_request(c, "repo:other", &format!("Other pgbouncer item {i}"))
+                },
+            );
+        }
+    }
+
+    type Scores = Vec<(String, f64, f64, f64)>;
+
+    fn observe(kernel: &SimKernel, c: &RequestContext) -> (Scores, Scores) {
+        let search = kernel
+            .search(SearchRequest {
+                ctx: c.clone(),
+                scope_chain: chain("repo:active", &[]),
+                query: QUERY.to_owned(),
+                kind: None,
+                limit: 25,
+                include_events: true,
+                include_items: true,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .hits
+            .into_iter()
+            .map(|h| (h.id, h.score, h.bm25_norm, h.raw_bm25))
+            .collect();
+        let recall = kernel
+            .retrieve_recall_candidates(RecallCandidatesRequest {
+                ctx: c.clone(),
+                scope_chain: chain("repo:active", &[]),
+                query: QUERY.to_owned(),
+                kind: None,
+                include_events: true,
+                include_items: true,
+                compact: true,
+                exclude_caller_session_events: true,
+                exclude_pinned_items: true,
+                limit: 50,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .candidates
+            .into_iter()
+            .map(|c| (c.hit.id, c.hit.score, c.hit.bm25_norm, c.hit.raw_bm25))
+            .collect();
+        (search, recall)
+    }
+
+    #[test]
+    fn rt43b_sibling_scope_flood_changes_active_scores_by_exactly_zero() {
+        let (_dir, kernel, c) = open(true);
+        seed_active(&kernel, &c);
+        let before = observe(&kernel, &c);
+        assert!(before.0.len() >= 4, "{:?}", before.0);
+        assert!(before.0.iter().all(|(_, _, norm, _)| *norm > 0.0));
+        flood_sibling(&kernel, &c);
+        let after = observe(&kernel, &c);
+        assert_eq!(before, after, "cross-Scope IDF drift with scope-local IDF");
+    }
+
+    #[test]
+    fn rt43b_control_global_fts5_idf_drifts_under_the_same_flood() {
+        let (_dir, kernel, c) = open(false);
+        seed_active(&kernel, &c);
+        let before = observe(&kernel, &c);
+        flood_sibling(&kernel, &c);
+        let after = observe(&kernel, &c);
+        assert_ne!(
+            before.0, after.0,
+            "global FTS5 IDF must drift (test sensitivity)"
+        );
+        assert_ne!(before.1, after.1);
+    }
+
+    #[test]
+    fn scope_local_bm25_matches_a_hand_computed_src06_example() {
+        let (_dir, kernel, c) = open(true);
+        // (tags, title, body); query `gamma` over N_local = 3 Items with df_local = 2.
+        let mut ids = Vec::new();
+        for (tags, title, body) in [
+            ("zz", "gamma delta", "gamma"),
+            ("zz", "epsilon", "words here now"),
+            ("zz", "omega", "gamma gamma gamma"),
+        ] {
+            ids.push(save_item_after(
+                &kernel,
+                2,
+                cz_core::SaveItemRequest {
+                    tags: tags.to_owned(),
+                    body: body.to_owned(),
+                    ..item_request(&c, "repo:active", title)
+                },
+            ));
+        }
+        // Sibling rows never enter N_local, df_local or avgdl.
+        save_item_after(
+            &kernel,
+            2,
+            cz_core::SaveItemRequest {
+                tags: "gamma".to_owned(),
+                body: "gamma gamma".to_owned(),
+                ..item_request(&c, "repo:other", "gamma")
+            },
+        );
+        let hits = kernel
+            .search(SearchRequest {
+                ctx: c.clone(),
+                scope_chain: chain("repo:active", &[]),
+                query: "gamma".to_owned(),
+                kind: None,
+                limit: 25,
+                include_events: false,
+                include_items: true,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .hits;
+        // idf = ln((3 - 2 + 0.5)/(2 + 0.5) + 1) = ln(1.6); weights tags 4, title 3, body 2;
+        // A: F = 3*1 + 2*1 = 5, D = 1 + 2 + 1 = 4; C: F = 2*3 = 6, D = 1 + 1 + 3 = 5; avgdl = 4.5.
+        // mag = idf * F * 2.2 / (F + 1.2 * (0.25 + 0.75 * D / avgdl)):
+        // A = 0.8475475281480479 (bm25_norm 0.17484047824732604),
+        // C = 0.8498695761703713 (bm25_norm 0.17523555279634107).
+        let by_id = |id: &cz_core::ItemId| hits.iter().find(|h| h.id == id.as_str()).unwrap();
+        assert_eq!(hits.len(), 2, "{hits:?}");
+        let (a, cc) = (by_id(&ids[0]), by_id(&ids[2]));
+        assert!(
+            (a.raw_bm25 + 0.847_547_528_148_047_9).abs() < 1e-12,
+            "{a:?}"
+        );
+        assert!(
+            (cc.raw_bm25 + 0.849_869_576_170_371_3).abs() < 1e-12,
+            "{cc:?}"
+        );
+        assert!((a.bm25_norm - 0.174_840_478_247_326_04).abs() < 1e-12);
+        assert!((cc.bm25_norm - 0.175_235_552_796_341_07).abs() < 1e-12);
+    }
+
+    #[test]
+    fn scope_local_bm25_weights_event_columns_including_raw() {
+        let (_dir, kernel, c) = open(true);
+        // Ingest enriches `entities` with the title/body identifiers, so (entities, title, body, raw):
+        // E1 = ("kappa", "kappa", "", "kappa kappa"); E2 = ("lambda kappa\u{1}", "lambda",
+        // "kappa\u{1}", ""); E3 matches nothing. The \u{1} bytes are separators for unicode61 and
+        // must not be counted as phrase instances.
+        ingest(&kernel, "repo:active", "kappa", "", "kappa kappa");
+        ingest(&kernel, "repo:active", "lambda", "kappa\u{1}", "");
+        ingest(&kernel, "repo:active", "unrelated", "none", "");
+        ingest(&kernel, "repo:other", "kappa", "kappa kappa kappa", "kappa");
+        let hits = kernel
+            .search(SearchRequest {
+                ctx: c.clone(),
+                scope_chain: chain("repo:active", &[]),
+                query: "kappa".to_owned(),
+                kind: None,
+                limit: 25,
+                include_events: true,
+                include_items: false,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .hits;
+        // idf = ln(1.6) (N_local = 3, df_local = 2); weights entities 5, title 3, body 2, raw 0.5;
+        // E1: F = 5 + 3 + 0.5*2 = 9, D = 1 + 1 + 0 + 2 = 4; E2: F = 5 + 2 = 7, D = 2 + 1 + 1 = 4;
+        // avgdl = 4, so mag = idf * F * 2.2 / (F + 1.2):
+        // E1 = 0.9123599861828986, E2 = 0.8826897427297963.
+        let titles: Vec<(&str, f64)> = hits
+            .iter()
+            .map(|h| (h.title.as_str(), h.raw_bm25))
+            .collect();
+        assert_eq!(hits.len(), 2, "{titles:?}");
+        let raw_of = |title: &str| titles.iter().find(|(t, _)| *t == title).unwrap().1;
+        assert!(
+            (raw_of("kappa") + 0.912_359_986_182_898_6).abs() < 1e-12,
+            "{titles:?}"
+        );
+        assert!(
+            (raw_of("lambda") + 0.882_689_742_729_796_3).abs() < 1e-12,
+            "{titles:?}"
+        );
+    }
+}
+
 mod change_log {
     #![allow(clippy::unwrap_used)]
 

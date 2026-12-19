@@ -235,7 +235,8 @@ fn retrieve_lexical(
         let excl_pins_i = i64::from(opts.exclude_pinned_items);
         let item_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, true)?;
         let mut fts_item_count = 0usize;
-        if let Some(ref expr) = item_match {
+        if let Some(ref fts_match) = item_match {
+            let first_fts = lexical.len();
             let mut stmt = handle.prepare_trusted(TrustedSql(
                 "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
                         i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at,
@@ -249,7 +250,7 @@ fn retrieve_lexical(
                  LIMIT ?3",
             ))?;
             let rows = stmt.query_map(
-                params![expr, opts.kind, FTS_CANDIDATE_LIMIT, excl_pins_i],
+                params![fts_match.expr, opts.kind, FTS_CANDIDATE_LIMIT, excl_pins_i],
                 |r| map_item_row(r, true),
             )?;
             for row in rows {
@@ -258,6 +259,14 @@ fn retrieve_lexical(
                     fts_item_count += 1;
                     lexical.push(LexicalRow { raw, fts: true });
                 }
+            }
+            if opts.scoring.use_scope_local_idf {
+                apply_scope_local_bm25(
+                    handle,
+                    FtsTable::Items,
+                    fts_match,
+                    &mut lexical[first_fts..],
+                )?;
             }
         }
 
@@ -301,7 +310,8 @@ fn retrieve_lexical(
         let ev_match = build_fts5_match_expr(handle, &qt.raw_terms, &qt.code_tokens, false)?;
         let excl_sid = opts.exclude_session_id.map(SessionId::as_str);
         let mut fts_ev_count = 0usize;
-        if let Some(ref expr) = ev_match {
+        if let Some(ref fts_match) = ev_match {
+            let first_fts = lexical.len();
             let mut stmt = handle.prepare_trusted(TrustedSql(
                 "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
                         e.entities, e.title, e.body, e.event_time,
@@ -315,7 +325,7 @@ fn retrieve_lexical(
                  LIMIT ?4",
             ))?;
             let rows = stmt.query_map(
-                params![expr, opts.kind, excl_sid, FTS_CANDIDATE_LIMIT],
+                params![fts_match.expr, opts.kind, excl_sid, FTS_CANDIDATE_LIMIT],
                 |r| map_event_row(r, true),
             )?;
             for row in rows {
@@ -324,6 +334,14 @@ fn retrieve_lexical(
                     fts_ev_count += 1;
                     lexical.push(LexicalRow { raw, fts: true });
                 }
+            }
+            if opts.scoring.use_scope_local_idf {
+                apply_scope_local_bm25(
+                    handle,
+                    FtsTable::Events,
+                    fts_match,
+                    &mut lexical[first_fts..],
+                )?;
             }
         }
 
@@ -363,6 +381,210 @@ fn retrieve_lexical(
     }
 
     Ok(lexical)
+}
+
+/// BM25 term-saturation and length-normalization constants, identical to FTS5's `bm25()` (`SRC-06`).
+const BM25_K1: f64 = 1.2;
+const BM25_B: f64 = 0.75;
+/// `highlight()` open marker used to count phrase instances per column (the close marker is empty).
+const HIGHLIGHT_MARK: char = '\u{1}';
+
+/// The two FTS5 tables, with the scope-local statistics queries and `SRC-02` column weights.
+#[derive(Clone, Copy)]
+enum FtsTable {
+    Items,
+    Events,
+}
+
+impl FtsTable {
+    /// Per-column weights of the indexed columns, in FTS5 column order (`SRC-02`; `id` is unindexed).
+    fn weights(self) -> &'static [f64] {
+        match self {
+            Self::Items => &[4.0, 3.0, 2.0],
+            Self::Events => &[5.0, 3.0, 2.0, 0.5],
+        }
+    }
+
+    /// `df_local(phrase)`: matching rows visible in the scoped view.
+    fn df_sql(self) -> TrustedSql {
+        match self {
+            Self::Items => TrustedSql(
+                "SELECT COUNT(*) FROM items_fts f JOIN scoped_items i ON i.id = f.id
+                 WHERE items_fts MATCH ?1",
+            ),
+            Self::Events => TrustedSql(
+                "SELECT COUNT(*) FROM events_fts f JOIN scoped_events e ON e.id = f.id
+                 WHERE events_fts MATCH ?1",
+            ),
+        }
+    }
+
+    /// Per-column `highlight()` of one phrase over the candidate rows (`?2..?41`).
+    fn tf_sql(self) -> TrustedSql {
+        match self {
+            Self::Items => TrustedSql(
+                "SELECT i.id,
+                        highlight(items_fts, 1, char(1), ''),
+                        highlight(items_fts, 2, char(1), ''),
+                        highlight(items_fts, 3, char(1), '')
+                 FROM items_fts f JOIN scoped_items i ON i.id = f.id
+                 WHERE items_fts MATCH ?1
+                   AND i.id IN (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)",
+            ),
+            Self::Events => TrustedSql(
+                "SELECT e.id,
+                        highlight(events_fts, 1, char(1), ''),
+                        highlight(events_fts, 2, char(1), ''),
+                        highlight(events_fts, 3, char(1), ''),
+                        highlight(events_fts, 4, char(1), '')
+                 FROM events_fts f JOIN scoped_events e ON e.id = f.id
+                 WHERE events_fts MATCH ?1
+                   AND e.id IN (?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41)",
+            ),
+        }
+    }
+}
+
+/// The unindexed-in-`RawCandidate` `raw` column of candidate Events (`?1..?40`).
+const EVENT_RAW_SQL: TrustedSql = TrustedSql(
+    "SELECT e.id, e.raw FROM scoped_events e WHERE e.id IN (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40)",
+);
+
+/// Replace the FTS5 `bm25()` of each FTS-matched candidate with BM25 computed ONLY from rows visible
+/// in the active `SandboxedReadHandle` (`SRC-06`, `RT-43b`), keeping FTS5's sign convention.
+///
+/// For each MATCH phrase `p`: `idf(p) = ln((N_local - df_local(p) + 0.5)/(df_local(p) + 0.5) + 1)`
+/// with `N_local` / `df_local` counted in `scoped_items` / `scoped_events`; the weighted frequency
+/// `F = sum_col w_col * tf_col` counts `highlight()` instances (FTS5 `porter unicode61` semantics);
+/// `mag = sum_p idf(p) * F * (k1 + 1) / (F + k1 * (1 - b + b * D / avgdl))` where `D` is the row's
+/// token count over all indexed columns and `avgdl` averages `D` over these candidates. Rows outside
+/// the scope chain never enter any term, so sibling-Scope writes change nothing here.
+fn apply_scope_local_bm25(
+    handle: &SandboxedReadHandle,
+    table: FtsTable,
+    fts_match: &FtsMatch,
+    rows: &mut [LexicalRow],
+) -> Result<(), KernelError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
+    let weights = table.weights();
+    let row_index: BTreeMap<String, usize> = rows
+        .iter()
+        .enumerate()
+        .map(|(i, row)| (row.raw.id.clone(), i))
+        .collect();
+
+    // Indexed column texts per candidate, in FTS5 column order.
+    let mut columns: Vec<Vec<String>> = rows
+        .iter()
+        .map(|row| {
+            vec![
+                row.raw.entity_field.clone(),
+                row.raw.title.clone(),
+                row.raw.body.clone(),
+            ]
+        })
+        .collect();
+    if matches!(table, FtsTable::Events) {
+        let mut raws: Vec<String> = vec![String::new(); rows.len()];
+        let mut stmt = handle.prepare_trusted(EVENT_RAW_SQL)?;
+        let binds = padded_id_binds(row_index.keys());
+        for fetched in stmt.query_map(params_from_iter(binds), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, Option<String>>(1)?))
+        })? {
+            let (id, raw) = fetched?;
+            if let Some(&i) = row_index.get(&id) {
+                raws[i] = raw.unwrap_or_default();
+            }
+        }
+        for (cols, raw) in columns.iter_mut().zip(raws) {
+            cols.push(raw);
+        }
+    }
+
+    let doc_len: Vec<f64> = columns
+        .iter()
+        .map(|cols| cols.iter().map(|c| unicode61_token_count(c)).sum::<usize>() as f64)
+        .collect();
+    // Integer-valued token counts sum exactly, so fetch order never perturbs `avgdl`.
+    let total_len: f64 = doc_len.iter().sum();
+    let avgdl = if total_len > 0.0 {
+        total_len / rows.len() as f64
+    } else {
+        1.0
+    };
+    let n_local = fts_match.total_rows as f64;
+
+    let mut magnitude = vec![0.0_f64; rows.len()];
+    let mut df_stmt = handle.prepare_trusted(table.df_sql())?;
+    let mut tf_stmt = handle.prepare_trusted(table.tf_sql())?;
+    for phrase in &fts_match.phrases {
+        let df: i64 = df_stmt.query_row(params![phrase], |r| r.get(0))?;
+        if df <= 0 {
+            continue;
+        }
+        let df = df as f64;
+        let idf = ((n_local - df + 0.5) / (df + 0.5) + 1.0).ln();
+
+        let mut binds = vec![Value::Text(phrase.clone())];
+        binds.extend(padded_id_binds(row_index.keys()));
+        let mut freq = vec![0.0_f64; rows.len()];
+        let mut fetched_rows = tf_stmt.query(params_from_iter(binds))?;
+        while let Some(r) = fetched_rows.next()? {
+            let id: String = r.get(0)?;
+            let Some(&i) = row_index.get(&id) else {
+                continue;
+            };
+            let mut weighted = 0.0_f64;
+            for (col, weight) in weights.iter().enumerate() {
+                let highlighted: Option<String> = r.get(col + 1)?;
+                let marks = highlighted.as_deref().map_or(0, count_marks);
+                let instances = marks.saturating_sub(count_marks(&columns[i][col]));
+                weighted += weight * instances as f64;
+            }
+            freq[i] = weighted;
+        }
+        for (i, f) in freq.into_iter().enumerate() {
+            if f > 0.0 {
+                let norm = 1.0 - BM25_B + BM25_B * doc_len[i] / avgdl;
+                magnitude[i] += idf * (f * (BM25_K1 + 1.0)) / (f + BM25_K1 * norm);
+            }
+        }
+    }
+    for (row, mag) in rows.iter_mut().zip(magnitude) {
+        row.raw.raw_bm25 = -mag;
+    }
+    Ok(())
+}
+
+/// `ids` (at most `FTS_CANDIDATE_LIMIT`) as text binds padded with `NULL` to 40 slots (`NULL` never
+/// matches `IN`).
+fn padded_id_binds<'a>(ids: impl Iterator<Item = &'a String>) -> Vec<Value> {
+    let slots = usize::try_from(FTS_CANDIDATE_LIMIT).unwrap_or(40);
+    let mut binds: Vec<Value> = ids.take(slots).map(|id| Value::Text(id.clone())).collect();
+    binds.resize(slots, Value::Null);
+    binds
+}
+
+fn count_marks(text: &str) -> usize {
+    text.chars().filter(|&c| c == HIGHLIGHT_MARK).count()
+}
+
+/// Token count under FTS5 `unicode61` defaults: maximal runs of letter/number characters
+/// (`porter` stemming never changes the count). Approximation: Rust's Unicode tables stand in for
+/// SQLite's Unicode 6.1 categories, and private-use (`Co`) characters count as separators.
+fn unicode61_token_count(text: &str) -> usize {
+    let mut count = 0;
+    let mut in_token = false;
+    for c in text.chars() {
+        let is_token_char = c.is_alphanumeric();
+        if is_token_char && !in_token {
+            count += 1;
+        }
+        in_token = is_token_char;
+    }
+    count
 }
 
 /// SQLite bind slots used for IDs in one revalidation chunk (`?3..?62`; `?1`/`?2` are filters), so
@@ -632,12 +854,22 @@ pub(crate) fn select_mmr(
     .collect()
 }
 
+/// Safe FTS5 `MATCH` expression plus the scope-local statistics scope-local IDF needs (`SRC-01`).
+struct FtsMatch {
+    /// `phrases` joined with ` OR `.
+    expr: String,
+    /// Quoted FTS5 phrases (compound `code_tokens` first, then kept `raw_terms`), `<= 24`.
+    phrases: Vec<String>,
+    /// Rows visible in the scoped view of this table (`N_local`).
+    total_rows: i64,
+}
+
 fn build_fts5_match_expr(
     handle: &SandboxedReadHandle,
     raw_terms: &[String],
     code_tokens: &[String],
     is_items: bool,
-) -> Result<Option<String>, KernelError> {
+) -> Result<Option<FtsMatch>, KernelError> {
     // Strictly scope-local corpus size via `scoped_items` / `scoped_events` so sibling scopes
     // never leak document-frequency statistics across isolation boundaries (`SRC-01`).
     let total_rows: i64 = if is_items {
@@ -660,7 +892,11 @@ fn build_fts5_match_expr(
             if seen_canonical.insert(canon) {
                 exprs.push(phrase);
                 if exprs.len() >= MAX_FTS_QUERY_TERMS {
-                    return Ok(Some(exprs.join(" OR ")));
+                    return Ok(Some(FtsMatch {
+                        expr: exprs.join(" OR "),
+                        phrases: exprs,
+                        total_rows,
+                    }));
                 }
             }
         }
@@ -736,7 +972,11 @@ fn build_fts5_match_expr(
     if exprs.is_empty() {
         Ok(None)
     } else {
-        Ok(Some(exprs.join(" OR ")))
+        Ok(Some(FtsMatch {
+            expr: exprs.join(" OR "),
+            phrases: exprs,
+            total_rows,
+        }))
     }
 }
 

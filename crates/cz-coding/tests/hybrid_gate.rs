@@ -5,7 +5,10 @@
 //! Gate while an unauthorized hint never reaches the card or the Trace (`RT-43`).
 
 use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
-use cz_core::{ExternalCandidate, ItemId, RequestContext, SaveItemRequest, TraceRecord};
+use cz_core::{
+    AuthorId, ChannelName, Clock, ExternalCandidate, IngestRequest, ItemId, RequestContext,
+    SaveItemRequest, ScopeId, TraceRecord,
+};
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx, ensure_scope, item_request, save_item_after, temp_sim_kernel,
 };
@@ -176,4 +179,100 @@ fn unauthorized_external_candidate_never_reaches_the_card_or_the_trace() {
         })
         .unwrap();
     assert_eq!(resp.emitted_ids, vec![s.sibling.as_str().to_owned()]);
+}
+
+#[test]
+fn rt43b_gate_decision_is_unchanged_by_a_sibling_flood_with_scope_local_idf() {
+    let (_dir, kernel) = temp_sim_kernel(|path| {
+        let mut config = coding_kernel_config(path);
+        config.scoring_profile.use_scope_local_idf = true;
+        config
+    });
+    ensure_scope(&kernel, "repo:active", None);
+    ensure_scope(&kernel, "repo:other", None);
+    let active = ctx(Some("sess_gate"), chain("repo:active", &[]));
+    for (kind, title, body) in [
+        (
+            "anti_pattern",
+            "Never add three pgbouncer retries",
+            "Three refresh retries exhausted pgbouncer.",
+        ),
+        (
+            "fact",
+            "Pool sizing",
+            "Size pgbouncer for transaction mode.",
+        ),
+        ("fact", "Logging", "Keep info logging."),
+    ] {
+        save_item_after(
+            &kernel,
+            2,
+            SaveItemRequest {
+                kind: kind.to_owned(),
+                body: body.to_owned(),
+                ..item_request(&active, "repo:active", title)
+            },
+        );
+    }
+    let run = |turn: &str| {
+        let resp = CodingHarness::with_default_policy(&kernel)
+            .unwrap()
+            .run_gate(GateRequest {
+                ctx: active.clone(),
+                scope_chain: chain("repo:active", &[]),
+                prompt: "pgbouncer retries keep failing".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some(turn.to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        let trace = kernel.get_trace(resp.trace_id.as_ref().unwrap()).unwrap();
+        let payload = trace.gate_payload().unwrap();
+        (
+            resp.gate_fired,
+            resp.emitted_ids,
+            payload.candidates,
+            payload.decision_reason,
+        )
+    };
+    let before = run("t1");
+    assert!(!before.2.is_empty());
+    let other = ctx(Some("sess_other"), chain("repo:other", &[]));
+    for i in 0..300 {
+        save_item_after(
+            &kernel,
+            1,
+            SaveItemRequest {
+                body: "pgbouncer retries in another repo".to_owned(),
+                ..item_request(&other, "repo:other", &format!("Other pgbouncer item {i}"))
+            },
+        );
+    }
+    for i in 0..700 {
+        kernel.clock().advance_ms(1);
+        kernel
+            .ingest(vec![IngestRequest {
+                scope: ScopeId::parse("repo:other").unwrap(),
+                parent_scope: None,
+                auto_create_scope: false,
+                channel: ChannelName::parse("cli").unwrap(),
+                event_time: kernel.clock().now_ms(),
+                author: AuthorId::parse("alice:human").unwrap(),
+                session_id: None,
+                bound_session_id: None,
+                external_ref: None,
+                entities: String::new(),
+                title: format!("Other pgbouncer retries {i}"),
+                body: "pgbouncer retries elsewhere".to_owned(),
+                raw: String::new(),
+                kind: "turn".to_owned(),
+                root_id: None,
+                meta: serde_json::json!({}),
+            }])
+            .unwrap();
+    }
+    assert_eq!(before, run("t2"));
 }
