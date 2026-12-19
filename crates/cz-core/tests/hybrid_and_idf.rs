@@ -336,9 +336,11 @@ mod hybrid {
     }
 
     /// Lexical-only scores frozen from the pre-`SRC-05` implementation (commit `a68c376`, before
-    /// fusion existed): an empty `external_candidates` list must reproduce them bit for bit.
+    /// fusion existed): an empty `external_candidates` list must reproduce them. Compared within
+    /// `1e-12` because SQLite's `bm25()` uses the platform `log()`, whose last ulp differs between
+    /// macOS and Linux; on one platform the lexical path is bit-identical by construction.
     #[test]
-    fn empty_external_candidates_reproduce_pre_fusion_scores_bit_for_bit() {
+    fn empty_external_candidates_reproduce_pre_fusion_scores() {
         let (_dir, kernel) = open();
         ensure_scope(&kernel, "repo:lit", None);
         let c = ctx(None, chain("repo:lit", &[]));
@@ -390,7 +392,15 @@ mod hybrid {
                 -1.768_224_299_065_420_4e-6,
             ),
         ];
-        assert_eq!(observed, expected);
+        assert_eq!(observed.len(), expected.len(), "{observed:?}");
+        for ((title, score, bm25_norm, raw_bm25), (want_title, want_score, want_norm, want_raw)) in
+            observed.iter().zip(&expected)
+        {
+            assert_eq!(title, want_title);
+            assert_close(*score, *want_score, "score");
+            assert_close(*bm25_norm, *want_norm, "bm25_norm");
+            assert_close(*raw_bm25, *want_raw, "raw_bm25");
+        }
     }
 
     // ---------------------------------------------------------------------------------------
