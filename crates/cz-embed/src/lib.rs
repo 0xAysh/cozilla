@@ -5,7 +5,7 @@ mod index;
 mod ollama;
 mod semantic_query;
 
-pub use embedder::{Embedder, HashEmbedder};
+pub use embedder::{Embedder, HASH_MAX_INPUT_BYTES, HASH_MAX_TOKEN_CHARS, HashEmbedder};
 pub use index::{
     DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, DegradeReason, EmbedStatus, Neighbor, QueryOutcome,
     SyncReport, VectorIndex, VectorReader,

@@ -13,10 +13,23 @@ pub trait Embedder: Send + Sync {
 }
 
 /// Deterministic lexical feature hashing for offline tests and smoke runs.
+///
+/// Each text is lowercased and split on non-alphanumeric characters. Every token contributes one
+/// whole-token feature and one feature per three-character window. Work is bounded linearly and
+/// cheaply: only the first [`HASH_MAX_INPUT_BYTES`] bytes of a text (cut back to a character
+/// boundary) are read, and only the first [`HASH_MAX_TOKEN_CHARS`] characters of a token are
+/// hashed. A text without any alphanumeric token (including an empty one) hashes its bounded,
+/// lowercased bytes into a single feature, so valid UTF-8 input never yields a zero vector and
+/// `embed` fails only when a supplied deadline has passed.
 pub struct HashEmbedder {
     dims: usize,
     model_id: String,
 }
+
+/// Bytes of each text that [`HashEmbedder`] reads.
+pub const HASH_MAX_INPUT_BYTES: usize = 32 * 1024;
+/// Characters of each token that [`HashEmbedder`] hashes.
+pub const HASH_MAX_TOKEN_CHARS: usize = 64;
 
 impl Default for HashEmbedder {
     fn default() -> Self {
@@ -58,22 +71,28 @@ impl Embedder for HashEmbedder {
             .map(|text| {
                 remaining(deadline)?;
                 let mut vector = vec![0.0; self.dims];
-                let lowercase = text.to_lowercase();
+                let mut bucket = |bytes: &[u8]| {
+                    let hash = fnv1a(bytes.iter().copied());
+                    vector[(hash % self.dims as u64) as usize] += 1.0;
+                };
+                let lowercase = bounded_prefix(text, HASH_MAX_INPUT_BYTES).to_lowercase();
+                let mut featureless = true;
                 for token in lowercase.split(|ch: char| !ch.is_alphanumeric()) {
                     if token.is_empty() {
                         continue;
                     }
-                    remaining(deadline)?;
-                    let hash = fnv1a(token.bytes());
-                    vector[(hash % self.dims as u64) as usize] += 1.0;
+                    featureless = false;
+                    let token = bounded_chars(token, HASH_MAX_TOKEN_CHARS);
+                    bucket(token.as_bytes());
 
                     // Keep UTF-8 character offsets so trigrams contain exactly three characters.
                     let offsets = token.char_indices();
                     for ((start, _), (last, ch)) in offsets.clone().zip(offsets.skip(2)) {
-                        let end = last + ch.len_utf8();
-                        let hash = fnv1a(token.as_bytes()[start..end].iter().copied());
-                        vector[(hash % self.dims as u64) as usize] += 1.0;
+                        bucket(&token.as_bytes()[start..last + ch.len_utf8()]);
                     }
+                }
+                if featureless {
+                    bucket(lowercase.as_bytes());
                 }
                 normalize(&mut vector, self.dims)?;
                 remaining(deadline)?;
@@ -81,6 +100,23 @@ impl Embedder for HashEmbedder {
             })
             .collect()
     }
+}
+
+/// Longest prefix of `text` within `max_bytes`, cut back to a character boundary.
+fn bounded_prefix(text: &str, max_bytes: usize) -> &str {
+    let mut end = text.len().min(max_bytes);
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    &text[..end]
+}
+
+/// Prefix of `token` holding at most `max_chars` characters.
+fn bounded_chars(token: &str, max_chars: usize) -> &str {
+    token
+        .char_indices()
+        .nth(max_chars)
+        .map_or(token, |(end, _)| &token[..end])
 }
 
 fn fnv1a(bytes: impl Iterator<Item = u8>) -> u64 {
