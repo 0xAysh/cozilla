@@ -660,7 +660,7 @@ fn sidecar(index: &VectorIndex, prompt: &str, scopes: &[&str]) -> Vec<cz_embed::
         .map(|scope| ScopeId::parse(scope).unwrap())
         .collect();
     let outcome = match index.query(
-        &ConceptEmbedder,
+        std::sync::Arc::new(ConceptEmbedder),
         prompt,
         &scope_ids,
         32,

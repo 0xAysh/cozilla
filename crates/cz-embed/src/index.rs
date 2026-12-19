@@ -1,6 +1,9 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::Path;
+use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use cz_core::{
@@ -269,9 +272,13 @@ impl VectorIndex {
     }
 
     /// Return ranked candidate IDs within the requested budget, capped at 12 ms.
+    ///
+    /// The query text is embedded on a detached worker thread. When the deadline passes first,
+    /// this returns `Degraded(Timeout)` at once and the worker finishes in the background, so
+    /// caller-observed latency never depends on the embedder honoring its deadline.
     pub fn query(
         &self,
-        embedder: &dyn Embedder,
+        embedder: Arc<dyn Embedder>,
         text: &str,
         scope_ids: &[ScopeId],
         k: usize,
@@ -315,9 +322,11 @@ impl VectorReader {
     }
 
     /// Query existing vectors without a busy wait, up to the supplied deadline or 12 ms.
+    ///
+    /// Embedding runs on a detached worker thread exactly as in [`VectorIndex::query`].
     pub fn query(
         &mut self,
-        embedder: &dyn Embedder,
+        embedder: Arc<dyn Embedder>,
         text: &str,
         scope_ids: &[ScopeId],
         k: usize,
@@ -353,7 +362,7 @@ impl QueryOutcome {
 
 fn query(
     conn: &Connection,
-    embedder: &dyn Embedder,
+    embedder: Arc<dyn Embedder>,
     text: &str,
     scope_ids: &[ScopeId],
     k: usize,
@@ -373,7 +382,7 @@ fn query(
 
 fn neighbors(
     conn: &Connection,
-    embedder: &dyn Embedder,
+    embedder: Arc<dyn Embedder>,
     text: &str,
     scope_ids: &[ScopeId],
     k: usize,
@@ -409,9 +418,7 @@ fn neighbors(
         return Ok(Vec::new());
     };
 
-    remaining(Some(deadline))?;
-    let mut vectors = embedder.embed(&[text], Some(deadline))?;
-    remaining(Some(deadline))?;
+    let mut vectors = embed_before(embedder, text, deadline)?;
     check_batch(&vectors, 1)?;
     let vector = &mut vectors[0];
     normalize(vector, dims)?;
@@ -445,6 +452,35 @@ fn neighbors(
         row = next;
     }
     Ok(neighbors)
+}
+
+/// Embed one query text on a detached worker thread and wait for it until `deadline` at most.
+///
+/// A late worker is abandoned rather than joined: it delivers into a channel nobody reads and
+/// then exits. `HashEmbedder` work is bounded and `OllamaEmbedder` caps its HTTP timeout at the
+/// same deadline, so abandoned workers end promptly instead of accumulating.
+fn embed_before(
+    embedder: Arc<dyn Embedder>,
+    text: &str,
+    deadline: Instant,
+) -> Result<Vec<Vec<f32>>, EmbedError> {
+    let wait = remaining(Some(deadline))?.unwrap_or_default();
+    let text = text.to_owned();
+    let (sender, receiver) = mpsc::sync_channel(1);
+    thread::Builder::new()
+        .name("cz-embed-query".to_owned())
+        .spawn(move || {
+            let result = embedder.embed(&[text.as_str()], Some(deadline));
+            // A send error only means the caller already gave up at its deadline.
+            sender.send(result).ok();
+        })?;
+    match receiver.recv_timeout(wait) {
+        Ok(result) => result,
+        Err(RecvTimeoutError::Timeout) => Err(EmbedError::Timeout),
+        Err(RecvTimeoutError::Disconnected) => Err(EmbedError::InvalidVector(
+            "embedding worker stopped without a result".to_owned(),
+        )),
+    }
 }
 
 fn index_parent(path: &Path) -> Result<&Path, EmbedError> {

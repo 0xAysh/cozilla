@@ -1,4 +1,5 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use cz_core::{
@@ -11,7 +12,7 @@ use crate::{DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, Embedder, VectorReader};
 /// Launch-bound, best-effort semantic lookup shared by CLI and MCP recall.
 pub struct SemanticQuery {
     path: PathBuf,
-    embedder: Box<dyn Embedder>,
+    embedder: Arc<dyn Embedder>,
     timeout: Duration,
 }
 
@@ -20,7 +21,7 @@ impl SemanticQuery {
     pub fn new(path: PathBuf, embedder: Box<dyn Embedder>, timeout: Duration) -> Self {
         Self {
             path,
-            embedder,
+            embedder: Arc::from(embedder),
             timeout: timeout.min(DEFAULT_QUERY_BUDGET),
         }
     }
@@ -53,7 +54,7 @@ impl SemanticQuery {
             .collect();
         index
             .query(
-                self.embedder.as_ref(),
+                Arc::clone(&self.embedder),
                 text,
                 &scopes,
                 DEFAULT_QUERY_K,
