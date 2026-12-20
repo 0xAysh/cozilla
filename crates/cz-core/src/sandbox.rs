@@ -195,6 +195,9 @@ pub(crate) struct SandboxedReadHandle {
     conn: Connection,
 }
 
+/// `SQLITE_LIMIT_VARIABLE_NUMBER` on every sandboxed read connection (`SBX-01` step 3).
+pub(crate) const MAX_BIND_PARAMS: i32 = 64;
+
 impl SandboxedReadHandle {
     /// Steps 1–3 of `SBX-01`: read-only open, per-connection pragmas, 4 `DbConfig` locks, 6 `Limit` caps.
     fn open_base(db_path: &Path, busy_timeout_ms: u32) -> Result<Connection, KernelError> {
@@ -220,7 +223,7 @@ impl SandboxedReadHandle {
         conn.set_limit(Limit::SQLITE_LIMIT_LENGTH, 1_048_576)?;
         conn.set_limit(Limit::SQLITE_LIMIT_EXPR_DEPTH, 64)?;
         conn.set_limit(Limit::SQLITE_LIMIT_COMPOUND_SELECT, 10)?;
-        conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, 64)?;
+        conn.set_limit(Limit::SQLITE_LIMIT_VARIABLE_NUMBER, MAX_BIND_PARAMS)?;
         conn.set_limit(Limit::SQLITE_LIMIT_ATTACHED, 0)?;
 
         Ok(conn)

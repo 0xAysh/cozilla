@@ -7,7 +7,7 @@ use rusqlite::types::Value;
 use rusqlite::{OptionalExtension, Row, params, params_from_iter};
 
 use crate::error::KernelError;
-use crate::sandbox::{SandboxedReadHandle, TrustedSql};
+use crate::sandbox::{MAX_BIND_PARAMS, SandboxedReadHandle, TrustedSql};
 use crate::tokenizer::{
     QueryTokens, extract_citation_tokens, extract_query_tokens, fts5_escape_term,
     fts5_phrase_for_compound, haystack_token_set, jaccard_similarity, lexical_word_set,
@@ -622,6 +622,68 @@ const EXTERNAL_EVENTS_SQL: TrustedSql = TrustedSql(
        AND (?2 IS NULL OR e.session_id IS NULL OR e.session_id != ?2)",
 );
 
+// The hand-written `IN (...)` lists above must be exactly `?3..?(2 + EXTERNAL_ID_CHUNK)`, and the
+// filters plus one chunk must fit the sandbox's bind-parameter cap.
+const _: () = assert!(2 + EXTERNAL_ID_CHUNK <= MAX_BIND_PARAMS as usize);
+const _: () = assert!(in_list_binds_are(
+    EXTERNAL_ITEMS_SQL.0,
+    3,
+    EXTERNAL_ID_CHUNK
+));
+const _: () = assert!(in_list_binds_are(
+    EXTERNAL_EVENTS_SQL.0,
+    3,
+    EXTERNAL_ID_CHUNK
+));
+
+/// `true` iff the first `IN (` list in `sql` is exactly `?first, ?first+1, .., ?first+count-1`.
+const fn in_list_binds_are(sql: &str, first: usize, count: usize) -> bool {
+    let b = sql.as_bytes();
+    let pat = b"IN (";
+    let mut pos = 0;
+    loop {
+        if pos + pat.len() > b.len() {
+            return false;
+        }
+        let mut j = 0;
+        while j < pat.len() && b[pos + j] == pat[j] {
+            j += 1;
+        }
+        pos += 1;
+        if j == pat.len() {
+            pos += pat.len() - 1;
+            break;
+        }
+    }
+    let mut n = 0;
+    while n < count {
+        if n > 0 {
+            if pos >= b.len() || b[pos] != b',' {
+                return false;
+            }
+            pos += 1;
+            while pos < b.len() && b[pos] == b' ' {
+                pos += 1;
+            }
+        }
+        if pos >= b.len() || b[pos] != b'?' {
+            return false;
+        }
+        pos += 1;
+        let digits = pos;
+        let mut value = 0usize;
+        while pos < b.len() && b[pos].is_ascii_digit() {
+            value = value * 10 + (b[pos] - b'0') as usize;
+            pos += 1;
+        }
+        if pos == digits || value != first + n {
+            return false;
+        }
+        n += 1;
+    }
+    pos < b.len() && b[pos] == b')'
+}
+
 /// Fetch every external candidate ONLY through the per-request `SandboxedReadHandle`, applying the
 /// same `include_*`, `kind`, Pin and caller-session filters as the lexical path (`SRC-05`, `RT-43`).
 ///
@@ -697,6 +759,8 @@ fn chunk_binds(first: Value, second: Value, ids: &[&str]) -> Vec<Value> {
 const RRF_K: f64 = 60.0;
 const W_LEX: f64 = 1.0;
 const W_VEC: f64 = 1.0;
+/// Largest possible `rrf_raw` (lexical and semantic rank `1`), the `SRC-05` normalizer.
+const RRF_MAX: f64 = W_LEX / (RRF_K + 1.0) + W_VEC / (RRF_K + 1.0);
 /// Share of `sem_norm` given to normalized RRF; the rest is raw `similarity` (`SRC-05`).
 const RRF_SHARE: f64 = 0.65;
 const SIMILARITY_SHARE: f64 = 0.35;
@@ -748,7 +812,6 @@ fn fuse_semantic(
         .collect();
     survivors.sort_by(|a, b| a.1.rank.cmp(&b.1.rank).then_with(|| a.1.id.cmp(&b.1.id)));
 
-    let rrf_max = 1.0 / (RRF_K + 1.0) + 1.0 / (RRF_K + 1.0);
     for (i, (raw, cand)) in survivors.into_iter().enumerate() {
         let r_vec = (i + 1) as f64;
         let lex_rank = r_lex.get(raw.id.as_str()).copied();
@@ -758,7 +821,7 @@ fn fuse_semantic(
         }
         rrf_raw += W_VEC / (RRF_K + r_vec);
         let semantic_norm =
-            (rrf_raw / rrf_max * RRF_SHARE + SIMILARITY_SHARE * cand.similarity).min(1.0);
+            (rrf_raw / RRF_MAX * RRF_SHARE + SIMILARITY_SHARE * cand.similarity).min(1.0);
         if lex_rank.is_some() {
             fusion.semantic_norm_by_id.insert(raw.id, semantic_norm);
         } else {
