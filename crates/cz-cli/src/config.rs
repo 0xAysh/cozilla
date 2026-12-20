@@ -11,7 +11,9 @@ use cz_core::{
 use cz_embed::SemanticQuery;
 use sha2::{Digest, Sha256};
 
-use crate::auto_scope::{BindingSource, resolve_workspace_scope};
+use crate::auto_scope::{
+    BindingSource, SHARED_LEARNINGS_SCOPE, resolve_workspace_scope, shared_learnings_scope,
+};
 use crate::embedding::EmbeddingConfig;
 use crate::pid_session::{
     current_parent_pid, read_pid_session_file, resolve_harness_pid_from, resolve_mem_home_from,
@@ -32,6 +34,8 @@ pub struct CliOverrides {
     pub strict_scope: bool,
     /// Explicit thread identifier for non-Git scratch auto-binding (`--thread-id`).
     pub thread_id: Option<String>,
+    /// Opt out of attaching `learnings:global` to auto-bound Scope Chains (`--no-shared-learnings`).
+    pub no_shared_learnings: bool,
 }
 
 /// Resolved launch `Scope Binding` produced by [`LaunchConfig::resolve_binding`] (`CLI-06b`, `RT-42`).
@@ -90,6 +94,8 @@ pub struct LaunchConfig {
     pub strict_scope: bool,
     /// Explicit thread ID (`--thread-id` or `MEM_THREAD_ID`) for non-Git scratch auto-binding.
     pub thread_id: Option<String>,
+    /// Disable attaching `learnings:global` on auto-bound scopes (`--no-shared-learnings` or `MEM_NO_SHARED_LEARNINGS=1`).
+    pub no_shared_learnings: bool,
     /// User home directory from `HOME`, if set (`CLI-06a`).
     pub user_home: Option<PathBuf>,
     /// Claude Code configuration directory override from `CLAUDE_CONFIG_DIR`, if set (`CLI-06a`).
@@ -243,6 +249,8 @@ impl LaunchConfig {
             || get_env("MEM_STRICT_SCOPE").as_deref().map(str::trim) == Some("1");
         let thread_id =
             non_empty(overrides.thread_id.clone()).or_else(|| non_empty(get_env("MEM_THREAD_ID")));
+        let no_shared_learnings = overrides.no_shared_learnings
+            || get_env("MEM_NO_SHARED_LEARNINGS").as_deref().map(str::trim) == Some("1");
         let user_home = non_empty(user_home_env).map(PathBuf::from);
         let claude_config_dir = non_empty(get_env("CLAUDE_CONFIG_DIR")).map(PathBuf::from);
         let codex_home = non_empty(get_env("CODEX_HOME")).map(PathBuf::from);
@@ -263,6 +271,7 @@ impl LaunchConfig {
             debug,
             strict_scope,
             thread_id,
+            no_shared_learnings,
             user_home,
             claude_config_dir,
             codex_home,
@@ -288,6 +297,7 @@ impl LaunchConfig {
             debug: false,
             strict_scope: false,
             thread_id: None,
+            no_shared_learnings: false,
             user_home: None,
             claude_config_dir: None,
             codex_home: None,
@@ -315,6 +325,9 @@ impl LaunchConfig {
         }
         if let Some(raw_thread) = non_empty(overrides.thread_id.clone()) {
             next.thread_id = Some(raw_thread);
+        }
+        if overrides.no_shared_learnings {
+            next.no_shared_learnings = true;
         }
         Ok(next)
     }
@@ -489,6 +502,12 @@ impl LaunchConfig {
 
         let resolved =
             resolve_workspace_scope(Path::new(workspace_root.as_str()), effective_thread)?;
+        if !self.no_shared_learnings {
+            let shared = shared_learnings_scope()?;
+            if resolved.primary != shared && !extra_roots.contains(&shared) {
+                extra_roots.push(shared);
+            }
+        }
         Ok(LaunchBinding {
             chain: ScopeChainRequest {
                 primary: resolved.primary,
@@ -550,6 +569,7 @@ impl LaunchConfig {
                 parent_id,
                 None,
                 false,
+                parent_id.as_str() == SHARED_LEARNINGS_SCOPE,
                 allow_lineage_mismatch,
             )?;
         }
@@ -558,10 +578,18 @@ impl LaunchConfig {
             &binding.chain.primary,
             binding.parent.as_ref(),
             binding.ephemeral,
+            binding.chain.primary.as_str() == SHARED_LEARNINGS_SCOPE,
             allow_lineage_mismatch,
         )?;
         for extra in &binding.chain.extra_roots {
-            ensure_scope_preserving_existing(kernel, extra, None, false, true)?;
+            ensure_scope_preserving_existing(
+                kernel,
+                extra,
+                None,
+                false,
+                extra.as_str() == SHARED_LEARNINGS_SCOPE,
+                true,
+            )?;
         }
         Ok(())
     }
@@ -572,13 +600,14 @@ fn ensure_scope_preserving_existing<C: Clock, F: WorkspaceFs, E: Entropy>(
     id: &ScopeId,
     parent_id: Option<&ScopeId>,
     ephemeral: bool,
+    protected: bool,
     allow_lineage_mismatch: bool,
 ) -> Result<(), KernelError> {
     match kernel.ensure_scope(EnsureScopeRequest {
         id: id.clone(),
         parent_id: parent_id.cloned(),
         ephemeral,
-        protected: false,
+        protected,
     }) {
         Ok(_) => Ok(()),
         // Preserve existing CoW lineage only for explicit bindings (legacy `MEM_PARENT_SCOPE`)

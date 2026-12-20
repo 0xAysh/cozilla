@@ -1129,6 +1129,7 @@ fn launch_config_unified_env_precedence_and_mcp_requirements() {
         session: Some("flag_sess_9".to_owned()),
         workspace_root: Some("/workspace/from_flag".to_owned()),
         strict_scope: true,
+        no_shared_learnings: false,
         thread_id: Some("flag-thread-9".to_owned()),
     };
     let cfg_flag = LaunchConfig::from_lookup(

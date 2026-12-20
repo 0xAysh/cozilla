@@ -20,7 +20,7 @@ pub fn coding_scoring_profile() -> ScoringProfile {
             .collect(),
         mmr_lambda: 0.70,
         min_semantic_similarity: 0.55,
-        use_scope_local_idf: false,
+        use_scope_local_idf: true,
     }
 }
 

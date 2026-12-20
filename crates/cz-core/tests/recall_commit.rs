@@ -42,6 +42,7 @@ fn open_at_generation(path: &Path, busy_timeout_ms: u32, generation: u32) -> Sim
         .scoring_profile
         .item_kind_bonuses
         .insert("anti_pattern".to_owned(), 0.08);
+    config.scoring_profile.use_scope_local_idf = false;
     let base = SimClock::default().now_ms().0;
     Kernel::open(
         config,

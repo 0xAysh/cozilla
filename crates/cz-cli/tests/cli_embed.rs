@@ -132,7 +132,7 @@ fn gate_and_prompt_submit_use_hybrid_recall() {
     let id = mem.save_ledger_item();
     mem.json(HASH, &["embed", "sync", "--json"], "");
 
-    let prompt = "ledger reconciliation";
+    let prompt = "ledger reconciliation quarterly";
     let lexical = mem.json(&[], &["gate", "--json"], prompt);
     assert_eq!(lexical["gate_fired"], false);
 
@@ -801,7 +801,7 @@ fn search_gate_and_prompt_submit_report_a_model_mismatch_on_stderr_only() {
         ("MEM_EMBED_BACKEND", "hash"),
         ("MEM_EMBED_MODEL", "other-model"),
     ];
-    let prompt = "ledger reconciliation";
+    let prompt = "ledger reconciliation quarterly";
     let rebuild = "configured embedding model or dimensions differ from the vector index; \
                    run mem embed rebuild";
 

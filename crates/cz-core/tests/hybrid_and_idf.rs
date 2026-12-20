@@ -344,7 +344,11 @@ mod hybrid {
     /// macOS and Linux; on one platform the lexical path is bit-identical by construction.
     #[test]
     fn empty_external_candidates_reproduce_pre_fusion_scores() {
-        let (_dir, kernel) = open();
+        let (_dir, kernel) = temp_sim_kernel(|path| {
+            let mut config = KernelConfig::for_db(path);
+            config.scoring_profile.use_scope_local_idf = false;
+            config
+        });
         ensure_scope(&kernel, "repo:lit", None);
         let c = ctx(None, chain("repo:lit", &[]));
         for (title, tags) in [
@@ -404,6 +408,55 @@ mod hybrid {
             assert_close(*bm25_norm, *want_norm, "bm25_norm");
             assert_close(*raw_bm25, *want_raw, "raw_bm25");
         }
+    }
+
+    #[test]
+    fn default_scoring_profile_enables_scope_local_idf_and_blocks_sibling_drift() {
+        assert!(cz_core::ScoringProfile::default().use_scope_local_idf);
+        let (_dir, kernel) = open();
+        assert!(kernel.config().scoring_profile.use_scope_local_idf);
+        ensure_scope(&kernel, "repo:active", None);
+        ensure_scope(&kernel, "repo:other", None);
+        let c = ctx(None, chain("repo:active", &["repo:other"]));
+        save_item_after(
+            &kernel,
+            2,
+            cz_core::SaveItemRequest {
+                tags: "pgbouncer retries".to_owned(),
+                ..item_request(&c, "repo:active", "Cap PgBouncer retries")
+            },
+        );
+        let before = kernel
+            .search(search_req(
+                &c,
+                chain("repo:active", &[]),
+                "pgbouncer retries",
+                Vec::new(),
+            ))
+            .unwrap()
+            .hits;
+        for i in 0..40 {
+            save_item_after(
+                &kernel,
+                1,
+                cz_core::SaveItemRequest {
+                    tags: "pgbouncer retries".to_owned(),
+                    ..item_request(&c, "repo:other", &format!("Sibling note {i}"))
+                },
+            );
+        }
+        let after = kernel
+            .search(search_req(
+                &c,
+                chain("repo:active", &[]),
+                "pgbouncer retries",
+                Vec::new(),
+            ))
+            .unwrap()
+            .hits;
+        assert_eq!(before.len(), after.len());
+        assert_eq!(before[0].score.to_bits(), after[0].score.to_bits());
+        assert_eq!(before[0].raw_bm25.to_bits(), after[0].raw_bm25.to_bits());
     }
 
     // ---------------------------------------------------------------------------------------

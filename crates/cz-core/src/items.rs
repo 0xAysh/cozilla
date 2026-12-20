@@ -260,10 +260,10 @@ pub(crate) fn save_item(
         }
         (TrustTier::Provisional, ItemStatus::Quarantined, false)
     } else {
-        let is_high_blast =
-            req.pinned || (matches!(req.kind.as_str(), "rule" | "principle") && scope_protected);
+        let is_high_blast = req.pinned || scope_protected;
         if is_high_blast {
-            // Case B: High-blast-radius write without HumanApproval -> non-blocking Quarantine.
+            // Case B: High-blast-radius write (any Pin or any unapproved write to a protected = 1
+            // scope such as `learnings:global` or `org:*`) -> non-blocking Quarantine.
             requires_human_approval = true;
             if let Some(map) = clean_meta.as_object_mut() {
                 map.insert("pending_approval".to_owned(), Value::Bool(true));

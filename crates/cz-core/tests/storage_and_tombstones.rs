@@ -716,7 +716,7 @@ fn protected_scope_case_b_and_ordinary_scope_low_friction() {
     assert_eq!(receipt.item.status, ItemStatus::Active);
     assert!(!receipt.requires_human_approval);
 
-    // Unapproved rule on protected = 1 scope -> Case B Quarantine!
+    // Any unapproved write (rule OR fact/anti_pattern) on a protected = 1 scope -> Case B Quarantine!
     let mut prot_req = save_req(
         ctx_for("org:protected", &[], "mcp-tool"),
         "org:protected",
@@ -729,6 +729,18 @@ fn protected_scope_case_b_and_ordinary_scope_low_friction() {
     let prot_receipt = kernel.save_item(prot_req).unwrap();
     assert_eq!(prot_receipt.item.status, ItemStatus::Quarantined);
     assert!(prot_receipt.requires_human_approval);
+
+    let prot_fact = save_req(
+        ctx_for("org:protected", &[], "mcp-tool"),
+        "org:protected",
+        "Unreviewed cross-repo fact",
+        None,
+        false,
+        None,
+    );
+    let prot_fact_receipt = kernel.save_item(prot_fact).unwrap();
+    assert_eq!(prot_fact_receipt.item.status, ItemStatus::Quarantined);
+    assert!(prot_fact_receipt.requires_human_approval);
 
     // Scope narrowing violation -> ERR_PRIVILEGE_VIOLATION.
     let bad_req = save_req(

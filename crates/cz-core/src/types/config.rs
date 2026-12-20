@@ -307,8 +307,8 @@ pub struct ScoringProfile {
     #[serde(default = "default_min_semantic_similarity")]
     pub min_semantic_similarity: f64,
     /// Compute BM25 IDF from rows visible in the active Scope Chain only, instead of FTS5's global
-    /// IDF (`SRC-06`, `RT-43b`; default `false`, the neutral v3 ranking).
-    #[serde(default)]
+    /// IDF (`SRC-06`, `RT-43b`; default `true`).
+    #[serde(default = "default_use_scope_local_idf")]
     pub use_scope_local_idf: bool,
 }
 
@@ -317,6 +317,10 @@ const DEFAULT_MIN_SEMANTIC_SIMILARITY: f64 = 0.55;
 
 fn default_min_semantic_similarity() -> f64 {
     DEFAULT_MIN_SEMANTIC_SIMILARITY
+}
+
+fn default_use_scope_local_idf() -> bool {
+    true
 }
 
 impl Default for ScoringProfile {
@@ -328,7 +332,7 @@ impl Default for ScoringProfile {
             event_kind_bonuses: BTreeMap::new(),
             mmr_lambda: 0.70,
             min_semantic_similarity: DEFAULT_MIN_SEMANTIC_SIMILARITY,
-            use_scope_local_idf: false,
+            use_scope_local_idf: true,
         }
     }
 }

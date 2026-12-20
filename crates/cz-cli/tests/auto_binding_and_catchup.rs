@@ -136,7 +136,10 @@ fn same_basename_repos_and_nested_subdir_resolve_deterministically() {
         "distinct repos with identical basename must have distinct repo:<hash> primaries"
     );
     assert_eq!(work_json["parent_scope"], Value::Null);
-    assert_eq!(work_json["extra_roots"], serde_json::json!([]));
+    assert_eq!(
+        work_json["extra_roots"],
+        serde_json::json!(["learnings:global"])
+    );
     assert_eq!(work_json["ephemeral"], false);
     assert_eq!(work_json["source"], "repo");
     assert_eq!(work_json["workspace_root"], work_api.to_str().unwrap());
@@ -312,6 +315,7 @@ fn linked_worktree_resolves_ws_scope_with_main_repo_cow_parent_and_human_output(
             &format!("primary: {wt_primary}"),
             &format!("parent: {main_primary}"),
             "extra_root: org:acme",
+            "extra_root: learnings:global",
         ]
     );
 }
@@ -588,7 +592,10 @@ fn explicit_scope_wins_conflict_returns_exit_3_and_strict_mode_returns_exit_2() 
     let auto_json = parse_stdout_json(&io_auto);
     assert_eq!(auto_json["source"], "repo");
     assert_eq!(auto_json["parent_scope"], Value::Null);
-    assert_eq!(auto_json["extra_roots"], json!(["user:alice"]));
+    assert_eq!(
+        auto_json["extra_roots"],
+        json!(["user:alice", "learnings:global"])
+    );
 
     // Explicit `--scope` wins and uses `MEM_PARENT_SCOPE`.
     let (code_cli_scope, io_cli_scope) = run_cli(
@@ -4596,4 +4603,301 @@ fn malformed_mem_parent_scope_is_ignored_for_auto_binding_and_rejected_for_expli
         exp_io.stderr_str()
     );
     assert_eq!(parse_stdout_json(&exp_io)["code"], "ERR_INVALID_INPUT");
+}
+
+#[test]
+fn shared_learnings_scope_shares_approved_lessons_across_repos_without_leaking_repo_data() {
+    let dir = TempDir::new().unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let db_path = dir.path().join("store.db");
+    let launch = LaunchConfig::for_test(mem_home, db_path.clone());
+    const SEED: u64 = 0x51A2_ED01;
+    let kernel = Kernel::open(
+        launch.kernel_config(None),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(SEED),
+    )
+    .unwrap();
+
+    let repo_a = init_git_repo(&dir.path().join("work/client-alpha"));
+    let repo_b = init_git_repo(&dir.path().join("oss/payments-beta"));
+    let mut unattended = ScriptedTtyApproval::Unattended;
+
+    // 1. Repo A saves private repo data -> stays isolated in Repo A and never leaks to Repo B.
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "--session",
+            "sess_alpha",
+            "save",
+            "--kind",
+            "fact",
+            "--title",
+            "ClientAlpha private billing secret",
+            "--body",
+            "Internal Alpha-only token rotation detail for sqliteVacuumRule.",
+            "--tags",
+            "sqliteVacuumRule clientalpha",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+
+    // 2. Repo B saves its own baseline fact and measures its exact score BEFORE Repo A is flooded.
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "--session",
+            "sess_beta",
+            "save",
+            "--kind",
+            "fact",
+            "--title",
+            "Payments sqliteVacuumRule baseline",
+            "--body",
+            "Repo B baseline note mentioning sqliteVacuumRule.",
+            "--tags",
+            "sqliteVacuumRule",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let beta_before = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "search",
+            "sqliteVacuumRule",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(beta_before.0, 0);
+    let beta_before_json = parse_stdout_json(&beta_before.1);
+    assert_eq!(beta_before_json["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        beta_before_json["hits"][0]["title"],
+        "Payments sqliteVacuumRule baseline"
+    );
+    let score_before = beta_before_json["hits"][0]["score"].as_f64().unwrap();
+
+    // Flood Repo A with 25 more items mentioning sqliteVacuumRule: Repo B's results AND score
+    // must change by exactly 0.0 (zero content leak AND zero IDF leak).
+    for i in 0..25 {
+        let (code, io) = run_cli(
+            &kernel,
+            &launch,
+            &[
+                "mem",
+                "--json",
+                "--workspace-root",
+                repo_a.to_str().unwrap(),
+                "--session",
+                "sess_alpha",
+                "save",
+                "--kind",
+                "fact",
+                "--title",
+                &format!("ClientAlpha extra sqliteVacuumRule {i}"),
+                "--body",
+                "Private repo A data.",
+                "--tags",
+                "sqliteVacuumRule",
+            ],
+            "",
+            &mut unattended,
+        );
+        assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    }
+    let beta_after_flood = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "search",
+            "sqliteVacuumRule",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(beta_after_flood.0, 0);
+    let beta_after_json = parse_stdout_json(&beta_after_flood.1);
+    assert_eq!(beta_after_json["hits"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        beta_after_json["hits"][0]["score"]
+            .as_f64()
+            .unwrap()
+            .to_bits(),
+        score_before.to_bits(),
+        "sibling repo writes must produce 0.0 score drift under default scope-local IDF"
+    );
+
+    // 3. An unapproved write targeting `learnings:global` (even kind="anti_pattern") is quarantined
+    // because `learnings:global` is ensured with `protected = 1` -> invisible to Repo B until approved!
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_a.to_str().unwrap(),
+            "--session",
+            "sess_alpha",
+            "save",
+            "--scope",
+            "learnings:global",
+            "--kind",
+            "anti_pattern",
+            "--title",
+            "Never run sqliteVacuumRule inside an open transaction",
+            "--body",
+            "SQLite VACUUM INTO must run outside BEGIN IMMEDIATE.",
+            "--tags",
+            "sqliteVacuumRule sqlite",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let proposed = parse_stdout_json(&io);
+    assert_eq!(proposed["item"]["status"], "quarantined");
+    assert_eq!(proposed["requires_human_approval"], true);
+    let learning_id = proposed["item"]["id"].as_str().unwrap().to_owned();
+
+    // Still invisible in Repo B before human review!
+    let beta_pre_approve = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "search",
+            "sqliteVacuumRule",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(beta_pre_approve.0, 0);
+    assert_eq!(
+        parse_stdout_json(&beta_pre_approve.1)["hits"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1,
+        "unapproved global learning must stay hidden in Quarantine"
+    );
+
+    // 4. Operator approves the sanitized learning in `mem approve` -> immediately recalled in Repo B,
+    // ranked below Repo B's own depth-0 fact and still zero ClientAlpha data!
+    drop(kernel);
+    const APPROVE_SEED: u64 = 0x51A2_ED02;
+    let kernel_approve = Kernel::open(
+        launch.kernel_config(None),
+        SimClock::default(),
+        SimWorkspaceFs::new(),
+        SimEntropy::new(APPROVE_SEED),
+    )
+    .unwrap();
+    let challenge = generate_challenge(&SimEntropy::new(APPROVE_SEED));
+    let mut tty_approve = ScriptedTtyApproval::interactive(challenge);
+    let (code, io) = run_cli(
+        &kernel_approve,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "approve",
+            &learning_id,
+            "--reason",
+            "verified generic engineering lesson",
+        ],
+        "",
+        &mut tty_approve,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+
+    let beta_post_approve = run_cli(
+        &kernel_approve,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "search",
+            "sqliteVacuumRule",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(beta_post_approve.0, 0);
+    let hits = parse_stdout_json(&beta_post_approve.1)["hits"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(
+        hits.len(),
+        2,
+        "expected repo B fact + approved global learning: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .any(|h| h["id"] == learning_id && h["scope_depth"] == 1),
+        "approved global learning should appear at depth 1 in Repo B: {hits:?}"
+    );
+    assert!(
+        hits.iter()
+            .all(|h| !h["title"].as_str().unwrap().contains("ClientAlpha")),
+        "zero Repo A data may appear in Repo B: {hits:?}"
+    );
+
+    // 5. `--no-shared-learnings` (and `MEM_NO_SHARED_LEARNINGS=1`) cleanly opts out of `learnings:global`.
+    let beta_opt_out = run_cli(
+        &kernel_approve,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "--no-shared-learnings",
+            "--workspace-root",
+            repo_b.to_str().unwrap(),
+            "search",
+            "sqliteVacuumRule",
+        ],
+        "",
+        &mut unattended,
+    );
+    assert_eq!(beta_opt_out.0, 0);
+    let opt_out_hits = parse_stdout_json(&beta_opt_out.1)["hits"]
+        .as_array()
+        .unwrap()
+        .clone();
+    assert_eq!(opt_out_hits.len(), 1);
+    assert_eq!(
+        opt_out_hits[0]["title"],
+        "Payments sqliteVacuumRule baseline"
+    );
 }

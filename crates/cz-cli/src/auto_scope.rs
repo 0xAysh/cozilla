@@ -100,6 +100,19 @@ pub(crate) fn user_local_scope() -> Result<ScopeId, KernelError> {
     ScopeId::parse("user:local")
 }
 
+/// Canonical protected scope for curated cross-repo learnings (`CLI-06b`).
+///
+/// Auto-bound sessions attach this scope as the lowest-priority `extra_root` (unless opted out
+/// via `--no-shared-learnings` / `MEM_NO_SHARED_LEARNINGS=1` or explicit `--scope` / `MEM_SCOPE`).
+/// Because it is ensured with `protected = 1`, no agent can silently publish unreviewed data into
+/// it across repositories; unapproved writes enter `mem inbox` Quarantine (`TNT-05`).
+pub const SHARED_LEARNINGS_SCOPE: &str = "learnings:global";
+
+/// Return the canonical shared learnings `ScopeId` (`learnings:global`).
+pub(crate) fn shared_learnings_scope() -> Result<ScopeId, KernelError> {
+    ScopeId::parse(SHARED_LEARNINGS_SCOPE)
+}
+
 #[allow(clippy::disallowed_methods)]
 fn canonicalize_workspace_dir(workspace_root: &Path) -> Result<PathBuf, KernelError> {
     let canonical_workspace = fs::canonicalize(workspace_root).map_err(|err| {

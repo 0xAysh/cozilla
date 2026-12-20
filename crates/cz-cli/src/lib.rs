@@ -24,7 +24,7 @@ use cz_core::{
     WorkspaceFs,
 };
 
-pub use crate::auto_scope::BindingSource;
+pub use crate::auto_scope::{BindingSource, SHARED_LEARNINGS_SCOPE};
 pub use crate::commands::embed::EmbedCommands;
 pub use crate::config::{CliOverrides, LaunchBinding, LaunchConfig};
 pub use crate::hooks::{HookEvent, parse_hook_stdin, run_hook_with_payload};
@@ -70,6 +70,10 @@ pub struct Cli {
     /// Thread identifier for non-Git scratch auto-binding (defaults to MEM_THREAD_ID).
     #[arg(long, global = true)]
     pub thread_id: Option<String>,
+
+    /// Opt out of attaching `learnings:global` to auto-bound Scope Chains (`MEM_NO_SHARED_LEARNINGS=1`).
+    #[arg(long, global = true)]
+    pub no_shared_learnings: bool,
 
     /// Subcommand to execute.
     #[command(subcommand)]
@@ -375,6 +379,7 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
         workspace_root: cli.workspace_root.clone(),
         strict_scope: cli.strict_scope,
         thread_id: cli.thread_id.clone(),
+        no_shared_learnings: cli.no_shared_learnings,
     };
 
     let result = (|| -> Result<i32, KernelError> {
@@ -462,6 +467,7 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         workspace_root: cli.workspace_root,
         strict_scope: cli.strict_scope,
         thread_id: cli.thread_id,
+        no_shared_learnings: cli.no_shared_learnings,
     };
     let effective_launch = launch.with_cli_overrides(&overrides)?;
     let mut env = commands::CommandEnv {
