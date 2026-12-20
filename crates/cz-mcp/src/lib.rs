@@ -1,7 +1,9 @@
 //! MCP stdio adapter crate (`cz-mcp`, `M2`: 5 tools).
 
+mod semantic;
 pub mod server;
 pub mod tools;
 
+pub use semantic::{SemanticCandidates, SemanticHints};
 pub use server::McpServer;
-pub use tools::{dispatch_tool_call, list_tools_json};
+pub use tools::list_tools_json;

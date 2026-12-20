@@ -3,12 +3,11 @@
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
 
+use crate::SemanticCandidates;
+use crate::tools::{dispatch_tool_call, list_tools_json};
 use cz_core::{
     ChannelName, Clock, Entropy, Kernel, KernelError, RequestContext, SessionId, WorkspaceFs,
 };
-use cz_embed::SemanticQuery;
-
-use crate::tools::{dispatch_with_semantic_query, list_tools_json};
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
 
@@ -30,7 +29,7 @@ pub struct McpServer<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
     kernel: &'a Kernel<C, F, E>,
     base_ctx: RequestContext,
     session_resolver: SessionResolver,
-    semantic_query: Option<SemanticQuery>,
+    semantic: Option<Box<dyn SemanticCandidates<C, F, E>>>,
     debug: bool,
 }
 
@@ -43,7 +42,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             kernel,
             base_ctx,
             session_resolver: resolver,
-            semantic_query: None,
+            semantic: None,
             debug: false,
         })
     }
@@ -65,7 +64,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             kernel,
             base_ctx,
             session_resolver: resolver,
-            semantic_query: None,
+            semantic: None,
             debug: false,
         })
     }
@@ -76,9 +75,12 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
         self
     }
 
-    /// Configure optional semantic lookup from the transport's launch settings (MCP-03).
-    pub fn with_semantic_query(mut self, query: Option<SemanticQuery>) -> Self {
-        self.semantic_query = query;
+    /// Inject optional semantic lookup from the transport's launch settings (MCP-03).
+    pub fn with_semantic_candidates(
+        mut self,
+        semantic: Option<Box<dyn SemanticCandidates<C, F, E>>>,
+    ) -> Self {
+        self.semantic = semantic;
         self
     }
 
@@ -213,13 +215,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             .unwrap_or_else(|| json!({}));
         let ctx = self.current_context();
 
-        match dispatch_with_semantic_query(
-            self.kernel,
-            &ctx,
-            name,
-            args,
-            self.semantic_query.as_ref(),
-        ) {
+        match dispatch_tool_call(self.kernel, &ctx, name, args, self.semantic.as_deref()) {
             Ok(result_val) => {
                 let duration_ms = self
                     .kernel

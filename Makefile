@@ -29,6 +29,10 @@ check-boundary:
 	  if echo "$$CODING_TREE" | grep -E "$$FORBIDDEN" >/dev/null; then \
 	    echo "Forbidden sidecar, vector, ML, or HTTP dependency in cz-coding (ENG-01)!"; exit 1; \
 	  fi; \
+	  MCP_TREE=$$(cargo tree -p cz-mcp -e normal $(CARGO_FLAGS)); \
+	  if echo "$$MCP_TREE" | grep -E "$$FORBIDDEN" >/dev/null; then \
+	    echo "Forbidden sidecar, vector, ML, or HTTP dependency in cz-mcp (ENG-01)!"; exit 1; \
+	  fi; \
 	  for crate in cz-coding cz-mcp cz-cli; do \
 	    DIRECT=$$(cargo tree -p "$$crate" --depth 1 $(CARGO_FLAGS)); \
 	    if echo "$$DIRECT" | grep -E "(^|[^[:alnum:]_-])rusqlite([^[:alnum:]_-]|$$)" >/dev/null; then \

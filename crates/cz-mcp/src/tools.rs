@@ -11,7 +11,8 @@ use cz_core::{
     RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SliceRequest,
     WorkspaceFs, WorkspaceSnapshot,
 };
-use cz_embed::SemanticQuery;
+
+use crate::SemanticCandidates;
 
 /// Return the MCP `tools/list` schema array advertising the 5 `M2` tools (`MCP-01`).
 pub fn list_tools_json() -> Value {
@@ -222,21 +223,12 @@ fn parse_args<T: serde::de::DeserializeOwned>(name: &str, args: Value) -> Result
 }
 
 /// Dispatch a single `tools/call` invocation against `Kernel` using transport-bound `ctx` (`MCP-01`..`MCP-05`).
-pub fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
+pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
     tool_name: &str,
     raw_args: Value,
-) -> Result<Value, KernelError> {
-    dispatch_with_semantic_query(kernel, ctx, tool_name, raw_args, None)
-}
-
-pub(crate) fn dispatch_with_semantic_query<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    ctx: &RequestContext,
-    tool_name: &str,
-    raw_args: Value,
-    semantic_query: Option<&SemanticQuery>,
+    semantic: Option<&dyn SemanticCandidates<C, F, E>>,
 ) -> Result<Value, KernelError> {
     // Reject caller-supplied `trust_tier` with ERR_PRIVILEGE_VIOLATION before serde (MCP-01, CON-07).
     if let Some(obj) = raw_args.as_object() {
@@ -258,16 +250,16 @@ pub(crate) fn dispatch_with_semantic_query<C: Clock, F: WorkspaceFs, E: Entropy>
                 return Err(KernelError::InvalidInput("limit must be 1..=25".to_owned()));
             }
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
-            let external_candidates = semantic_query.map_or_else(Vec::new, |semantic| {
-                let outcome = semantic.candidates(kernel, ctx, &scope_chain, &args.query);
-                if let Some(reason) = outcome.warning() {
+            let external_candidates = semantic.map_or_else(Vec::new, |semantic| {
+                let hints = semantic.candidates(kernel, ctx, &scope_chain, &args.query);
+                if let Some(reason) = hints.warning {
                     // Diagnostics go to stderr only, never into tool output (MCP-04).
                     let _ = writeln!(
                         std::io::stderr(),
                         "warning: semantic recall degraded: {reason}"
                     );
                 }
-                outcome.candidates
+                hints.candidates
             });
             let external_ids: Vec<_> = external_candidates
                 .iter()
