@@ -1,6 +1,6 @@
 use std::time::Instant;
 
-use crate::EmbedError;
+use crate::{EmbedError, VectorFault};
 
 /// Synchronous whole-text embedding adapter.
 pub trait Embedder: Send + Sync {
@@ -138,10 +138,14 @@ pub(crate) fn validate_model(model_id: &str, dims: usize) -> Result<(), EmbedErr
 }
 
 pub(crate) fn validate_vector(vector: &[f32], dims: usize) -> Result<(), EmbedError> {
-    if vector.len() != dims || vector.iter().any(|value| !value.is_finite()) {
-        return Err(EmbedError::InvalidVector(format!(
-            "expected {dims} finite coordinates"
-        )));
+    if vector.len() != dims {
+        return Err(EmbedError::InvalidVector(VectorFault::Dims {
+            expected: dims,
+            actual: vector.len(),
+        }));
+    }
+    if vector.iter().any(|value| !value.is_finite()) {
+        return Err(EmbedError::InvalidVector(VectorFault::NonFinite));
     }
     Ok(())
 }
@@ -154,7 +158,7 @@ pub(crate) fn normalize(vector: &mut [f32], dims: usize) -> Result<(), EmbedErro
         .sum::<f64>()
         .sqrt();
     if norm == 0.0 {
-        return Err(EmbedError::InvalidVector("zero norm".to_owned()));
+        return Err(EmbedError::InvalidVector(VectorFault::ZeroNorm));
     }
     for value in vector {
         *value = (f64::from(*value) / norm) as f32;
@@ -164,10 +168,10 @@ pub(crate) fn normalize(vector: &mut [f32], dims: usize) -> Result<(), EmbedErro
 
 pub(crate) fn check_batch(vectors: &[Vec<f32>], count: usize) -> Result<(), EmbedError> {
     if vectors.len() != count {
-        return Err(EmbedError::InvalidVector(format!(
-            "expected {count} vectors, got {}",
-            vectors.len()
-        )));
+        return Err(EmbedError::InvalidVector(VectorFault::Count {
+            expected: count,
+            actual: vectors.len(),
+        }));
     }
     Ok(())
 }

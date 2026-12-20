@@ -196,3 +196,86 @@ fn ollama_input_rejections_are_unembeddable_and_other_statuses_transient() {
         server.join().unwrap();
     }
 }
+
+/// Answer every request: inputs containing "Poison" get a coordinate that overflows `f32`
+/// (non-finite once parsed); all others get a valid vector of `dims` coordinates.
+fn poisoning_server(dims: usize) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.unwrap();
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            let mut len = 0;
+            loop {
+                line.clear();
+                if reader.read_line(&mut line).unwrap() == 0 || line == "\r\n" {
+                    break;
+                }
+                if let Some((name, value)) = line.split_once(':')
+                    && name.eq_ignore_ascii_case("content-length")
+                {
+                    len = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; len];
+            reader.read_exact(&mut body).unwrap();
+            let request: serde_json::Value = serde_json::from_slice(&body).unwrap();
+            let vectors: Vec<String> = request["input"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|input| {
+                    let first = if input.as_str().unwrap().contains("Poison") {
+                        "1e60"
+                    } else {
+                        "1"
+                    };
+                    let rest = ",0".repeat(dims - 1);
+                    format!("[{first}{rest}]")
+                })
+                .collect();
+            let response = format!("{{\"embeddings\":[{}]}}", vectors.join(","));
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{response}",
+                response.len()
+            )
+            .unwrap();
+        }
+    });
+    url
+}
+
+#[test]
+fn non_finite_record_is_skipped_but_wrong_dimensions_stop_sync() {
+    use cz_core::KernelConfig;
+    use cz_embed::VectorIndex;
+    use cz_testkit::kernel_fixtures::{chain, ctx, ensure_scope, item_request, temp_sim_kernel};
+
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let context = ctx(None, chain(scope.as_str(), &[]));
+    for title in ["Poison record", "Healthy record"] {
+        kernel
+            .save_item(item_request(&context, scope.as_str(), title))
+            .unwrap();
+    }
+    let url = poisoning_server(2);
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+
+    // Embedding the poisoned record alone is still non-finite: no vector, and the page advances.
+    let embedder = OllamaEmbedder::new(config(&url)).unwrap();
+    let report = index.sync(&kernel, &embedder, 500).unwrap();
+    assert_eq!((report.last_seq, report.upserted), (2, 1), "{report:?}");
+    assert_eq!(index.status().vector_count, 1);
+
+    // A model that does not produce MEM_EMBED_DIMS coordinates is a configuration error.
+    let mut wrong = config(&url);
+    wrong.dims = 3;
+    let embedder = OllamaEmbedder::new(wrong).unwrap();
+    let error = index.rebuild(&kernel, &embedder).unwrap_err();
+    assert!(matches!(error, EmbedError::InvalidVector(_)), "{error:?}");
+    assert_eq!(index.status().last_seq, 0, "no page advanced");
+}

@@ -35,13 +35,34 @@ pub enum EmbedError {
     StoreMismatch,
     #[error(transparent)]
     Kernel(#[from] KernelError),
+    /// A vector returned by the backend, or stored in the index, is unusable.
     #[error("invalid embedding: {0}")]
-    InvalidVector(String),
+    InvalidVector(VectorFault),
     #[error("embedding deadline exceeded")]
     Timeout,
     /// The backend deterministically cannot embed this input. Sync stores no vector for it.
     #[error("embedding backend cannot embed this input: {0}")]
     Unembeddable(String),
+}
+
+/// What is wrong with a vector.
+#[derive(Clone, Debug, PartialEq, Eq, Error)]
+pub enum VectorFault {
+    /// The backend returned another number of vectors than inputs.
+    #[error("expected {expected} vectors, got {actual}")]
+    Count { expected: usize, actual: usize },
+    /// A vector does not have the configured number of coordinates (a configuration error).
+    #[error("expected {expected} coordinates per vector, got {actual}")]
+    Dims { expected: usize, actual: usize },
+    /// A coordinate is NaN or infinite, including a number outside the `f32` range.
+    #[error("non-finite coordinate")]
+    NonFinite,
+    /// Every coordinate is zero, so the vector has no direction.
+    #[error("zero norm")]
+    ZeroNorm,
+    /// The response or stored bytes could not be read as vectors.
+    #[error("{0}")]
+    Malformed(String),
 }
 
 impl From<rusqlite::Error> for EmbedError {

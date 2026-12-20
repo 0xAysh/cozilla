@@ -8,7 +8,7 @@ use ureq::unversioned::resolver::{ResolvedSocketAddrs, Resolver};
 use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 
 use crate::embedder::{check_batch, remaining, validate_model, validate_vector};
-use crate::{EmbedError, Embedder};
+use crate::{EmbedError, Embedder, VectorFault};
 
 /// Caller-supplied configuration for the local Ollama adapter.
 #[derive(Debug, Clone)]
@@ -48,7 +48,9 @@ struct Request<'a> {
 
 #[derive(Deserialize)]
 struct Response {
-    embeddings: Vec<Vec<f32>>,
+    /// Read as `f64` so a coordinate outside the `f32` range becomes a non-finite value for that
+    /// one vector instead of failing the whole response.
+    embeddings: Vec<Vec<f64>>,
 }
 
 impl OllamaEmbedder {
@@ -158,14 +160,21 @@ impl Embedder for OllamaEmbedder {
             .read_to_vec()
             .map_err(map_http_error)?;
         remaining(deadline)?;
-        let response: Response = serde_json::from_slice(&bytes)
-            .map_err(|error| EmbedError::InvalidVector(error.to_string()))?;
-        check_batch(&response.embeddings, texts.len())?;
-        for vector in &response.embeddings {
+        let response: Response = serde_json::from_slice(&bytes).map_err(|error| {
+            EmbedError::InvalidVector(VectorFault::Malformed(error.to_string()))
+        })?;
+        // Narrowing is the intended conversion: out-of-range magnitudes become infinite.
+        let embeddings: Vec<Vec<f32>> = response
+            .embeddings
+            .into_iter()
+            .map(|vector| vector.into_iter().map(|value| value as f32).collect())
+            .collect();
+        check_batch(&embeddings, texts.len())?;
+        for vector in &embeddings {
             validate_vector(vector, self.dims)?;
         }
         remaining(deadline)?;
-        Ok(response.embeddings)
+        Ok(embeddings)
     }
 }
 

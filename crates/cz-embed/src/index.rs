@@ -13,7 +13,7 @@ use cz_core::{
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 
 use crate::embedder::{check_batch, normalize, now, remaining, validate_model, validate_vector};
-use crate::{EmbedError, Embedder};
+use crate::{EmbedError, Embedder, VectorFault};
 
 pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(12);
 pub const DEFAULT_QUERY_K: usize = 32;
@@ -571,9 +571,9 @@ fn neighbors(
             .as_blob()
             .map_err(|error| EmbedError::Storage(error.to_string()))?;
         if blob.len() % 4 != 0 || blob.len() / 4 != dims {
-            return Err(EmbedError::InvalidVector(
+            return Err(EmbedError::InvalidVector(VectorFault::Malformed(
                 "invalid stored vector length".to_owned(),
-            ));
+            )));
         }
         let similarity = dot(vector, blob)?;
         let position = neighbors.partition_point(|other| {
@@ -634,17 +634,22 @@ fn embed_page(
                     .filter(|vector| vector.iter().all(|value| value.is_finite()))
                     .map_or(Ok(None), |vector| embeddable(vector, dims))
             }
-            Err(EmbedError::Unembeddable(_)) => Ok(None),
+            // Deterministic for this one record: it gets no vector and the page advances.
+            Err(
+                EmbedError::Unembeddable(_)
+                | EmbedError::InvalidVector(VectorFault::NonFinite | VectorFault::ZeroNorm),
+            ) => Ok(None),
             Err(error) => Err(error),
         })
         .collect()
 }
 
 fn check_dims(vectors: &[Vec<f32>], dims: usize) -> Result<(), EmbedError> {
-    if vectors.iter().any(|vector| vector.len() != dims) {
-        return Err(EmbedError::InvalidVector(format!(
-            "expected {dims} coordinates per vector"
-        )));
+    if let Some(vector) = vectors.iter().find(|vector| vector.len() != dims) {
+        return Err(EmbedError::InvalidVector(VectorFault::Dims {
+            expected: dims,
+            actual: vector.len(),
+        }));
     }
     Ok(())
 }
@@ -691,7 +696,7 @@ fn embed_before(
         Ok(result) => result,
         Err(RecvTimeoutError::Timeout) => Err(EmbedError::Timeout),
         Err(RecvTimeoutError::Disconnected) => Err(EmbedError::InvalidVector(
-            "embedding worker stopped without a result".to_owned(),
+            VectorFault::Malformed("embedding worker stopped without a result".to_owned()),
         )),
     }
 }
@@ -855,9 +860,9 @@ fn dot(vector: &[f32], blob: &[u8]) -> Result<f64, EmbedError> {
         sum += f64::from(value) * f64::from(stored);
     }
     if !sum.is_finite() {
-        return Err(EmbedError::InvalidVector(
+        return Err(EmbedError::InvalidVector(VectorFault::Malformed(
             "non-finite stored vector".to_owned(),
-        ));
+        )));
     }
     Ok(sum.clamp(0.0, 1.0))
 }
