@@ -39,11 +39,19 @@ use crate::verify_invariant;
 const SCHEMA_SQL: &str = include_str!("schema.sql");
 pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
 
+/// One forward-only schema migration step (`STO-01`): `ddl`, then an optional data `backfill`
+/// given the transaction's `clock.now_ms()`, both inside the migration's `BEGIN IMMEDIATE`.
+struct Migration {
+    version: i64,
+    ddl: &'static str,
+    backfill: Option<fn(&rusqlite::Transaction<'_>, i64) -> rusqlite::Result<()>>,
+}
+
 /// Ordered forward-only schema migrations applied sequentially from `user_version` (`STO-01`).
-const MIGRATIONS: &[(i64, &str)] = &[
-    (
-        2,
-        "CREATE TABLE IF NOT EXISTS session_turns (
+const MIGRATIONS: &[Migration] = &[
+    Migration {
+        version: 2,
+        ddl: "CREATE TABLE IF NOT EXISTS session_turns (
            session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
            turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
            trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
@@ -52,10 +60,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
            updated_at      INTEGER NOT NULL
          );
          CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);",
-    ),
-    (
-        3,
-        "CREATE TABLE session_turns_v3 (
+        backfill: None,
+    },
+    Migration {
+        version: 3,
+        ddl: "CREATE TABLE session_turns_v3 (
            session_id      TEXT NOT NULL CHECK (length(session_id) BETWEEN 1 AND 128),
            turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
            trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
@@ -75,10 +84,11 @@ const MIGRATIONS: &[(i64, &str)] = &[
          CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
          CREATE INDEX IF NOT EXISTS idx_session_turns_session_active
            ON session_turns(session_id, finalized, created_at DESC);",
-    ),
-    (
-        4,
-        "CREATE TABLE change_log (
+        backfill: None,
+    },
+    Migration {
+        version: 4,
+        ddl: "CREATE TABLE change_log (
            seq         INTEGER PRIMARY KEY AUTOINCREMENT,
            target_kind TEXT NOT NULL CHECK (target_kind IN ('event','item')),
            target_id   TEXT NOT NULL,
@@ -87,8 +97,24 @@ const MIGRATIONS: &[(i64, &str)] = &[
            updated_at  INTEGER NOT NULL
          );
          CREATE INDEX idx_change_log_target ON change_log(target_id);",
-    ),
+        backfill: Some(backfill_change_log_v4),
+    },
 ];
+
+/// `v4` backfill: one `upsert` per existing Event, then per Item, in `rowid` order (`STO-10`).
+fn backfill_change_log_v4(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> rusqlite::Result<()> {
+    tx.execute(
+        "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
+         SELECT 'event', id, scope_id, 'upsert', ?1 FROM events ORDER BY rowid ASC",
+        [now_ms],
+    )?;
+    tx.execute(
+        "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
+         SELECT 'item', id, scope_id, 'upsert', ?1 FROM items ORDER BY rowid ASC",
+        [now_ms],
+    )?;
+    Ok(())
+}
 
 /// Deep embedded memory kernel (`CON-06`, ADR-0002).
 pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> {
@@ -154,24 +180,14 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 tx.execute_batch(SCHEMA_SQL)?;
                 tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
             } else {
-                for &(target_ver, sql) in MIGRATIONS {
-                    if locked_ver < target_ver {
-                        tx.execute_batch(sql)?;
-                        if target_ver == 4 {
-                            let now_ms = clock.now_ms().0;
-                            tx.execute(
-                                "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
-                                 SELECT 'event', id, scope_id, 'upsert', ?1 FROM events ORDER BY rowid ASC",
-                                [now_ms],
-                            )?;
-                            tx.execute(
-                                "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
-                                 SELECT 'item', id, scope_id, 'upsert', ?1 FROM items ORDER BY rowid ASC",
-                                [now_ms],
-                            )?;
+                for migration in MIGRATIONS {
+                    if locked_ver < migration.version {
+                        tx.execute_batch(migration.ddl)?;
+                        if let Some(backfill) = migration.backfill {
+                            backfill(&tx, clock.now_ms().0)?;
                         }
-                        tx.execute_batch(&format!("PRAGMA user_version = {target_ver};"))?;
-                        locked_ver = target_ver;
+                        tx.execute_batch(&format!("PRAGMA user_version = {};", migration.version))?;
+                        locked_ver = migration.version;
                     }
                 }
             }
