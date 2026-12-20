@@ -18,9 +18,9 @@ pub trait Embedder: Send + Sync {
 /// whole-token feature and one feature per three-character window. Work is bounded linearly and
 /// cheaply: only the first [`HASH_MAX_INPUT_BYTES`] bytes of a text (cut back to a character
 /// boundary) are read, and only the first [`HASH_MAX_TOKEN_CHARS`] characters of a token are
-/// hashed. A text without any alphanumeric token (including an empty one) hashes its bounded,
-/// lowercased bytes into a single feature, so valid UTF-8 input never yields a zero vector and
-/// `embed` fails only when a supplied deadline has passed.
+/// hashed. A text without any alphanumeric token (including an empty one) yields the all-zero
+/// vector, which the index treats as not embeddable. `embed` never fails on valid UTF-8 except
+/// when a supplied deadline has passed.
 pub struct HashEmbedder {
     dims: usize,
     model_id: String,
@@ -92,7 +92,10 @@ impl Embedder for HashEmbedder {
                     }
                 }
                 if featureless {
-                    bucket(lowercase.as_bytes());
+                    // Token-free text has nothing to hash: return the all-zero vector, which the
+                    // index treats as not embeddable.
+                    remaining(deadline)?;
+                    return Ok(vector);
                 }
                 normalize(&mut vector, self.dims)?;
                 remaining(deadline)?;

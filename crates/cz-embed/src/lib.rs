@@ -7,8 +7,8 @@ mod semantic_query;
 
 pub use embedder::{Embedder, HASH_MAX_INPUT_BYTES, HASH_MAX_TOKEN_CHARS, HashEmbedder};
 pub use index::{
-    DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, DegradeReason, EmbedStatus, Neighbor, QueryOutcome,
-    SyncReport, VectorIndex, VectorReader,
+    DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, DEFAULT_SYNC_TIMEOUT, DegradeReason, EmbedStatus,
+    Neighbor, QueryOutcome, SyncReport, VectorIndex, VectorReader,
 };
 
 pub use ollama::{EmbedConfig, OllamaEmbedder};
@@ -34,6 +34,9 @@ pub enum EmbedError {
     InvalidVector(String),
     #[error("embedding deadline exceeded")]
     Timeout,
+    /// The backend deterministically cannot embed this input. Sync stores no vector for it.
+    #[error("embedding backend cannot embed this input: {0}")]
+    Unembeddable(String),
 }
 
 impl From<rusqlite::Error> for EmbedError {

@@ -731,3 +731,249 @@ fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
     assert!(hints.is_empty());
     assert!(started.elapsed() < DEFAULT_QUERY_BUDGET + Duration::from_millis(15));
 }
+
+#[test]
+fn emoji_only_event_and_a_later_purge_are_processed_in_one_sync() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let context = ctx(Some("session:ledger"), chain(scope.as_str(), &[]));
+    let purged = kernel
+        .save_item(item_request(&context, scope.as_str(), "Doomed ledger note"))
+        .unwrap()
+        .item
+        .id;
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    let embedder = HashEmbedder::default();
+    index.sync(&kernel, &embedder, 500).unwrap();
+    let emoji = kernel
+        .ingest(vec![IngestRequest {
+            entities: String::new(),
+            title: "\u{1F44D}".to_owned(),
+            body: "???".to_owned(),
+            ..event(&scope, "test:emoji")
+        }])
+        .unwrap()
+        .remove(0)
+        .event_id
+        .unwrap();
+    kernel
+        .forget(
+            TombstoneTarget::Item(purged.clone()),
+            ForgetMode::Purge,
+            "purge",
+            approval(),
+        )
+        .unwrap();
+    let latest = kernel.read_change_log(0, 500).unwrap().last().unwrap().seq;
+
+    assert_eq!(
+        index.sync(&kernel, &embedder, 500).unwrap().last_seq,
+        latest
+    );
+    let result = index.query(
+        Arc::new(HashEmbedder::default()),
+        "Doomed ledger note",
+        &[scope],
+        32,
+        DEFAULT_QUERY_BUDGET,
+    );
+    let ids: Vec<_> = match &result {
+        QueryOutcome::Candidates(neighbors) => neighbors.iter().map(|n| n.id.clone()).collect(),
+        QueryOutcome::Degraded(_) => Vec::new(),
+    };
+    assert!(!ids.contains(&purged.to_string()), "{ids:?}");
+    assert!(!ids.contains(&emoji.to_string()), "{ids:?}");
+}
+
+/// Rejects any batch holding text with "reject", or fails every call with a transient error.
+enum PickyEmbedder {
+    Rejects,
+    Unavailable,
+}
+
+impl Embedder for PickyEmbedder {
+    fn model_id(&self) -> &str {
+        "hash-fnv1a-v1"
+    }
+
+    fn dims(&self) -> usize {
+        HashEmbedder::default().dims()
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        match self {
+            Self::Unavailable => Err(EmbedError::Http("connection refused".to_owned())),
+            Self::Rejects if texts.iter().any(|text| text.contains("reject")) => {
+                Err(EmbedError::Unembeddable("input rejected".to_owned()))
+            }
+            Self::Rejects => HashEmbedder::default().embed(texts, deadline),
+        }
+    }
+}
+
+#[test]
+fn rejected_record_gets_no_vector_but_transient_failures_keep_the_watermark() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    let mut events = kernel
+        .ingest(vec![
+            event(&scope, "test:kept-1"),
+            IngestRequest {
+                title: "Please reject me".to_owned(),
+                ..event(&scope, "test:rejected")
+            },
+            event(&scope, "test:kept-2"),
+        ])
+        .unwrap()
+        .into_iter();
+    let first = events.next().unwrap().event_id.unwrap();
+    let rejected = events.next().unwrap().event_id.unwrap();
+    let last = events.next().unwrap().event_id.unwrap();
+    let path = dir.path().join("vectors.db");
+    let mut index = VectorIndex::open(&path).unwrap();
+
+    assert!(matches!(
+        index.sync(&kernel, &PickyEmbedder::Unavailable, 500),
+        Err(EmbedError::Http(_))
+    ));
+    assert_eq!(index.status().last_seq, 0);
+
+    let report = index.sync(&kernel, &PickyEmbedder::Rejects, 500).unwrap();
+    assert_eq!((report.last_seq, report.upserted), (3, 2));
+    let result = index.query(
+        Arc::new(HashEmbedder::default()),
+        "Retry policy",
+        &[scope],
+        32,
+        DEFAULT_QUERY_BUDGET,
+    );
+    let QueryOutcome::Candidates(neighbors) = result else {
+        panic!("expected the kept Events, got {result:?}");
+    };
+    let mut ids: Vec<_> = neighbors.iter().map(|n| n.id.clone()).collect();
+    ids.sort();
+    let mut expected = vec![first.to_string(), last.to_string()];
+    expected.sort();
+    assert_eq!(ids, expected);
+    assert!(!ids.contains(&rejected.to_string()));
+}
+
+/// Delegates to `HashEmbedder`, but the first call waits until the test releases it.
+struct GatedEmbedder {
+    entered: std::sync::mpsc::SyncSender<()>,
+    release: std::sync::Mutex<std::sync::mpsc::Receiver<()>>,
+    gated: std::sync::atomic::AtomicBool,
+}
+
+impl Embedder for GatedEmbedder {
+    fn model_id(&self) -> &str {
+        "hash-fnv1a-v1"
+    }
+
+    fn dims(&self) -> usize {
+        HashEmbedder::default().dims()
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        if self.gated.swap(false, std::sync::atomic::Ordering::SeqCst) {
+            self.entered.send(()).unwrap();
+            self.release.lock().unwrap().recv().unwrap();
+        }
+        HashEmbedder::default().embed(texts, deadline)
+    }
+}
+
+#[test]
+fn sync_embeds_outside_the_write_lock_and_rereads_a_moved_watermark() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    kernel
+        .ingest(vec![event(&scope, "test:one"), event(&scope, "test:two")])
+        .unwrap();
+    let path = dir.path().join("vectors.db");
+    let (entered_tx, entered) = std::sync::mpsc::sync_channel(1);
+    let (release, release_rx) = std::sync::mpsc::sync_channel(1);
+    let gated = GatedEmbedder {
+        entered: entered_tx,
+        release: std::sync::Mutex::new(release_rx),
+        gated: std::sync::atomic::AtomicBool::new(true),
+    };
+
+    std::thread::scope(|threads| {
+        let blocked = threads.spawn(|| {
+            let mut index = VectorIndex::open(&path).unwrap();
+            index.sync(&kernel, &gated, 500)
+        });
+        entered.recv().unwrap();
+        // While the first sync embeds, another handle can open (which takes the write lock),
+        // read status, and finish its own sync.
+        let mut other = VectorIndex::open(&path).unwrap();
+        let reader = cz_embed::VectorReader::open_existing(&path)
+            .unwrap()
+            .unwrap();
+        assert_eq!(reader.status_with_kernel(&kernel).unwrap().pending, Some(2));
+        assert_eq!(
+            other
+                .sync(&kernel, &HashEmbedder::default(), 500)
+                .unwrap()
+                .upserted,
+            2
+        );
+        release.send(()).unwrap();
+        let report = blocked.join().unwrap().unwrap();
+        // The stale page was discarded and the moved watermark re-read.
+        assert_eq!((report.last_seq, report.upserted), (2, 0));
+    });
+    let index = VectorIndex::open(&path).unwrap();
+    assert_eq!(
+        (index.status().last_seq, index.status().vector_count),
+        (2, 2)
+    );
+}
+
+/// Honors its deadline by waiting for it and then timing out, like a stalled HTTP backend.
+struct StalledEmbedder;
+
+impl Embedder for StalledEmbedder {
+    fn model_id(&self) -> &str {
+        "hash-fnv1a-v1"
+    }
+
+    fn dims(&self) -> usize {
+        HashEmbedder::default().dims()
+    }
+
+    fn embed(&self, _: &[&str], deadline: Option<Instant>) -> Result<Vec<Vec<f32>>, EmbedError> {
+        let Some(deadline) = deadline else {
+            panic!("sync must pass a finite deadline");
+        };
+        std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+        Err(EmbedError::Timeout)
+    }
+}
+
+#[test]
+fn sync_gives_each_page_a_finite_deadline() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:ledger", None);
+    kernel.ingest(vec![event(&scope, "test:stalled")]).unwrap();
+    let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
+    assert_eq!(cz_embed::DEFAULT_SYNC_TIMEOUT, Duration::from_secs(30));
+    index.set_sync_timeout(Duration::from_millis(50));
+
+    let started = Instant::now();
+    assert!(matches!(
+        index.sync(&kernel, &StalledEmbedder, 500),
+        Err(EmbedError::Timeout)
+    ));
+    assert!(started.elapsed() < Duration::from_secs(5));
+    assert_eq!(index.status().last_seq, 0);
+}

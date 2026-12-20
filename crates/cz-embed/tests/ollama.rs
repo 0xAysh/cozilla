@@ -131,3 +131,68 @@ fn rejects_invalid_ollama_vectors() {
         server.join().unwrap();
     }
 }
+
+/// Answer one request with a bare status line and a small error body.
+fn status_server(status: &'static str) -> (String, JoinHandle<()>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+    let url = format!("http://127.0.0.1:{}", listener.local_addr().unwrap().port());
+    let server = thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let mut reader = BufReader::new(&mut stream);
+        let mut line = String::new();
+        let mut len = 0;
+        loop {
+            line.clear();
+            assert_ne!(reader.read_line(&mut line).unwrap(), 0);
+            if line == "\r\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':')
+                && name.eq_ignore_ascii_case("content-length")
+            {
+                len = value.trim().parse().unwrap();
+            }
+        }
+        let mut bytes = vec![0; len];
+        reader.read_exact(&mut bytes).unwrap();
+        let body = r#"{"error":"nope"}"#;
+        write!(
+            stream,
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+    });
+    (url, server)
+}
+
+#[test]
+fn ollama_input_rejections_are_unembeddable_and_other_statuses_transient() {
+    for (status, unembeddable) in [
+        ("400 Bad Request", true),
+        ("413 Payload Too Large", true),
+        ("422 Unprocessable Entity", true),
+        ("404 Not Found", false),
+        ("500 Internal Server Error", false),
+        ("503 Service Unavailable", false),
+    ] {
+        let (url, server) = status_server(status);
+        let embedder = OllamaEmbedder::new(config(&url)).unwrap();
+        let result = embedder.embed(&["one"], Some(Instant::now() + Duration::from_secs(2)));
+        if unembeddable {
+            assert!(
+                matches!(result, Err(EmbedError::Unembeddable(_))),
+                "{status}: {result:?}"
+            );
+        } else {
+            assert!(
+                matches!(result, Err(EmbedError::Http(_))),
+                "{status}: {result:?}"
+            );
+        }
+        server.join().unwrap();
+    }
+}

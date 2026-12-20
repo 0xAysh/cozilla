@@ -16,6 +16,8 @@ use crate::{EmbedError, Embedder};
 
 pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(12);
 pub const DEFAULT_QUERY_K: usize = 32;
+/// Default deadline for embedding one sync page.
+pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
 const MAX_K: usize = 64;
 const MAX_SCOPES: usize = 32;
@@ -38,6 +40,7 @@ const SCHEMA: &str = "
 pub struct VectorIndex {
     conn: Connection,
     status: EmbedStatus,
+    sync_timeout: Duration,
 }
 
 /// Read-only query handle for an existing index.
@@ -115,7 +118,11 @@ impl VectorIndex {
         }
         let status = read_status(&tx)?;
         tx.commit()?;
-        Ok(Self { conn, status })
+        Ok(Self {
+            conn,
+            status,
+            sync_timeout: DEFAULT_SYNC_TIMEOUT,
+        })
     }
 
     /// Last status observed by this handle when opening or committing a change.
@@ -128,21 +135,19 @@ impl VectorIndex {
         &self,
         kernel: &Kernel<C, F, E>,
     ) -> Result<EmbedStatus, EmbedError> {
-        let mut status = read_status(&self.conn)?;
-        let mut seq = status.last_seq;
-        loop {
-            let page = kernel.read_change_log(seq, PAGE_SIZE)?;
-            if let Some(last) = page.last() {
-                seq = last.seq;
-            }
-            if page.len() < PAGE_SIZE {
-                status.pending = Some(seq - status.last_seq);
-                return Ok(status);
-            }
-        }
+        status_with_kernel(&self.conn, kernel)
+    }
+
+    /// Set the deadline each sync page gets for embedding (default [`DEFAULT_SYNC_TIMEOUT`]).
+    pub fn set_sync_timeout(&mut self, timeout: Duration) {
+        self.sync_timeout = timeout;
     }
 
     /// Synchronize at most `max_entries` changes, committing a page at a time.
+    ///
+    /// Each page is embedded before the write lock is taken, under a deadline of the sync
+    /// timeout. The page then commits only if the watermark and model are unchanged; when
+    /// another handle moved them meanwhile, the page is discarded and the cursor re-read.
     pub fn sync<C: Clock, F: WorkspaceFs, E: Entropy>(
         &mut self,
         kernel: &Kernel<C, F, E>,
@@ -154,11 +159,7 @@ impl VectorIndex {
         validate_model(model_id, dims)?;
         let mut report = SyncReport::default();
         loop {
-            // Serialize cursor reads and writes across handles, including rebuilds.
-            let tx = self
-                .conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let status = read_status(&tx)?;
+            let status = read_status(&self.conn)?;
             if let Some(current_model) = &status.model_id
                 && (current_model != model_id || status.dims != Some(dims))
             {
@@ -193,26 +194,26 @@ impl VectorIndex {
             // handled like a record the Kernel did not return: any old vector is deleted.
             records.retain(|record| !record.text.trim().is_empty());
             let texts: Vec<_> = records.iter().map(|record| record.text.as_str()).collect();
-            let mut vectors = if texts.is_empty() {
-                Vec::new()
-            } else {
-                embedder.embed(&texts, None)?
-            };
-            check_batch(&vectors, records.len())?;
-            let mut indexed = records.into_iter().zip(&mut vectors).peekable();
+            let vectors = embed_page(embedder, &texts, deadline_after(self.sync_timeout))?;
+            let mut indexed = records
+                .into_iter()
+                .zip(vectors)
+                .filter_map(|(record, vector)| vector.map(|vector| (record, vector)))
+                .peekable();
 
+            // Serialize cursor writes across handles, including rebuilds, only after embedding.
+            let tx = self
+                .conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            let current = read_status(&tx)?;
+            if (current.last_seq, &current.model_id, current.dims)
+                != (status.last_seq, &status.model_id, status.dims)
+            {
+                continue;
+            }
             for change in changes.into_iter().rev() {
-                let mut record = indexed.next_if(|(record, _)| record.id == change.target_id);
-                if let Some((_, vector)) = &record {
-                    // Non-finite or wrongly sized vectors fail the page for a retry. A finite
-                    // all-zero vector has no direction to compare, so it is not embeddable.
-                    validate_vector(vector, dims)?;
-                    if vector.iter().all(|&value| value == 0.0) {
-                        record = None;
-                    }
-                }
+                let record = indexed.next_if(|(record, _)| record.id == change.target_id);
                 if let Some((record, vector)) = record {
-                    normalize(vector, dims)?;
                     let blob: Vec<u8> = vector
                         .iter()
                         .flat_map(|value| value.to_le_bytes())
@@ -324,6 +325,14 @@ impl VectorReader {
         Ok(Some(Self { conn }))
     }
 
+    /// Read status and Kernel lag without taking any lock, so a running sync never fails it.
+    pub fn status_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &self,
+        kernel: &Kernel<C, F, E>,
+    ) -> Result<EmbedStatus, EmbedError> {
+        status_with_kernel(&self.conn, kernel)
+    }
+
     /// Query existing vectors without a busy wait, up to exactly the supplied deadline.
     ///
     /// Embedding runs on a detached worker thread exactly as in [`VectorIndex::query`].
@@ -342,6 +351,24 @@ impl VectorReader {
             return QueryOutcome::Degraded(DegradeReason::Error(error.to_string()));
         }
         query(&self.conn, embedder, text, scope_ids, k, deadline)
+    }
+}
+
+fn status_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
+    conn: &Connection,
+    kernel: &Kernel<C, F, E>,
+) -> Result<EmbedStatus, EmbedError> {
+    let mut status = read_status(conn)?;
+    let mut seq = status.last_seq;
+    loop {
+        let page = kernel.read_change_log(seq, PAGE_SIZE)?;
+        if let Some(last) = page.last() {
+            seq = last.seq;
+        }
+        if page.len() < PAGE_SIZE {
+            status.pending = Some(seq - status.last_seq);
+            return Ok(status);
+        }
     }
 }
 
@@ -423,6 +450,11 @@ fn neighbors(
     let mut vectors = embed_before(embedder, text, deadline)?;
     check_batch(&vectors, 1)?;
     let vector = &mut vectors[0];
+    validate_vector(vector, dims)?;
+    if vector.iter().all(|&value| value == 0.0) {
+        // Token-free query text has no direction to compare.
+        return Ok(Vec::new());
+    }
     normalize(vector, dims)?;
 
     let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
@@ -454,6 +486,71 @@ fn neighbors(
         row = next;
     }
     Ok(neighbors)
+}
+
+/// Embed one sync page, returning a normalized vector or `None` (not embeddable) per text.
+///
+/// A page-level `Unembeddable` or `InvalidVector` error, or a non-finite coordinate in the batch,
+/// falls back to embedding each text alone. Per text, an `Unembeddable` error, a non-finite
+/// vector, or an all-zero vector means not embeddable. A wrong vector count or dimension and
+/// any other error (HTTP failure, timeout, unavailable model) fail the page for a retry.
+fn embed_page(
+    embedder: &dyn Embedder,
+    texts: &[&str],
+    deadline: Instant,
+) -> Result<Vec<Option<Vec<f32>>>, EmbedError> {
+    if texts.is_empty() {
+        return Ok(Vec::new());
+    }
+    let dims = embedder.dims();
+    match embedder.embed(texts, Some(deadline)) {
+        Ok(vectors) => {
+            check_batch(&vectors, texts.len())?;
+            check_dims(&vectors, dims)?;
+            if vectors.iter().flatten().all(|value| value.is_finite()) {
+                return vectors
+                    .into_iter()
+                    .map(|vector| embeddable(vector, dims))
+                    .collect();
+            }
+        }
+        Err(EmbedError::Unembeddable(_) | EmbedError::InvalidVector(_)) => (),
+        Err(error) => return Err(error),
+    }
+    texts
+        .iter()
+        .map(|&text| match embedder.embed(&[text], Some(deadline)) {
+            Ok(vectors) => {
+                check_batch(&vectors, 1)?;
+                check_dims(&vectors, dims)?;
+                vectors
+                    .into_iter()
+                    .next()
+                    .filter(|vector| vector.iter().all(|value| value.is_finite()))
+                    .map_or(Ok(None), |vector| embeddable(vector, dims))
+            }
+            Err(EmbedError::Unembeddable(_)) => Ok(None),
+            Err(error) => Err(error),
+        })
+        .collect()
+}
+
+fn check_dims(vectors: &[Vec<f32>], dims: usize) -> Result<(), EmbedError> {
+    if vectors.iter().any(|vector| vector.len() != dims) {
+        return Err(EmbedError::InvalidVector(format!(
+            "expected {dims} coordinates per vector"
+        )));
+    }
+    Ok(())
+}
+
+/// Normalize a finite vector of the right size; an all-zero vector has no direction.
+fn embeddable(mut vector: Vec<f32>, dims: usize) -> Result<Option<Vec<f32>>, EmbedError> {
+    if vector.iter().all(|&value| value == 0.0) {
+        return Ok(None);
+    }
+    normalize(&mut vector, dims)?;
+    Ok(Some(vector))
 }
 
 /// Absolute deadline `budget` from now, saturating far in the future instead of overflowing.

@@ -143,10 +143,7 @@ impl Embedder for OllamaEmbedder {
             .send(body)
             .map_err(map_http_error)?;
         if !response.status().is_success() {
-            return Err(EmbedError::Http(format!(
-                "unexpected status {}",
-                response.status()
-            )));
+            return Err(status_error(response.status().as_u16()));
         }
         // Size the response limit to the requested batch and model. Each float has room for a
         // sign, decimal, exponent and separator, with additional room for Ollama metadata.
@@ -172,7 +169,20 @@ impl Embedder for OllamaEmbedder {
     }
 }
 
+/// Ollama answers malformed or oversized input with 400, 413, or 422. Those are deterministic for
+/// the input, so sync stores no vector for it. Every other status (a missing model is 404) is
+/// transient and the page is retried.
+fn status_error(status: u16) -> EmbedError {
+    match status {
+        400 | 413 | 422 => EmbedError::Unembeddable(format!("http status {status}")),
+        _ => EmbedError::Http(format!("unexpected status {status}")),
+    }
+}
+
 fn map_http_error(error: ureq::Error) -> EmbedError {
+    if let ureq::Error::StatusCode(status) = error {
+        return status_error(status);
+    }
     if matches!(error, ureq::Error::Timeout(_))
         || matches!(&error, ureq::Error::Io(io) if io.kind() == std::io::ErrorKind::TimedOut)
     {

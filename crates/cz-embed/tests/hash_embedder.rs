@@ -13,15 +13,23 @@ fn unit_norm(vector: &[f32]) -> f64 {
 }
 
 #[test]
-fn hash_embedder_never_fails_on_text_without_alphanumeric_tokens() {
+fn hash_embedder_never_fails_and_marks_token_free_text_unembeddable() {
     let embedder = HashEmbedder::default();
-    let texts = ["", "\n\n", "   ", "!!! ??? ...", "\u{1F600}\u{1F600}"];
+    let texts = [
+        "",
+        "\n\n",
+        "   ",
+        "!!! ??? ...",
+        "\u{1F44D}\u{1F44D}",
+        "ledger",
+    ];
     let vectors = embedder.embed(&texts, None).unwrap();
     assert_eq!(vectors.len(), texts.len());
-    for vector in &vectors {
-        assert_eq!(vector.len(), embedder.dims());
-        assert!((unit_norm(vector) - 1.0).abs() < 1e-6, "{vector:?}");
+    // Token-free text yields the all-zero vector, which the index treats as not embeddable.
+    for vector in &vectors[..5] {
+        assert_eq!(vector, &vec![0.0; embedder.dims()]);
     }
+    assert!((unit_norm(&vectors[5]) - 1.0).abs() < 1e-6);
     // Deterministic for identical input.
     assert_eq!(embedder.embed(&texts, None).unwrap(), vectors);
 }
