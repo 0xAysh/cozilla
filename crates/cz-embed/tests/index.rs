@@ -750,7 +750,8 @@ fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
     let context = ctx(None, chain(scope.as_str(), &[]));
     let started = Instant::now();
     let hints = semantic.candidates(&kernel, &context, &chain(scope.as_str(), &[]), "Retry");
-    assert!(hints.is_empty());
+    assert!(hints.candidates.is_empty());
+    assert_eq!(hints.degraded, Some(DegradeReason::Timeout));
     assert!(started.elapsed() < DEFAULT_QUERY_BUDGET + Duration::from_millis(15));
 }
 

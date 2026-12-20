@@ -12,7 +12,7 @@ pub use index::{
 };
 
 pub use ollama::{EmbedConfig, OllamaEmbedder};
-pub use semantic_query::SemanticQuery;
+pub use semantic_query::{SemanticOutcome, SemanticQuery};
 
 use cz_core::KernelError;
 use thiserror::Error;

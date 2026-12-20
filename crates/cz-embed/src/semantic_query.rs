@@ -7,7 +7,10 @@ use cz_core::{
 };
 
 use crate::embedder::now;
-use crate::{DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, Embedder, VectorReader};
+use crate::{
+    DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, DegradeReason, EmbedError, Embedder, QueryOutcome,
+    VectorReader,
+};
 
 /// Launch-bound, best-effort semantic lookup shared by CLI and MCP recall.
 pub struct SemanticQuery {
@@ -29,25 +32,45 @@ impl SemanticQuery {
         }
     }
 
-    /// Query only the Kernel-validated Scope Chain. Missing, failed, or slow lookups yield no hints.
+    /// Query only the Kernel-validated Scope Chain.
+    ///
+    /// Recall never fails because of the sidecar: a missing, failed, or slow lookup yields no
+    /// candidates and reports why in [`SemanticOutcome::degraded`].
     pub fn candidates<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
         kernel: &Kernel<C, F, E>,
         ctx: &RequestContext,
         scope_chain: &ScopeChainRequest,
         text: &str,
-    ) -> Vec<ExternalCandidate> {
+    ) -> SemanticOutcome {
         let deadline = now() + self.timeout;
-        let Ok(Some(mut index)) = VectorReader::open_existing(&self.path) else {
-            return Vec::new();
+        let mut index = match VectorReader::open_existing(&self.path) {
+            Ok(Some(index)) => index,
+            Ok(None) => return SemanticOutcome::degraded(DegradeReason::MissingIndex),
+            Err(error) => {
+                return SemanticOutcome::degraded(DegradeReason::Error(error.to_string()));
+            }
         };
+        // A model mismatch is definite whatever the time, so it is reported even when late.
+        match index.check_model(self.embedder.as_ref()) {
+            Ok(()) => (),
+            Err(EmbedError::ModelMismatch) => {
+                return SemanticOutcome::degraded(DegradeReason::ModelMismatch);
+            }
+            Err(error) => {
+                return SemanticOutcome::degraded(DegradeReason::Error(error.to_string()));
+            }
+        }
         if now() >= deadline {
-            return Vec::new();
+            return SemanticOutcome::degraded(DegradeReason::Timeout);
         }
         // Validates the request's narrowed chain and resolves CoW ancestors on one read-only
         // connection, without building the sandbox views or reading Session state.
-        let Ok(scopes) = kernel.resolve_scope_chain(ctx, scope_chain) else {
-            return Vec::new();
+        let scopes = match kernel.resolve_scope_chain(ctx, scope_chain) {
+            Ok(scopes) => scopes,
+            Err(error) => {
+                return SemanticOutcome::degraded(DegradeReason::Error(error.to_string()));
+            }
         };
         index
             .query(
@@ -58,6 +81,43 @@ impl SemanticQuery {
                 DEFAULT_QUERY_K,
                 deadline,
             )
-            .into_external_candidates()
+            .into()
+    }
+}
+
+/// Untrusted semantic hints for one request, and why they are missing when they are.
+#[derive(Debug, PartialEq)]
+pub struct SemanticOutcome {
+    /// Similarity-ordered hints with one-based rank; empty when degraded.
+    pub candidates: Vec<ExternalCandidate>,
+    /// Why no candidates were returned, or `None` when the query produced candidates.
+    pub degraded: Option<DegradeReason>,
+}
+
+impl SemanticOutcome {
+    fn degraded(reason: DegradeReason) -> Self {
+        Self {
+            candidates: Vec::new(),
+            degraded: Some(reason),
+        }
+    }
+
+    /// The degradation an operator should be told about ([`DegradeReason::is_noteworthy`]).
+    pub fn warning(&self) -> Option<&DegradeReason> {
+        self.degraded
+            .as_ref()
+            .filter(|reason| reason.is_noteworthy())
+    }
+}
+
+impl From<QueryOutcome> for SemanticOutcome {
+    fn from(outcome: QueryOutcome) -> Self {
+        match outcome {
+            QueryOutcome::Degraded(reason) => Self::degraded(reason),
+            candidates => Self {
+                candidates: candidates.into_external_candidates(),
+                degraded: None,
+            },
+        }
     }
 }

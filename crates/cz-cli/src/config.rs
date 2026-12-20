@@ -108,7 +108,7 @@ impl LaunchConfig {
         text: &str,
     ) -> Result<Vec<ExternalCandidate>, KernelError> {
         Ok(self.semantic_query()?.map_or_else(Vec::new, |query| {
-            query.candidates(kernel, ctx, scope_chain, text)
+            query.candidates(kernel, ctx, scope_chain, text).candidates
         }))
     }
 

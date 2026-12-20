@@ -86,14 +86,37 @@ pub enum QueryOutcome {
     Degraded(DegradeReason),
 }
 
-#[derive(Debug, PartialEq, Eq)]
+/// Why a query returned no candidates.
+#[derive(Debug, PartialEq, Eq, thiserror::Error)]
 pub enum DegradeReason {
-    Disabled,
+    /// The deadline passed before the query finished.
+    #[error("vector query exceeded its time budget")]
     Timeout,
+    /// The query ran and no vector matched (including token-free query text).
+    #[error("no vector candidates matched")]
     Empty,
+    /// No vector file exists yet for this store.
+    #[error("no vector index yet; run mem embed sync")]
+    MissingIndex,
     /// The index belongs to another store or to an earlier store recreated at the same path.
+    #[error("vector index belongs to a different or recreated store; run mem embed rebuild")]
     StoreMismatch,
+    /// The index was built with another model ID or dimension than the configured embedder.
+    #[error(
+        "configured embedding model or dimensions differ from the vector index; run mem embed rebuild"
+    )]
+    ModelMismatch,
+    /// Opening or reading the index, or embedding the query, failed.
+    #[error("{0}")]
     Error(String),
+}
+
+impl DegradeReason {
+    /// Whether an operator should be told: every reason except a query that ran and matched
+    /// nothing, or an index that was never built.
+    pub fn is_noteworthy(&self) -> bool {
+        !matches!(self, Self::Empty | Self::MissingIndex)
+    }
 }
 
 impl VectorIndex {
@@ -349,6 +372,13 @@ impl VectorReader {
         )?;
         conn.busy_timeout(Duration::ZERO)?;
         Ok(Some(Self { conn }))
+    }
+
+    /// Fail with `ModelMismatch` when the index was built with another model or dimension than
+    /// `embedder`. `query` itself reports such an index as `Empty`, since it holds no vector of
+    /// the requested model; [`crate::SemanticQuery`] calls this first to say why.
+    pub(crate) fn check_model(&self, embedder: &dyn Embedder) -> Result<(), EmbedError> {
+        check_model(&self.conn, embedder)
     }
 
     /// Read status and Kernel lag without taking any lock, so a running sync never fails it.
@@ -741,6 +771,19 @@ fn check_store<C: Clock, F: WorkspaceFs, E: Entropy>(
         return Err(EmbedError::StoreMismatch);
     }
     Ok(())
+}
+
+/// Fail with `ModelMismatch` when the index cursor was initialized with another model or dimension.
+fn check_model(conn: &Connection, embedder: &dyn Embedder) -> Result<(), EmbedError> {
+    let status = read_status(conn)?;
+    match status.model_id {
+        Some(model_id)
+            if model_id != embedder.model_id() || status.dims != Some(embedder.dims()) =>
+        {
+            Err(EmbedError::ModelMismatch)
+        }
+        _ => Ok(()),
+    }
 }
 
 fn read_binding(conn: &Connection) -> Result<(Option<Vec<u8>>, Option<String>), EmbedError> {

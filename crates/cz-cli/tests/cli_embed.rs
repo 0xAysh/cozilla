@@ -639,3 +639,40 @@ fn stalled_ollama_makes_sync_time_out_instead_of_hanging() {
     assert_eq!(sync.status.code(), Some(6));
     assert_eq!(error_json(&sync)["code"], "ERR_QUERY_TIMEOUT");
 }
+
+#[test]
+fn mcp_reports_a_model_mismatch_on_stderr_only() {
+    let mem = Mem::new();
+    mem.save_ledger_item();
+    mem.json(HASH, &["embed", "sync", "--json"], "");
+    let call = json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"memory_search","arguments":{
+            "query":"ledger reconciliation","scope":"repo:ledger"
+        }}
+    });
+    let input = format!("{call}\n");
+    let lexical = mem.run(&[], &["mcp"], &input);
+    let mismatch = mem.run(
+        &[
+            ("MEM_EMBED_BACKEND", "hash"),
+            ("MEM_EMBED_MODEL", "other-model"),
+        ],
+        &["mcp"],
+        &input,
+    );
+    assert!(lexical.status.success() && mismatch.status.success());
+    let strip_trace = |stdout: &[u8]| -> Value {
+        let mut response: Value = serde_json::from_slice(stdout).unwrap();
+        let content = &mut response["result"]["structuredContent"];
+        content["trace_id"] = Value::Null;
+        content.clone()
+    };
+    assert_eq!(strip_trace(&mismatch.stdout), strip_trace(&lexical.stdout));
+    assert_eq!(
+        String::from_utf8(mismatch.stderr).unwrap(),
+        "warning: semantic recall degraded: configured embedding model or dimensions differ \
+         from the vector index; run mem embed rebuild\n"
+    );
+    assert!(lexical.stderr.is_empty());
+}

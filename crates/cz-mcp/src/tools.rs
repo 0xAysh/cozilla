@@ -1,5 +1,7 @@
 //! `M2` 5-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
 
+use std::io::Write;
+
 use serde::Deserialize;
 use serde_json::{Value, json};
 
@@ -257,7 +259,15 @@ pub(crate) fn dispatch_with_semantic_query<C: Clock, F: WorkspaceFs, E: Entropy>
             }
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
             let external_candidates = semantic_query.map_or_else(Vec::new, |semantic| {
-                semantic.candidates(kernel, ctx, &scope_chain, &args.query)
+                let outcome = semantic.candidates(kernel, ctx, &scope_chain, &args.query);
+                if let Some(reason) = outcome.warning() {
+                    // Diagnostics go to stderr only, never into tool output (MCP-04).
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "warning: semantic recall degraded: {reason}"
+                    );
+                }
+                outcome.candidates
             });
             let external_ids: Vec<_> = external_candidates
                 .iter()

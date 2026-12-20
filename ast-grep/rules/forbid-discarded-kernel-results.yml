@@ -7,6 +7,7 @@ files:
   - crates/cz-coding/src/**/*.rs
   - crates/cz-mcp/src/**/*.rs
   - crates/cz-cli/src/**/*.rs
+  - crates/cz-embed/**/*.rs
 rule:
   any:
     - pattern: let _ = $RECV.$METHOD($$$ARGS);
