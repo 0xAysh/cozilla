@@ -2,7 +2,7 @@
 
 use clap::Subcommand;
 use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
-use cz_embed::{EmbedError, EmbedStatus, Embedder, SyncReport, VectorIndex};
+use cz_embed::{EmbedError, EmbedStatus, Embedder, SyncReport, VectorIndex, VectorReader};
 use serde_json::json;
 
 use super::{CommandEnv, write_line};
@@ -48,8 +48,13 @@ fn status<C: Clock, F: WorkspaceFs, E: Entropy>(
 ) -> Result<i32, KernelError> {
     let enabled = env.launch.embedding.is_some();
     let status = if enabled {
-        let index = open_index(env)?;
-        index.status_with_kernel(env.kernel).map_err(embed_error)?
+        // Read-only: never create, migrate, or lock the index, so a running sync cannot fail it.
+        let path = env.launch.vector_index_path()?;
+        match VectorReader::open_existing(path).map_err(embed_error)? {
+            Some(reader) => reader.status_with_kernel(env.kernel),
+            None => EmbedStatus::default().with_kernel_lag(env.kernel),
+        }
+        .map_err(embed_error)?
     } else {
         EmbedStatus::default()
     };
@@ -90,7 +95,9 @@ fn update<C: Clock, F: WorkspaceFs, E: Entropy>(
         )
     })?;
     let embedder = config.embedder()?;
-    let report = run(&mut open_index(env)?, env.kernel, embedder.as_ref()).map_err(embed_error)?;
+    let mut index = open_index(env)?;
+    index.set_sync_timeout(config.sync_timeout);
+    let report = run(&mut index, env.kernel, embedder.as_ref()).map_err(embed_error)?;
     let output = if env.as_json {
         serde_json::to_string(&json!({
             "enabled": true,
@@ -116,5 +123,5 @@ fn open_index<C: Clock, F: WorkspaceFs, E: Entropy>(
 ) -> Result<VectorIndex, KernelError> {
     let home = &env.launch.mem_home;
     crate::init::ensure_mem_home(home)?;
-    VectorIndex::open(home.join("vectors.db")).map_err(embed_error)
+    VectorIndex::open(env.launch.vector_index_path()?).map_err(embed_error)
 }

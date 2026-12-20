@@ -8,6 +8,7 @@ use cz_core::{
     WorkspaceFs, WorkspaceRoot,
 };
 use cz_embed::SemanticQuery;
+use sha2::{Digest, Sha256};
 
 use crate::auto_scope::{BindingSource, resolve_workspace_scope};
 use crate::embedding::EmbeddingConfig;
@@ -116,12 +117,38 @@ impl LaunchConfig {
             .as_ref()
             .map(|config| {
                 Ok(SemanticQuery::new(
-                    self.mem_home.join("vectors.db"),
+                    self.vector_index_path()?,
                     config.embedder()?,
                     config.timeout,
                 ))
             })
             .transpose()
+    }
+
+    /// Vector sidecar file for the launch store (`SRC-05`).
+    ///
+    /// The default store (`$MEM_HOME/store.db`) keeps `$MEM_HOME/vectors.db`. Any other store gets
+    /// `$MEM_HOME/vectors-<first 12 hex digits of sha256(canonical store path)>.db`, so switching
+    /// stores never makes them share, or rebuild, one index.
+    pub(crate) fn vector_index_path(&self) -> Result<PathBuf, KernelError> {
+        let store = canonical_store_path(&self.db_path);
+        let default = canonical_store_path(&self.mem_home.join(BrandConfig::DEFAULT_DB_FILENAME));
+        if store == default {
+            return Ok(self.mem_home.join("vectors.db"));
+        }
+        #[cfg(unix)]
+        let bytes = {
+            use std::os::unix::ffi::OsStrExt;
+            store.as_os_str().as_bytes().to_vec()
+        };
+        #[cfg(not(unix))]
+        let bytes = store.to_string_lossy().into_owned().into_bytes();
+        let digest = Sha256::digest(&bytes);
+        let hex: String = digest[..6]
+            .iter()
+            .map(|byte| format!("{byte:02x}"))
+            .collect();
+        Ok(self.mem_home.join(format!("vectors-{hex}.db")))
     }
 
     /// Load launch configuration from CLI overrides and the current process environment.
@@ -586,6 +613,17 @@ fn canonical_workspace_root(
         ))
     })?;
     WorkspaceRoot::parse(raw).map(Some)
+}
+
+/// Canonical store path, resolving a missing file inside its canonical parent directory, or the
+/// path unchanged when neither exists.
+fn canonical_store_path(path: &Path) -> PathBuf {
+    path.canonicalize()
+        .or_else(|_| match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => parent.canonicalize().map(|parent| parent.join(name)),
+            _ => Err(std::io::ErrorKind::NotFound.into()),
+        })
+        .unwrap_or_else(|_| path.to_path_buf())
 }
 
 fn non_empty(raw: Option<String>) -> Option<String> {
