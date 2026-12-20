@@ -273,6 +273,19 @@ impl SandboxedReadHandle {
         Self::finalize_with_scopes(conn, resolved_scopes, entropy)
     }
 
+    /// Resolve `scope_chain` against `binding` (`CON-08`, `STO-06`) on a fresh `SBX-01` read-only
+    /// connection WITHOUT materializing `_ctx_scopes` or TEMP VIEWs: the same resolver and
+    /// narrowing check `open_scoped` runs, for callers that only need the chain.
+    pub(crate) fn resolve_chain_only(
+        db_path: &Path,
+        scope_chain: &ScopeChainRequest,
+        binding: &ScopeChainRequest,
+        busy_timeout_ms: u32,
+    ) -> Result<Vec<(ScopeId, usize)>, KernelError> {
+        let conn = Self::open_base(db_path, busy_timeout_ms)?;
+        resolve_and_validate_narrowing(&conn, scope_chain, binding)
+    }
+
     /// Resolve `scope_chain` against `binding` and bind TEMP VIEWs on a single read-only connection (`SBX-01`, `STO-02`).
     pub(crate) fn open_scoped(
         db_path: &Path,

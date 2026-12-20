@@ -1971,3 +1971,110 @@ mod change_log {
         ));
     }
 }
+
+mod sidecar_reads {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeMap;
+
+    use cz_core::{KernelConfig, KernelError, ScopeId, SearchRequest};
+    use cz_testkit::kernel_fixtures::{
+        chain, ctx, ensure_scope, item_request, save_item_after, temp_sim_kernel,
+    };
+
+    #[test]
+    fn resolve_scope_chain_matches_search_depths_and_enforces_narrowing() {
+        let (_dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+        ensure_scope(&kernel, "repo:root", None);
+        ensure_scope(&kernel, "ws:a", Some("repo:root"));
+        ensure_scope(&kernel, "repo:extra", None);
+        ensure_scope(&kernel, "repo:other", None);
+        let binding = chain("ws:a", &["repo:extra"]);
+        let c = ctx(None, binding.clone());
+        for scope in ["ws:a", "repo:root", "repo:extra"] {
+            save_item_after(
+                &kernel,
+                1,
+                cz_core::SaveItemRequest {
+                    body: "zephyr marker".to_owned(),
+                    ..item_request(&c, scope, &format!("zephyr in {scope}"))
+                },
+            );
+        }
+
+        let resolved = kernel.resolve_scope_chain(&c, &binding).unwrap();
+        let ids: Vec<&str> = resolved.iter().map(ScopeId::as_str).collect();
+        assert_eq!(ids, vec!["ws:a", "repo:root", "repo:extra"]);
+
+        // Same chain and depths a search sees (observable via hit scope_id / scope_depth).
+        let hits = kernel
+            .search(SearchRequest {
+                ctx: c.clone(),
+                scope_chain: binding.clone(),
+                query: "zephyr".to_owned(),
+                kind: None,
+                limit: 25,
+                include_events: false,
+                include_items: true,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+            })
+            .unwrap()
+            .hits;
+        let depth_by_scope: BTreeMap<String, usize> = hits
+            .iter()
+            .map(|h| (h.scope_id.as_str().to_owned(), h.scope_depth))
+            .collect();
+        assert_eq!(depth_by_scope.len(), resolved.len(), "{hits:?}");
+        for (depth, scope) in resolved.iter().enumerate() {
+            assert_eq!(depth_by_scope[scope.as_str()], depth);
+        }
+
+        // A narrower request resolves to its own chain.
+        let narrowed = kernel.resolve_scope_chain(&c, &chain("ws:a", &[])).unwrap();
+        assert_eq!(
+            narrowed.iter().map(ScopeId::as_str).collect::<Vec<_>>(),
+            vec!["ws:a", "repo:root"]
+        );
+
+        // Widening (extra root, foreign primary, or nonexistent scope) is a privilege violation.
+        for wider in [
+            chain("ws:a", &["repo:other"]),
+            chain("repo:other", &[]),
+            chain("repo:nope", &[]),
+        ] {
+            assert!(matches!(
+                kernel.resolve_scope_chain(&c, &wider),
+                Err(KernelError::PrivilegeViolation(_))
+            ));
+        }
+        // An ancestor-only binding cannot reach a child scope's chain either.
+        let root_only = ctx(None, chain("repo:root", &[]));
+        assert!(matches!(
+            kernel.resolve_scope_chain(&root_only, &chain("ws:a", &[])),
+            Err(KernelError::PrivilegeViolation(_))
+        ));
+    }
+
+    #[test]
+    fn latest_change_seq_is_zero_on_a_fresh_store_and_tracks_the_change_log_head() {
+        let (_dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+        assert_eq!(kernel.latest_change_seq().unwrap(), 0);
+        ensure_scope(&kernel, "repo:active", None);
+        let c = ctx(None, chain("repo:active", &[]));
+        let mut last = 0;
+        for i in 0..3 {
+            save_item_after(
+                &kernel,
+                1,
+                item_request(&c, "repo:active", &format!("item {i}")),
+            );
+            let head = kernel.read_change_log(0, 500).unwrap().last().unwrap().seq;
+            let latest = kernel.latest_change_seq().unwrap();
+            assert_eq!(latest, head);
+            assert!(latest > last);
+            last = latest;
+        }
+    }
+}

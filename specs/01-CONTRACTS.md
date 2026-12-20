@@ -396,6 +396,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn entropy(&self) -> &E;
 
     // Scopes (M0)
+    pub fn resolve_scope_chain(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeId>, KernelError>; // M3
     pub fn ensure_scope(&self, req: EnsureScopeRequest) -> Result<ScopeRecord, KernelError>;
     pub fn scope_stats(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<ScopeStatsReport, KernelError>;
     pub fn gc_ephemeral_scopes(&self, older_than_ms: EpochMs) -> Result<GcReport, KernelError>;
@@ -437,6 +438,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
     // Durable Change Log (M3 — schema v4, powers cz-embed and M5 sync)
     pub fn read_change_log(&self, after_seq: u64, limit: usize) -> Result<Vec<ChangeLogEntry>, KernelError>;
+    pub fn latest_change_seq(&self) -> Result<u64, KernelError>;
     pub fn read_untainted_index_records(&self, ids: &[String]) -> Result<Vec<IndexableRecord>, KernelError>;
 
     // Claims & Watchlist Storage Ops (M4b — schema v5 `claims.generation` + `event_resources`)
@@ -494,10 +496,12 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
 
 ### 3.4 Key Behavioral Contracts on `Kernel` (`CON-06a`)
 
+- **Scope chain resolution (`M3`)**: `resolve_scope_chain(ctx, scope_chain)` runs the same chain resolver and narrowing check as every scoped read against `ctx.binding()` (a widening, foreign, or nonexistent chain → `ERR_PRIVILEGE_VIOLATION`) and returns the resolved Scope IDs in depth order (`0` = primary, then its ancestors, then each extra root and its not-yet-seen ancestors), exactly the chain `search` / `retrieve_recall_candidates` scope to. It opens one `SBX-01` read-only connection and materializes no `_ctx_scopes` / TEMP VIEWs, so sidecars can call it inside their query budget (`SRC-05`).
 - **Ordering & Concurrency**: Every write runs inside one atomic `BEGIN IMMEDIATE` WAL transaction. Event inserts assign strictly increasing `lamport_ts`. Mutations listed in the Durable Change Log contract append entries inside that same transaction. Every read runs inside a per-request `SandboxedReadHandle` (`SBX-05`) so readers never block writers and writers never block readers. Multi-statement reads (`get_events`, `list_items`, `scope_stats`, `citation_counts_for_items`, `read_untainted_index_records`) execute inside one deferred read transaction.
 - **Durable Change Log (`M3`, `STO-10`, `SRC-05`)**:
   - `cz-core` exports `ChangeTargetKind { Event, Item }` and `ChangeOp { Upsert, Tombstone, Purge, Quarantine, Retire }` as snake-case serde enums. `ChangeLogEntry { seq: u64, target_kind: ChangeTargetKind, target_id: String, scope_id: ScopeId, op: ChangeOp, updated_at: EpochMs }` carries cursor metadata. `IndexableRecord { id: String, target_kind: ChangeTargetKind, scope_id: ScopeId, kind: String, text: String, updated_at: EpochMs }` carries the stored kind and whole-record text. All four types implement `Serialize`, `Deserialize`, `Clone`, `Debug`, and `PartialEq`.
   - `read_change_log(after_seq, limit)` reads metadata only on a read-only connection, with `seq > after_seq` in ascending sequence order. `limit` outside `1..=500` returns `ERR_INVALID_INPUT`. An undecodable stored `target_kind`, `op`, or `scope_id` returns `KernelError::Storage`.
+  - `latest_change_seq()` returns `MAX(change_log.seq)`, or `0` for an empty log, on a read-only connection (metadata only, Scope-agnostic like the other sidecar reads); a sidecar compares it with its watermark to detect pending changes without paging `read_change_log`.
   - `read_untainted_index_records(ids)` accepts up to 500 input IDs and reads chunks of at most 60 IDs and at most 60 bind parameters under the SQLite variable cap of 64, in one deferred read transaction. It returns deduplicated input order and omits malformed, nonexistent, tainted, tombstoned, and inactive records identically. Text is stored `title + "\n" + body + "\n" + tags` for active Items and `title + "\n" + body + "\n" + entities` for Events. Event `raw` is excluded. The timestamp is Item `updated_at` or Event `event_time`. The two sidecar reads are Scope-agnostic. Query-time candidate revalidation through the active `SandboxedReadHandle` enforces Scope Binding, visibility, and CoW shadowing (`SRC-05`).
   - Append only the following entries, with `updated_at = clock.now_ms()` for the transaction and deterministic ordering within that transaction:
 

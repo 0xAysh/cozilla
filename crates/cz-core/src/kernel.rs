@@ -233,6 +233,30 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     // Scopes (STO-05..STO-07)
     // ------------------------------------------------------------------------
 
+    /// Resolve `scope_chain` into its Scope IDs in depth order (`0` = primary), after the same
+    /// narrowing check every scoped read runs against `ctx.binding()` (`CON-08`, `STO-06`).
+    ///
+    /// Read-only and cheap: one read-only connection, no `SandboxedReadHandle` TEMP views. The
+    /// result is exactly the chain (and order) `search` and `retrieve_recall_candidates` scope to.
+    ///
+    /// # Errors
+    ///
+    /// `ERR_PRIVILEGE_VIOLATION` when `scope_chain` does not narrow `ctx.binding()`; storage
+    /// errors, `ScopeNotFound`, `ScopeCycle`, or `InvalidInput` from chain resolution.
+    pub fn resolve_scope_chain(
+        &self,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+    ) -> Result<Vec<ScopeId>, KernelError> {
+        let resolved = SandboxedReadHandle::resolve_chain_only(
+            &self.config.db_path,
+            scope_chain,
+            ctx.binding(),
+            self.config.busy_timeout_ms,
+        )?;
+        Ok(resolved.into_iter().map(|(id, _)| id).collect())
+    }
+
     /// Idempotently create or verify a Scope (`STO-05`).
     pub fn ensure_scope(&self, req: EnsureScopeRequest) -> Result<ScopeRecord, KernelError> {
         let mut conn = self.lock_writer()?;

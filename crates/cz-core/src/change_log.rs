@@ -186,6 +186,20 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         })
     }
 
+    /// Highest committed `change_log.seq`, or `0` for an empty log, on a read-only connection
+    /// (`STO-10`). Sidecars compare it with their watermark to detect pending changes.
+    ///
+    /// # Errors
+    ///
+    /// Storage errors only.
+    pub fn latest_change_seq(&self) -> Result<u64, KernelError> {
+        let handle = self.open_sidecar_read()?;
+        let mut stmt =
+            handle.prepare_trusted(TrustedSql("SELECT COALESCE(MAX(seq), 0) FROM change_log"))?;
+        let seq: i64 = stmt.query_row([], |r| r.get(0))?;
+        u64::try_from(seq).map_err(|_| KernelError::Storage("invalid change_log.seq".to_owned()))
+    }
+
     fn open_sidecar_read(&self) -> Result<SandboxedReadHandle, KernelError> {
         // These fixed sidecar queries are Scope-agnostic. Empty TEMP views provide no scoped reads.
         SandboxedReadHandle::open(
