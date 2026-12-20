@@ -14,6 +14,9 @@ pub trait Embedder: Send + Sync {
 
 /// Deterministic lexical feature hashing for offline tests and smoke runs.
 ///
+/// It is lexical only: texts that share no words or trigrams get unrelated vectors, so it gives
+/// no semantic or paraphrase recall. Use a real model (Ollama) for that.
+///
 /// Each text is lowercased and split on non-alphanumeric characters. Every token contributes one
 /// whole-token feature and one feature per three-character window. Work is bounded linearly and
 /// cheaply: only the first [`HASH_MAX_INPUT_BYTES`] bytes of a text (cut back to a character
@@ -31,20 +34,22 @@ pub const HASH_MAX_INPUT_BYTES: usize = 32 * 1024;
 /// Characters of each token that [`HashEmbedder`] hashes.
 pub const HASH_MAX_TOKEN_CHARS: usize = 64;
 
+/// Model ID of the hash adapter: the label `HashEmbedder::default()` and `mem` both use.
+pub const HASH_MODEL_ID: &str = "hash-256";
+/// Dimensions of the hash adapter.
+pub const HASH_DIMS: usize = 256;
+
 impl Default for HashEmbedder {
+    /// [`HASH_DIMS`] dimensions labeled [`HASH_MODEL_ID`].
     fn default() -> Self {
         Self {
-            dims: 256,
-            model_id: "hash-fnv1a-v1".to_owned(),
+            dims: HASH_DIMS,
+            model_id: HASH_MODEL_ID.to_owned(),
         }
     }
 }
 
 impl HashEmbedder {
-    pub fn new(dims: usize) -> Result<Self, EmbedError> {
-        Self::with_model_id("hash-fnv1a-v1".to_owned(), dims)
-    }
-
     /// Label the same deterministic adapter with the caller's configured model ID.
     pub fn with_model_id(model_id: String, dims: usize) -> Result<Self, EmbedError> {
         validate_model(&model_id, dims)?;

@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cz_core::{AuthorId, ChannelName, EpochMs, IngestRequest, KernelConfig, ScopeId};
-use cz_embed::{DegradeReason, EmbedError, HashEmbedder, QueryOutcome, VectorIndex};
+use cz_embed::{DegradeReason, EmbedError, HASH_MODEL_ID, HashEmbedder, QueryOutcome, VectorIndex};
 use cz_testkit::kernel_fixtures::{chain, ctx, ensure_scope, item_request, temp_sim_kernel};
 
 fn event(scope: &ScopeId, external_ref: &str) -> IngestRequest {
@@ -218,14 +218,14 @@ fn version_one_index_is_reused_only_while_empty() {
         )
         .unwrap();
         conn.execute(
-            "INSERT INTO sync_state VALUES (1, ?1, 'hash-fnv1a-v1', 256)",
-            [seq],
+            "INSERT INTO sync_state VALUES (1, ?1, ?2, 256)",
+            rusqlite::params![seq, HASH_MODEL_ID],
         )
         .unwrap();
         if vector {
             conn.execute(
-                "INSERT INTO vectors VALUES ('x', 'item', 'repo:ledger', 'hash-fnv1a-v1', 256, x'', 0)",
-                [],
+                "INSERT INTO vectors VALUES ('x', 'item', 'repo:ledger', ?1, 256, x'', 0)",
+                [HASH_MODEL_ID],
             )
             .unwrap();
         }

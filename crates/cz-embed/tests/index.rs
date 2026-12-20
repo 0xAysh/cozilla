@@ -8,8 +8,8 @@ use cz_core::{
     ScopeId, SessionId, TombstoneTarget,
 };
 use cz_embed::{
-    DEFAULT_QUERY_BUDGET, DegradeReason, EmbedError, Embedder, HashEmbedder, QueryOutcome,
-    VectorIndex,
+    DEFAULT_QUERY_BUDGET, DegradeReason, EmbedError, Embedder, HASH_MODEL_ID, HashEmbedder,
+    QueryOutcome, VectorIndex,
 };
 use cz_testkit::kernel_fixtures::{
     approval, chain, ctx, ensure_scope, item_request, temp_sim_kernel,
@@ -254,7 +254,7 @@ fn refuses_a_new_model_until_rebuild() {
     let mut index = VectorIndex::open(dir.path().join("vectors.db")).unwrap();
     index.sync(&kernel, &HashEmbedder::default(), 500).unwrap();
 
-    let replacement = HashEmbedder::new(64).unwrap();
+    let replacement = HashEmbedder::with_model_id(HASH_MODEL_ID.to_owned(), 64).unwrap();
     assert!(matches!(
         index.sync(&kernel, &replacement, 500),
         Err(EmbedError::ModelMismatch)
@@ -263,7 +263,7 @@ fn refuses_a_new_model_until_rebuild() {
     assert_eq!(
         index.query(
             &kernel,
-            Arc::new(HashEmbedder::new(64).unwrap()),
+            Arc::new(HashEmbedder::with_model_id(HASH_MODEL_ID.to_owned(), 64).unwrap()),
             "Retry",
             std::slice::from_ref(&scope),
             32,
@@ -611,7 +611,7 @@ struct SleepyEmbedder;
 
 impl Embedder for SleepyEmbedder {
     fn model_id(&self) -> &str {
-        "hash-fnv1a-v1"
+        HASH_MODEL_ID
     }
 
     fn dims(&self) -> usize {
@@ -689,7 +689,7 @@ struct DeliberateEmbedder;
 
 impl Embedder for DeliberateEmbedder {
     fn model_id(&self) -> &str {
-        "hash-fnv1a-v1"
+        HASH_MODEL_ID
     }
 
     fn dims(&self) -> usize {
@@ -817,7 +817,7 @@ enum PickyEmbedder {
 
 impl Embedder for PickyEmbedder {
     fn model_id(&self) -> &str {
-        "hash-fnv1a-v1"
+        HASH_MODEL_ID
     }
 
     fn dims(&self) -> usize {
@@ -896,7 +896,7 @@ struct GatedEmbedder {
 
 impl Embedder for GatedEmbedder {
     fn model_id(&self) -> &str {
-        "hash-fnv1a-v1"
+        HASH_MODEL_ID
     }
 
     fn dims(&self) -> usize {
@@ -969,7 +969,7 @@ struct StalledEmbedder;
 
 impl Embedder for StalledEmbedder {
     fn model_id(&self) -> &str {
-        "hash-fnv1a-v1"
+        HASH_MODEL_ID
     }
 
     fn dims(&self) -> usize {

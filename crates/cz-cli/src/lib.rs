@@ -92,6 +92,11 @@ pub enum ScopeCommands {
 #[derive(Debug, Subcommand)]
 pub enum Commands {
     /// Manage the optional local whole-record vector index.
+    ///
+    /// Select a backend with MEM_EMBED_BACKEND (default off). `ollama` uses a local model
+    /// (MEM_EMBED_MODEL, MEM_EMBED_DIMS, MEM_EMBED_URL) and gives semantic, paraphrase-level
+    /// recall. `hash` is a deterministic lexical stand-in intended for testing: it matches
+    /// shared words and trigrams only and gives no semantic or paraphrase recall.
     Embed {
         #[command(subcommand)]
         command: EmbedCommands,

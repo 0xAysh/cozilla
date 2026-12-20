@@ -4,11 +4,15 @@ use std::time::Duration;
 
 use cz_core::KernelError;
 use cz_embed::{
-    DEFAULT_QUERY_BUDGET, DEFAULT_SYNC_TIMEOUT, EmbedConfig, EmbedError, Embedder, HashEmbedder,
-    OllamaEmbedder,
+    DEFAULT_QUERY_BUDGET, DEFAULT_SYNC_TIMEOUT, EmbedConfig, EmbedError, Embedder, HASH_DIMS,
+    HASH_MODEL_ID, HashEmbedder, OllamaEmbedder,
 };
 
-/// Default Ollama dimensions, matching the default `nomic-embed-text` model.
+/// Default Ollama model.
+const DEFAULT_OLLAMA_MODEL: &str = "nomic-embed-text";
+/// Default Ollama server, on loopback.
+const DEFAULT_OLLAMA_URL: &str = "http://127.0.0.1:11434";
+/// Default Ollama dimensions, matching [`DEFAULT_OLLAMA_MODEL`].
 const DEFAULT_OLLAMA_DIMS: usize = 768;
 /// Largest accepted `MEM_EMBED_DIMS`.
 const MAX_OLLAMA_DIMS: usize = 4096;
@@ -40,8 +44,8 @@ impl EmbeddingConfig {
         let backend = get_env("MEM_EMBED_BACKEND");
         let default_model = match backend.as_deref() {
             None | Some("off") => return Ok(None),
-            Some("hash") => "hash-256",
-            Some("ollama") => "nomic-embed-text",
+            Some("hash") => HASH_MODEL_ID,
+            Some("ollama") => DEFAULT_OLLAMA_MODEL,
             Some(_) => {
                 return Err(KernelError::InvalidInput(
                     "MEM_EMBED_BACKEND must be off, hash, or ollama".to_owned(),
@@ -58,8 +62,7 @@ impl EmbeddingConfig {
             Backend::Hash { model_id }
         } else {
             Backend::Ollama {
-                base_url: get_env("MEM_EMBED_URL")
-                    .unwrap_or_else(|| "http://127.0.0.1:11434".to_owned()),
+                base_url: get_env("MEM_EMBED_URL").unwrap_or_else(|| DEFAULT_OLLAMA_URL.to_owned()),
                 model_id,
                 dims: get_env("MEM_EMBED_DIMS")
                     .map(|raw| {
@@ -117,7 +120,7 @@ impl EmbeddingConfig {
 
     pub(crate) fn embedder(&self) -> Result<Box<dyn Embedder>, KernelError> {
         match &self.backend {
-            Backend::Hash { model_id } => HashEmbedder::with_model_id(model_id.clone(), 256)
+            Backend::Hash { model_id } => HashEmbedder::with_model_id(model_id.clone(), HASH_DIMS)
                 .map(|embedder| Box::new(embedder) as Box<dyn Embedder>),
             Backend::Ollama {
                 base_url,
