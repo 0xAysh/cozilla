@@ -48,4 +48,5 @@ sha2 = "0.11.3"
 tempfile = "3.27.0"
 thiserror = "2.0.21"
 toml_edit = { version = "0.25.21", default-features = false, features = ["parse"] }
-ureq = { version = "3.6.0", default-features = false }
+# Exact pin: cz-embed uses `ureq::unversioned` (resolver/transport), which is exempt from semver.
+ureq = { version = "=3.6.0", default-features = false }
