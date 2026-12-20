@@ -705,6 +705,14 @@ pub(crate) fn cmd_forget<C: Clock, F: WorkspaceFs, E: Entropy>(
     let rec = env
         .kernel
         .forget(args.target, mode, &args.reason, approval)?;
+    // The Kernel forget has committed; scrubbing the sidecar vector is best-effort (SRC-05).
+    if let Err(error) = embed::forget_vector(env, rec.target_id.as_str(), mode) {
+        writeln!(
+            env.io.stderr,
+            "warning: could not delete the forgotten record's vector: {error}"
+        )
+        .ok();
+    }
 
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&rec)?)?;

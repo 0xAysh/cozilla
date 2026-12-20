@@ -7,7 +7,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cz_core::{
-    ChangeOp, ChangeTargetKind, Clock, Entropy, ExternalCandidate, Kernel, ScopeId, WorkspaceFs,
+    ChangeOp, ChangeTargetKind, Clock, Entropy, ExternalCandidate, ForgetMode, Kernel, ScopeId,
+    WorkspaceFs,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 
@@ -19,6 +20,8 @@ pub const DEFAULT_QUERY_K: usize = 32;
 /// Default deadline for embedding one sync page.
 pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// How long a WAL truncation waits for concurrent vector readers.
+const CHECKPOINT_WAIT: Duration = Duration::from_millis(500);
 const MAX_K: usize = 64;
 const MAX_SCOPES: usize = 32;
 const PAGE_SIZE: usize = 500;
@@ -252,6 +255,7 @@ impl VectorIndex {
             {
                 continue;
             }
+            let deleted_before = report.deleted;
             for change in changes.into_iter().rev() {
                 let record = indexed.next_if(|(record, _)| record.id == change.target_id);
                 if let Some((record, vector)) = record {
@@ -287,12 +291,44 @@ impl VectorIndex {
             let status = read_status(&tx)?;
             tx.commit()?;
             self.status = status;
+            if report.deleted > deleted_before {
+                // Removed embeddings must not linger in the WAL (SRC-05, STO-09).
+                checkpoint_truncate(&self.conn)?;
+            }
             report.last_seq = last.seq;
             report.entries += page.len();
             if page.len() < limit || report.entries == max_entries {
                 return Ok(report);
             }
         }
+    }
+
+    /// Delete one record's vector at once, after the Kernel committed its forget (SRC-05, US-09).
+    ///
+    /// Returns whether a vector was deleted. The watermark is untouched: the next sync re-applies
+    /// the deletion idempotently. With [`ForgetMode::Purge`] the deleted bytes are also
+    /// checkpointed out of the WAL (`wal_checkpoint(TRUNCATE)`), mirroring STO-09 for the store;
+    /// `secure_delete` is always on. An index bound to another store returns `StoreMismatch`
+    /// without deleting anything.
+    pub fn forget<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &mut self,
+        kernel: &Kernel<C, F, E>,
+        id: &str,
+        mode: ForgetMode,
+    ) -> Result<bool, EmbedError> {
+        let store = store_identity(kernel)?;
+        let tx = self
+            .conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        check_binding(&tx, &store)?;
+        let deleted = tx.execute("DELETE FROM vectors WHERE id = ?1", [id])? > 0;
+        let status = read_status(&tx)?;
+        tx.commit()?;
+        self.status = status;
+        if mode == ForgetMode::Purge {
+            checkpoint_truncate(&self.conn)?;
+        }
+        Ok(deleted)
     }
 
     /// Reset the derived index, bind it to the Kernel's store, and replay from the beginning with
@@ -784,6 +820,24 @@ fn check_model(conn: &Connection, embedder: &dyn Embedder) -> Result<(), EmbedEr
         }
         _ => Ok(()),
     }
+}
+
+/// Move every WAL frame into the database file and truncate the WAL to zero bytes.
+///
+/// Waits up to [`CHECKPOINT_WAIT`] for concurrent readers (queries hold a read transaction for at
+/// most their 12 ms budget), then fails rather than leave the deleted bytes in the WAL silently.
+fn checkpoint_truncate(conn: &Connection) -> Result<(), EmbedError> {
+    conn.busy_timeout(CHECKPOINT_WAIT)?;
+    let busy = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+        row.get::<_, i64>(0)
+    });
+    conn.busy_timeout(Duration::ZERO)?;
+    if busy? != 0 {
+        return Err(EmbedError::Storage(
+            "wal_checkpoint(TRUNCATE) blocked by an active vector reader; retry".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn read_binding(conn: &Connection) -> Result<(Option<Vec<u8>>, Option<String>), EmbedError> {

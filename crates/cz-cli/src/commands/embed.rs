@@ -1,7 +1,7 @@
 //! Explicit vector index maintenance (CON-11, SRC-05).
 
 use clap::Subcommand;
-use cz_core::{Clock, Entropy, Kernel, KernelError, WorkspaceFs};
+use cz_core::{Clock, Entropy, ForgetMode, Kernel, KernelError, WorkspaceFs};
 use cz_embed::{EmbedError, EmbedStatus, Embedder, SyncReport, VectorIndex, VectorReader};
 use serde_json::json;
 
@@ -116,6 +116,28 @@ fn update<C: Clock, F: WorkspaceFs, E: Entropy>(
     };
     write_line(env.io.stdout, &output)?;
     Ok(0)
+}
+
+/// Delete a forgotten record's vector at once when embeddings are enabled and the store's vector
+/// file exists (SRC-05, US-09). Never creates the file; Purge also truncates its WAL.
+pub(crate) fn forget_vector<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &CommandEnv<'_, '_, C, F, E>,
+    id: &str,
+    mode: ForgetMode,
+) -> Result<(), KernelError> {
+    if env.launch.embedding.is_none() {
+        return Ok(());
+    }
+    let path = env.launch.vector_index_path()?;
+    if VectorReader::open_existing(&path)
+        .map_err(embed_error)?
+        .is_none()
+    {
+        return Ok(());
+    }
+    let mut index = VectorIndex::open(path).map_err(embed_error)?;
+    index.forget(env.kernel, id, mode).map_err(embed_error)?;
+    Ok(())
 }
 
 fn open_index<C: Clock, F: WorkspaceFs, E: Entropy>(

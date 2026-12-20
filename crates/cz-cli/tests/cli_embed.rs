@@ -676,3 +676,108 @@ fn mcp_reports_a_model_mismatch_on_stderr_only() {
     );
     assert!(lexical.stderr.is_empty());
 }
+
+/// Run `mem forget <id> --yes --json [--purge]` in process with Human Approval scripted, under a
+/// launch configuration read from `MEM_HOME` plus `settings`.
+fn forget_in_process(
+    mem: &Mem,
+    settings: &[(&str, &str)],
+    id: &Value,
+    purge: bool,
+    seed: u64,
+) -> String {
+    use clap::Parser;
+    use cz_cli::{
+        BufferedCliIo, Cli, CliOverrides, LaunchConfig, ScriptedTtyApproval, generate_challenge,
+        run_cli_with_kernel,
+    };
+    use cz_testkit::{
+        SimEntropy,
+        kernel_fixtures::{START_MS, open_sim_kernel},
+    };
+
+    let home = mem.home.path().to_str().unwrap().to_owned();
+    let launch = LaunchConfig::from_lookup(&CliOverrides::default(), None, None, |key| {
+        if key == "MEM_HOME" {
+            return Some(home.clone());
+        }
+        settings
+            .iter()
+            .find(|(name, _)| *name == key)
+            .map(|(_, value)| (*value).to_owned())
+    })
+    .unwrap();
+    let kernel = open_sim_kernel(launch.kernel_config(None), START_MS, seed);
+    let mut tty = ScriptedTtyApproval::interactive(generate_challenge(&SimEntropy::new(seed)));
+    let mut io = BufferedCliIo::default();
+    let mut args = vec![
+        "mem",
+        "forget",
+        id.as_str().unwrap(),
+        "--reason",
+        "obsolete",
+        "--yes",
+        "--json",
+    ];
+    if purge {
+        args.push("--purge");
+    }
+    let cli = Cli::try_parse_from(args).unwrap();
+    assert_eq!(
+        run_cli_with_kernel(&kernel, cli, &launch, &mut io.as_io(), &mut tty),
+        0,
+        "{} {}",
+        io.stdout_str(),
+        io.stderr_str()
+    );
+    let record: Value = serde_json::from_str(io.stdout_str().trim()).unwrap();
+    assert_eq!(&record["target_id"], id);
+    io.stderr_str().to_owned()
+}
+
+#[test]
+fn forget_and_purge_delete_the_vector_without_a_sync() {
+    let mem = Mem::new();
+    let hidden = mem.save_ledger_item();
+    let purged = mem.save_ledger_item();
+    assert_eq!(
+        mem.json(HASH, &["embed", "sync", "--json"], "")["upserted"],
+        2
+    );
+
+    for (seed, id, purge, remaining) in [(61, &hidden, false, 1), (62, &purged, true, 0)] {
+        let stderr = forget_in_process(&mem, HASH, id, purge, seed);
+        assert_eq!(stderr, "");
+        let status = mem.json(HASH, &["embed", "status", "--json"], "");
+        assert_eq!(status["vector_count"], remaining, "{status}");
+        assert_eq!(status["last_seq"], 2, "the watermark is untouched");
+    }
+    let sync = mem.json(HASH, &["embed", "sync", "--json"], "");
+    assert_eq!(sync["deleted"], 0, "{sync}");
+}
+
+#[test]
+fn forget_without_embeddings_or_an_index_creates_no_vector_file() {
+    let mem = Mem::new();
+    let off = mem.save_ledger_item();
+    let absent = mem.save_ledger_item();
+    assert_eq!(forget_in_process(&mem, &[], &off, false, 63), "");
+    assert_eq!(forget_in_process(&mem, HASH, &absent, true, 64), "");
+    assert_eq!(vector_files(mem.home.path()), Vec::<String>::new());
+}
+
+#[test]
+fn failed_vector_deletion_warns_without_failing_the_forget() {
+    let mem = Mem::new();
+    let id = mem.save_ledger_item();
+    let path = mem.home.path().join("vectors.db");
+    std::fs::write(&path, b"corrupt vector index").unwrap();
+    let stderr = forget_in_process(&mem, HASH, &id, false, 65);
+    assert!(
+        stderr.starts_with("warning: could not delete the forgotten record's vector: "),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1);
+    let args = ["search", "ledger reconciliation", "--json"];
+    assert_eq!(mem.json(&[], &args, "")["hits"], json!([]));
+}
