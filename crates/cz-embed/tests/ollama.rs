@@ -5,10 +5,10 @@ use std::net::TcpListener;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cz_embed::{EmbedConfig, EmbedError, Embedder, OllamaEmbedder};
+use cz_embed::{EmbedError, Embedder, OllamaConfig, OllamaEmbedder};
 
-fn config(base_url: &str) -> EmbedConfig {
-    EmbedConfig {
+fn config(base_url: &str) -> OllamaConfig {
+    OllamaConfig {
         base_url: base_url.to_owned(),
         model_id: "local-model".to_owned(),
         dims: 2,

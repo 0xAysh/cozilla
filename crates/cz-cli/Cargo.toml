@@ -20,7 +20,7 @@ workspace = true
 clap.workspace = true
 cz-coding.workspace = true
 cz-core.workspace = true
-cz-embed = { path = "../cz-embed" }
+cz-embed.workspace = true
 cz-mcp.workspace = true
 serde.workspace = true
 serde_json.workspace = true

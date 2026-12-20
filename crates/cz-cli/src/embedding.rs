@@ -4,8 +4,8 @@ use std::time::Duration;
 
 use cz_core::KernelError;
 use cz_embed::{
-    DEFAULT_QUERY_BUDGET, DEFAULT_SYNC_TIMEOUT, EmbedConfig, EmbedError, Embedder, HASH_DIMS,
-    HASH_MODEL_ID, HashEmbedder, OllamaEmbedder,
+    DEFAULT_QUERY_BUDGET, DEFAULT_SYNC_TIMEOUT, EmbedError, Embedder, HASH_DIMS, HASH_MODEL_ID,
+    HashEmbedder, OllamaConfig, OllamaEmbedder,
 };
 
 /// Default Ollama model.
@@ -126,7 +126,7 @@ impl EmbeddingConfig {
                 base_url,
                 model_id,
                 dims,
-            } => OllamaEmbedder::new(EmbedConfig {
+            } => OllamaEmbedder::new(OllamaConfig {
                 base_url: base_url.clone(),
                 model_id: model_id.clone(),
                 dims: *dims,

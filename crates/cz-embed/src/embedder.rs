@@ -4,7 +4,9 @@ use crate::{EmbedError, VectorFault};
 
 /// Synchronous whole-text embedding adapter.
 pub trait Embedder: Send + Sync {
+    /// Model ID recorded in the index; a change requires a rebuild.
     fn model_id(&self) -> &str;
+    /// Number of coordinates per vector.
     fn dims(&self) -> usize;
 
     /// Return one vector per input, in input order. Observe the deadline when supplied.

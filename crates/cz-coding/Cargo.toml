@@ -15,7 +15,7 @@ serde_json.workspace = true
 sha2.workspace = true
 
 [dev-dependencies]
-cz-embed = { path = "../cz-embed" }
+cz-embed.workspace = true
 cz-testkit.workspace = true
 insta.workspace = true
 proptest.workspace = true

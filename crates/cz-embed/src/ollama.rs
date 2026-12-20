@@ -12,9 +12,12 @@ use crate::{EmbedError, Embedder, VectorFault};
 
 /// Caller-supplied configuration for the local Ollama adapter.
 #[derive(Debug, Clone)]
-pub struct EmbedConfig {
+pub struct OllamaConfig {
+    /// Plain HTTP loopback base URL, for example `http://127.0.0.1:11434`.
     pub base_url: String,
+    /// Ollama model name, also the index's model ID.
     pub model_id: String,
+    /// Dimensions the model produces.
     pub dims: usize,
 }
 
@@ -54,7 +57,9 @@ struct Response {
 }
 
 impl OllamaEmbedder {
-    pub fn new(config: EmbedConfig) -> Result<Self, EmbedError> {
+    /// Validate the configuration without contacting the server. Only loopback HTTP URLs are
+    /// accepted; proxies and redirects are disabled.
+    pub fn new(config: OllamaConfig) -> Result<Self, EmbedError> {
         validate_model(&config.model_id, config.dims)?;
         let invalid_url =
             || EmbedError::Config("Ollama requires a plain HTTP loopback URL".to_owned());

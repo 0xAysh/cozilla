@@ -14,7 +14,9 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_i
 use crate::embedder::{check_batch, normalize, now, remaining, validate_model, validate_vector};
 use crate::{EmbedError, Embedder, VectorFault};
 
+/// Hard cap on one production query, from opening the index to the scan (CON-13).
 pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(12);
+/// Default number of nearest neighbors a query returns (at most 64).
 pub const DEFAULT_QUERY_K: usize = 32;
 /// Default deadline for embedding one sync page.
 pub const DEFAULT_SYNC_TIMEOUT: Duration = Duration::from_secs(30);
@@ -68,30 +70,46 @@ pub struct VectorReader {
 /// Changes committed by this synchronization call.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub struct SyncReport {
+    /// Watermark after the call: the last change-log sequence applied.
     pub last_seq: u64,
+    /// Change-log entries consumed.
     pub entries: usize,
+    /// Vectors written.
     pub upserted: usize,
+    /// Vector rows removed.
     pub deleted: usize,
 }
 
+/// Observed state of a vector index.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct EmbedStatus {
+    /// Last change-log sequence applied.
     pub last_seq: u64,
+    /// Vectors stored.
     pub vector_count: u64,
+    /// Model the cursor was initialized with, if any.
     pub model_id: Option<String>,
+    /// Dimensions the cursor was initialized with, if any.
     pub dims: Option<usize>,
+    /// `Kernel::latest_change_seq()` minus `last_seq`, when measured against a Kernel.
     pub pending: Option<u64>,
 }
 
+/// One nearest vector.
 #[derive(Debug, PartialEq)]
 pub struct Neighbor {
+    /// Event or Item ID; untrusted until the Kernel revalidates it.
     pub id: String,
+    /// Cosine similarity clamped to `[0.0, 1.0]`.
     pub similarity: f64,
 }
 
+/// Result of a vector query.
 #[derive(Debug, PartialEq)]
 pub enum QueryOutcome {
+    /// Neighbors in descending similarity, then ascending ID.
     Candidates(Vec<Neighbor>),
+    /// No candidates, and why.
     Degraded(DegradeReason),
 }
 

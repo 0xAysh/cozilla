@@ -1,5 +1,7 @@
 //! Whole-record vector sidecar. Returned IDs require Kernel visibility revalidation.
 
+#![deny(missing_docs)]
+
 mod embedder;
 mod index;
 mod ollama;
@@ -13,7 +15,7 @@ pub use index::{
     Neighbor, QueryOutcome, SyncReport, VectorIndex, VectorReader,
 };
 
-pub use ollama::{EmbedConfig, OllamaEmbedder};
+pub use ollama::{OllamaConfig, OllamaEmbedder};
 pub use semantic_query::{SemanticOutcome, SemanticQuery};
 
 use cz_core::KernelError;
@@ -22,12 +24,16 @@ use thiserror::Error;
 /// Failure while configuring, updating, or rebuilding the sidecar.
 #[derive(Debug, Error)]
 pub enum EmbedError {
+    /// Invalid model ID, dimensions, URL, or index path.
     #[error("invalid embedding configuration: {0}")]
     Config(String),
+    /// The vector file could not be opened, read, or written.
     #[error("vector storage error: {0}")]
     Storage(String),
+    /// The embedding backend failed transiently (connection, unexpected status).
     #[error("embedding HTTP error: {0}")]
     Http(String),
+    /// The index was built with another model ID or dimension; rebuild it.
     #[error("embedding model or dimensions changed, rebuild the vector index")]
     ModelMismatch,
     /// The index was built from another store, or from an earlier store recreated at this path.
@@ -35,11 +41,13 @@ pub enum EmbedError {
         "vector index belongs to a different or recreated store, rebuild the vector index (mem embed rebuild)"
     )]
     StoreMismatch,
+    /// A Kernel read failed.
     #[error(transparent)]
     Kernel(#[from] KernelError),
     /// A vector returned by the backend, or stored in the index, is unusable.
     #[error("invalid embedding: {0}")]
     InvalidVector(VectorFault),
+    /// The deadline passed before embedding finished.
     #[error("embedding deadline exceeded")]
     Timeout,
     /// The backend deterministically cannot embed this input. Sync stores no vector for it.
@@ -52,10 +60,20 @@ pub enum EmbedError {
 pub enum VectorFault {
     /// The backend returned another number of vectors than inputs.
     #[error("expected {expected} vectors, got {actual}")]
-    Count { expected: usize, actual: usize },
+    Count {
+        /// Inputs sent.
+        expected: usize,
+        /// Vectors returned.
+        actual: usize,
+    },
     /// A vector does not have the configured number of coordinates (a configuration error).
     #[error("expected {expected} coordinates per vector, got {actual}")]
-    Dims { expected: usize, actual: usize },
+    Dims {
+        /// Configured dimensions.
+        expected: usize,
+        /// Coordinates in the offending vector.
+        actual: usize,
+    },
     /// A coordinate is NaN or infinite, including a number outside the `f32` range.
     #[error("non-finite coordinate")]
     NonFinite,
