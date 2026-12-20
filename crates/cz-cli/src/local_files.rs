@@ -385,6 +385,33 @@ pub(crate) fn replace_path_non_unix(
     Ok(())
 }
 
+/// Return sorted sibling pre-migration backup paths matching `<db_file_name>.v<digits>.bak`
+/// (`STO-01`, `STO-09`). Best-effort: returns an empty list if the parent directory cannot be read.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn find_migration_backups(db_path: &Path) -> Vec<PathBuf> {
+    let (Some(parent), Some(base_name)) = (
+        db_path.parent().filter(|p| !p.as_os_str().is_empty()),
+        db_path.file_name().and_then(|n| n.to_str()),
+    ) else {
+        return Vec::new();
+    };
+    let prefix = format!("{base_name}.v");
+    let Ok(entries) = fs::read_dir(parent) else {
+        return Vec::new();
+    };
+    let mut backups: Vec<PathBuf> = entries
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let text = name.to_str()?;
+            let rest = text.strip_prefix(&prefix)?.strip_suffix(".bak")?;
+            (!rest.is_empty() && rest.bytes().all(|b| b.is_ascii_digit())).then(|| entry.path())
+        })
+        .collect();
+    backups.sort();
+    backups
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
 mod tests {

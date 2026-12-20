@@ -589,3 +589,120 @@ fn newer_schema_version_is_rejected_without_touching_the_store() {
     assert_eq!(schema_shape(&path), shape_before);
     assert_eq!(table_rows(&path, &[]), before);
 }
+
+#[test]
+fn fresh_store_creates_no_migration_backup() {
+    let (dir, fresh) = fresh_store();
+    let entries: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|name| name.ends_with(".bak"))
+        .collect();
+    assert!(
+        entries.is_empty(),
+        "fresh store {} unexpectedly created backup files: {entries:?}",
+        fresh.display()
+    );
+}
+
+#[test]
+fn upgrading_existing_store_snapshots_prior_version_including_wal_and_preserves_existing_backup() {
+    for &version in PRIOR_VERSIONS {
+        let dir = TempDir::new().unwrap();
+        // Exercise a single-quote filename to verify bound VACUUM INTO ?1 escaping.
+        let path = dir.path().join(format!("o'store-v{version}.db"));
+        create_prior_store(&path, version);
+        populate_prior_store(&path, version);
+
+        // Leave an uncheckpointed WAL write to prove VACUUM INTO captures WAL state too.
+        {
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON;")
+                .unwrap();
+            conn.execute(
+                "INSERT INTO scopes(id, parent_id, ephemeral, protected, created_at)
+                 VALUES ('repo:wal_only', NULL, 0, 0, 1765000000123)",
+                [],
+            )
+            .unwrap();
+        }
+        let rows_before = table_rows(&path, &[]);
+        let shape_before = schema_shape(&path);
+
+        drop(open_kernel(&path));
+        assert_eq!(user_version(&path), 4);
+
+        let backup = dir
+            .path()
+            .join(format!("o'store-v{version}.db.v{version}.bak"));
+        assert!(
+            backup.is_file(),
+            "expected pre-migration backup {}",
+            backup.display()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::symlink_metadata(&backup)
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o7777;
+            assert_eq!(mode, 0o600, "backup {} must be mode 0600", backup.display());
+        }
+        assert_eq!(
+            user_version(&backup),
+            version,
+            "backup {} must preserve pre-migration user_version",
+            backup.display()
+        );
+        assert_eq!(schema_shape(&backup), shape_before);
+        assert_eq!(table_rows(&backup, &[]), rows_before);
+
+        // No stray temp files remain after publishing.
+        let leftovers: Vec<_> = std::fs::read_dir(dir.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|name| name.ends_with(".tmp"))
+            .collect();
+        assert!(leftovers.is_empty(), "leftover temp files: {leftovers:?}");
+
+        // Re-opening at the current version must not overwrite or touch the backup.
+        let before_bytes = std::fs::read(&backup).unwrap();
+        drop(open_kernel(&path));
+        assert_eq!(std::fs::read(&backup).unwrap(), before_bytes);
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn migration_fails_closed_if_backup_target_is_a_symlink() {
+    use std::os::unix::fs::symlink;
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v3.db");
+    create_prior_store(&path, 3);
+    populate_prior_store(&path, 3);
+    let decoy = dir.path().join("decoy.txt");
+    std::fs::write(&decoy, "do-not-touch").unwrap();
+    let backup_link = dir.path().join("v3.db.v3.bak");
+    symlink(&decoy, &backup_link).unwrap();
+
+    let rows_before = table_rows(&path, &[]);
+    let err = cz_core::Kernel::open(
+        KernelConfig::for_db(path.clone()),
+        cz_testkit::SimClock::new(1_765_000_000_000),
+        cz_testkit::SimWorkspaceFs::new(),
+        cz_testkit::SimEntropy::new(7),
+    )
+    .err()
+    .expect("migration must fail closed when backup path is a symlink");
+    assert!(matches!(err, KernelError::Storage(_)), "got {err:?}");
+    assert_eq!(
+        user_version(&path),
+        3,
+        "store must not migrate past symlink error"
+    );
+    assert_eq!(table_rows(&path, &[]), rows_before);
+    assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "do-not-touch");
+}

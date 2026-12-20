@@ -717,6 +717,21 @@ pub(crate) fn cmd_forget<C: Clock, F: WorkspaceFs, E: Entropy>(
         )
         .ok();
     }
+    if mode == ForgetMode::Purge {
+        let backups = crate::local_files::find_migration_backups(&env.launch.db_path);
+        if !backups.is_empty() {
+            let paths = backups
+                .iter()
+                .map(|path| path.display().to_string())
+                .collect::<Vec<_>>()
+                .join(", ");
+            writeln!(
+                env.io.stderr,
+                "warning: pre-migration backup file(s) may still retain purged bytes; delete them manually if scrubbing a secret: {paths}"
+            )
+            .ok();
+        }
+    }
 
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&rec)?)?;

@@ -13,7 +13,7 @@ A `Tombstone` alone only hides a row. The payload stays in `events`/`items`, in 
 4. Runs with `PRAGMA secure_delete = ON`, then `wal_checkpoint(TRUNCATE)`, so freed SQLite pages are zeroed and the WAL no longer holds old payload bytes.
 5. Records a `purged` audit `Event` containing no payload.
 
-Backups taken prior to purge remain out of reach by construction; user documentation states this plainly.
+Backups taken prior to purge (including automatic pre-migration `<db>.v<N>.bak` snapshots created under `STO-01`) remain out of reach of SQLite-side byte scrubbing; `mem forget --purge` prints a warning on `stderr` listing any sibling `<db>.v<N>.bak` files so the operator can remove them manually when erasing a leaked secret.
 
 ## Considered Options
 

@@ -11,7 +11,10 @@ use crate::doctor;
 use crate::error::KernelError;
 use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
-use crate::os_adapters::ensure_db_parent_dir;
+use crate::os_adapters::{
+    ensure_backup_target_safe, ensure_db_parent_dir, pre_migration_backup_path,
+    publish_migration_backup, remove_file_best_effort, temp_backup_path,
+};
 use crate::recall::CommitBusyTimeout;
 use crate::sandbox::SandboxedReadHandle;
 use crate::sanitize::EchoStripper;
@@ -116,6 +119,66 @@ fn backfill_change_log_v4(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> rusqli
     Ok(())
 }
 
+/// Create `<db_path>.v<from_version>.bak` via `VACUUM INTO` before upgrading an existing store
+/// (`STO-01`). Runs outside any transaction because SQLite forbids `VACUUM INTO` inside one.
+fn snapshot_before_migration<E: Entropy>(
+    conn: &Connection,
+    db_path: &std::path::Path,
+    from_version: i64,
+    entropy: &E,
+) -> Result<(), KernelError> {
+    let Some(backup_path) = pre_migration_backup_path(db_path, from_version) else {
+        return Ok(());
+    };
+    if ensure_backup_target_safe(&backup_path)? {
+        return Ok(());
+    }
+
+    let mut nonce_bytes = [0u8; 8];
+    entropy.fill(&mut nonce_bytes);
+    let mut nonce_hex = String::with_capacity(16);
+    for byte in nonce_bytes {
+        use std::fmt::Write as _;
+        let _ = write!(nonce_hex, "{byte:02x}");
+    }
+    let temp_path = temp_backup_path(&backup_path, &nonce_hex);
+    let temp_str = temp_path.to_str().ok_or_else(|| {
+        KernelError::Storage(format!(
+            "migration backup path is not valid UTF-8: {}",
+            temp_path.display()
+        ))
+    })?;
+
+    if let Err(err) = conn.execute("VACUUM INTO ?1", [temp_str]) {
+        remove_file_best_effort(&temp_path);
+        return Err(KernelError::Storage(format!(
+            "failed to create pre-migration backup {}: {err}",
+            backup_path.display()
+        )));
+    }
+
+    // Confirm a concurrent opener did not finish migrating right before VACUUM INTO ran.
+    let snap_ver = Connection::open_with_flags(
+        &temp_path,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
+    )
+    .and_then(|snap| snap.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
+    match snap_ver {
+        Ok(ver) if ver == from_version => publish_migration_backup(&temp_path, &backup_path),
+        Ok(_) => {
+            remove_file_best_effort(&temp_path);
+            Ok(())
+        }
+        Err(err) => {
+            remove_file_best_effort(&temp_path);
+            Err(KernelError::Storage(format!(
+                "failed to verify pre-migration backup {}: {err}",
+                backup_path.display()
+            )))
+        }
+    }
+}
+
 /// Deep embedded memory kernel (`CON-06`, ADR-0002).
 pub struct Kernel<C: Clock, F: WorkspaceFs, E: Entropy> {
     writer: Mutex<Connection>,
@@ -161,12 +224,16 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             )));
         }
 
-        // STO-01 step 4: Check user_version and initialize or migrate atomically inside BEGIN IMMEDIATE.
+        // STO-01 step 4: Check user_version, snapshot existing stores before upgrading, and
+        // initialize or migrate atomically inside BEGIN IMMEDIATE.
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if !(0..=CURRENT_SCHEMA_VERSION).contains(&user_version) {
             return Err(KernelError::Storage(format!(
                 "unsupported database schema version {user_version} (supported: 0..={CURRENT_SCHEMA_VERSION})"
             )));
+        }
+        if user_version > 0 && user_version < CURRENT_SCHEMA_VERSION {
+            snapshot_before_migration(&conn, &config.db_path, user_version, &entropy)?;
         }
         if user_version < CURRENT_SCHEMA_VERSION {
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;

@@ -394,6 +394,108 @@ pub(crate) fn ensure_db_parent_dir(db_path: &Path) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// Derive `<db_path>.v<from_version>.bak` for file-backed stores; returns `None` for in-memory
+/// or SQLite URI paths (`STO-01`).
+pub(crate) fn pre_migration_backup_path(db_path: &Path, from_version: i64) -> Option<PathBuf> {
+    let raw = db_path.as_os_str();
+    if raw.is_empty() {
+        return None;
+    }
+    if let Some(text) = db_path.to_str()
+        && (text == ":memory:" || text.starts_with("file:"))
+    {
+        return None;
+    }
+    let mut backup = raw.to_os_string();
+    backup.push(format!(".v{from_version}.bak"));
+    Some(PathBuf::from(backup))
+}
+
+/// Derive a sibling temporary path for atomic `VACUUM INTO` snapshot creation (`STO-01`).
+pub(crate) fn temp_backup_path(backup_path: &Path, nonce_hex: &str) -> PathBuf {
+    let mut temp = backup_path.as_os_str().to_os_string();
+    temp.push(format!(".{nonce_hex}.tmp"));
+    PathBuf::from(temp)
+}
+
+/// Inspect a pre-migration backup target without following symlinks (`STO-01`).
+///
+/// Returns `Ok(true)` when a regular backup file already exists (caller must preserve it),
+/// `Ok(false)` when absent, and `Err(Storage)` for symlinks, directories, or other special files.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn ensure_backup_target_safe(backup_path: &Path) -> Result<bool, KernelError> {
+    match fs::symlink_metadata(backup_path) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(KernelError::Storage(format!(
+            "cannot inspect migration backup path {}: {err}",
+            backup_path.display()
+        ))),
+        Ok(meta) if meta.file_type().is_symlink() => Err(KernelError::Storage(format!(
+            "refusing to use symlinked migration backup path {}",
+            backup_path.display()
+        ))),
+        Ok(meta) if !meta.is_file() => Err(KernelError::Storage(format!(
+            "migration backup path {} is not a regular file",
+            backup_path.display()
+        ))),
+        Ok(_) => Ok(true),
+    }
+}
+
+/// Restrict `temp_path` to mode `0600` (Unix) and atomically publish it to `backup_path` without
+/// overwriting an existing backup (`STO-01`). Always cleans up `temp_path` on exit.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn publish_migration_backup(
+    temp_path: &Path,
+    backup_path: &Path,
+) -> Result<(), KernelError> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if let Err(err) = fs::set_permissions(temp_path, fs::Permissions::from_mode(0o600)) {
+            let _ = fs::remove_file(temp_path);
+            return Err(KernelError::Storage(format!(
+                "failed to set mode 0600 on migration backup {}: {err}",
+                temp_path.display()
+            )));
+        }
+    }
+
+    let publish_res = match fs::hard_link(temp_path, backup_path) {
+        Ok(()) => Ok(()),
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            // A concurrent opener published first; verify it is a safe regular file and keep it.
+            ensure_backup_target_safe(backup_path).map(|_| ())
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::Unsupported => {
+            // Rare fallback on filesystems without hard links.
+            if ensure_backup_target_safe(backup_path)? {
+                Ok(())
+            } else {
+                fs::rename(temp_path, backup_path).map_err(|rename_err| {
+                    KernelError::Storage(format!(
+                        "failed to publish migration backup {}: {rename_err}",
+                        backup_path.display()
+                    ))
+                })
+            }
+        }
+        Err(err) => Err(KernelError::Storage(format!(
+            "failed to publish migration backup {}: {err}",
+            backup_path.display()
+        ))),
+    };
+
+    let _ = fs::remove_file(temp_path);
+    publish_res
+}
+
+/// Best-effort removal of a temporary pre-migration backup file.
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn remove_file_best_effort(path: &Path) {
+    let _ = fs::remove_file(path);
+}
+
 #[cfg(test)]
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]

@@ -11,7 +11,7 @@ Normative DDL, interfaces, and limits live in [01-CONTRACTS.md](01-CONTRACTS.md)
     1. Create parent directories if missing (`$MEM_HOME` mode `0700`).
     2. Open the writer connection with `SQLITE_OPEN_READ_WRITE | SQLITE_OPEN_CREATE`.
     3. Outside any transaction, apply `PRAGMA journal_mode = WAL; PRAGMA synchronous = <level>; PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;` (`NORMAL` unless `OPEN-05` chooses `FULL`), then read back `journal_mode` (`"wal"`) and `foreign_keys` (`1`), failing with `KernelError::Storage` otherwise.
-    4. Check `PRAGMA user_version` against `CURRENT_SCHEMA_VERSION`. Reject negative or newer unsupported versions (`KernelError::Storage`, never downgrade). When upgrading, re-read `user_version` inside `BEGIN IMMEDIATE` before applying migrations:
+    4. Check `PRAGMA user_version` against `CURRENT_SCHEMA_VERSION`. Reject negative or newer unsupported versions (`KernelError::Storage`, never downgrade). Before migrating an existing file-backed store (`0 < user_version < CURRENT_SCHEMA_VERSION`), snapshot the pre-migration database (capturing WAL state) outside any transaction via `VACUUM INTO` to a sibling temp file, verify its `user_version` matches the expected pre-migration version, set mode `0600` (Unix), and atomically publish `<db_path>.v<user_version>.bak` without following symlinks or overwriting an existing backup (`KernelError::Storage` on symlink/non-file target). When upgrading, re-read `user_version` inside `BEGIN IMMEDIATE` before applying migrations:
        - `0` → initialize current schema and set `CURRENT_SCHEMA_VERSION`.
        - `1 → 2 → 3` (`M0`, live): ordered additive migrations preserving all existing rows.
        - `3 → 4` (`M3`): add `change_log` + `idx_change_log_target` (`CON-02` §2.2).
@@ -71,6 +71,7 @@ Normative DDL, interfaces, and limits live in [01-CONTRACTS.md](01-CONTRACTS.md)
     3. Removes old FTS5 entries and runs `'optimize'` on the affected FTS5 index.
     4. Runs under `PRAGMA secure_delete = ON` (restored via RAII) + `PRAGMA wal_checkpoint(TRUNCATE)`.
     5. Appends `change_log` `op = 'purge'` (`M3`) and a payload-free `kind = "purged"` audit `Event` (`external_ref = "audit:purge:<target_id>"`).
+    6. When sibling pre-migration backup files (`<db_file>.v<N>.bak`, `STO-01`) exist, `mem forget --purge` prints one warning line on `stderr` naming them so operators scrubbing a leaked secret know to remove old backups manually (`stdout` / `--json` unchanged).
 - **`STO-10` (Durable `change_log` Cursor — `M3`, Schema `v4`)**:
   - Append `change_log(target_kind, target_id, scope_id, op, updated_at)` inside the mutation's `BEGIN IMMEDIATE` transaction, with one entry per applicable target and operation in the [Durable Change Log contract](01-CONTRACTS.md#34-key-behavioral-contracts-on-kernel-con-06a).
   - `Kernel::read_change_log(after_seq, limit)` (`1..=500`) returns ordered `(seq, target_kind, target_id, scope_id, op, updated_at)` metadata with zero payload bytes.

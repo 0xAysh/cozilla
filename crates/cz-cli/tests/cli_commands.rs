@@ -1553,3 +1553,137 @@ fn inbox_and_batch_approve_flow_including_tainted_and_session_clear() {
     assert_eq!(cleared["session_id"], tainted_sid.as_str());
     assert_eq!(cleared["tainted"], false);
 }
+
+#[test]
+fn cli_forget_purge_warns_on_stderr_when_migration_backups_exist() {
+    let dir = TempDir::new().unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let db_path = mem_home.join("store.db");
+    let launch = LaunchConfig::for_test(mem_home.clone(), db_path.clone());
+    const SEED: u64 = 0xF099_BA11;
+    let kernel = open_sim_kernel_at(&db_path, SimClock::default(), SEED);
+
+    let scope = ScopeId::parse("repo:purge-bak").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("s_purge_bak").unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let saved_hide = kernel
+        .save_item(SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: scope.clone(),
+            kind: "fact".to_owned(),
+            title: "Hidden fact".to_owned(),
+            body: "hide me".to_owned(),
+            tags: String::new(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: None,
+        })
+        .unwrap();
+    let saved_purge = kernel
+        .save_item(SaveItemRequest {
+            ctx,
+            scope,
+            kind: "fact".to_owned(),
+            title: "Purged secret".to_owned(),
+            body: "purge me".to_owned(),
+            tags: String::new(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: None,
+        })
+        .unwrap();
+
+    // Plant a sibling pre-migration backup next to `store.db` plus an unrelated file.
+    let backup = mem_home.join("store.db.v3.bak");
+    std::fs::write(&backup, b"snapshot").unwrap();
+    std::fs::write(mem_home.join("unrelated.bak"), b"ignore").unwrap();
+
+    // 1. Hide mode stays quiet on stderr (backups are only relevant when scrubbing bytes).
+    drop(kernel);
+    const HIDE_SEED: u64 = 0xF099_BA13;
+    let kernel_hide = open_sim_kernel_at(&db_path, SimClock::default(), HIDE_SEED);
+    let hide_challenge = generate_challenge(&SimEntropy::new(HIDE_SEED));
+    let mut tty_hide = ScriptedTtyApproval::interactive(hide_challenge);
+    let (code, io) = run_cli(
+        &kernel_hide,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "forget",
+            saved_hide.item.id.as_str(),
+            "--reason",
+            "hide only",
+            "--yes",
+        ],
+        "",
+        &mut tty_hide,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    assert!(
+        io.stderr_str().is_empty(),
+        "hide mode must not emit backup warning: {}",
+        io.stderr_str()
+    );
+    drop(kernel_hide);
+
+    // 2. Purge mode warns once on stderr with the exact backup path while keeping JSON stdout clean.
+    const PURGE_SEED: u64 = 0xF099_BA12;
+    let kernel_purge = open_sim_kernel_at(&db_path, SimClock::default(), PURGE_SEED);
+    let purge_challenge = generate_challenge(&SimEntropy::new(PURGE_SEED));
+    let mut tty_purge = ScriptedTtyApproval::interactive(purge_challenge);
+    let (code, io) = run_cli(
+        &kernel_purge,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "forget",
+            saved_purge.item.id.as_str(),
+            "--reason",
+            "secret leak",
+            "--yes",
+            "--purge",
+        ],
+        "",
+        &mut tty_purge,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let parsed = parse_stdout_json(&io);
+    assert_eq!(parsed["target_id"], saved_purge.item.id.as_str());
+    assert_eq!(parsed["mode"], "purge");
+    let stderr = io.stderr_str();
+    assert!(
+        stderr.contains("pre-migration backup") && stderr.contains("store.db.v3.bak"),
+        "expected backup warning on stderr, got: {stderr}"
+    );
+    assert!(
+        !stderr.contains("unrelated.bak"),
+        "warning should only list store.db.v*.bak files: {stderr}"
+    );
+}
