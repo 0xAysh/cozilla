@@ -28,6 +28,11 @@ pub enum EmbedError {
     Http(String),
     #[error("embedding model or dimensions changed, rebuild the vector index")]
     ModelMismatch,
+    /// The index was built from another store, or from an earlier store recreated at this path.
+    #[error(
+        "vector index belongs to a different or recreated store, rebuild the vector index (mem embed rebuild)"
+    )]
+    StoreMismatch,
     #[error(transparent)]
     Kernel(#[from] KernelError),
     #[error("invalid embedding: {0}")]

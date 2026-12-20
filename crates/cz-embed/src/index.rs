@@ -1,6 +1,6 @@
 use std::collections::HashSet;
 use std::io::ErrorKind;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::thread;
@@ -34,6 +34,14 @@ const SCHEMA: &str = "
         model_id TEXT NOT NULL, dims INTEGER NOT NULL
     );
     PRAGMA user_version = 1;
+";
+/// v2 binds the index to the store it was built from: its canonical path and, on Unix, the
+/// device and inode of the file. A v1 index has no binding: it keeps working only while it is
+/// still empty, otherwise it must be rebuilt.
+const MIGRATE_V2: &str = "
+    ALTER TABLE sync_state ADD COLUMN store_path BLOB;
+    ALTER TABLE sync_state ADD COLUMN store_file TEXT;
+    PRAGMA user_version = 2;
 ";
 
 /// Local, derived index of whole Event and Item vectors.
@@ -83,15 +91,17 @@ pub enum DegradeReason {
     Disabled,
     Timeout,
     Empty,
+    /// The index belongs to another store or to an earlier store recreated at the same path.
+    StoreMismatch,
     Error(String),
 }
 
 impl VectorIndex {
     /// Open or create a private SQLite WAL index at the given path.
+    ///
+    /// The file name must be `vectors.db` or `vectors-<12 lowercase hex digits>.db`.
     pub fn open(path: impl AsRef<Path>) -> Result<Self, EmbedError> {
-        let path = index_parent(path.as_ref())?
-            .canonicalize()?
-            .join("vectors.db");
+        let path = index_file(path.as_ref())?;
         prepare_file(&path)?;
         let mut conn = Connection::open_with_flags(
             path,
@@ -108,8 +118,12 @@ impl VectorIndex {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => tx.execute_batch(SCHEMA)?,
-            1 => (),
+            0 => {
+                tx.execute_batch(SCHEMA)?;
+                tx.execute_batch(MIGRATE_V2)?;
+            }
+            1 => tx.execute_batch(MIGRATE_V2)?,
+            2 => (),
             _ => {
                 return Err(EmbedError::Storage(format!(
                     "unsupported vector schema {version}"
@@ -157,14 +171,17 @@ impl VectorIndex {
         let model_id = embedder.model_id();
         let dims = embedder.dims();
         validate_model(model_id, dims)?;
+        let store = store_identity(kernel)?;
         let mut report = SyncReport::default();
         loop {
             let status = read_status(&self.conn)?;
+            check_store(&self.conn, kernel, &store)?;
             if let Some(current_model) = &status.model_id
                 && (current_model != model_id || status.dims != Some(dims))
             {
                 return Err(EmbedError::ModelMismatch);
             }
+            let binding = read_binding(&self.conn)?;
             report.last_seq = status.last_seq;
             let limit = (max_entries - report.entries).min(PAGE_SIZE);
             if limit == 0 {
@@ -208,6 +225,7 @@ impl VectorIndex {
             let current = read_status(&tx)?;
             if (current.last_seq, &current.model_id, current.dims)
                 != (status.last_seq, &status.model_id, status.dims)
+                || read_binding(&tx)? != binding
             {
                 continue;
             }
@@ -242,7 +260,7 @@ impl VectorIndex {
                         tx.execute("DELETE FROM vectors WHERE id = ?1", [&change.target_id])?;
                 }
             }
-            write_cursor(&tx, last.seq, model_id, dims)?;
+            write_cursor(&tx, last.seq, model_id, dims, &store)?;
             let status = read_status(&tx)?;
             tx.commit()?;
             self.status = status;
@@ -254,18 +272,20 @@ impl VectorIndex {
         }
     }
 
-    /// Reset the derived index and replay from the beginning with the supplied model.
+    /// Reset the derived index, bind it to the Kernel's store, and replay from the beginning with
+    /// the supplied model.
     pub fn rebuild<C: Clock, F: WorkspaceFs, E: Entropy>(
         &mut self,
         kernel: &Kernel<C, F, E>,
         embedder: &dyn Embedder,
     ) -> Result<SyncReport, EmbedError> {
         validate_model(embedder.model_id(), embedder.dims())?;
+        let store = store_identity(kernel)?;
         let tx = self
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM vectors", [])?;
-        write_cursor(&tx, 0, embedder.model_id(), embedder.dims())?;
+        write_cursor(&tx, 0, embedder.model_id(), embedder.dims(), &store)?;
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
@@ -280,8 +300,12 @@ impl VectorIndex {
     /// The query text is embedded on a detached worker thread. When the deadline passes first,
     /// this returns `Degraded(Timeout)` at once and the worker finishes in the background, so
     /// caller-observed latency never depends on the embedder honoring its deadline.
-    pub fn query(
+    ///
+    /// An index bound to another store than the Kernel's, or to an earlier store recreated at
+    /// the same path, yields `Degraded(StoreMismatch)` without embedding.
+    pub fn query<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
+        kernel: &Kernel<C, F, E>,
         embedder: Arc<dyn Embedder>,
         text: &str,
         scope_ids: &[ScopeId],
@@ -290,6 +314,7 @@ impl VectorIndex {
     ) -> QueryOutcome {
         query(
             &self.conn,
+            kernel,
             embedder,
             text,
             scope_ids,
@@ -302,8 +327,9 @@ impl VectorIndex {
 impl VectorReader {
     /// Open an existing regular vector file read-only, without initializing or migrating it.
     pub fn open_existing(path: impl AsRef<Path>) -> Result<Option<Self>, EmbedError> {
-        let path = match index_parent(path.as_ref())?.canonicalize() {
-            Ok(parent) => parent.join("vectors.db"),
+        let (parent, name) = index_location(path.as_ref())?;
+        let path = match parent.canonicalize() {
+            Ok(parent) => parent.join(name),
             Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(error.into()),
         };
@@ -335,9 +361,11 @@ impl VectorReader {
 
     /// Query existing vectors without a busy wait, up to exactly the supplied deadline.
     ///
-    /// Embedding runs on a detached worker thread exactly as in [`VectorIndex::query`].
-    pub fn query(
+    /// Embedding runs on a detached worker thread, and the store binding is checked, exactly as
+    /// in [`VectorIndex::query`].
+    pub fn query<C: Clock, F: WorkspaceFs, E: Entropy>(
         &mut self,
+        kernel: &Kernel<C, F, E>,
         embedder: Arc<dyn Embedder>,
         text: &str,
         scope_ids: &[ScopeId],
@@ -350,7 +378,7 @@ impl VectorReader {
         {
             return QueryOutcome::Degraded(DegradeReason::Error(error.to_string()));
         }
-        query(&self.conn, embedder, text, scope_ids, k, deadline)
+        query(&self.conn, kernel, embedder, text, scope_ids, k, deadline)
     }
 }
 
@@ -358,16 +386,28 @@ fn status_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
     conn: &Connection,
     kernel: &Kernel<C, F, E>,
 ) -> Result<EmbedStatus, EmbedError> {
-    let mut status = read_status(conn)?;
-    let mut seq = status.last_seq;
-    loop {
-        let page = kernel.read_change_log(seq, PAGE_SIZE)?;
-        if let Some(last) = page.last() {
-            seq = last.seq;
-        }
-        if page.len() < PAGE_SIZE {
-            status.pending = Some(seq - status.last_seq);
-            return Ok(status);
+    read_status(conn)?.with_kernel_lag(kernel)
+}
+
+impl EmbedStatus {
+    /// Set `pending` to the latest observed Kernel sequence minus `last_seq`.
+    ///
+    /// `EmbedStatus::default().with_kernel_lag(kernel)` describes an index that does not exist
+    /// yet without creating it.
+    pub fn with_kernel_lag<C: Clock, F: WorkspaceFs, E: Entropy>(
+        mut self,
+        kernel: &Kernel<C, F, E>,
+    ) -> Result<Self, EmbedError> {
+        let mut seq = self.last_seq;
+        loop {
+            let page = kernel.read_change_log(seq, PAGE_SIZE)?;
+            if let Some(last) = page.last() {
+                seq = last.seq;
+            }
+            if page.len() < PAGE_SIZE {
+                self.pending = Some(seq - self.last_seq);
+                return Ok(self);
+            }
         }
     }
 }
@@ -389,15 +429,21 @@ impl QueryOutcome {
     }
 }
 
-fn query(
+fn query<C: Clock, F: WorkspaceFs, E: Entropy>(
     conn: &Connection,
+    kernel: &Kernel<C, F, E>,
     embedder: Arc<dyn Embedder>,
     text: &str,
     scope_ids: &[ScopeId],
     k: usize,
     deadline: Instant,
 ) -> QueryOutcome {
-    let result = neighbors(conn, embedder, text, scope_ids, k.min(MAX_K), deadline);
+    // Never hand out IDs of another store: they could collide with this store's records.
+    // Only the binding is checked here: the watermark check needs a Kernel read, which costs
+    // milliseconds of the 12 ms budget under load. Sync checks both.
+    let result = store_identity(kernel)
+        .and_then(|store| check_binding(conn, &store))
+        .and_then(|_| neighbors(conn, embedder, text, scope_ids, k.min(MAX_K), deadline));
     if remaining(Some(deadline)).is_err() {
         return QueryOutcome::Degraded(DegradeReason::Timeout);
     }
@@ -405,6 +451,7 @@ fn query(
         Ok(neighbors) if neighbors.is_empty() => QueryOutcome::Degraded(DegradeReason::Empty),
         Ok(neighbors) => QueryOutcome::Candidates(neighbors),
         Err(EmbedError::Timeout) => QueryOutcome::Degraded(DegradeReason::Timeout),
+        Err(EmbedError::StoreMismatch) => QueryOutcome::Degraded(DegradeReason::StoreMismatch),
         Err(error) => QueryOutcome::Degraded(DegradeReason::Error(error.to_string())),
     }
 }
@@ -591,17 +638,125 @@ fn embed_before(
     }
 }
 
-fn index_parent(path: &Path) -> Result<&Path, EmbedError> {
-    if path.file_name().is_none_or(|name| name != "vectors.db") {
-        return Err(EmbedError::Config(
-            "expected a path to vectors.db".to_owned(),
-        ));
-    }
+/// Validate the index file name and resolve it inside its canonical parent directory.
+fn index_file(path: &Path) -> Result<PathBuf, EmbedError> {
+    let (parent, name) = index_location(path)?;
+    Ok(parent.canonicalize()?.join(name))
+}
+
+/// Split an index path into its parent directory and validated file name.
+fn index_location(path: &Path) -> Result<(&Path, &str), EmbedError> {
+    let name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .filter(|name| is_index_file_name(name))
+        .ok_or_else(|| {
+            EmbedError::Config("expected a path to vectors.db or vectors-<12 hex>.db".to_owned())
+        })?;
     // SQLite NOFOLLOW also rejects symlinked parent directories (for example /tmp on macOS).
-    Ok(path
+    let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
-        .unwrap_or(Path::new(".")))
+        .unwrap_or(Path::new("."));
+    Ok((parent, name))
+}
+
+fn is_index_file_name(name: &str) -> bool {
+    name == "vectors.db"
+        || name
+            .strip_prefix("vectors-")
+            .and_then(|rest| rest.strip_suffix(".db"))
+            .is_some_and(|hex| {
+                hex.len() == 12 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+            })
+}
+
+/// The store an index is built from.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct StoreId {
+    /// Canonical path of the store file, as bytes.
+    path: Vec<u8>,
+    /// `<device>:<inode>` of the store file on Unix, so a store recreated at the same path is
+    /// usually told apart without a Kernel read. Inode reuse can hide a recreation from this
+    /// check; sync's watermark check then still catches a smaller store.
+    file: Option<String>,
+}
+
+fn store_identity<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+) -> Result<StoreId, EmbedError> {
+    let path = kernel.config().db_path.canonicalize()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        use std::os::unix::fs::MetadataExt;
+        let metadata = path.metadata()?;
+        Ok(StoreId {
+            path: path.as_os_str().as_bytes().to_vec(),
+            file: Some(format!("{}:{}", metadata.dev(), metadata.ino())),
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(StoreId {
+            path: path.to_string_lossy().into_owned().into_bytes(),
+            file: None,
+        })
+    }
+}
+
+/// Fail with `StoreMismatch` unless the index is bound to `store`, or is unbound and still empty
+/// (a fresh or v1 index). Returns the watermark.
+fn check_binding(conn: &Connection, store: &StoreId) -> Result<u64, EmbedError> {
+    let (binding, last_seq, has_vectors): (Option<StoreId>, i64, bool) = conn.query_row(
+        "SELECT s.store_path, s.store_file, coalesce(s.last_seq, 0), EXISTS (SELECT 1 FROM vectors)
+         FROM (SELECT 1 AS id) LEFT JOIN sync_state AS s USING (id)",
+        [],
+        |row| {
+            let binding = row
+                .get::<_, Option<Vec<u8>>>(0)?
+                .map(|path| -> rusqlite::Result<StoreId> {
+                    Ok(StoreId {
+                        path,
+                        file: row.get(1)?,
+                    })
+                })
+                .transpose()?;
+            Ok((binding, row.get(2)?, row.get(3)?))
+        },
+    )?;
+    let last_seq = u64::try_from(last_seq)
+        .map_err(|_| EmbedError::Storage("invalid vector watermark".to_owned()))?;
+    match binding {
+        Some(binding) if binding == *store => Ok(last_seq),
+        None if last_seq == 0 && !has_vectors => Ok(last_seq),
+        _ => Err(EmbedError::StoreMismatch),
+    }
+}
+
+/// [`check_binding`], plus the watermark must not exceed the store's latest change-log sequence.
+///
+/// `change_log.seq` is `AUTOINCREMENT` and never deleted, so a store at the same path whose log
+/// is shorter than the watermark is a recreated one. A recreated store that already outgrew the
+/// old watermark and reuses the old inode is not detected.
+fn check_store<C: Clock, F: WorkspaceFs, E: Entropy>(
+    conn: &Connection,
+    kernel: &Kernel<C, F, E>,
+    store: &StoreId,
+) -> Result<(), EmbedError> {
+    let last_seq = check_binding(conn, store)?;
+    if last_seq > 0 && kernel.read_change_log(last_seq - 1, 1)?.is_empty() {
+        return Err(EmbedError::StoreMismatch);
+    }
+    Ok(())
+}
+
+fn read_binding(conn: &Connection) -> Result<(Option<Vec<u8>>, Option<String>), EmbedError> {
+    Ok(conn.query_row(
+        "SELECT s.store_path, s.store_file FROM (SELECT 1 AS id) LEFT JOIN sync_state AS s USING (id)",
+        [],
+        |row| Ok((row.get(0)?, row.get(1)?)),
+    )?)
 }
 
 fn dot(vector: &[f32], blob: &[u8]) -> Result<f64, EmbedError> {
@@ -641,10 +796,12 @@ fn write_cursor(
     seq: u64,
     model_id: &str,
     dims: usize,
+    store: &StoreId,
 ) -> Result<(), EmbedError> {
     conn.execute(
-        "INSERT OR REPLACE INTO sync_state (id, last_seq, model_id, dims) VALUES (1, ?1, ?2, ?3)",
-        params![seq as i64, model_id, dims as i64],
+        "INSERT OR REPLACE INTO sync_state (id, last_seq, model_id, dims, store_path, store_file)
+         VALUES (1, ?1, ?2, ?3, ?4, ?5)",
+        params![seq as i64, model_id, dims as i64, store.path, store.file],
     )?;
     Ok(())
 }

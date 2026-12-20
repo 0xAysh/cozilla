@@ -57,6 +57,7 @@ impl SemanticQuery {
             .collect();
         index
             .query(
+                kernel,
                 Arc::clone(&self.embedder),
                 text,
                 &scopes,

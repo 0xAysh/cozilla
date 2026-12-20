@@ -56,6 +56,7 @@ fn synced_events_and_items_are_retrievable() {
     assert_eq!(report.last_seq, 2);
     assert_eq!(index.status().vector_count, 2);
     let result = index.query(
+        &kernel,
         Arc::new(HashEmbedder::default()),
         "Retry cap",
         &[scope],
@@ -219,6 +220,7 @@ fn evicts_hidden_purged_quarantined_and_retired_vectors() {
     assert_eq!(index.status().vector_count, 1);
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(HashEmbedder::default()),
             "Wrong assertion",
             &[other],
@@ -228,6 +230,7 @@ fn evicts_hidden_purged_quarantined_and_retired_vectors() {
         QueryOutcome::Degraded(DegradeReason::Empty)
     );
     let result = index.query(
+        &kernel,
         Arc::new(HashEmbedder::default()),
         "Retry policy",
         &[scope],
@@ -259,6 +262,7 @@ fn refuses_a_new_model_until_rebuild() {
     assert_eq!(index.status().dims, Some(256));
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(HashEmbedder::new(64).unwrap()),
             "Retry",
             std::slice::from_ref(&scope),
@@ -335,6 +339,7 @@ fn query_degrades_on_expired_budget_backend_failure_or_empty_scope() {
 
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(TestEmbedder::Error),
             "Retry",
             std::slice::from_ref(&scope),
@@ -348,6 +353,7 @@ fn query_degrades_on_expired_budget_backend_failure_or_empty_scope() {
     let scopes = std::slice::from_ref(&scope);
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(TestEmbedder::Error),
             "Retry",
             scopes,
@@ -358,6 +364,7 @@ fn query_degrades_on_expired_budget_backend_failure_or_empty_scope() {
     );
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(TestEmbedder::Slow),
             "Retry",
             scopes,
@@ -367,11 +374,12 @@ fn query_degrades_on_expired_budget_backend_failure_or_empty_scope() {
         QueryOutcome::Degraded(DegradeReason::Timeout)
     );
     assert!(
-        matches!(index.query(Arc::new(TestEmbedder::Error), "Retry", scopes, 32, DEFAULT_QUERY_BUDGET),
+        matches!(index.query(&kernel, Arc::new(TestEmbedder::Error), "Retry", scopes, 32, DEFAULT_QUERY_BUDGET),
         QueryOutcome::Degraded(DegradeReason::Error(message)) if message.contains("backend unavailable"))
     );
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(TestEmbedder::Error),
             "Retry",
             &[other],
@@ -493,6 +501,7 @@ fn raw_only_event_does_not_wedge_the_watermark_or_later_deletions() {
     assert_eq!(report.last_seq, latest);
     assert_eq!(index.status_with_kernel(&kernel).unwrap().pending, Some(0));
     let result = index.query(
+        &kernel,
         Arc::new(HashEmbedder::default()),
         "Doomed ledger note Retry cap",
         &[scope],
@@ -567,6 +576,7 @@ fn zero_vector_from_a_backend_is_not_embeddable_and_advances() {
     let report = index.sync(&kernel, &ZeroForSomeEmbedder, 500).unwrap();
     assert_eq!((report.last_seq, report.upserted), (2, 1));
     let result = index.query(
+        &kernel,
         Arc::new(ZeroForSomeEmbedder),
         "Retry",
         std::slice::from_ref(&scope),
@@ -585,6 +595,7 @@ fn zero_vector_from_a_backend_is_not_embeddable_and_advances() {
     // A blank query is not embeddable either, so the backend is never asked.
     assert_eq!(
         index.query(
+            &kernel,
             Arc::new(ZeroForSomeEmbedder),
             " \n ",
             std::slice::from_ref(&scope),
@@ -632,6 +643,7 @@ fn sleeping_embedder_cannot_stretch_query_latency_past_the_budget() {
 
     let started = Instant::now();
     let outcome = index.query(
+        &kernel,
         Arc::new(SleepyEmbedder),
         "Retry",
         scopes,
@@ -647,6 +659,7 @@ fn sleeping_embedder_cannot_stretch_query_latency_past_the_budget() {
         .unwrap();
     let started = Instant::now();
     let outcome = reader.query(
+        &kernel,
         Arc::new(SleepyEmbedder),
         "Retry",
         scopes,
@@ -660,6 +673,7 @@ fn sleeping_embedder_cannot_stretch_query_latency_past_the_budget() {
     // The fast path over the same vectors still returns candidates.
     assert!(matches!(
         index.query(
+            &kernel,
             Arc::new(HashEmbedder::default()),
             "Retry",
             scopes,
@@ -706,7 +720,14 @@ fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
     let generous = Duration::from_secs(10);
 
     assert!(matches!(
-        index.query(Arc::new(DeliberateEmbedder), "Retry", scopes, 32, generous),
+        index.query(
+            &kernel,
+            Arc::new(DeliberateEmbedder),
+            "Retry",
+            scopes,
+            32,
+            generous
+        ),
         QueryOutcome::Candidates(_)
     ));
     let mut reader = cz_embed::VectorReader::open_existing(&path)
@@ -714,6 +735,7 @@ fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
         .unwrap();
     assert!(matches!(
         reader.query(
+            &kernel,
             Arc::new(DeliberateEmbedder),
             "Retry",
             scopes,
@@ -771,6 +793,7 @@ fn emoji_only_event_and_a_later_purge_are_processed_in_one_sync() {
         latest
     );
     let result = index.query(
+        &kernel,
         Arc::new(HashEmbedder::default()),
         "Doomed ledger note",
         &[scope],
@@ -845,6 +868,7 @@ fn rejected_record_gets_no_vector_but_transient_failures_keep_the_watermark() {
     let report = index.sync(&kernel, &PickyEmbedder::Rejects, 500).unwrap();
     assert_eq!((report.last_seq, report.upserted), (3, 2));
     let result = index.query(
+        &kernel,
         Arc::new(HashEmbedder::default()),
         "Retry policy",
         &[scope],

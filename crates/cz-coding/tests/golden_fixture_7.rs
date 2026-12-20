@@ -653,13 +653,19 @@ fn to_candidates(neighbors: Vec<cz_embed::Neighbor>) -> Vec<ExternalCandidate> {
 const FIXTURE_QUERY_BUDGET: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Real sidecar query; any degradation fails the fixture.
-fn sidecar(index: &VectorIndex, prompt: &str, scopes: &[&str]) -> Vec<cz_embed::Neighbor> {
+fn sidecar(
+    index: &VectorIndex,
+    kernel: &SimKernel,
+    prompt: &str,
+    scopes: &[&str],
+) -> Vec<cz_embed::Neighbor> {
     let scope_ids: Vec<ScopeId> = scopes
         .iter()
         .copied()
         .map(|scope| ScopeId::parse(scope).unwrap())
         .collect();
     let outcome = match index.query(
+        kernel,
         std::sync::Arc::new(ConceptEmbedder),
         prompt,
         &scope_ids,
@@ -673,7 +679,12 @@ fn sidecar(index: &VectorIndex, prompt: &str, scopes: &[&str]) -> Vec<cz_embed::
 }
 
 fn candidates_for(world: &World, prompt: &str) -> Vec<ExternalCandidate> {
-    to_candidates(sidecar(&world.index, prompt, &["repo:active"]))
+    to_candidates(sidecar(
+        &world.index,
+        &world.kernel,
+        prompt,
+        &["repo:active"],
+    ))
 }
 
 fn gate_request(
@@ -818,7 +829,7 @@ fn hybrid_pipeline_retrieves_paraphrases_and_replay_passes() {
         assert!(!lexical_gate.gate_fired);
 
         // Real sidecar candidates → hybrid search + Gate.
-        let neighbors = sidecar(&world.index, target.prompt, &["repo:active"]);
+        let neighbors = sidecar(&world.index, &world.kernel, target.prompt, &["repo:active"]);
         let min_similarity = world
             .kernel
             .config()
@@ -1137,7 +1148,12 @@ fn rt43_unauthorized_external_ids_never_surface_and_stale_vectors_are_evicted() 
 
     // The sidecar indexed everything eligible, including the sibling Scope's record, but never
     // the tainted ones.
-    let all_scopes = sidecar(&world.index, P7, &["repo:active", "repo:other"]);
+    let all_scopes = sidecar(
+        &world.index,
+        &world.kernel,
+        P7,
+        &["repo:active", "repo:other"],
+    );
     let indexed: Vec<&str> = all_scopes.iter().map(|n| n.id.as_str()).collect();
     for (label, id) in &hostile {
         let expect = !label.starts_with("tainted");
@@ -1152,7 +1168,7 @@ fn rt43_unauthorized_external_ids_never_surface_and_stale_vectors_are_evicted() 
     // quarantined ones arrive exactly as a real sidecar would hand them over.
     let build_candidates = |index: &VectorIndex| -> Vec<ExternalCandidate> {
         let injected = [world.tainted_item.clone(), world.tainted_event.clone()];
-        let real = sidecar(index, P7, &["repo:active", "repo:other"]);
+        let real = sidecar(index, &world.kernel, P7, &["repo:active", "repo:other"]);
         let mut candidates: Vec<ExternalCandidate> = injected
             .into_iter()
             .enumerate()
@@ -1210,7 +1226,7 @@ fn rt43_unauthorized_external_ids_never_surface_and_stale_vectors_are_evicted() 
         )
         .unwrap();
     assert_eq!(world.index.status().vector_count, vectors_before);
-    let stale = sidecar(&world.index, P7, &["repo:active"]);
+    let stale = sidecar(&world.index, &world.kernel, P7, &["repo:active"]);
     let stale_ids: Vec<&str> = stale.iter().map(|n| n.id.as_str()).collect();
     assert!(stale_ids.contains(&world.tombstoned.as_str()));
     assert!(stale_ids.contains(&world.quarantined.as_str()));
@@ -1258,7 +1274,12 @@ fn rt43_unauthorized_external_ids_never_surface_and_stale_vectors_are_evicted() 
         .unwrap();
     assert!(report.deleted >= 2, "{report:?}");
     assert_eq!(world.index.status().vector_count, vectors_before - 2);
-    let fresh = sidecar(&world.index, P7, &["repo:active", "repo:other"]);
+    let fresh = sidecar(
+        &world.index,
+        &world.kernel,
+        P7,
+        &["repo:active", "repo:other"],
+    );
     let fresh_ids: Vec<&str> = fresh.iter().map(|n| n.id.as_str()).collect();
     assert!(!fresh_ids.contains(&world.tombstoned.as_str()));
     assert!(!fresh_ids.contains(&world.quarantined.as_str()));
