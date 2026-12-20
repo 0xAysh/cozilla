@@ -18,7 +18,7 @@ cozilla/
     ├── cz-coding/             # Layer 2: Coding Vertical (depends ONLY on cz-core; ZERO rusqlite, ZERO HumanApproval in prod)
     ├── cz-mcp/                # Layer 3: 6-tool Coding MCP adapter (depends on cz-core + cz-coding; ZERO HumanApproval)
     ├── cz-cli/                # Layer 3: `mem` binary (`mem init`, auto-binding, hooks, catchup, inbox, replay, mcp)
-    ├── cz-embed/              # Optional M3 sidecar: local whole-record vector index (`change_log` → RRF)
+    ├── cz-embed/              # Layer 3 optional M3 sidecar (depends on cz-core only): whole-record vector index (`change_log` → RRF); owns `vectors*.db` via rusqlite
     ├── cz-daemon/             # M4b sidecar: `memd` UDS + token-HTTP + Streamable HTTP MCP (`/v1/mcp`)
     ├── cz-sync/               # Optional M5 sidecar: AEAD-encrypted `replica_id` delta sync
     └── cz-testkit/            # Dev/test harness: SimClock, SimWorkspaceFs, SimEntropy, ReferenceOracle, parity, DST, evals
@@ -27,7 +27,9 @@ cozilla/
 - **Forbidden Reverse Dependencies (enforced by `make check-boundary` using `cargo tree --depth 1`)**:
   - `cz-core` MUST NOT depend on `cz-coding`, `cz-mcp`, `cz-cli`, `cz-embed`, `cz-daemon`, `cz-sync`, any async/HTTP runtime (`tokio`, `hyper`, `axum`, `reqwest`), any embedding/ML runtime, or any external channel SDK.
   - `cz-coding` MUST depend ONLY on `cz-core` (plus pure value/crypto crates `serde`, `serde_json`, `sha2`) — zero `rusqlite`, zero async/network crates, zero direct OS clock/FS/RNG calls (all time/FS/entropy reads flow through `kernel.clock()`, `kernel.fs()`, `kernel.entropy()`).
-  - Only `cz-core` may import `rusqlite` directly (except `cz-embed`'s own isolated local sidecar vector store `$MEM_HOME/vectors.db`, which NEVER opens `store.db` directly and reads Cozilla data strictly through `cz_core::Kernel`).
+  - `cz-mcp` MUST NOT depend (normal edges, transitively) on `cz-embed`, `ureq`, or any HTTP/ML crate (`make check-boundary` runs `cargo tree -p cz-mcp -e normal`); optional semantic hints are injected by the launch adapter through `cz_mcp::SemanticCandidates`.
+  - `cz-embed` depends on `cz-core` only among workspace crates.
+  - Only `cz-core` may import `rusqlite` directly (except `cz-embed`'s own isolated local sidecar vector files `$MEM_HOME/vectors.db` / `vectors-<hash12>.db`, which NEVER opens `store.db` directly and reads Cozilla data strictly through `cz_core::Kernel`).
   - `cz-mcp`, `cz-coding/src` (non-test), and `cz-daemon` MUST NEVER reference or construct `HumanApproval` (enforced by `Makefile` + `ast-grep/rules/forbid-human-approval-*.yml`).
   - `cz-core/src` MUST contain zero coding-vertical formatting markers (`<mem-recall>`, `L0 TOC`, `anti_pattern`, enforced by `make check-boundary`).
 - **Modularity & Zero Dead Code**:
@@ -69,13 +71,13 @@ cozilla/
   5. *(Post-v1 `VS-06`)* `memory_query` `rows <= 50 && byte_count <= 16_384` and zero `<nonce>` bytes in error strings.
 - **Deterministic Simulation Testing (DST, `VER-03`)**:
   Single-threaded seeded scheduler (`SIM_SEED=<u64>`) over `SimClock`, `SimWorkspaceFs`, `SimEntropy` proving exact byte-identical reproducibility. Multi-thread WAL contention is tested separately by `Fixture 6`.
-- **Typed Feature Flags (`KernelFeatures`)**: Opt-in capabilities (`hybrid_embed_enabled`, `idle_curator_enabled`, `sync_enabled`) default to `false` until explicitly enabled by the operator.
+- **Typed Feature Flags (`KernelFeatures`)**: Opt-in capabilities (`idle_curator_enabled`, `sync_enabled`) default to `false` until explicitly enabled by the operator. Hybrid embedding recall is NOT a `KernelFeatures` flag: its opt-in lives at the process edge (`MEM_EMBED_BACKEND`, default `off`, read by `cz-cli`), so `KernelFeatures` stays domain-neutral.
 
 ---
 
 ## Pillar 5 — Agent-Ergonomic Hermetic CI Tiers (`ENG-05`)
 
-All `cz-core`, `cz-coding`, `cz-mcp`, `cz-cli`, and `cz-testkit` tests run 100% offline with `--locked` (and `--offline` whenever `vendor/` is present).
+All `cz-core`, `cz-coding`, `cz-mcp`, `cz-cli`, `cz-embed`, and `cz-testkit` tests run 100% offline (`cz-embed`'s Ollama tests use in-test loopback servers) with `--locked` (and `--offline` whenever `vendor/` is present).
 
 | Tier | Warm Target | Exact Commands | When Run |
 | :--- | :--- | :--- | :--- |
