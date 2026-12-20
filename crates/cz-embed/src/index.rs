@@ -7,8 +7,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cz_core::{
-    ChangeOp, ChangeTargetKind, Clock, Entropy, ExternalCandidate, ForgetMode, Kernel, ScopeId,
-    WorkspaceFs,
+    ChangeOp, Clock, Entropy, ExternalCandidate, ForgetMode, Kernel, ScopeId, WorkspaceFs,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 
@@ -45,6 +44,13 @@ const MIGRATE_V2: &str = "
     ALTER TABLE sync_state ADD COLUMN store_path BLOB;
     ALTER TABLE sync_state ADD COLUMN store_file TEXT;
     PRAGMA user_version = 2;
+";
+/// v3 drops the write-only `target_kind` and `updated_at` columns: no reader needs them. The
+/// migration runs in place, keeping vectors, cursor, and store binding.
+const MIGRATE_V3: &str = "
+    ALTER TABLE vectors DROP COLUMN target_kind;
+    ALTER TABLE vectors DROP COLUMN updated_at;
+    PRAGMA user_version = 3;
 ";
 
 /// Local, derived index of whole Event and Item vectors.
@@ -144,12 +150,15 @@ impl VectorIndex {
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let version: u32 = tx.pragma_query_value(None, "user_version", |row| row.get(0))?;
         match version {
-            0 => {
-                tx.execute_batch(SCHEMA)?;
+            0 | 1 => {
+                if version == 0 {
+                    tx.execute_batch(SCHEMA)?;
+                }
                 tx.execute_batch(MIGRATE_V2)?;
+                tx.execute_batch(MIGRATE_V3)?;
             }
-            1 => tx.execute_batch(MIGRATE_V2)?,
-            2 => (),
+            2 => tx.execute_batch(MIGRATE_V3)?,
+            3 => (),
             _ => {
                 return Err(EmbedError::Storage(format!(
                     "unsupported vector schema {version}"
@@ -256,6 +265,7 @@ impl VectorIndex {
                 continue;
             }
             let deleted_before = report.deleted;
+            let sql_dims = sql_int(dims)?;
             for change in changes.into_iter().rev() {
                 let record = indexed.next_if(|(record, _)| record.id == change.target_id);
                 if let Some((record, vector)) = record {
@@ -263,22 +273,15 @@ impl VectorIndex {
                         .iter()
                         .flat_map(|value| value.to_le_bytes())
                         .collect();
-                    let target_kind = match record.target_kind {
-                        ChangeTargetKind::Event => "event",
-                        ChangeTargetKind::Item => "item",
-                    };
                     tx.execute(
-                        "INSERT OR REPLACE INTO vectors
-                         (id, target_kind, scope_id, model_id, dims, vec, updated_at)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                        "INSERT OR REPLACE INTO vectors (id, scope_id, model_id, dims, vec)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
                         params![
                             record.id,
-                            target_kind,
                             record.scope_id.as_str(),
                             model_id,
-                            dims as i64,
-                            blob,
-                            record.updated_at.0
+                            sql_dims,
+                            blob
                         ],
                     )?;
                     report.upserted += 1;
@@ -540,7 +543,7 @@ fn neighbors(
         ))?;
     let mut params = vec![
         rusqlite::types::Value::Text(model_id.to_owned()),
-        rusqlite::types::Value::Integer(dims as i64),
+        rusqlite::types::Value::Integer(sql_int(dims)?),
     ];
     params.extend(
         scope_ids
@@ -788,8 +791,7 @@ fn check_binding(conn: &Connection, store: &StoreId) -> Result<u64, EmbedError> 
             Ok((binding, row.get(2)?, row.get(3)?))
         },
     )?;
-    let last_seq = u64::try_from(last_seq)
-        .map_err(|_| EmbedError::Storage("invalid vector watermark".to_owned()))?;
+    let last_seq: u64 = from_sql_int(last_seq)?;
     match binding {
         Some(binding) if binding == *store => Ok(last_seq),
         None if last_seq == 0 && !has_vectors => Ok(last_seq),
@@ -869,20 +871,32 @@ fn dot(vector: &[f32], blob: &[u8]) -> Result<f64, EmbedError> {
 
 fn read_status(conn: &Connection) -> Result<EmbedStatus, EmbedError> {
     // Fetch count and cursor in one snapshot, including before the model is initialized.
-    Ok(conn.query_row(
-        "SELECT (SELECT count(*) FROM vectors), s.last_seq, s.model_id, s.dims
-         FROM (SELECT 1 AS id) LEFT JOIN sync_state AS s USING (id)",
-        [],
-        |row| {
-            Ok(EmbedStatus {
-                vector_count: row.get::<_, i64>(0)? as u64,
-                last_seq: row.get::<_, Option<i64>>(1)?.unwrap_or(0) as u64,
-                model_id: row.get(2)?,
-                dims: row.get::<_, Option<i64>>(3)?.map(|dims| dims as usize),
-                pending: None,
-            })
-        },
-    )?)
+    let (vector_count, last_seq, model_id, dims): (i64, Option<i64>, Option<String>, Option<i64>) =
+        conn.query_row(
+            "SELECT (SELECT count(*) FROM vectors), s.last_seq, s.model_id, s.dims
+             FROM (SELECT 1 AS id) LEFT JOIN sync_state AS s USING (id)",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )?;
+    Ok(EmbedStatus {
+        vector_count: from_sql_int(vector_count)?,
+        last_seq: from_sql_int(last_seq.unwrap_or(0))?,
+        model_id,
+        dims: dims.map(from_sql_int).transpose()?,
+        pending: None,
+    })
+}
+
+/// Convert a count or size for SQLite, failing instead of wrapping.
+fn sql_int<T: TryInto<i64>>(value: T) -> Result<i64, EmbedError> {
+    value
+        .try_into()
+        .map_err(|_| EmbedError::Storage("integer out of SQLite range".to_owned()))
+}
+
+/// Convert a SQLite integer to a count or size, failing on negative or oversized values.
+fn from_sql_int<T: TryFrom<i64>>(value: i64) -> Result<T, EmbedError> {
+    T::try_from(value).map_err(|_| EmbedError::Storage(format!("invalid stored integer {value}")))
 }
 
 fn write_cursor(
@@ -895,7 +909,13 @@ fn write_cursor(
     conn.execute(
         "INSERT OR REPLACE INTO sync_state (id, last_seq, model_id, dims, store_path, store_file)
          VALUES (1, ?1, ?2, ?3, ?4, ?5)",
-        params![seq as i64, model_id, dims as i64, store.path, store.file],
+        params![
+            sql_int(seq)?,
+            model_id,
+            sql_int(dims)?,
+            store.path,
+            store.file
+        ],
     )?;
     Ok(())
 }
