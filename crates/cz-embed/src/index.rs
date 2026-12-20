@@ -398,17 +398,9 @@ impl EmbedStatus {
         mut self,
         kernel: &Kernel<C, F, E>,
     ) -> Result<Self, EmbedError> {
-        let mut seq = self.last_seq;
-        loop {
-            let page = kernel.read_change_log(seq, PAGE_SIZE)?;
-            if let Some(last) = page.last() {
-                seq = last.seq;
-            }
-            if page.len() < PAGE_SIZE {
-                self.pending = Some(seq - self.last_seq);
-                return Ok(self);
-            }
-        }
+        let latest = kernel.latest_change_seq()?;
+        self.pending = Some(latest.saturating_sub(self.last_seq));
+        Ok(self)
     }
 }
 
@@ -745,7 +737,7 @@ fn check_store<C: Clock, F: WorkspaceFs, E: Entropy>(
     store: &StoreId,
 ) -> Result<(), EmbedError> {
     let last_seq = check_binding(conn, store)?;
-    if last_seq > 0 && kernel.read_change_log(last_seq - 1, 1)?.is_empty() {
+    if last_seq > kernel.latest_change_seq()? {
         return Err(EmbedError::StoreMismatch);
     }
     Ok(())

@@ -44,17 +44,11 @@ impl SemanticQuery {
         if now() >= deadline {
             return Vec::new();
         }
-        // Sessionless inspection yields the validated, resolved chain (including CoW ancestors)
-        // without reading warm Session state or counting visible records.
-        let Ok(chain) = kernel.inspect_zone1_state(&ctx.clone().with_session_id(None), scope_chain)
-        else {
+        // Validates the request's narrowed chain and resolves CoW ancestors on one read-only
+        // connection, without building the sandbox views or reading Session state.
+        let Ok(scopes) = kernel.resolve_scope_chain(ctx, scope_chain) else {
             return Vec::new();
         };
-        let scopes: Vec<_> = chain
-            .resolved_scopes
-            .into_iter()
-            .map(|(id, _)| id)
-            .collect();
         index
             .query(
                 kernel,
