@@ -247,7 +247,7 @@ fn disabled_and_unavailable_sidecar_preserve_lexical_stdout() {
     let degraded = mem.run(HASH, &args, "");
     assert!(degraded.status.success());
     assert_eq!(degraded.stdout, lexical.stdout);
-    assert!(degraded.stderr.is_empty());
+    assert_one_degradation_warning(&degraded, "");
     assert_eq!(std::fs::read(path).unwrap(), b"corrupt vector index");
 }
 
@@ -358,7 +358,17 @@ fn unreachable_ollama_preserves_lexical_search() {
     assert!(lexical.status.success());
     assert!(degraded.status.success());
     assert_eq!(degraded.stdout, lexical.stdout);
-    assert!(degraded.stderr.is_empty());
+    assert_one_degradation_warning(&degraded, "embedding HTTP error");
+}
+
+/// Stderr is exactly one `warning: semantic recall degraded: ...` line containing `detail`.
+fn assert_one_degradation_warning(output: &Output, detail: &str) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.starts_with("warning: semantic recall degraded: ") && stderr.contains(detail),
+        "{stderr}"
+    );
+    assert_eq!(stderr.lines().count(), 1, "{stderr}");
 }
 
 fn error_json(output: &Output) -> Value {
@@ -488,7 +498,7 @@ fn recreated_store_requires_rebuild_and_search_stays_lexical() {
     let degraded = mem.run(HASH, &args, "");
     assert!(lexical.status.success() && degraded.status.success());
     assert_eq!(degraded.stdout, lexical.stdout);
-    assert!(degraded.stderr.is_empty());
+    assert_one_degradation_warning(&degraded, "mem embed rebuild");
 
     let rebuild = mem.json(HASH, &["embed", "rebuild", "--json"], "");
     assert_eq!(
@@ -780,4 +790,51 @@ fn failed_vector_deletion_warns_without_failing_the_forget() {
     assert_eq!(stderr.lines().count(), 1);
     let args = ["search", "ledger reconciliation", "--json"];
     assert_eq!(mem.json(&[], &args, "")["hits"], json!([]));
+}
+
+#[test]
+fn search_gate_and_prompt_submit_report_a_model_mismatch_on_stderr_only() {
+    let mem = Mem::new();
+    mem.save_ledger_item();
+    mem.json(HASH, &["embed", "sync", "--json"], "");
+    let mismatch = [
+        ("MEM_EMBED_BACKEND", "hash"),
+        ("MEM_EMBED_MODEL", "other-model"),
+    ];
+    let prompt = "ledger reconciliation";
+    let rebuild = "configured embedding model or dimensions differ from the vector index; \
+                   run mem embed rebuild";
+
+    for args in [&["search", prompt][..], &["search", prompt, "--json"][..]] {
+        let lexical = mem.run(&[], args, "");
+        let degraded = mem.run(&mismatch, args, "");
+        assert!(lexical.status.success() && degraded.status.success());
+        if args.contains(&"--json") {
+            let strip = |stdout: &[u8]| -> Value {
+                let mut response: Value = serde_json::from_slice(stdout).unwrap();
+                response["trace_id"] = Value::Null;
+                response
+            };
+            assert_eq!(strip(&degraded.stdout), strip(&lexical.stdout));
+        } else {
+            assert_eq!(degraded.stdout, lexical.stdout);
+        }
+        assert_one_degradation_warning(&degraded, rebuild);
+        assert!(lexical.stderr.is_empty());
+    }
+
+    let gate = mem.run(&mismatch, &["gate", "--json"], prompt);
+    assert!(gate.status.success());
+    let response: Value = serde_json::from_slice(&gate.stdout).unwrap();
+    assert_eq!(response["gate_fired"], false);
+    assert_one_degradation_warning(&gate, rebuild);
+
+    let payload = json!({ "prompt": prompt, "turn_id": "mismatch-submit" });
+    let hook = mem.run(
+        &mismatch,
+        &["hook", "user-prompt-submit"],
+        &payload.to_string(),
+    );
+    assert!(hook.status.success());
+    assert_one_degradation_warning(&hook, rebuild);
 }

@@ -376,7 +376,7 @@ pub(crate) fn cmd_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     let (ctx, scope_chain) = read_context(env, args.binding)?;
     let external_candidates =
         env.launch
-            .semantic_candidates(env.kernel, &ctx, &scope_chain, &prompt)?;
+            .semantic_candidates(env.kernel, &ctx, &scope_chain, &prompt, env.io.stderr)?;
     let resp = CodingHarness::with_default_policy(env.kernel)?.run_gate(GateRequest {
         ctx,
         scope_chain,
@@ -408,9 +408,13 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
     args: SearchArgs,
 ) -> Result<i32, KernelError> {
     let (ctx, scope_chain) = read_context(env, args.binding)?;
-    let external_candidates =
-        env.launch
-            .semantic_candidates(env.kernel, &ctx, &scope_chain, &args.query)?;
+    let external_candidates = env.launch.semantic_candidates(
+        env.kernel,
+        &ctx,
+        &scope_chain,
+        &args.query,
+        env.io.stderr,
+    )?;
     let resp = env.kernel.search(SearchRequest {
         ctx,
         scope_chain,

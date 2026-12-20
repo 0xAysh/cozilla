@@ -1,5 +1,6 @@
 //! Unified CLI launch configuration and Scope/PID bootstrap (`CON-01`, `MCP-05`, `OPEN-06`).
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use cz_core::{
@@ -100,16 +101,25 @@ pub struct LaunchConfig {
 }
 
 impl LaunchConfig {
+    /// Best-effort vector hints for one recall request (`SRC-05`). A noteworthy degradation is
+    /// reported as one `warning: semantic recall degraded: <reason>` line on `stderr`; stdout is
+    /// never touched.
     pub(crate) fn semantic_candidates<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
         kernel: &Kernel<C, F, E>,
         ctx: &RequestContext,
         scope_chain: &ScopeChainRequest,
         text: &str,
+        stderr: &mut dyn Write,
     ) -> Result<Vec<ExternalCandidate>, KernelError> {
-        Ok(self.semantic_query()?.map_or_else(Vec::new, |query| {
-            query.candidates(kernel, ctx, scope_chain, text).candidates
-        }))
+        let Some(query) = self.semantic_query()? else {
+            return Ok(Vec::new());
+        };
+        let outcome = query.candidates(kernel, ctx, scope_chain, text);
+        if let Some(reason) = outcome.warning() {
+            writeln!(stderr, "warning: semantic recall degraded: {reason}").ok();
+        }
+        Ok(outcome.candidates)
     }
 
     pub(crate) fn semantic_query(&self) -> Result<Option<SemanticQuery>, KernelError> {

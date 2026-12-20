@@ -244,7 +244,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             )?;
 
             let external_candidates =
-                launch.semantic_candidates(kernel, &ctx, &scope_chain, &prompt)?;
+                launch.semantic_candidates(kernel, &ctx, &scope_chain, &prompt, io.stderr)?;
             // `run_gate` atomically starts `session_turns` AND persists `turn_cursor` in one tx.
             let resp = CodingHarness::with_default_policy(kernel)?.run_gate(GateRequest {
                 ctx,
