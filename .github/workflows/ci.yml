@@ -4,13 +4,18 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: '0 9 * * *'
+  workflow_dispatch:
 
 env:
   CARGO_TERM_COLOR: always
+  INSTA_UPDATE: no
 
 jobs:
   check:
     name: Fast checks, boundaries, and ast-grep
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -37,4 +42,25 @@ jobs:
 
       - name: Structural AST lint rules (ast-grep)
         # @ast-grep/cli ships two binaries (ast-grep, sg), so npx needs the executable named explicitly.
+        run: npx --yes --package @ast-grep/cli@0.51.4 ast-grep scan --error
+
+  deep:
+    name: Nightly deep suite (256 proptest cases + slow tests)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Deep verification suite
+        run: make check-deep
+
+      - name: Structural AST lint rules (ast-grep)
         run: npx --yes --package @ast-grep/cli@0.51.4 ast-grep scan --error

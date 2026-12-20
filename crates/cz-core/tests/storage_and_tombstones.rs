@@ -1434,7 +1434,7 @@ proptest! {
 
     #[test]
     fn ver_01_proptest_scoped_visibility_matches_reference_oracle(
-        ops in prop::collection::vec(oracle_op_strategy(), 1..=28)
+        ops in prop::collection::vec(oracle_op_strategy(), 40..=120)
     ) {
         let (_dir, kernel) = open_test_kernel();
         let mut oracle = ReferenceOracle::new();
