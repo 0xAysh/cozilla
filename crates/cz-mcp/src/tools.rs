@@ -1,21 +1,28 @@
-//! `M4a` 6-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
+//! `M4b` 6-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
 
 use std::io::Write;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use cz_coding::{CodingHarness, ResumeRequest, VerifyRequest};
+use cz_coding::{CodingHarness, ResumeRequest, VerifyRequest, merge_similar_active};
 use cz_core::{
     AnchorInput, Clock, Entropy, EpochMs, EventId, ItemId, Kernel, KernelError,
-    MAX_ANCHORS_PER_ITEM, MmrMode, QuerySqlRequest, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SearchRequest, SearchSortOrder, SliceRequest, WorkspaceFs,
-    WorkspaceSnapshot,
+    MAX_ANCHORS_PER_ITEM, MmrMode, QuerySqlRequest, RecallReranker, RequestContext,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SearchSortOrder, SliceRequest,
+    WorkspaceFs, WorkspaceSnapshot,
 };
 
-use crate::SemanticCandidates;
+use crate::{SemanticCandidates, SimilarItemLookup};
 
-/// Return the MCP `tools/list` schema array advertising the 6 `M4a` tools (`MCP-01`).
+/// Optional launch-injected seams passed into tool dispatch (`MCP-03`, `SRC-05`, `SRC-08b`).
+pub(crate) struct ToolServices<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
+    pub semantic: Option<&'a dyn SemanticCandidates<C, F, E>>,
+    pub reranker: Option<&'a dyn RecallReranker>,
+    pub similar_items: Option<&'a dyn SimilarItemLookup<C, F, E>>,
+}
+
+/// Return the MCP `tools/list` schema array advertising the 6 `M4b` tools (`MCP-01`).
 pub fn list_tools_json() -> Value {
     json!([
         {
@@ -38,7 +45,10 @@ pub fn list_tools_json() -> Value {
                     "since": { "type": "integer", "minimum": 0, "description": "Inclusive lower bound (epoch ms) on Event event_time / Item updated_at." },
                     "until": { "type": "integer", "minimum": 0, "description": "Inclusive upper bound (epoch ms) on Event event_time / Item updated_at." },
                     "sort_by": { "type": "string", "enum": ["relevance", "chronological"], "default": "relevance" },
-                    "mmr_mode": { "type": "string", "enum": ["auto", "on", "off"], "default": "auto" }
+                    "mmr_mode": { "type": "string", "enum": ["auto", "on", "off"], "default": "auto" },
+                    "as_of": { "type": "integer", "minimum": 0, "description": "Bi-temporal read timestamp (epoch ms) evaluating valid_from/valid_to windows." },
+                    "include_historical": { "type": "boolean", "default": false, "description": "Include Items whose valid_to has already elapsed when as_of is omitted." },
+                    "expand_links": { "type": "boolean", "default": true, "description": "Expand top hits 1 hop through scoped_links before reranking." }
                 }
             }
         },
@@ -88,6 +98,8 @@ pub fn list_tools_json() -> Value {
                             }
                         }
                     },
+                    "valid_from": { "type": "integer", "minimum": 0, "description": "Optional inclusive start of Bi-Temporal validity (epoch ms)." },
+                    "valid_to": { "type": "integer", "minimum": 0, "description": "Optional exclusive end of Bi-Temporal validity (epoch ms; must exceed valid_from)." },
                     "meta": { "type": "object" }
                 }
             }
@@ -132,7 +144,7 @@ pub fn list_tools_json() -> Value {
         },
         {
             "name": "memory_query",
-            "description": "Run one read-only SQL SELECT over the sandboxed scoped_events and scoped_items views (<= 50 rows, <= 16 KiB JSON, 500 ms).",
+            "description": "Run one read-only SQL SELECT over the sandboxed scoped_events, scoped_items, and scoped_links views (<= 50 rows, <= 16 KiB JSON, 500 ms).",
             "inputSchema": {
                 "type": "object",
                 "additionalProperties": false,
@@ -140,7 +152,8 @@ pub fn list_tools_json() -> Value {
                 "properties": {
                     "sql": { "type": "string", "minLength": 1, "maxLength": 16384 },
                     "scope": { "type": "string" },
-                    "parent_scopes": { "type": "array", "items": { "type": "string" } }
+                    "parent_scopes": { "type": "array", "items": { "type": "string" } },
+                    "as_of": { "type": "integer", "minimum": 0, "description": "Bi-temporal read timestamp (epoch ms) filtering scoped_items." }
                 }
             }
         }
@@ -174,6 +187,12 @@ struct MemorySearchArgs {
     sort_by: SearchSortOrder,
     #[serde(default)]
     mmr_mode: MmrMode,
+    #[serde(default)]
+    as_of: Option<i64>,
+    #[serde(default)]
+    include_historical: bool,
+    #[serde(default = "default_true")]
+    expand_links: bool,
 }
 
 fn default_search_limit() -> usize {
@@ -223,6 +242,10 @@ struct MemorySaveArgs {
     #[serde(default)]
     anchors: Vec<AnchorInput>,
     #[serde(default)]
+    valid_from: Option<i64>,
+    #[serde(default)]
+    valid_to: Option<i64>,
+    #[serde(default)]
     meta: Option<Value>,
 }
 
@@ -251,6 +274,8 @@ struct MemoryQueryArgs {
     scope: String,
     #[serde(default)]
     parent_scopes: Vec<String>,
+    #[serde(default)]
+    as_of: Option<i64>,
 }
 
 fn parse_args<T: serde::de::DeserializeOwned>(name: &str, args: Value) -> Result<T, KernelError> {
@@ -264,7 +289,7 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
     ctx: &RequestContext,
     tool_name: &str,
     raw_args: Value,
-    semantic: Option<&dyn SemanticCandidates<C, F, E>>,
+    services: ToolServices<'_, C, F, E>,
 ) -> Result<Value, KernelError> {
     // Reject caller-supplied `trust_tier` with ERR_PRIVILEGE_VIOLATION before serde (MCP-01, CON-07).
     if let Some(obj) = raw_args.as_object() {
@@ -287,8 +312,9 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             }
             let since = args.since.map(EpochMs::parse_non_negative).transpose()?;
             let until = args.until.map(EpochMs::parse_non_negative).transpose()?;
+            let as_of = args.as_of.map(EpochMs::parse_non_negative).transpose()?;
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
-            let external_candidates = semantic.map_or_else(Vec::new, |semantic| {
+            let external_candidates = services.semantic.map_or_else(Vec::new, |semantic| {
                 let hints = semantic.candidates(kernel, ctx, &scope_chain, &args.query);
                 if let Some(reason) = hints.warning {
                     // Diagnostics go to stderr only, never into tool output (MCP-04).
@@ -304,25 +330,28 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .map(|candidate| candidate.id.clone())
                 .collect();
             let harness = CodingHarness::with_default_policy(kernel)?;
-            let mut resp = harness.search(SearchRequest {
-                ctx: ctx.clone(),
-                scope_chain,
-                query: args.query,
-                kind: args.kind,
-                limit: args.limit,
-                include_events: args.include_events,
-                include_items: args.include_items,
-                verify_anchors: args.verify_anchors,
-                compact: args.compact,
-                external_candidates,
-                since,
-                until,
-                sort_by: args.sort_by,
-                mmr_mode: args.mmr_mode,
-                as_of: None,
-                include_historical: false,
-                expand_links: true,
-            })?;
+            let mut resp = harness.search_with_reranker(
+                SearchRequest {
+                    ctx: ctx.clone(),
+                    scope_chain,
+                    query: args.query,
+                    kind: args.kind,
+                    limit: args.limit,
+                    include_events: args.include_events,
+                    include_items: args.include_items,
+                    verify_anchors: args.verify_anchors,
+                    compact: args.compact,
+                    external_candidates,
+                    since,
+                    until,
+                    sort_by: args.sort_by,
+                    mmr_mode: args.mmr_mode,
+                    as_of,
+                    include_historical: args.include_historical,
+                    expand_links: args.expand_links,
+                },
+                services.reranker,
+            )?;
             // Prefix Missing hit titles with `[STALE · MISSING] ` only in the MCP output layer (`CON-08`).
             for hit in &mut resp.hits {
                 if let Some(ref badge) = hit.stale_badge {
@@ -334,12 +363,16 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             }
             // Only acknowledge hints for hits already revalidated and present in the response.
             let hybrid_used = resp.hits.iter().any(|hit| external_ids.contains(&hit.id));
-            Ok(json!({
-                "hits": resp.hits,
-                "total_candidates": resp.total_candidates,
-                "hybrid_used": hybrid_used,
-                "trace_id": resp.trace_id,
-            }))
+            let mut payload = serde_json::Map::new();
+            payload.insert("hits".to_owned(), serde_json::to_value(resp.hits)?);
+            payload.insert("total_candidates".to_owned(), json!(resp.total_candidates));
+            payload.insert("hybrid_used".to_owned(), json!(hybrid_used));
+            payload.insert("trace_id".to_owned(), json!(resp.trace_id));
+            // Keep pre-M4b wire shape when no reranker rescored the pool (`CON-08`).
+            if resp.reranked {
+                payload.insert("reranked".to_owned(), json!(true));
+            }
+            Ok(Value::Object(payload))
         }
         "memory_slice" => {
             let args: MemorySliceArgs = parse_args(tool_name, raw_args)?;
@@ -368,6 +401,11 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             let scope = ScopeId::parse(args.scope)?;
             let supersedes_id = args.supersedes_id.map(ItemId::parse).transpose()?;
             let corrects_id = args.corrects_id.map(ItemId::parse).transpose()?;
+            let valid_from = args
+                .valid_from
+                .map(EpochMs::parse_non_negative)
+                .transpose()?;
+            let valid_to = args.valid_to.map(EpochMs::parse_non_negative).transpose()?;
             let mut relies_on = Vec::with_capacity(args.relies_on.len());
             for id in args.relies_on {
                 relies_on.push(ItemId::parse(id)?);
@@ -375,25 +413,59 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             let meta = args.meta.unwrap_or_else(|| json!({}));
             let anchors = CodingHarness::with_default_policy(kernel)?
                 .fingerprint_anchors(ctx, args.anchors)?;
-            let receipt = kernel.save_item(SaveItemRequest {
+            let mut receipt = kernel.save_item(SaveItemRequest {
                 ctx: ctx.clone(),
-                scope,
+                scope: scope.clone(),
                 kind: args.kind,
                 title: args.title,
                 body: args.body,
                 tags: args.tags,
                 pinned: args.pinned,
-                supersedes_id,
-                corrects_id,
+                supersedes_id: supersedes_id.clone(),
+                corrects_id: corrects_id.clone(),
                 source_ids: args.source_ids,
                 relies_on,
                 root_id: args.root_id,
                 anchors,
                 meta,
                 approval: None,
-                valid_from: None,
-                valid_to: None,
+                valid_from,
+                valid_to,
             })?;
+            if let Some(lookup) = services.similar_items {
+                let mut exclude_ids: Vec<&ItemId> = vec![&receipt.item.id];
+                if let Some(ref sup) = supersedes_id {
+                    exclude_ids.push(sup);
+                }
+                if let Some(ref cor) = corrects_id {
+                    exclude_ids.push(cor);
+                }
+                let query_text = format!(
+                    "{}\n{}\n{}",
+                    receipt.item.title, receipt.item.body, receipt.item.tags
+                );
+                let hints = lookup.similar_active(
+                    kernel,
+                    ctx,
+                    &ScopeChainRequest::single(scope),
+                    &query_text,
+                    &exclude_ids,
+                );
+                if let Some(reason) = hints.warning {
+                    // Diagnostics go to stderr only, never into tool output (MCP-04).
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "warning: similar-item lookup degraded: {reason}"
+                    );
+                }
+                receipt.similar_active = merge_similar_active(
+                    receipt.similar_active,
+                    hints.items,
+                    &receipt.item.id,
+                    &exclude_ids,
+                    3,
+                );
+            }
             Ok(serde_json::to_value(receipt)?)
         }
         "memory_resume" => {
@@ -424,11 +496,12 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
         "memory_query" => {
             let args: MemoryQueryArgs = parse_args(tool_name, raw_args)?;
+            let as_of = args.as_of.map(EpochMs::parse_non_negative).transpose()?;
             let resp = kernel.query_sql(QuerySqlRequest {
                 ctx: ctx.clone(),
                 scope_chain: parse_scope_chain(&args.scope, &args.parent_scopes)?,
                 sql: args.sql,
-                as_of: None,
+                as_of,
             })?;
             Ok(serde_json::to_value(resp)?)
         }

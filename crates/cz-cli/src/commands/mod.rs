@@ -9,14 +9,18 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use cz_coding::{CodingHarness, GateRequest, ResumeRequest, VerifyRequest, parse_date_range_hint};
+use cz_coding::{
+    CodingHarness, GateRequest, ResumeRequest, VerifyRequest, merge_similar_active,
+    parse_date_range_hint,
+};
 use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode,
     InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, QuerySqlRequest,
-    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId,
-    SliceRequest, TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
+    RecallReranker, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
+    SessionId, SliceRequest, TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
     redact_secrets,
 };
+use cz_embed::{DEFAULT_SIMILAR_ACTIVE_LIMIT, DEFAULT_SIMILAR_ACTIVE_THRESHOLD};
 
 use crate::auto_scope::BindingSource;
 use crate::config::{LaunchBinding, LaunchConfig};
@@ -62,6 +66,9 @@ pub(crate) struct SearchArgs {
     pub until: Option<String>,
     pub sort_by: cz_core::SearchSortOrder,
     pub mmr_mode: cz_core::MmrMode,
+    pub as_of: Option<String>,
+    pub include_historical: bool,
+    pub expand_links: bool,
 }
 
 /// Parsed arguments for `mem slice`.
@@ -83,6 +90,8 @@ pub(crate) struct SaveArgs {
     pub corrects: Option<ItemId>,
     pub source_ids: Vec<String>,
     pub anchors: Vec<String>,
+    pub valid_from: Option<String>,
+    pub valid_to: Option<String>,
     pub approve: bool,
     pub reason: Option<String>,
 }
@@ -437,6 +446,11 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         .as_deref()
         .map(|raw| parse_time_arg(raw, now_ms, "--until", Edge::End))
         .transpose()?;
+    let as_of = args
+        .as_of
+        .as_deref()
+        .map(|raw| parse_time_arg(raw, now_ms, "--as-of", Edge::Start))
+        .transpose()?;
     let external_candidates = env.launch.semantic_candidates(
         env.kernel,
         &ctx,
@@ -444,26 +458,33 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         &args.query,
         env.io.stderr,
     )?;
+    let reranker = env.launch.reranker()?;
     // Through the harness so a date in the query fills omitted bounds (`SRC-07` step 3).
-    let resp = CodingHarness::with_default_policy(env.kernel)?.search(SearchRequest {
-        ctx,
-        scope_chain,
-        query: args.query,
-        kind: args.kind,
-        limit: args.limit,
-        include_events: args.include_events,
-        include_items: args.include_items,
-        verify_anchors: false,
-        compact: args.compact,
-        external_candidates,
-        since,
-        until,
-        sort_by: args.sort_by,
-        mmr_mode: args.mmr_mode,
-        as_of: None,
-        include_historical: false,
-        expand_links: true,
-    })?;
+    let resp = CodingHarness::with_default_policy(env.kernel)?.search_with_reranker(
+        SearchRequest {
+            ctx,
+            scope_chain,
+            query: args.query,
+            kind: args.kind,
+            limit: args.limit,
+            include_events: args.include_events,
+            include_items: args.include_items,
+            verify_anchors: false,
+            compact: args.compact,
+            external_candidates,
+            since,
+            until,
+            sort_by: args.sort_by,
+            mmr_mode: args.mmr_mode,
+            as_of,
+            include_historical: args.include_historical,
+            expand_links: args.expand_links,
+        },
+        reranker.as_deref().map(|r| r as &dyn RecallReranker),
+    )?;
+    if let Some(reason) = reranker.as_deref().and_then(|r| r.take_last_degraded()) {
+        writeln!(env.io.stderr, "warning: reranker degraded: {reason}").ok();
+    }
 
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
@@ -523,7 +544,7 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(0)
 }
 
-/// Run `mem query`: sandboxed read-only SQL over `scoped_events` / `scoped_items` (`CON-11`, `VS-06`).
+/// Run `mem query`: sandboxed read-only SQL over `scoped_events` / `scoped_items` / `scoped_links` (`CON-11`, `VS-06`).
 ///
 /// Text mode prints a tab-separated header and rows (tabs, newlines, and backslashes in values
 /// escaped) and a final `[truncated]` line when a cap dropped rows; `--json` prints the full response.
@@ -531,13 +552,19 @@ pub(crate) fn cmd_query<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     binding: LaunchBinding,
     sql: String,
+    as_of: Option<String>,
 ) -> Result<i32, KernelError> {
     let (ctx, scope_chain) = read_context(env, binding)?;
+    let now_ms = env.kernel.clock().now_ms();
+    let as_of = as_of
+        .as_deref()
+        .map(|raw| parse_time_arg(raw, now_ms, "--as-of", Edge::Start))
+        .transpose()?;
     let resp = env.kernel.query_sql(QuerySqlRequest {
         ctx,
         scope_chain,
         sql,
-        as_of: None,
+        as_of,
     })?;
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
@@ -641,6 +668,17 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SaveArgs,
 ) -> Result<i32, KernelError> {
+    let now_ms = env.kernel.clock().now_ms();
+    let valid_from = args
+        .valid_from
+        .as_deref()
+        .map(|raw| parse_time_arg(raw, now_ms, "--valid-from", Edge::Start))
+        .transpose()?;
+    let valid_to = args
+        .valid_to
+        .as_deref()
+        .map(|raw| parse_time_arg(raw, now_ms, "--valid-to", Edge::Start))
+        .transpose()?;
     let anchors = args
         .anchors
         .iter()
@@ -685,25 +723,63 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     let anchors =
         CodingHarness::with_default_policy(env.kernel)?.fingerprint_anchors(&ctx, anchors)?;
-    let receipt = env.kernel.save_item(SaveItemRequest {
+    let similar_query = env.launch.semantic_query()?;
+    let similar_ctx = similar_query.as_ref().map(|_| ctx.clone());
+    let mut receipt = env.kernel.save_item(SaveItemRequest {
         ctx,
-        scope,
+        scope: scope.clone(),
         kind: args.kind,
         title: args.title,
         body: args.body,
         tags: args.tags,
         pinned: args.pinned,
-        supersedes_id: args.supersedes,
-        corrects_id: args.corrects,
+        supersedes_id: args.supersedes.clone(),
+        corrects_id: args.corrects.clone(),
         source_ids: args.source_ids,
         relies_on: Vec::new(),
         root_id: None,
         anchors,
         meta: json!({}),
         approval,
-        valid_from: None,
-        valid_to: None,
+        valid_from,
+        valid_to,
     })?;
+    if let (Some(sq), Some(sctx)) = (similar_query.as_ref(), similar_ctx.as_ref()) {
+        let mut exclude_ids: Vec<&ItemId> = vec![&receipt.item.id];
+        if let Some(ref sup) = args.supersedes {
+            exclude_ids.push(sup);
+        }
+        if let Some(ref cor) = args.corrects {
+            exclude_ids.push(cor);
+        }
+        let query_text = format!(
+            "{}\n{}\n{}",
+            receipt.item.title, receipt.item.body, receipt.item.tags
+        );
+        let outcome = sq.similar_active_items(
+            env.kernel,
+            sctx,
+            &ScopeChainRequest::single(scope),
+            &query_text,
+            DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
+            DEFAULT_SIMILAR_ACTIVE_LIMIT,
+            &exclude_ids,
+        );
+        if let Some(reason) = outcome.warning() {
+            writeln!(
+                env.io.stderr,
+                "warning: similar-item lookup degraded: {reason}"
+            )
+            .ok();
+        }
+        receipt.similar_active = merge_similar_active(
+            receipt.similar_active,
+            outcome.items,
+            &receipt.item.id,
+            &exclude_ids,
+            DEFAULT_SIMILAR_ACTIVE_LIMIT,
+        );
+    }
 
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&receipt)?)?;

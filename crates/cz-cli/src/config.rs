@@ -2,19 +2,20 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use cz_core::{
     AuthorId, BrandConfig, ChannelName, Clock, EnsureScopeRequest, Entropy, ExternalCandidate,
     Kernel, KernelConfig, KernelError, RequestContext, ScopeChainRequest, ScopeId, SessionId,
     WorkspaceFs, WorkspaceRoot,
 };
-use cz_embed::SemanticQuery;
+use cz_embed::{EmbedReranker, SemanticQuery};
 use sha2::{Digest, Sha256};
 
 use crate::auto_scope::{
     BindingSource, SHARED_LEARNINGS_SCOPE, resolve_workspace_scope, shared_learnings_scope,
 };
-use crate::embedding::EmbeddingConfig;
+use crate::embedding::{EmbeddingConfig, RerankConfig};
 use crate::pid_session::{
     current_parent_pid, read_pid_session_file, resolve_harness_pid_from, resolve_mem_home_from,
 };
@@ -61,6 +62,7 @@ pub struct LaunchBinding {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchConfig {
     pub(crate) embedding: Option<EmbeddingConfig>,
+    pub(crate) rerank: Option<RerankConfig>,
     /// Resolved `$MEM_HOME` directory.
     pub mem_home: PathBuf,
     /// Resolved SQLite database path.
@@ -136,9 +138,15 @@ impl LaunchConfig {
                     self.vector_index_path()?,
                     config.embedder()?,
                     config.timeout,
-                ))
+                )
+                .with_quantization(config.quantization))
             })
             .transpose()
+    }
+
+    /// Build the optional launch-bound local cross-encoder reranker (`SRC-08b`).
+    pub(crate) fn reranker(&self) -> Result<Option<Arc<EmbedReranker>>, KernelError> {
+        self.rerank.as_ref().map(RerankConfig::reranker).transpose()
     }
 
     /// Vector sidecar file for the launch store (`SRC-05`).
@@ -257,6 +265,7 @@ impl LaunchConfig {
 
         Ok(Self {
             embedding: EmbeddingConfig::from_lookup(&get_env)?,
+            rerank: RerankConfig::from_lookup(&get_env)?,
             mem_home,
             db_path,
             explicit_author,
@@ -283,6 +292,7 @@ impl LaunchConfig {
     pub fn for_test(mem_home: PathBuf, db_path: PathBuf) -> Self {
         Self {
             embedding: None,
+            rerank: None,
             mem_home,
             db_path,
             explicit_author: None,

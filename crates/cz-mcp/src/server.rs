@@ -2,11 +2,13 @@
 
 use serde_json::{Value, json};
 use std::io::{BufRead, Write};
+use std::sync::Arc;
 
-use crate::SemanticCandidates;
-use crate::tools::{dispatch_tool_call, list_tools_json};
+use crate::tools::{ToolServices, dispatch_tool_call, list_tools_json};
+use crate::{SemanticCandidates, SimilarItemLookup};
 use cz_core::{
-    ChannelName, Clock, Entropy, Kernel, KernelError, RequestContext, SessionId, WorkspaceFs,
+    ChannelName, Clock, Entropy, Kernel, KernelError, RecallReranker, RequestContext, SessionId,
+    WorkspaceFs,
 };
 
 const MCP_PROTOCOL_VERSION: &str = "2024-11-05";
@@ -30,6 +32,8 @@ pub struct McpServer<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
     base_ctx: RequestContext,
     session_resolver: SessionResolver,
     semantic: Option<Box<dyn SemanticCandidates<C, F, E>>>,
+    reranker: Option<Arc<dyn RecallReranker>>,
+    similar_items: Option<Box<dyn SimilarItemLookup<C, F, E>>>,
     debug: bool,
 }
 
@@ -43,6 +47,8 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             base_ctx,
             session_resolver: resolver,
             semantic: None,
+            reranker: None,
+            similar_items: None,
             debug: false,
         })
     }
@@ -65,6 +71,8 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             base_ctx,
             session_resolver: resolver,
             semantic: None,
+            reranker: None,
+            similar_items: None,
             debug: false,
         })
     }
@@ -81,6 +89,21 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
         semantic: Option<Box<dyn SemanticCandidates<C, F, E>>>,
     ) -> Self {
         self.semantic = semantic;
+        self
+    }
+
+    /// Inject an optional local cross-encoder reranker seam (`MCP-03`, `SRC-08b`).
+    pub fn with_reranker(mut self, reranker: Option<Arc<dyn RecallReranker>>) -> Self {
+        self.reranker = reranker;
+        self
+    }
+
+    /// Inject an optional semantic `similar_active` lookup for `memory_save` (`MCP-03`, `SRC-08b`).
+    pub fn with_similar_item_lookup(
+        mut self,
+        lookup: Option<Box<dyn SimilarItemLookup<C, F, E>>>,
+    ) -> Self {
+        self.similar_items = lookup;
         self
     }
 
@@ -215,7 +238,12 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> McpServer<'a, C, F, E> {
             .unwrap_or_else(|| json!({}));
         let ctx = self.current_context();
 
-        match dispatch_tool_call(self.kernel, &ctx, name, args, self.semantic.as_deref()) {
+        let services = ToolServices {
+            semantic: self.semantic.as_deref(),
+            reranker: self.reranker.as_deref(),
+            similar_items: self.similar_items.as_deref(),
+        };
+        match dispatch_tool_call(self.kernel, &ctx, name, args, services) {
             Ok(result_val) => {
                 let duration_ms = self
                     .kernel

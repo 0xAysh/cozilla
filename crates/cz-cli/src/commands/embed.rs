@@ -2,7 +2,10 @@
 
 use clap::Subcommand;
 use cz_core::{Clock, Entropy, ForgetMode, Kernel, KernelError, WorkspaceFs};
-use cz_embed::{EmbedError, EmbedStatus, Embedder, SyncReport, VectorIndex, VectorReader};
+use cz_embed::{
+    EmbedError, EmbedStatus, Embedder, PassageConfig, QuantizationMode, SyncReport, VectorIndex,
+    VectorReader,
+};
 use serde_json::json;
 
 use super::{CommandEnv, write_line};
@@ -97,7 +100,20 @@ fn update<C: Clock, F: WorkspaceFs, E: Entropy>(
     let embedder = config.embedder()?;
     let mut index = open_index(env)?;
     index.set_sync_timeout(config.sync_timeout);
+    if config.passages {
+        index
+            .set_passage_config(PassageConfig {
+                enabled: true,
+                ..PassageConfig::default()
+            })
+            .map_err(embed_error)?;
+    }
     let report = run(&mut index, env.kernel, embedder.as_ref()).map_err(embed_error)?;
+    if config.quantization != QuantizationMode::None && index.status().model_id.is_some() {
+        index
+            .write_quantized_cache(config.quantization)
+            .map_err(embed_error)?;
+    }
     let output = if env.as_json {
         serde_json::to_string(&json!({
             "enabled": true,

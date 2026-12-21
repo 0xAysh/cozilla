@@ -209,14 +209,26 @@ pub enum Commands {
         /// Jaccard diversity suppression: `auto` skips it for chronological or list/count queries.
         #[arg(long, value_enum, default_value_t = MmrArg::Auto)]
         mmr: MmrArg,
+        /// Bi-temporal read timestamp (epoch ms, duration ago, or `YYYY-MM-DD` / `YYYY-MM`).
+        #[arg(long)]
+        as_of: Option<String>,
+        /// Include Items whose `valid_to` has elapsed when `--as-of` is omitted.
+        #[arg(long)]
+        include_historical: bool,
+        /// Disable 1-hop `scoped_links` neighbor expansion before reranking.
+        #[arg(long)]
+        no_links: bool,
     },
-    /// Run one sandboxed read-only SQL statement over scoped_events / scoped_items.
+    /// Run one sandboxed read-only SQL statement over scoped_events / scoped_items / scoped_links.
     Query {
         sql: String,
         #[arg(long)]
         scope: Option<String>,
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
+        /// Bi-temporal read timestamp (epoch ms, duration ago, or `YYYY-MM-DD` / `YYYY-MM`).
+        #[arg(long)]
+        as_of: Option<String>,
     },
     /// Print raw L2 causal slice around an event_id.
     Slice {
@@ -251,6 +263,12 @@ pub enum Commands {
         /// Inline JSON Anchor with verifier and ref_json fields. Repeat up to 16 times.
         #[arg(long = "anchor", value_name = "SPEC")]
         anchors: Vec<String>,
+        /// Optional inclusive start of Bi-Temporal validity (epoch ms, duration ago, or `YYYY-MM-DD` / `YYYY-MM`).
+        #[arg(long)]
+        valid_from: Option<String>,
+        /// Optional exclusive end of Bi-Temporal validity (epoch ms, duration ago, or `YYYY-MM-DD` / `YYYY-MM`).
+        #[arg(long)]
+        valid_to: Option<String>,
         #[arg(long)]
         approve: bool,
         #[arg(long)]
@@ -354,7 +372,7 @@ pub enum Commands {
     },
     /// Verify SQLite WAL integrity, FTS5 sync, and scoped view health.
     Doctor,
-    /// Run the M4a 6-tool MCP JSON-RPC 2.0 stdio server.
+    /// Run the M4b 6-tool MCP JSON-RPC 2.0 stdio server.
     Mcp,
 }
 
@@ -676,6 +694,9 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             until,
             sort,
             mmr,
+            as_of,
+            include_historical,
+            no_links,
         } => {
             let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
             commands::cmd_search(
@@ -692,6 +713,9 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                     until,
                     sort_by: sort.into(),
                     mmr_mode: mmr.into(),
+                    as_of,
+                    include_historical,
+                    expand_links: !no_links,
                 },
             )
         }
@@ -699,9 +723,10 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             sql,
             scope,
             extra_roots,
+            as_of,
         } => {
             let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
-            commands::cmd_query(&mut env, binding, sql)
+            commands::cmd_query(&mut env, binding, sql, as_of)
         }
         Commands::Slice {
             event_id,
@@ -731,6 +756,8 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             corrects,
             source_ids,
             anchors,
+            valid_from,
+            valid_to,
             approve,
             reason,
         } => {
@@ -750,6 +777,8 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                     corrects: cor_id,
                     source_ids,
                     anchors,
+                    valid_from,
+                    valid_to,
                     approve,
                     reason,
                 },

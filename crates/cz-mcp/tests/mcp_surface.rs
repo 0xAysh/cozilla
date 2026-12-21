@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use cz_coding::{CodingHarness, GateRequest, coding_kernel_config};
 use cz_core::{
-    AnchorInput, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, FinalizeTurnRequest,
+    AnchorInput, AuthorId, ChannelName, Clock, EnsureScopeRequest, EpochMs, FinalizeTurnRequest,
     IngestRequest, ItemStatus, Kernel, OsWorkspaceFs, RequestContext, SaveItemRequest,
     ScopeChainRequest, ScopeId, SessionId, TraceId, WorkspaceFs, WorkspaceRoot,
 };
@@ -1330,5 +1330,513 @@ fn mcp_memory_search_rejects_bad_temporal_args_as_invalid_input() {
             serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
                 .unwrap();
         assert_eq!(body["code"], "ERR_INVALID_INPUT", "{label}");
+    }
+}
+
+// ============================================================================
+// M4b: Bi-Temporal, Scoped Links, RecallReranker & SimilarItemLookup
+// ============================================================================
+
+#[test]
+fn mcp_m4b_schemas_advertise_bitemporal_links_and_keep_6_tools() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:m4bsch", None);
+    let list = call_rpc(
+        &server,
+        json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}}),
+    );
+    let tools = list["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 6);
+
+    let search = &tools[0];
+    assert_eq!(search["name"], "memory_search");
+    let sprops = &search["inputSchema"]["properties"];
+    assert_eq!(sprops["as_of"]["type"], "integer");
+    assert_eq!(sprops["as_of"]["minimum"], 0);
+    assert_eq!(sprops["include_historical"]["type"], "boolean");
+    assert_eq!(sprops["include_historical"]["default"], false);
+    assert_eq!(sprops["expand_links"]["type"], "boolean");
+    assert_eq!(sprops["expand_links"]["default"], true);
+    assert_eq!(search["inputSchema"]["additionalProperties"], json!(false));
+
+    let save = &tools[2];
+    assert_eq!(save["name"], "memory_save");
+    let vprops = &save["inputSchema"]["properties"];
+    assert_eq!(vprops["valid_from"]["type"], "integer");
+    assert_eq!(vprops["valid_from"]["minimum"], 0);
+    assert_eq!(vprops["valid_to"]["type"], "integer");
+    assert_eq!(vprops["valid_to"]["minimum"], 0);
+    assert_eq!(save["inputSchema"]["additionalProperties"], json!(false));
+
+    let query = &tools[5];
+    assert_eq!(query["name"], "memory_query");
+    assert!(
+        query["description"]
+            .as_str()
+            .unwrap()
+            .contains("scoped_links"),
+        "memory_query description should mention scoped_links: {}",
+        query["description"]
+    );
+    assert_eq!(
+        query["inputSchema"]["properties"]["as_of"]["type"],
+        "integer"
+    );
+    assert_eq!(query["inputSchema"]["properties"]["as_of"]["minimum"], 0);
+    assert_eq!(query["inputSchema"]["additionalProperties"], json!(false));
+}
+
+#[test]
+fn mcp_memory_search_bitemporal_expand_links_and_reranker_wire_shape() {
+    use cz_core::{
+        KernelError, LinkInput, RecallReranker, RerankCandidate, RerankScore, UpsertLinksRequest,
+    };
+
+    struct BoostingReranker {
+        target_id: String,
+    }
+    impl RecallReranker for BoostingReranker {
+        fn rerank(
+            &self,
+            _query: &str,
+            candidates: &[RerankCandidate],
+        ) -> Result<Vec<RerankScore>, KernelError> {
+            Ok(candidates
+                .iter()
+                .map(|c| RerankScore {
+                    id: c.id.clone(),
+                    relevance: if c.id == self.target_id { 0.99 } else { 0.05 },
+                })
+                .collect())
+        }
+    }
+
+    struct EmptyReranker;
+    impl RecallReranker for EmptyReranker {
+        fn rerank(
+            &self,
+            _query: &str,
+            _candidates: &[RerankCandidate],
+        ) -> Result<Vec<RerankScore>, KernelError> {
+            Ok(Vec::new())
+        }
+    }
+
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:m4bs").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let now = kernel.clock().now_ms().0;
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_m4bs").unwrap()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let server = McpServer::new(&kernel, ctx.clone()).unwrap();
+
+    // Save historical (expired) item + current seed item + linked neighbor item (without query term).
+    let historical = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope": "repo:m4bs",
+            "kind": "fact",
+            "title": "orionMode legacy setting",
+            "body": "orionMode used v1 protocol",
+            "valid_from": now - 10_000,
+            "valid_to": now - 1_000
+        }),
+    );
+    let hist_id = historical["item"]["id"].as_str().unwrap().to_owned();
+
+    let seed = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope": "repo:m4bs",
+            "kind": "fact",
+            "title": "orionMode current setting",
+            "body": "orionMode uses v2 protocol",
+            "valid_from": now - 1_000
+        }),
+    );
+    let seed_id = seed["item"]["id"].as_str().unwrap().to_owned();
+
+    let neighbor = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope": "repo:m4bs",
+            "kind": "fact",
+            "title": "fallback circuit breaker",
+            "body": "Unrelated wording but linked neighbor"
+        }),
+    );
+    let neighbor_id = neighbor["item"]["id"].as_str().unwrap().to_owned();
+
+    let non_matching_boost = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope": "repo:m4bs",
+            "kind": "fact",
+            "title": "orionMode boost target",
+            "body": "Candidate reranked to top"
+        }),
+    );
+    let boost_id = non_matching_boost["item"]["id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    kernel
+        .upsert_links(UpsertLinksRequest {
+            ctx: ctx.clone(),
+            scope_id: scope.clone(),
+            links: vec![LinkInput {
+                src_id: seed_id.clone(),
+                rel: "depends_on".to_owned(),
+                dst_id: neighbor_id.clone(),
+                weight: 1.0,
+                meta: json!({}),
+            }],
+        })
+        .unwrap();
+
+    // Default current truth hides expired historical item and omits `reranked`.
+    let current = call_tool(
+        &server,
+        "memory_search",
+        json!({"scope": "repo:m4bs", "query": "orionMode", "verify_anchors": false}),
+    );
+    assert!(current.get("reranked").is_none());
+    let current_ids = hit_ids(&current);
+    assert!(current_ids.contains(&seed_id));
+    assert!(!current_ids.contains(&hist_id));
+    assert!(
+        current_ids.contains(&neighbor_id),
+        "1-hop link expansion should include neighbor"
+    );
+
+    // expand_links = false drops the neighbor.
+    let no_links = call_tool(
+        &server,
+        "memory_search",
+        json!({"scope": "repo:m4bs", "query": "orionMode", "expand_links": false, "verify_anchors": false}),
+    );
+    assert!(!hit_ids(&no_links).contains(&neighbor_id));
+
+    // include_historical = true reveals the expired item.
+    let with_hist = call_tool(
+        &server,
+        "memory_search",
+        json!({"scope": "repo:m4bs", "query": "orionMode", "include_historical": true, "verify_anchors": false}),
+    );
+    assert!(hit_ids(&with_hist).contains(&hist_id));
+
+    // as_of in the historical window returns historical, excludes future seed.
+    let past = call_tool(
+        &server,
+        "memory_search",
+        json!({"scope": "repo:m4bs", "query": "orionMode", "as_of": now - 5_000, "verify_anchors": false}),
+    );
+    let past_ids = hit_ids(&past);
+    assert!(past_ids.contains(&hist_id));
+    assert!(!past_ids.contains(&seed_id));
+
+    // Negative as_of rejected.
+    let neg = call_rpc(
+        &server,
+        json!({
+            "jsonrpc": "2.0", "id": 9, "method": "tools/call",
+            "params": {"name": "memory_search", "arguments": {"scope": "repo:m4bs", "query": "orionMode", "as_of": -1}}
+        }),
+    );
+    assert_eq!(neg["result"]["isError"], json!(true));
+    let neg_err: Value =
+        serde_json::from_str(neg["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert_eq!(neg_err["code"], "ERR_INVALID_INPUT");
+
+    // Empty reranker leaves `reranked` omitted.
+    let empty_rerank_server = McpServer::new(&kernel, ctx.clone())
+        .unwrap()
+        .with_reranker(Some(Arc::new(EmptyReranker)));
+    let unreranked = call_tool(
+        &empty_rerank_server,
+        "memory_search",
+        json!({"scope": "repo:m4bs", "query": "orionMode", "verify_anchors": false}),
+    );
+    assert!(unreranked.get("reranked").is_none());
+
+    // Active reranker sets `reranked: true` and reorders target to the top.
+    let rerank_server = McpServer::new(&kernel, ctx)
+        .unwrap()
+        .with_reranker(Some(Arc::new(BoostingReranker {
+            target_id: boost_id.clone(),
+        })));
+    let reranked = call_tool(
+        &rerank_server,
+        "memory_search",
+        json!({"scope": "repo:m4bs", "query": "orionMode", "verify_anchors": false}),
+    );
+    assert_eq!(reranked["reranked"], json!(true));
+    assert_eq!(hit_ids(&reranked)[0], boost_id);
+}
+
+#[test]
+fn mcp_memory_save_bitemporal_validation_and_similar_item_lookup_merge() {
+    use cz_core::{ItemId, SimilarItemHit};
+    use cz_mcp::{SimilarItemHints, SimilarItemLookup};
+
+    struct FixedSimilarLookup {
+        hits: Vec<SimilarItemHit>,
+        warning: Option<String>,
+        seen_query: Arc<Mutex<Option<String>>>,
+        seen_excludes: Arc<Mutex<Vec<String>>>,
+    }
+    impl SimilarItemLookup<SimClock, SimWorkspaceFs, SimEntropy> for FixedSimilarLookup {
+        fn similar_active(
+            &self,
+            _kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>,
+            _ctx: &RequestContext,
+            _scope_chain: &ScopeChainRequest,
+            text: &str,
+            exclude_ids: &[&ItemId],
+        ) -> SimilarItemHints {
+            *self.seen_query.lock().unwrap() = Some(text.to_owned());
+            *self.seen_excludes.lock().unwrap() = exclude_ids
+                .iter()
+                .map(|id| id.as_str().to_owned())
+                .collect();
+            SimilarItemHints {
+                items: self.hits.clone(),
+                warning: self.warning.clone(),
+            }
+        }
+    }
+
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:m4bsave").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_m4bsave").unwrap()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let plain_server = McpServer::new(&kernel, ctx.clone()).unwrap();
+
+    // Negative and inverted valid_from/valid_to rejected.
+    for args in [
+        json!({"scope": "repo:m4bsave", "kind": "fact", "title": "bad1", "body": "b", "valid_from": -1}),
+        json!({"scope": "repo:m4bsave", "kind": "fact", "title": "bad2", "body": "b", "valid_to": -1}),
+        json!({"scope": "repo:m4bsave", "kind": "fact", "title": "bad3", "body": "b", "valid_from": 100, "valid_to": 100}),
+        json!({"scope": "repo:m4bsave", "kind": "fact", "title": "bad4", "body": "b", "valid_from": 200, "valid_to": 100}),
+    ] {
+        let resp = call_rpc(
+            &plain_server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "memory_save", "arguments": args}
+            }),
+        );
+        assert_eq!(resp["result"]["isError"], json!(true));
+        let err: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["code"], "ERR_INVALID_INPUT");
+    }
+
+    // Seed an item to supersede + 4 semantic candidates.
+    let old = call_tool(
+        &plain_server,
+        "memory_save",
+        json!({"scope": "repo:m4bsave", "kind": "fact", "title": "old retry rule", "body": "max 1 retry"}),
+    );
+    let old_id = ItemId::parse(old["item"]["id"].as_str().unwrap()).unwrap();
+    let sem_a = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAA").unwrap();
+    let sem_b = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAB").unwrap();
+    let sem_c = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAC").unwrap();
+    let sem_d = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAD").unwrap();
+
+    let mk_hit = |id: &ItemId, title: &str| SimilarItemHit {
+        item_id: id.clone(),
+        scope_id: scope.clone(),
+        kind: "fact".to_owned(),
+        title: title.to_owned(),
+    };
+    let seen_query = Arc::new(Mutex::new(None));
+    let seen_excludes = Arc::new(Mutex::new(Vec::new()));
+    let server = McpServer::new(&kernel, ctx)
+        .unwrap()
+        .with_similar_item_lookup(Some(Box::new(FixedSimilarLookup {
+            hits: vec![
+                mk_hit(&old_id, "Superseded must be excluded"),
+                mk_hit(&sem_a, "Semantic A"),
+                mk_hit(&sem_a, "Duplicate A"),
+                mk_hit(&sem_b, "Semantic B"),
+                mk_hit(&sem_c, "Semantic C"),
+                mk_hit(&sem_d, "Semantic D capped out"),
+            ],
+            warning: Some("vector index warm-up pending".to_owned()),
+            seen_query: Arc::clone(&seen_query),
+            seen_excludes: Arc::clone(&seen_excludes),
+        })));
+
+    let saved = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope": "repo:m4bsave",
+            "kind": "fact",
+            "title": "new retry rule",
+            "body": "max 2 retries",
+            "tags": "pgbouncer",
+            "supersedes_id": old_id.as_str(),
+            "valid_from": 1000,
+            "valid_to": 5000
+        }),
+    );
+    let saved_id = saved["item"]["id"].as_str().unwrap().to_owned();
+    assert_eq!(saved["item"]["valid_from"], 1000);
+    assert_eq!(saved["item"]["valid_to"], 5000);
+    assert_eq!(
+        seen_query.lock().unwrap().as_deref(),
+        Some("new retry rule\nmax 2 retries\npgbouncer")
+    );
+    let excludes = seen_excludes.lock().unwrap().clone();
+    assert!(excludes.contains(&saved_id));
+    assert!(excludes.contains(&old_id.as_str().to_owned()));
+
+    let sim: Vec<&str> = saved["similar_active"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["item_id"].as_str().unwrap())
+        .collect();
+    assert_eq!(sim.len(), 3, "similar_active must be capped at 3");
+    assert_eq!(sim, vec![sem_a.as_str(), sem_b.as_str(), sem_c.as_str()]);
+    assert!(
+        saved.get("warning").is_none(),
+        "warning must never leak into tool output"
+    );
+}
+
+#[test]
+fn mcp_memory_query_supports_scoped_links_as_of_and_denies_raw_tables() {
+    use cz_core::{LinkInput, UpsertLinksRequest};
+
+    let (_dir, kernel) = open_test_kernel();
+    let scope = ScopeId::parse("repo:m4bq").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let ctx = RequestContext::new(
+        Some(SessionId::parse("sess_m4bq").unwrap()),
+        AuthorId::parse("alice:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(scope.clone()),
+        None,
+    );
+    let server = McpServer::new(&kernel, ctx.clone()).unwrap();
+    let now = kernel.clock().now_ms().0;
+
+    let item = call_tool(
+        &server,
+        "memory_save",
+        json!({
+            "scope": "repo:m4bq",
+            "kind": "fact",
+            "title": "historical row",
+            "body": "valid in past",
+            "valid_from": now - 10_000,
+            "valid_to": now - 1_000
+        }),
+    );
+    let item_id = item["item"]["id"].as_str().unwrap().to_owned();
+    kernel
+        .upsert_links(UpsertLinksRequest {
+            ctx,
+            scope_id: scope,
+            links: vec![LinkInput {
+                src_id: item_id.clone(),
+                rel: "about".to_owned(),
+                dst_id: "entity:retry".to_owned(),
+                weight: 1.5,
+                meta: json!({}),
+            }],
+        })
+        .unwrap();
+
+    // scoped_links works (with as_of inside historical window so the item endpoint is visible).
+    let link_rows = call_tool(
+        &server,
+        "memory_query",
+        json!({
+            "scope": "repo:m4bq",
+            "as_of": now - 5_000,
+            "sql": "SELECT src_id, rel, dst_id FROM scoped_links"
+        }),
+    );
+    assert_eq!(link_rows["row_count"], 1);
+    assert_eq!(
+        link_rows["rows"][0],
+        json!([item_id, "about", "entity:retry"])
+    );
+
+    // scoped_items respects as_of.
+    let current_items = call_tool(
+        &server,
+        "memory_query",
+        json!({
+            "scope": "repo:m4bq",
+            "sql": "SELECT id FROM scoped_items"
+        }),
+    );
+    assert_eq!(current_items["row_count"], 0);
+    let past_items = call_tool(
+        &server,
+        "memory_query",
+        json!({
+            "scope": "repo:m4bq",
+            "as_of": now - 5_000,
+            "sql": "SELECT id FROM scoped_items"
+        }),
+    );
+    assert_eq!(past_items["row_count"], 1);
+
+    // Raw links and item_utility remain denied.
+    for sql in ["SELECT * FROM links", "SELECT * FROM item_utility"] {
+        let resp = call_rpc(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "id": 2, "method": "tools/call",
+                "params": {"name": "memory_query", "arguments": {"scope": "repo:m4bq", "sql": sql}}
+            }),
+        );
+        assert_eq!(resp["result"]["isError"], json!(true), "{sql}");
+        let err: Value =
+            serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+        assert_eq!(err["code"], "ERR_SANDBOX_DENIED", "{sql}");
     }
 }
