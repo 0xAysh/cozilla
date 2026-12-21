@@ -8,9 +8,9 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 | **`M1`** *(Done)* | Zero-Friction Setup (`mem init`), Canonical Auto-Binding & Missing-`Stop` Catch-Up | `v3` | Zero-config onboarding across repos, worktrees & non-project chats |
 | **`M2`** *(Done)* | Live Per-Worktree `Anchors`, `memory_verify`, `memory_resume` (5 MCP tools) & Local Connectors | `v3` | **Daily-Usable Solo Coding MVP** |
 | **`M3`** *(Done)* | Hybrid Whole-Record Semantic Recall (`change_log`, RRF fusion, `cz-embed`) & Scope-Local IDF | `v4` | **Competitive Paraphrase Recall** (local `$0` hybrid baseline) |
-| **`M4a`** *(Next)* | Trust, Taint, Sandboxed Read-Only SQL (`VS-06` `memory_query`) & Temporal/Adaptive Search (`VS-03`) | `v4` | **ASI06 Fortress + Closed-Loop SQL & Temporal Recall** (6 MCP tools, `$0` write cost) |
-| **`M4b`** | Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` 1-Hop Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility` | `v5` | **Frontier Local Retrieval** (`$0` API cost multi-hop, bi-temporal & reranked recall) |
-| **`M4c`** | Continual Learning Engine: Surprise-Gated 3-Strata Idle Curator, Auto-Supersession, Salience Decay & Cross-Scope Promotion | `v6` | **Self-Improving Low-Cost Memory** (canonical state, digests, playbooks, hard `$` caps) |
+| **`M4a`** *(Done)* | Trust, Taint, Sandboxed Read-Only SQL (`VS-06` `memory_query`) & Temporal/Adaptive Search (`VS-03`) | `v4` | **ASI06 Fortress + Closed-Loop SQL & Temporal Recall** (6 MCP tools, `$0` write cost) |
+| **`M4b`** *(Next)* | Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` 1-Hop Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility` | `v5` | **Frontier Local Retrieval** (`$0` API cost multi-hop, bi-temporal & reranked recall) |
+| **`M4c`** | Continual Learning Engine: 3-Tier SOTA Reasoning Dreaming (`Digest` / `DeepDream` / `PostMortem` / `REM Synthesis`), Trigger Cues, Auto-Supersession & Salience Decay | `v6` | **Self-Improving Continual Memory** (SOTA reasoning where it compounds, realistic `$` guardrails, `$0` local override) |
 | **`M5a`** | Advisory `Claims` (7/7 MCP tools), 4-Layer `Watchlist`, `memd` + Streamable HTTP MCP + Warm Cache/Idle Trigger & Channel Sidecars (`VS-04`) | `v7` | **Complete Multi-Agent & Multi-Channel Product** (Claude/Codex/T3/Devin + Slack/Discord/GitHub/Obsidian) |
 | **`M5b`** | Encrypted Delta Sync (`cz-sync`) & Verification Fortress (`ReferenceOracle`, DST, Fuzz, Mutants, 6-Arm Evals) (`VS-05`) | `v8` | **Release-Ready v1.0** (multi-device, formally verified, calibrated on real traces) |
 | **`Post-v1`** | OS Touch ID Confirmation & Conditional External Non-Rust SDK (`PV2-B`) | — | Explicitly deferred; non-blocking for v1 |
@@ -149,26 +149,29 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M4a` *(Next)* — Trust, Taint, Sandboxed Read-Only SQL (`VS-06`) & Temporal/Adaptive Search (`VS-03`)
+## `M4a` *(Done & Verified — Baseline `8d9e62b`)* — Trust, Taint, Sandboxed Read-Only SQL (`VS-06`) & Temporal/Adaptive Search (`VS-03`)
 
+- **Verified Baseline**: `563/563` fast workspace tests passing (`--locked`, `3` `slow_` tests skipped; incl. Codex cross-verification fixes on `8d9e62b`), schema `user_version = 4` (zero migration), `make check-boundary` green, 6 MCP tools live (`memory_query` added).
 - **Depends on**: `M3` (schema stays `v4` — zero migration required)
-- **Goal**: Complete the OWASP ASI06 / MINJA security & sandbox fortress AND unlock Cozilla's highest-leverage `$0`-write retrieval upgrades right away: C-level authorizer-sandboxed read-only SQL (`memory_query`, closing the multi-hop/aggregation/ordering gap), temporal & chronological search with query-adaptive MMR (`SRC-07`), and fixing `local_bm25.rs`'s single-scope `highlight()` scaling bottleneck.
+- **Goal**: Complete the OWASP ASI06 / MINJA security & sandbox fortress AND unlock Cozilla's highest-leverage `$0`-write retrieval upgrades right away: C-level authorizer-sandboxed read-only SQL (`memory_query`, closing the multi-hop/aggregation/ordering gap), temporal & chronological search with query-adaptive MMR (`SRC-07`), and replacing `local_bm25.rs`'s single-scope `highlight()` text-copy bottleneck with nonce-named `TEMP fts5vocab(instance)` tables.
 - **Required Reading**:
-  - [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08` `memory_query`, `CON-13`)
+  - [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-05` `Clock::monotonic_reader`, `CON-06`, `CON-08` `memory_query`, `CON-13`)
   - [02-STORAGE-AND-SANDBOX.md](02-STORAGE-AND-SANDBOX.md) (`STO-07`, `STO-08`, `SBX-01`..`SBX-05`)
   - [03-INGEST-AND-TAINT.md](03-INGEST-AND-TAINT.md) (`TNT-01`..`TNT-08`)
   - [04-SEARCH-GATE-AND-ZONES.md](04-SEARCH-GATE-AND-ZONES.md) (`SRC-06`, `SRC-07`)
   - [06-SURFACES-AND-DAEMON.md](06-SURFACES-AND-DAEMON.md) (`CLI-02`, `MCP-01`, `MCP-05`)
   - [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md) (`RT-01`..`RT-18`, `RT-20`, `RT-21`, `RT-23`, `RT-24`, `RT-27`, `RT-28`)
   - [docs/adr/0004-double-view-sqlite-authorizer-sandbox.md](../docs/adr/0004-double-view-sqlite-authorizer-sandbox.md)
-- **Requirements Covered**: `TNT-01`..`TNT-08`, `STO-07`, `CLI-02`, `SBX-02`..`SBX-04` (`VS-06`), `SRC-07`, `SRC-06` perf fix, `CON-08` (`memory_query` — 6 MCP tools), `RT-01`..`RT-18`, `RT-20`, `RT-21`, `RT-23`, `RT-24`, `RT-27`, `RT-28`.
+- **Requirements Covered**: `TNT-01`..`TNT-08`, `STO-07`, `CLI-02`, `SBX-02`..`SBX-04` (`VS-06`), `SRC-07`, `SRC-06` `fts5vocab` perf fix, `CON-08` (`memory_query` — 6 MCP tools), `RT-01`..`RT-18`, `RT-20`, `RT-21`, `RT-23`, `RT-24`, `RT-27`, `RT-28`.
 - **Owned Paths**:
-  - `crates/cz-core/src/{taint.rs,sandbox.rs,query_sql.rs,ingest.rs,items.rs,sessions.rs,scopes.rs,kernel.rs,search/{mod.rs,local_bm25.rs,mmr.rs},types/*.rs}`
-  - `crates/cz-coding/src/{search_hints.rs,harness.rs,lib.rs}` (deterministic `$0` date-range & aggregation hint parser)
-  - `crates/cz-mcp/src/{server.rs,tools.rs}` (6 advertised MCP tools adding `memory_query` + temporal/adaptive `memory_search` args)
-  - `crates/cz-cli/src/{approval.rs,commands/*.rs,hooks.rs}` (`mem query`, `mem search --since/--until/--sort/--mmr`, `mem quarantine`, `mem session prune`, batch `mem approve`, `mem inbox --include-tainted`)
+  - `crates/cz-core/src/{taint.rs,sandbox.rs,query_sql.rs,seams.rs,os_adapters.rs,items.rs,tombstones.rs,traces.rs,recall.rs,kernel.rs,lib.rs,search/{mod.rs,external.rs,local_bm25.rs,local_bm25/tests.rs,mmr.rs},types/{config.rs,mod.rs,ops.rs,trace.rs}}`
+  - `crates/cz-coding/src/{search_hints.rs,anchors/scoring.rs,harness.rs,lib.rs}` (deterministic `$0` date-range & aggregation hint parser)
+  - `crates/cz-mcp/src/{lib.rs,server.rs,tools.rs}` (6 advertised MCP tools adding `memory_query` + temporal/adaptive `memory_search` args)
+  - `crates/cz-cli/src/{approval.rs,commands/mod.rs,hooks.rs,io.rs,lib.rs,mcp.rs}` (`mem query`, `mem search --since/--until/--sort/--mmr`, `mem quarantine`, `mem session prune`, batch `mem approve`, `mem inbox --include-tainted`)
   - `crates/cz-core/tests/{taint_and_governance.rs,sql_sandbox_redteam.rs,temporal_search.rs}`
-  - `crates/cz-cli/tests/approval_redteam.rs`
+  - `crates/cz-coding/tests/temporal_search_coding.rs`
+  - `crates/cz-cli/tests/{approval_redteam.rs,cli_search_temporal.rs}`
+  - `crates/cz-mcp/tests/mcp_surface.rs` and `crates/cz-testkit/src/sim_clock.rs`
 - **Verification Commands**:
   - `make check-fast`
   - `cargo test -p cz-core --test taint_and_governance --locked`
@@ -176,16 +179,16 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - `cargo test -p cz-core --test temporal_search --locked`
   - `cargo test -p cz-cli --test approval_redteam --locked`
 - **Exhaustive Completion Criteria**:
-  - [ ] `ChannelTrustPolicy` (`TNT-01`, incl. `discord`/`slack`/`telegram`/`github-pr` default `tainted` + `trusted_authors` lift to `provisional`), TTY-gated `cli` vs `cli-unattended`, and default-taint `ToolTaintPolicy` (`TNT-08`) live in tested Rust.
-  - [ ] `session_state.tainted` persists across fresh `Kernel::open` restarts (`RT-16`), forces subsequent Events and Items to `tainted` (`RT-23`), survives `gc_ephemeral_scopes` (`RT-27`), and clears/prunes ONLY via `HumanApproval` (`RT-21`).
-  - [ ] Blast-radius Case B governance (`TNT-05`), `corrects_id` visibility-filtered `dependent_item_ids` (`RT-28`), `quarantine_item` cascade ripple + supersession protection (`TNT-07`), and `change_log` quarantine vector eviction all pass.
-  - [ ] `Kernel::query_sql`, `mem query`, and MCP `memory_query` (6th MCP tool) enforce `SBX-02`..`SBX-04` (`sqlite3_set_authorizer`, `500 ms` `progress_handler`, `<= 50` rows, `<= 16 KiB` JSON, zero `<nonce>` leak, zero `unsafe`) and pass every red-team test `RT-01`..`RT-14` and `RT-20`.
-  - [ ] `SearchRequest` / `memory_search` support `since`, `until`, `sort_by = Chronological`, and `mmr_mode = Auto | On | Off` (`SRC-07`), and `local_bm25.rs` eliminates per-phrase `highlight()` full-text copying while preserving `0.0` sibling-Scope drift (`RT-43b`) and passing `mem replay` + all prior golden fixtures.
-  - [ ] Every red-team test `RT-01`..`RT-18`, `RT-20`, `RT-21`, `RT-23`, `RT-24`, `RT-27`, `RT-28` passes green.
+  - [x] `ChannelTrustPolicy` (`TNT-01`, incl. `discord`/`slack`/`telegram`/`github-pr` default `tainted` + `trusted_authors` lift to `provisional`), TTY-gated `cli` vs `cli-unattended`, and default-taint `ToolTaintPolicy` (`TNT-08`, fail-closed on pathless file tools and case-insensitive excluded directories) live in tested Rust.
+  - [x] `session_state.tainted` persists across fresh `Kernel::open` restarts (`RT-16`), forces subsequent Events and Items to `tainted` (`RT-23`), survives `gc_ephemeral_scopes` (`RT-27`), and clears/prunes ONLY via `HumanApproval` (`RT-21`).
+  - [x] Blast-radius Case B governance (`TNT-05`), `corrects_id` visibility-filtered `dependent_item_ids` (`RT-28`), `quarantine_item` cascade ripple + supersession protection + preservation of already-retired echo copies (`TNT-07`), and `change_log` quarantine vector eviction all pass.
+  - [x] `Kernel::query_sql`, `mem query`, and MCP `memory_query` (6th MCP tool) enforce `SBX-02`..`SBX-04` (`sqlite3_set_authorizer`, `500 ms` `progress_handler` via `Clock::monotonic_reader`, nonce-spelling guard, `<= 50` rows, complete serialized JSON `<= 16,384` UTF-8 bytes under `verify_invariant!`, zero `<nonce>` leak, zero `unsafe`) and pass every red-team test `RT-01`..`RT-14` and `RT-20`.
+  - [x] `SearchRequest` / `memory_search` support `since`, `until`, `sort_by = Chronological`, and `mmr_mode = Auto | On | Off` (`SRC-07`), and `local_bm25.rs` uses nonce-named `TEMP fts5vocab(instance)` tables (with `highlight()` fallback on 32 KiB multibyte UTF-8 clips) preserving bit-identical scores, `0.0` sibling-Scope drift (`RT-43b`), `mem replay`, and all prior golden fixtures.
+  - [x] Every red-team test `RT-01`..`RT-18`, `RT-20`, `RT-21`, `RT-23`, `RT-24`, `RT-27`, `RT-28` passes green.
 
 ---
 
-## `M4b` — Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility`
+## `M4b` *(Next)* — Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility`
 
 - **Depends on**: `M4a`
 - **Goal**: Close the remaining `$0`-API-cost retrieval accuracy gaps (multi-hop entity bridging, historical vs. current state, long-Event truncation, RRF lexical dilution, and local reranking) and lay the exact storage foundation (`v5`: Bi-Temporal `Items`, Scoped `Links`, `item_utility`) that `M4c`'s Continual Learning Engine builds on.
@@ -221,20 +224,20 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M4c` — Continual Learning Engine: Surprise-Gated 3-Strata Idle Curator, Auto-Supersession & Low-Cost Consolidation → *Self-Improving Memory Checkpoint*
+## `M4c` — Continual Learning Engine: 3-Tier SOTA Reasoning Dreaming, REM Synthesis & Auto-Supersession → *Self-Improving Memory Checkpoint*
 
 - **Depends on**: `M4b`
-- **Goal**: Turn Cozilla into a true, ultra-low-cost continual learning system (`~$0.001–$0.003/session` prompt-cached batch or `$0.00` local Ollama) that automatically distills untainted L2 `Events` into Dated Session Digests, Bi-Temporal Canonical State `Items`, and Procedural Playbooks—cutting reader prompt tokens by `60–75%`, auto-resolving updates/contradictions, decaying dead weight, and promoting recurring cross-worktree lessons safely under `INV-01`/`INV-04`.
+- **Goal**: Turn Cozilla into a true continual learning system by routing targeted **SOTA reasoning compute** where it compounds across hundreds of future turns (write-once, read-100×): Tier 0 (`$0`) surprise gating, Tier 1 (cheap/local) mechanical Dated Session Digests & archive compression, and Tier 2 (SOTA frontier with medium–high reasoning, prompt caching, optional 50%-off Batch API, or `$0` local Ollama) for **High-Surprise Deep Dreaming** (causal root-cause playbooks, ruled-out paths, trigger-cue dreaming), **Failure/`hurt` Post-Mortems**, and periodic **REM Cross-Session Synthesis** (contradiction surgery & playbook merging) — with realistic configurable `$` guardrails, outcome-driven salience decay, cross-Scope promotion, and progressive L1-first packing cutting reader tokens `60–75%`.
 - **Required Reading**:
   - [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-02` §2.2 `v6`, `CON-06`, `CON-11`, `CON-13`)
   - [05-RESUME-AND-SIDECARS.md](05-RESUME-AND-SIDECARS.md) (`CUR-01`..`CUR-06`, `TRC-02b`, `TRC-03`)
   - [08-VERIFICATION-AND-EVALS.md](08-VERIFICATION-AND-EVALS.md) (`RT-45`, `Fixture 9`)
-- **Requirements Covered**: Schema `v6` (`curation_state`, `curation_budget_log`), `CUR-01`..`CUR-06`, `RT-45`, `Fixture 9`.
+- **Requirements Covered**: Schema `v6` (`curation_state`, `curation_budget_log` w/ `tier` + `reasoning_effort`), `CUR-01`..`CUR-06`, `RT-45`, `Fixture 9`.
 - **Owned Paths**:
-  - `Cargo.toml`, `Cargo.lock`, `crates/cz-cli/Cargo.toml` (add HTTP/TLS client dependency strictly to `cz-cli` for optional paid OpenAI-compatible curator backend alongside loopback Ollama; zero HTTP/TLS in `cz-core` or `cz-coding`)
+  - `Cargo.toml`, `Cargo.lock`, `crates/cz-cli/Cargo.toml` (add HTTP/TLS client dependency strictly to `cz-cli` for Tier 1/Tier 2 LLM backends + optional async Batch API alongside loopback Ollama; zero HTTP/TLS in `cz-core` or `cz-coding`)
   - `crates/cz-core/src/{schema.sql,curation.rs,scopes.rs,kernel.rs,types/*.rs}` (additive `v5 → v6` migration in `kernel.rs`, `read_curation_state`, `record_curation_run`, `curation_spend_since`, `list_child_scopes`, zero LLMs)
-  - `crates/cz-coding/src/{curate/{mod.rs,surprise.rs,strata.rs,promote.rs,budget.rs},salience.rs,harness.rs,lib.rs}` (deterministic `$0` surprise detector, 3-strata prompt/delta validator, auto-`supersedes_id`/`corrects_id` conflict linker accepting caller-injected `similar_active_hints`, ACT-R/FSRS salience decay, cross-scope promotion proposer, `mem replay` policy gate, progressive L1-first packing)
-  - `crates/cz-cli/src/{config.rs,lib.rs,commands/{mod.rs,curate.rs}}` (`mem curate [--scope <id>] [--include-children] [--dry-run] [--force] [--budget-usd <f>]` + pluggable local Ollama / OpenAI-compatible prompt-cached batch client + `cz-embed` conflict lookup strictly in `cz-cli`, keeping `cz-coding` zero-network and zero-`cz-embed` per `ENG-01`)
+  - `crates/cz-coding/src/{curate/{mod.rs,surprise.rs,strata.rs,rem.rs,promote.rs,budget.rs},salience.rs,harness.rs,lib.rs}` (deterministic `$0` surprise detector & tier router, 3-strata prompt/delta validator with trigger cues & ruled-out paths, REM cross-session synthesis & post-mortem batch builders, auto-`supersedes_id`/`corrects_id` conflict linker accepting caller-injected `similar_active_hints`, ACT-R/FSRS salience decay, cross-scope promotion proposer, `mem replay` policy gate, progressive L1-first packing)
+  - `crates/cz-cli/src/{config.rs,lib.rs,commands/{mod.rs,curate.rs}}` (`mem curate [--scope <id>] [--mode auto|digest|dream|rem|post-mortem] [--include-children] [--batch] [--dry-run] [--force] [--budget-usd <f>]` + tiered model/reasoning router + `cz-embed` conflict lookup strictly in `cz-cli`, keeping `cz-coding` zero-network and zero-`cz-embed` per `ENG-01`)
   - `crates/cz-coding/tests/{curator_safety.rs,golden_fixture_9.rs,snapshots/golden_fixture_9__*.snap}`
   - `crates/cz-core/tests/schema_migrations.rs`
 - **Verification Commands**:
@@ -243,11 +246,11 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - `cargo test -p cz-coding --test golden_fixture_9 --locked`
   - `cargo test -p cz-core --test schema_migrations --locked`
 - **Exhaustive Completion Criteria**:
-  - [ ] Additive `v5 → v6` migration preserves populated `v1`–`v5` stores and creates `curation_state` + `curation_budget_log`.
-  - [ ] `CodingHarness::detect_session_surprise` deterministically skips low-surprise routine sessions at `$0` (`0` LLM calls) and flags fail→pass arcs, explicit user corrections, repeated resource errors, and `hurt` feedback traces (`CUR-04`).
-  - [ ] Idle Curator (`CUR-01`..`CUR-03`) is opt-in (`false` by default), reads only untainted L2 `Events`, emits structured deltas across all 3 strata (`session_digest`, bi-temporal canonical state `Items` with auto-`supersedes_id`/`corrects_id` conflict checks, and `playbook`/`anti_pattern` + `links`) with mandatory `source_ids`, never mutates L2, never shadows `Trusted` items, and routes `pinned = 1` or `protected = 1` (`learnings:global`) promotions to `mem inbox` Quarantine (`RT-45`).
-  - [ ] Hard per-session and rolling-24h dollar/token caps fail closed (`ERR_BUDGET_EXCEEDED`) before any paid LLM call; local loopback Ollama runs at `$0.00` (`CUR-04`).
-  - [ ] Outcome utility + ACT-R/FSRS salience decay + cross-Scope promotion (`>= 2` independent `Origin Root`s) + replay-gated policy tuning (`CUR-05`, `CUR-06`) pass `Fixture 9`, `RT-45`, `mem replay`, and `make check-boundary` (zero network/LLM crates in `cz-core` or `cz-coding`).
+  - [ ] Additive `v5 → v6` migration preserves populated `v1`–`v5` stores and creates `curation_state` (incl. `last_rem_at`) + `curation_budget_log` (incl. `tier` and `reasoning_effort`).
+  - [ ] `CodingHarness::detect_session_surprise` deterministically skips low-surprise routine sessions at `$0` (`0` LLM calls) and routes fail→pass arcs, explicit user corrections, repeated resource errors, and `hurt` traces to `DeepDream` / `PostMortem` (`CUR-04`).
+  - [ ] 3-Tier Dreaming Engine (`CUR-01`..`CUR-03`) is opt-in (`false` by default), reads only untainted L2 `Events` / L1 `Items`, supports `Digest` (Tier 1), `DeepDream` (Tier 2 w/ causal abstraction, ruled-out paths, trigger-cue `tags`/`links`, bi-temporal `SUPERSEDE`/`CORRECT`), `PostMortem`, and `RemSynthesis` (contradiction surgery & playbook merging over `<= 200` L1 items/digests) with mandatory `source_ids`, never mutates L2, never shadows `Trusted` items, and routes `pinned = 1` or `protected = 1` (`learnings:global`) promotions to `mem inbox` Quarantine (`RT-45`).
+  - [ ] Configurable runaway-safety guardrails (defaults: `<= $0.50` Deep Dream / Post-Mortem, `<= $2.50` REM Synthesis, `<= $5.00` rolling 24h; optional 50%-off Batch API; `$0.00` local Ollama) fail closed (`ERR_BUDGET_EXCEEDED`) before any paid LLM call and log per-tier token/cost ROI telemetry (`CUR-04`).
+  - [ ] Outcome utility + ACT-R/FSRS salience decay + cross-Scope promotion (`>= 2` independent `Origin Root`s via `list_child_scopes`) + replay-gated policy tuning (`CUR-05`, `CUR-06`) pass `Fixture 9`, `RT-45`, `mem replay`, and `make check-boundary` (zero network/LLM crates in `cz-core` or `cz-coding`).
 
 ---
 
