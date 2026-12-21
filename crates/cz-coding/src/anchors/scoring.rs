@@ -11,6 +11,7 @@ use cz_core::{
 };
 
 use super::{ItemFreshness, verify_freshness};
+use crate::salience::{SalienceConfig, utility_salience_multiplier};
 
 /// Maximum anchored Items FS-verified per Gate, Zone 1, Search, or Resume call (`ANC-01`).
 pub(crate) const MAX_VERIFIED_ANCHORED_ITEMS: usize = 12;
@@ -245,18 +246,67 @@ fn apply_capped_verification<T: HasHit, C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(applied)
 }
 
+/// Multiply each visible `HitSource::Item` entry's score by its opt-in `item_utility` salience
+/// (`SRC-08b`, `TRC-02b`, `CUR-05`). Counters come from one scoped `Kernel::get_item_utility` read
+/// (current truth): Items it omits, and Events, keep their score. Preserves input order; returns
+/// whether any score changed.
+fn apply_utility_salience<T: HasHit, C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    entries: &mut [T],
+    config: &SalienceConfig,
+) -> Result<bool, KernelError> {
+    let item_ids: Vec<ItemId> = entries
+        .iter()
+        .map(HasHit::hit)
+        .filter(|h| h.source == HitSource::Item)
+        .filter_map(|h| ItemId::parse(h.id.clone()).ok())
+        .collect();
+    if item_ids.is_empty() {
+        return Ok(false);
+    }
+    let utilities = kernel.get_item_utility(ctx, scope_chain, &item_ids)?;
+    let now_ms = kernel.clock().now_ms();
+    let mut rescored = false;
+    for entry in entries.iter_mut() {
+        let hit = entry.hit_mut();
+        if hit.source != HitSource::Item {
+            continue;
+        }
+        let Some(utility) = ItemId::parse(hit.id.clone())
+            .ok()
+            .and_then(|id| utilities.get(&id))
+        else {
+            continue;
+        };
+        let mult = utility_salience_multiplier(utility, hit.trust_tier, now_ms, config);
+        if mult != 1.0 {
+            hit.score *= mult;
+            rescored = true;
+        }
+    }
+    Ok(rescored)
+}
+
 /// Gate Phase 2 anchor pass (`GAT-02`, `ANC-01`): capped verification in pre-anchor rank order,
-/// `Missing` and unverified anchored Items dropped, then re-rank by
-/// `(score DESC, scope_depth ASC, id ASC)`. Events and unanchored Items incur `0` FS calls.
+/// `Missing` and unverified anchored Items dropped, then (when `salience` is set) opt-in utility
+/// salience, then re-rank by `(score DESC, scope_depth ASC, id ASC)`. Events and unanchored Items
+/// incur `0` FS calls.
 pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
     scope_chain: &ScopeChainRequest,
     candidates: &mut Vec<RecallCandidate>,
+    salience: Option<&SalienceConfig>,
 ) -> Result<(), KernelError> {
     let applied =
         apply_capped_verification(kernel, ctx, scope_chain, candidates, MissingPolicy::Drop)?;
-    if applied.rescored || applied.dropped {
+    let salient = match salience {
+        Some(config) => apply_utility_salience(kernel, ctx, scope_chain, candidates, config)?,
+        None => false,
+    };
+    if applied.rescored || applied.dropped || salient {
         candidates.sort_by(|a, b| cmp_hit_rank(&a.hit, &b.hit));
     }
     Ok(())
@@ -264,32 +314,42 @@ pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
 
 /// Execute `Kernel::search` (or `Kernel::search_with_reranker` when `reranker` is supplied) and,
 /// when `req.verify_anchors` is `true`, apply capped live anchor verification to `HitSource::Item`
-/// hits in rank order (`SRC-03` item 5, `SRC-08b`, `CON-06`, `CON-08`), re-sorting only when a
-/// score changed so the kernel's MMR order is otherwise preserved.
+/// hits in rank order (`SRC-03` item 5, `SRC-08b`, `CON-06`, `CON-08`); when `salience` is set,
+/// then apply opt-in `item_utility` salience. Re-sorts only when a score changed and `sort_by` is
+/// `Relevance`, so the kernel's MMR (or chronological) order is otherwise preserved.
 pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     req: SearchRequest,
     reranker: Option<&dyn RecallReranker>,
+    salience: Option<&SalienceConfig>,
 ) -> Result<SearchResponse, KernelError> {
     let verify = req.verify_anchors;
     let sort_by = req.sort_by;
-    let verify_ctx = verify.then(|| (req.ctx.clone(), req.scope_chain.clone()));
+    let post_ctx =
+        (verify || salience.is_some()).then(|| (req.ctx.clone(), req.scope_chain.clone()));
 
     let mut resp = kernel.search_with_reranker(req, reranker)?;
-    let Some((ctx, scope_chain)) = verify_ctx else {
+    let Some((ctx, scope_chain)) = post_ctx else {
         return Ok(resp);
     };
-    let applied = apply_capped_verification(
-        kernel,
-        &ctx,
-        &scope_chain,
-        &mut resp.hits,
-        MissingPolicy::Demote,
-    )?;
-    if applied.rescored && sort_by == SearchSortOrder::Relevance {
+    let mut rescored = false;
+    if verify {
+        let applied = apply_capped_verification(
+            kernel,
+            &ctx,
+            &scope_chain,
+            &mut resp.hits,
+            MissingPolicy::Demote,
+        )?;
+        rescored |= applied.rescored;
+    }
+    if let Some(config) = salience {
+        rescored |= apply_utility_salience(kernel, &ctx, &scope_chain, &mut resp.hits, config)?;
+    }
+    if rescored && sort_by == SearchSortOrder::Relevance {
         resp.hits.sort_by(cmp_hit_rank);
     }
-    // `Chronological` keeps the Kernel's `(timestamp_ms ASC, id ASC)` order: verification adjusts
-    // scores and badges only (`SRC-07`).
+    // `Chronological` keeps the Kernel's `(timestamp_ms ASC, id ASC)` order: verification and
+    // salience adjust scores and badges only (`SRC-07`).
     Ok(resp)
 }

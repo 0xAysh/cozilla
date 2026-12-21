@@ -10,6 +10,7 @@ mod harness;
 mod policy;
 mod replay;
 mod resume;
+mod salience;
 mod search_hints;
 mod similar;
 mod types;
@@ -19,6 +20,7 @@ pub use harness::CodingHarness;
 pub use policy::{
     apply_coding_policy, coding_echo_markers, coding_kernel_config, coding_scoring_profile,
 };
+pub use salience::{SalienceConfig, utility_salience_multiplier};
 pub use search_hints::{DateRangeHint, parse_date_range_hint};
 pub use similar::merge_similar_active;
 pub use types::{

@@ -17,6 +17,7 @@ use cz_core::{
 };
 
 use crate::anchors;
+use crate::salience::SalienceConfig;
 use crate::types::{GatePolicy, GateRequest, GateResponse};
 use crate::zones::{MAX_CONFLICT_RETRIES, Zone1Plan, prepare_zone1};
 
@@ -306,6 +307,7 @@ impl StagedGate {
 fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     policy: &GatePolicy,
+    salience: Option<&SalienceConfig>,
     req: &GateRequest,
 ) -> Result<StagedGate, KernelError> {
     // 1. Zone 1 warm-verify or recompile from scoped reads.
@@ -325,7 +327,8 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 
     // Fetch up to 50 candidates so live anchor verification covers the top `<= 12` Item
-    // candidates (`ANC-01`), then drop `Missing` items, re-rank, and truncate to the top 10
+    // candidates (`ANC-01`), then drop `Missing` items, apply opt-in utility salience
+    // (`SRC-08b`), re-rank, and truncate to the top 10
     // shared with `traces.candidates_json` so live Gate and offline `mem replay` always agree.
     let retrieved = kernel.retrieve_recall_candidates(RecallCandidatesRequest {
         ctx: req.ctx.clone(),
@@ -341,7 +344,13 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
         external_candidates: req.external_candidates.clone(),
     })?;
     let mut candidates: Vec<RecallCandidate> = retrieved.candidates;
-    anchors::apply_gate_anchors(kernel, &req.ctx, &req.scope_chain, &mut candidates)?;
+    anchors::apply_gate_anchors(
+        kernel,
+        &req.ctx,
+        &req.scope_chain,
+        &mut candidates,
+        salience,
+    )?;
     candidates.truncate(TRACE_TOP_CANDIDATES);
     let primary_scope = retrieved
         .resolved_scopes
@@ -453,15 +462,27 @@ fn stage_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     })
 }
 
-/// Execute the Gate: Phase A reads, then `commit_recall` with the `CON-06` retry loop.
-pub(crate) fn run_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
+/// Execute the Gate: Phase A reads (with opt-in utility salience when `salience` is set,
+/// `SRC-08b`), then `commit_recall` with the `CON-06` retry loop.
+pub(crate) fn run_gate_with_salience<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    policy: &GatePolicy,
+    salience: Option<&SalienceConfig>,
+    req: &GateRequest,
+) -> Result<GateResponse, KernelError> {
+    run_gate_attempts(kernel, policy, salience, req, |_, commit_req| {
+        kernel.commit_recall(commit_req)
+    })
+}
+
+/// [`run_gate_with_salience`] without utility salience (the harness default).
+#[cfg(test)]
+fn run_gate<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     policy: &GatePolicy,
     req: &GateRequest,
 ) -> Result<GateResponse, KernelError> {
-    run_gate_attempts(kernel, policy, req, |_, commit_req| {
-        kernel.commit_recall(commit_req)
-    })
+    run_gate_with_salience(kernel, policy, None, req)
 }
 
 /// Test-only seam between Phase A and commit: `hook(attempt, &request)` may mutate the store
@@ -479,11 +500,12 @@ where
     E: Entropy,
     Hook: FnMut(usize, &CommitRecallRequest) -> Option<KernelError>,
 {
-    run_gate_attempts(kernel, policy, req, |attempt, commit_req| {
-        match hook(attempt, &commit_req) {
-            Some(err) => Err(err),
-            None => kernel.commit_recall(commit_req),
-        }
+    run_gate_attempts(kernel, policy, None, req, |attempt, commit_req| match hook(
+        attempt,
+        &commit_req,
+    ) {
+        Some(err) => Err(err),
+        None => kernel.commit_recall(commit_req),
     })
 }
 
@@ -497,6 +519,7 @@ where
 fn run_gate_attempts<C, F, E, Commit>(
     kernel: &Kernel<C, F, E>,
     policy: &GatePolicy,
+    salience: Option<&SalienceConfig>,
     req: &GateRequest,
     mut commit: Commit,
 ) -> Result<GateResponse, KernelError>
@@ -509,7 +532,7 @@ where
     let start_us = kernel.clock().monotonic_us();
     let mut attempt = 0;
     loop {
-        let staged = stage_gate(kernel, policy, req)?;
+        let staged = stage_gate(kernel, policy, salience, req)?;
         match commit(attempt, staged.commit_request(req, start_us)) {
             Ok(receipt) => {
                 verify_invariant!(

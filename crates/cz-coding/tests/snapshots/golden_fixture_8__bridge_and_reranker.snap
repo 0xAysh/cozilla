@@ -1,0 +1,112 @@
+---
+source: crates/cz-coding/tests/golden_fixture_8.rs
+expression: w.aliases.redact(&outcomes)
+---
+[
+  {
+    "case": "expand_links=false",
+    "reranked": false,
+    "hits": [
+      {
+        "id": "<ev:helios_outage>",
+        "score": 0.6424,
+        "bm25_norm": 0.4874
+      }
+    ]
+  },
+  {
+    "case": "expand_links=true",
+    "reranked": false,
+    "hits": [
+      {
+        "id": "<ev:helios_outage>",
+        "score": 0.6424,
+        "bm25_norm": 0.4874
+      },
+      {
+        "id": "<it:drain_runbook>",
+        "score": 0.4762,
+        "bm25_norm": 0.2437
+      },
+      {
+        "id": "<ev:pgbouncer_tuning>",
+        "score": 0.2231,
+        "bm25_norm": 0.1218
+      }
+    ]
+  },
+  {
+    "case": "expand_links=true+stub_reranker",
+    "reranked": true,
+    "hits": [
+      {
+        "id": "<ev:pgbouncer_tuning>",
+        "score": 1.1,
+        "bm25_norm": 0.1218
+      },
+      {
+        "id": "<ev:helios_outage>",
+        "score": 0.55,
+        "bm25_norm": 0.4874
+      },
+      {
+        "id": "<it:drain_runbook>",
+        "score": 0.38,
+        "bm25_norm": 0.2437
+      }
+    ]
+  },
+  {
+    "case": "exact_floor:port 8443",
+    "reranked": false,
+    "hits": [
+      {
+        "id": "<it:gateway_8443>",
+        "score": 0.4013,
+        "bm25_norm": 0.2521
+      },
+      {
+        "id": "<it:semantic_only>",
+        "score": 0.4013,
+        "bm25_norm": 0.675
+      }
+    ]
+  },
+  {
+    "case": "exact_floor:status 429",
+    "reranked": false,
+    "hits": [
+      {
+        "id": "<it:limiter_429>",
+        "score": 0.4256,
+        "bm25_norm": 0.2927
+      },
+      {
+        "id": "<it:semantic_only>",
+        "score": 0.4256,
+        "bm25_norm": 0.675
+      }
+    ]
+  },
+  {
+    "case": "exact_floor:pool_size",
+    "reranked": false,
+    "hits": [
+      {
+        "id": "<it:pooler_pool_size>",
+        "score": 0.5986,
+        "bm25_norm": 0.581
+      },
+      {
+        "id": "<it:semantic_only>",
+        "score": 0.5986,
+        "bm25_norm": 0.675
+      },
+      {
+        "id": "<it:gateway_8443>",
+        "score": 0.3894,
+        "bm25_norm": 0.2323
+      }
+    ]
+  }
+]

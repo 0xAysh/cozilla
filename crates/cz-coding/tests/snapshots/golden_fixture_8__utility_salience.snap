@@ -1,0 +1,200 @@
+---
+source: crates/cz-coding/tests/golden_fixture_8.rs
+expression: "w.aliases.redact(&SalienceReport\n{\n    counters, samples, gate_off_emitted:\n    w.aliases.aliases_of(gate_off.emitted_ids.iter().map(String::as_str)),\n    gate_off_candidates, gate_on_emitted:\n    w.aliases.aliases_of(gate_on.emitted_ids.iter().map(String::as_str)),\n    gate_on_candidates,\n})"
+---
+{
+  "counters": [
+    {
+      "id": "<it:useful_singleflight>",
+      "trust": "trusted",
+      "shown": 3,
+      "cited": 3,
+      "helped": 3,
+      "hurt": 0
+    },
+    {
+      "id": "<it:hurt_jitter>",
+      "trust": "trusted",
+      "shown": 1,
+      "cited": 0,
+      "helped": 0,
+      "hurt": 1
+    },
+    {
+      "id": "<it:ignored_dashboard>",
+      "trust": "trusted",
+      "shown": 5,
+      "cited": 0,
+      "helped": 0,
+      "hurt": 0
+    },
+    {
+      "id": "<it:unobserved_sizing>",
+      "trust": "trusted",
+      "shown": 0,
+      "cited": 0,
+      "helped": 0,
+      "hurt": 0
+    },
+    {
+      "id": "<it:provisional_hurt_bypass>",
+      "trust": "provisional",
+      "shown": 1,
+      "cited": 0,
+      "helped": 0,
+      "hurt": 1
+    }
+  ],
+  "samples": [
+    {
+      "elapsed_days": 0,
+      "multipliers": {
+        "<it:hurt_jitter>": 0.842,
+        "<it:ignored_dashboard>": 0.9052,
+        "<it:provisional_hurt_bypass>": 0.6839,
+        "<it:unobserved_sizing>": 1.0,
+        "<it:useful_singleflight>": 1.2376
+      },
+      "ranking_off": [
+        "<it:ignored_dashboard>",
+        "<it:hurt_jitter>",
+        "<it:unobserved_sizing>",
+        "<it:useful_singleflight>",
+        "<it:provisional_hurt_bypass>"
+      ],
+      "ranking_on": [
+        "<it:useful_singleflight>",
+        "<it:unobserved_sizing>",
+        "<it:ignored_dashboard>",
+        "<it:hurt_jitter>",
+        "<it:provisional_hurt_bypass>"
+      ]
+    },
+    {
+      "elapsed_days": 7,
+      "multipliers": {
+        "<it:hurt_jitter>": 0.842,
+        "<it:ignored_dashboard>": 0.933,
+        "<it:provisional_hurt_bypass>": 0.6839,
+        "<it:unobserved_sizing>": 1.0,
+        "<it:useful_singleflight>": 1.2367
+      },
+      "ranking_off": [
+        "<it:ignored_dashboard>",
+        "<it:hurt_jitter>",
+        "<it:unobserved_sizing>",
+        "<it:useful_singleflight>",
+        "<it:provisional_hurt_bypass>"
+      ],
+      "ranking_on": [
+        "<it:useful_singleflight>",
+        "<it:unobserved_sizing>",
+        "<it:ignored_dashboard>",
+        "<it:hurt_jitter>",
+        "<it:provisional_hurt_bypass>"
+      ]
+    },
+    {
+      "elapsed_days": 90,
+      "multipliers": {
+        "<it:hurt_jitter>": 0.842,
+        "<it:ignored_dashboard>": 0.9989,
+        "<it:provisional_hurt_bypass>": 0.6839,
+        "<it:unobserved_sizing>": 1.0,
+        "<it:useful_singleflight>": 1.2271
+      },
+      "ranking_off": [
+        "<it:ignored_dashboard>",
+        "<it:hurt_jitter>",
+        "<it:unobserved_sizing>",
+        "<it:useful_singleflight>",
+        "<it:provisional_hurt_bypass>"
+      ],
+      "ranking_on": [
+        "<it:useful_singleflight>",
+        "<it:ignored_dashboard>",
+        "<it:unobserved_sizing>",
+        "<it:hurt_jitter>",
+        "<it:provisional_hurt_bypass>"
+      ]
+    },
+    {
+      "elapsed_days": 365,
+      "multipliers": {
+        "<it:hurt_jitter>": 0.842,
+        "<it:ignored_dashboard>": 1.0,
+        "<it:provisional_hurt_bypass>": 0.6839,
+        "<it:unobserved_sizing>": 1.0,
+        "<it:useful_singleflight>": 1.2021
+      },
+      "ranking_off": [
+        "<it:ignored_dashboard>",
+        "<it:hurt_jitter>",
+        "<it:unobserved_sizing>",
+        "<it:useful_singleflight>",
+        "<it:provisional_hurt_bypass>"
+      ],
+      "ranking_on": [
+        "<it:useful_singleflight>",
+        "<it:ignored_dashboard>",
+        "<it:unobserved_sizing>",
+        "<it:hurt_jitter>",
+        "<it:provisional_hurt_bypass>"
+      ]
+    }
+  ],
+  "gate_off_emitted": [
+    "<it:ignored_dashboard>",
+    "<it:useful_singleflight>",
+    "<it:hurt_jitter>"
+  ],
+  "gate_off_candidates": [
+    [
+      "<it:ignored_dashboard>",
+      0.5733
+    ],
+    [
+      "<it:hurt_jitter>",
+      0.5721
+    ],
+    [
+      "<it:unobserved_sizing>",
+      0.5721
+    ],
+    [
+      "<it:useful_singleflight>",
+      0.5699
+    ],
+    [
+      "<it:provisional_hurt_bypass>",
+      0.4882
+    ]
+  ],
+  "gate_on_emitted": [
+    "<it:useful_singleflight>",
+    "<it:unobserved_sizing>",
+    "<it:ignored_dashboard>"
+  ],
+  "gate_on_candidates": [
+    [
+      "<it:useful_singleflight>",
+      0.685
+    ],
+    [
+      "<it:unobserved_sizing>",
+      0.5721
+    ],
+    [
+      "<it:ignored_dashboard>",
+      0.51
+    ],
+    [
+      "<it:hurt_jitter>",
+      0.4817
+    ],
+    [
+      "<it:provisional_hurt_bypass>",
+      0.3339
+    ]
+  ]
+}

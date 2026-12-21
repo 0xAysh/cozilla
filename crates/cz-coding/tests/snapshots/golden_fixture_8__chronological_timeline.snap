@@ -1,0 +1,170 @@
+---
+source: crates/cz-coding/tests/golden_fixture_8.rs
+expression: "w.aliases.redact(&vec![chrono_auto, chrono_on, list_auto, relevance_on])"
+---
+[
+  {
+    "query": "Helios deploy to production",
+    "sort_by": "chronological",
+    "mmr_mode": "auto",
+    "limit": 8,
+    "hits": [
+      [
+        "<ev:deploy@day00>",
+        0
+      ],
+      [
+        "<ev:deploy@day10>",
+        10
+      ],
+      [
+        "<ev:deploy@day20>",
+        20
+      ],
+      [
+        "<ev:deploy@day30>",
+        30
+      ],
+      [
+        "<ev:deploy@day40>",
+        40
+      ],
+      [
+        "<ev:deploy@day50>",
+        50
+      ],
+      [
+        "<ev:deploy@day60>",
+        60
+      ],
+      [
+        "<ev:deploy@day70>",
+        70
+      ]
+    ],
+    "deploy_count": 8
+  },
+  {
+    "query": "Helios deploy to production",
+    "sort_by": "chronological",
+    "mmr_mode": "on",
+    "limit": 8,
+    "hits": [
+      [
+        "<ev:deploy@day10>",
+        10
+      ],
+      [
+        "<ev:deploy@day20>",
+        20
+      ],
+      [
+        "<ev:misc_2>",
+        25
+      ],
+      [
+        "<ev:deploy@day30>",
+        30
+      ],
+      [
+        "<ev:deploy@day40>",
+        40
+      ],
+      [
+        "<ev:deploy@day50>",
+        50
+      ],
+      [
+        "<ev:deploy@day60>",
+        60
+      ],
+      [
+        "<ev:deploy@day70>",
+        70
+      ]
+    ],
+    "deploy_count": 7
+  },
+  {
+    "query": "list all Helios deploy to production",
+    "sort_by": "relevance",
+    "mmr_mode": "auto",
+    "limit": 8,
+    "hits": [
+      [
+        "<ev:deploy@day40>",
+        40
+      ],
+      [
+        "<ev:deploy@day10>",
+        10
+      ],
+      [
+        "<ev:deploy@day70>",
+        70
+      ],
+      [
+        "<ev:deploy@day00>",
+        0
+      ],
+      [
+        "<ev:deploy@day50>",
+        50
+      ],
+      [
+        "<ev:deploy@day20>",
+        20
+      ],
+      [
+        "<ev:deploy@day60>",
+        60
+      ],
+      [
+        "<ev:deploy@day30>",
+        30
+      ]
+    ],
+    "deploy_count": 8
+  },
+  {
+    "query": "list all Helios deploy to production",
+    "sort_by": "relevance",
+    "mmr_mode": "on",
+    "limit": 8,
+    "hits": [
+      [
+        "<ev:deploy@day40>",
+        40
+      ],
+      [
+        "<ev:misc_2>",
+        25
+      ],
+      [
+        "<ev:misc_3>",
+        35
+      ],
+      [
+        "<ev:misc_1>",
+        15
+      ],
+      [
+        "<ev:deploy@day10>",
+        10
+      ],
+      [
+        "<ev:deploy@day70>",
+        70
+      ],
+      [
+        "<ev:deploy@day50>",
+        50
+      ],
+      [
+        "<ev:deploy@day20>",
+        20
+      ]
+    ],
+    "deploy_count": 5
+  }
+]

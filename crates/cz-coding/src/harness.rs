@@ -5,6 +5,7 @@ use cz_core::{
     SearchRequest, SearchResponse, WorkspaceFs, validate_external_candidates,
 };
 
+use crate::salience::SalienceConfig;
 use crate::search_hints::parse_date_range_hint;
 use crate::types::{
     GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, ResumeRequest,
@@ -16,9 +17,13 @@ use crate::{anchors, gate, replay, resume, zones};
 /// on `Kernel`'s public interface.
 ///
 /// The `GatePolicy` is validated once at construction, so an invalid policy is unrepresentable.
+/// Opt-in `item_utility` salience (`SRC-08b`) is off by default; its `SalienceConfig` is validated
+/// by [`Self::with_salience_config`].
 pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
     kernel: &'a Kernel<C, F, E>,
     gate_policy: GatePolicy,
+    use_utility_salience: bool,
+    salience_config: SalienceConfig,
 }
 
 impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
@@ -28,12 +33,43 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
         Ok(Self {
             kernel,
             gate_policy,
+            use_utility_salience: false,
+            salience_config: SalienceConfig::default(),
         })
     }
 
     /// Bind a harness to `kernel` with `GatePolicy::default()`.
     pub fn with_default_policy(kernel: &'a Kernel<C, F, E>) -> Result<Self, KernelError> {
         Self::new(kernel, GatePolicy::default())
+    }
+
+    /// Enable or disable opt-in ACT-R/FSRS `item_utility` salience in `search`,
+    /// `search_with_reranker`, and `run_gate` (`SRC-08b`, `TRC-02b`, `CUR-05`; default `false`).
+    ///
+    /// When enabled, every visible `HitSource::Item` hit or Gate candidate has its score multiplied
+    /// by [`crate::utility_salience_multiplier`] over its `Kernel::get_item_utility` counters at
+    /// `kernel.clock().now_ms()`, then results re-rank by `(score DESC, scope_depth ASC, id ASC)`
+    /// (search: only for `SearchSortOrder::Relevance`). Unobserved Items keep their exact score.
+    #[must_use]
+    pub fn with_utility_salience(mut self, enabled: bool) -> Self {
+        self.use_utility_salience = enabled;
+        self
+    }
+
+    /// Replace the salience parameters used when utility salience is enabled.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` when `config` fails [`SalienceConfig::validate`].
+    pub fn with_salience_config(mut self, config: SalienceConfig) -> Result<Self, KernelError> {
+        config.validate()?;
+        self.salience_config = config;
+        Ok(self)
+    }
+
+    /// The active salience configuration, or `None` when utility salience is disabled.
+    fn salience(&self) -> Option<&SalienceConfig> {
+        self.use_utility_salience.then_some(&self.salience_config)
     }
 
     /// Compile or warm-verify Zone 1 `L0 TOC` (`ZON-01`, `ZON-02`).
@@ -54,7 +90,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// check (`SRC-05`), so an out-of-contract list is always `ERR_INVALID_INPUT`.
     pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError> {
         validate_external_candidates(&req.external_candidates)?;
-        gate::run_gate(self.kernel, &self.gate_policy, &req)
+        gate::run_gate_with_salience(self.kernel, &self.gate_policy, self.salience(), &req)
     }
 
     /// Run offline non-regression replay over logged `gate` traces (`TRC-03`, `RT-30`).
@@ -83,7 +119,8 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// [`Self::search`] with an optional caller-supplied [`RecallReranker`] (`SRC-08b`, `CON-06`).
     ///
     /// Runs `Kernel::search_with_reranker` (or `Kernel::search` when `reranker` is `None`), then
-    /// applies capped live per-worktree anchor verification when `req.verify_anchors` is `true`.
+    /// applies capped live per-worktree anchor verification when `req.verify_anchors` is `true`,
+    /// then opt-in utility salience when enabled by [`Self::with_utility_salience`].
     pub fn search_with_reranker(
         &self,
         mut req: SearchRequest,
@@ -97,7 +134,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
             req.since = hint.since;
             req.until = hint.until;
         }
-        anchors::search_with_anchors(self.kernel, req, reranker)
+        anchors::search_with_anchors(self.kernel, req, reranker, self.salience())
     }
 
     /// Populate save-time `fingerprint` (and `"rolling"` for `code_span`) on `AnchorInput`s lacking

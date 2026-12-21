@@ -1,0 +1,77 @@
+---
+source: crates/cz-coding/tests/golden_fixture_8.rs
+expression: w.aliases.redact(&views)
+---
+[
+  {
+    "view": "present",
+    "search": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>"
+    ],
+    "list_items": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>"
+    ]
+  },
+  {
+    "view": "present+include_historical",
+    "search": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>",
+      "<it:rate_429@march..june>"
+    ],
+    "list_items": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>",
+      "<it:rate_429@march..june>"
+    ]
+  },
+  {
+    "view": "as_of=2025-03-01T-1ms",
+    "search": [],
+    "list_items": []
+  },
+  {
+    "view": "as_of=2025-04-01",
+    "search": [
+      "<it:pool_size_20@march>",
+      "<it:rate_429@march..june>"
+    ],
+    "list_items": [
+      "<it:pool_size_20@march>",
+      "<it:rate_429@march..june>"
+    ]
+  },
+  {
+    "view": "as_of=2025-06-01",
+    "search": [
+      "<it:pool_size_20@march>"
+    ],
+    "list_items": [
+      "<it:pool_size_20@march>"
+    ]
+  },
+  {
+    "view": "as_of=2025-12-01",
+    "search": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>"
+    ],
+    "list_items": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>"
+    ]
+  },
+  {
+    "view": "present(again)",
+    "search": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>"
+    ],
+    "list_items": [
+      "<it:pool_size_64@nov>",
+      "<it:port_8443_corrected>"
+    ]
+  }
+]
