@@ -12,9 +12,10 @@ use crate::error::KernelError;
 use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
 use crate::os_adapters::{
-    ensure_backup_target_safe, ensure_db_parent_dir, pre_migration_backup_path,
-    publish_migration_backup, remove_file_best_effort, temp_backup_path,
+    ensure_backup_target_safe, ensure_db_parent_dir, fallback_monotonic_reader,
+    pre_migration_backup_path, publish_migration_backup, remove_file_best_effort, temp_backup_path,
 };
+use crate::query_sql;
 use crate::recall::CommitBusyTimeout;
 use crate::sandbox::SandboxedReadHandle;
 use crate::sanitize::EchoStripper;
@@ -31,11 +32,11 @@ use crate::types::{
     EnsureScopeRequest, EpochMs, FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest,
     ForgetMode, ForgetTargetPreview, GcReport, HumanApproval, InboxRequest, IngestReceipt,
     IngestRequest, ItemId, ItemRecord, KernelConfig, PruneReport, QuarantineReport,
-    RecordOpTraceRequest, RequestContext, ResourceKey, SaveItemReceipt, SaveItemRequest,
-    ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest, SearchResponse, SearchTraceCandidate,
-    SessionId, SessionState, SessionTurn, SliceRequest, SliceResponse, TombstoneRecord,
-    TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind, TraceRecord,
-    TraceStats, TurnOutcomeReceipt, WorkspaceRoot,
+    QuerySqlRequest, QuerySqlResponse, RecordOpTraceRequest, RequestContext, ResourceKey,
+    SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest,
+    SearchResponse, SearchTraceCandidate, SessionId, SessionState, SessionTurn, SliceRequest,
+    SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId,
+    TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt, WorkspaceRoot,
 };
 use crate::verify_invariant;
 
@@ -728,6 +729,66 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         Ok(SliceResponse {
             center_event_id: req.event_id,
             events,
+            trace_id,
+        })
+    }
+
+    /// Execute caller-supplied read-only SQL over `scoped_events` / `scoped_items` (`VS-06`).
+    ///
+    /// Runs exactly one statement on a fresh `SandboxedReadHandle` armed with the `SBX-02`
+    /// default-deny authorizer and a `500 ms` progress-handler timeout driven by this Kernel's
+    /// `Clock`; returns `<= 50` rows whose JSON array is `<= 16,384` UTF-8 bytes (`truncated`
+    /// otherwise). The `TraceOpKind::Query` trace stores only `{row_count, truncated}`.
+    ///
+    /// # Errors
+    ///
+    /// `ERR_INVALID_INPUT` for empty, NUL-bearing, oversized, or malformed SQL;
+    /// `ERR_PRIVILEGE_VIOLATION` when `scope_chain` widens `ctx.binding()`; `ERR_SANDBOX_DENIED`
+    /// for any authorizer refusal, multi-statement SQL, `EXPLAIN`, or a non-read-only statement;
+    /// `ERR_QUERY_TIMEOUT` past `500 ms`. No error string ever contains the view nonce.
+    pub fn query_sql(&self, req: QuerySqlRequest) -> Result<QuerySqlResponse, KernelError> {
+        let start_us = self.clock.monotonic_us();
+        query_sql::validate_sql(&req.sql)?;
+        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        let monotonic = self
+            .clock
+            .monotonic_reader()
+            .unwrap_or_else(fallback_monotonic_reader);
+        let handle = handle.arm_for_query_sql(monotonic, query_sql::QUERY_TIMEOUT_MS)?;
+        let output = query_sql::execute(&handle, &req.sql)?;
+        drop(handle);
+        let elapsed_ms = self.clock.monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
+        let row_count = output.rows.len();
+
+        let primary_scope = resolved
+            .first()
+            .map(|(s, _)| s)
+            .unwrap_or(&req.scope_chain.primary);
+        let mut conn = self.lock_writer()?;
+        let (trace_id, _) = traces::commit_read_trace(
+            &mut conn,
+            CommitReadTraceParams {
+                scope_id: primary_scope,
+                channel: req.ctx.channel(),
+                model_id: &self.config.default_model_id,
+                session_id: req.ctx.session_id(),
+                emitted_ids: Vec::new(),
+                payload: ReadTracePayload::Query {
+                    row_count,
+                    truncated: output.truncated,
+                },
+                start_us,
+            },
+            &self.clock,
+            &self.entropy,
+        )?;
+
+        Ok(QuerySqlResponse {
+            columns: output.columns,
+            rows: output.rows,
+            row_count,
+            truncated: output.truncated,
+            elapsed_ms,
             trace_id,
         })
     }

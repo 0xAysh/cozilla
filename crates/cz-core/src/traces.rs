@@ -14,9 +14,9 @@ use crate::sessions::append_session_turn_trace_in_tx;
 use crate::tombstones::filter_tombstoned_ids_in_tx;
 use crate::types::{
     ChannelName, EpochMs, EventId, FeedbackReceipt, ItemId, LatencySummary, OpTracePayload,
-    RecordOpTraceRequest, ResumeTracePayload, ScopeId, SearchTraceCandidate, SearchTracePayload,
-    SessionId, SliceTracePayload, TraceCitationEntry, TraceFeedback, TraceId, TraceOpKind,
-    TraceRecord, TraceStats, TurnOutcomeReceipt,
+    QueryTracePayload, RecordOpTraceRequest, ResumeTracePayload, ScopeId, SearchTraceCandidate,
+    SearchTracePayload, SessionId, SliceTracePayload, TraceCitationEntry, TraceFeedback, TraceId,
+    TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
 };
 
 const MS_PER_DAY: i64 = 86_400_000;
@@ -45,9 +45,14 @@ pub(crate) enum ReadTracePayload {
     Slice {
         candidates: Vec<TraceCitationEntry>,
     },
+    /// `query_sql` metadata only (`SBX-04`): never SQL text, row contents, or row IDs.
+    Query {
+        row_count: usize,
+        truncated: bool,
+    },
 }
 
-/// Parameters for committing a scoped read trace (`search` or `slice_events`).
+/// Parameters for committing a scoped read trace (`search`, `slice_events`, or `query_sql`).
 pub(crate) struct CommitReadTraceParams<'a> {
     pub scope_id: &'a ScopeId,
     pub channel: &'a ChannelName,
@@ -83,6 +88,7 @@ pub(crate) fn commit_read_trace(
             ids.extend(params.emitted_ids.iter().cloned());
             (TraceOpKind::Slice, ids)
         }
+        ReadTracePayload::Query { .. } => (TraceOpKind::Query, params.emitted_ids.clone()),
     };
 
     let tombstoned = filter_tombstoned_ids_in_tx(&tx, &check_ids)?;
@@ -115,6 +121,13 @@ pub(crate) fn commit_read_trace(
                 candidates: live_candidates,
             })?
         }
+        ReadTracePayload::Query {
+            row_count,
+            truncated,
+        } => serde_json::to_string(&QueryTracePayload {
+            row_count,
+            truncated,
+        })?,
     };
 
     let elapsed_ms = clock.monotonic_us().saturating_sub(params.start_us) as f64 / 1000.0;

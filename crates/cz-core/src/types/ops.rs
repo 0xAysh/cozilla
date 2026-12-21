@@ -350,6 +350,34 @@ pub struct SliceResponse {
     pub trace_id: TraceId,
 }
 
+/// Request for `Kernel::query_sql`: caller-supplied read-only SQL (`VS-06`, `SBX-02`..`SBX-04`).
+#[derive(Clone, Debug)]
+pub struct QuerySqlRequest {
+    /// Transport-bound caller identity.
+    pub ctx: RequestContext,
+    /// Scope chain (must narrow `ctx.binding`).
+    pub scope_chain: ScopeChainRequest,
+    /// One read-only SQL statement over `scoped_events` / `scoped_items` (`1..=16_384` UTF-8 bytes).
+    pub sql: String,
+}
+
+/// Response from `Kernel::query_sql` (`CON-08` `memory_query`).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuerySqlResponse {
+    /// Result column names in statement order.
+    pub columns: Vec<String>,
+    /// Result rows (`<= 50`; serialized as a JSON array `<= 16_384` UTF-8 bytes).
+    pub rows: Vec<Vec<Value>>,
+    /// Number of rows returned (`rows.len()`).
+    pub row_count: usize,
+    /// Whether rows were dropped by the row or byte cap (`SBX-04`).
+    pub truncated: bool,
+    /// Kernel-side elapsed time in milliseconds.
+    pub elapsed_ms: f64,
+    /// Recorded `TraceOpKind::Query` Trace ID.
+    pub trace_id: TraceId,
+}
+
 /// Report returned by `Kernel::diff` (`CON-11`).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DiffReport {

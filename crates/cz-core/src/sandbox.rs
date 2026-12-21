@@ -1,10 +1,14 @@
-//! Per-request read-only scoped SQLite handle (`SBX-01`, `SBX-05`, `CON-03`).
+//! Per-request read-only scoped SQLite handle (`SBX-01`, `SBX-05`, `CON-03`) and the armed
+//! caller-SQL handle with its default-deny authorizer (`SBX-02`..`SBX-04`, ADR-0004).
 
 use std::path::Path;
+use std::sync::Arc;
 
 use rusqlite::config::DbConfig;
+use rusqlite::fallible_iterator::FallibleIterator;
+use rusqlite::hooks::{AuthAction, AuthContext, Authorization};
 use rusqlite::limits::Limit;
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Transaction, params};
+use rusqlite::{Batch, Connection, OpenFlags, OptionalExtension, Statement, Transaction, params};
 
 use crate::error::KernelError;
 use crate::scopes::resolve_and_validate_narrowing;
@@ -193,6 +197,8 @@ impl<'t> WriterVisibility<'t> {
 /// Private single-use read-only connection with materialized `_ctx_scopes` and double-layer nonce views.
 pub(crate) struct SandboxedReadHandle {
     conn: Connection,
+    /// 128-bit lowercase hex view nonce (`SBX-01` step 4). Never leaves this module.
+    nonce: String,
 }
 
 /// `SQLITE_LIMIT_VARIABLE_NUMBER` on every sandboxed read connection (`SBX-01` step 3).
@@ -262,7 +268,7 @@ impl SandboxedReadHandle {
         // 6. Lock connection read-only (blocks writes even to TEMP tables like _ctx_scopes).
         conn.execute_batch("PRAGMA query_only = ON;")?;
 
-        Ok(Self { conn })
+        Ok(Self { conn, nonce })
     }
 
     /// Open a fresh per-request read-only handle for a pre-resolved scope list (`SBX-01`).
@@ -324,6 +330,258 @@ impl SandboxedReadHandle {
     }
 }
 
+/// `'static` monotonic-ms reader driving the `query_sql` progress handler (`SBX-01` step 7).
+pub(crate) type MonotonicReader = Arc<dyn Fn() -> u64 + Send + Sync>;
+
+/// Virtual-machine instructions between progress-handler timeout checks (`SBX-01` step 7).
+const PROGRESS_HANDLER_OPS: i32 = 1_000;
+
+/// `SBX-03` `ALLOWED_SQL_FUNCS`: the only SQL functions caller SQL may invoke (ASCII lowercase).
+///
+/// Everything else is denied, including `load_extension`, `fts5`, `bm25`, `highlight`, `snippet`,
+/// `randomblob`, `zeroblob`, `sqlite_*`, `changes`, `last_insert_rowid`, and `total_changes`.
+pub(crate) const ALLOWED_SQL_FUNCS: &[&str] = &[
+    // Pure scalar / string.
+    "abs",
+    "coalesce",
+    "concat",
+    "concat_ws",
+    "format",
+    "glob",
+    "hex",
+    "ifnull",
+    "iif",
+    "instr",
+    "length",
+    "like",
+    "lower",
+    "ltrim",
+    "nullif",
+    "octet_length",
+    "printf",
+    "quote",
+    "replace",
+    "round",
+    "rtrim",
+    "sign",
+    "substr",
+    "substring",
+    "trim",
+    "typeof",
+    "unicode",
+    "upper",
+    // Numeric / aggregate.
+    "avg",
+    "count",
+    "group_concat",
+    "max",
+    "min",
+    "string_agg",
+    "sum",
+    "total",
+    // Date / time.
+    "date",
+    "datetime",
+    "julianday",
+    "strftime",
+    "time",
+    "timediff",
+    "unixepoch",
+    // JSON.
+    "json",
+    "json_array",
+    "json_array_length",
+    "json_error_position",
+    "json_extract",
+    "json_group_array",
+    "json_group_object",
+    "json_insert",
+    "json_object",
+    "json_patch",
+    "json_pretty",
+    "json_quote",
+    "json_remove",
+    "json_replace",
+    "json_set",
+    "json_type",
+    "json_valid",
+    "jsonb",
+    "jsonb_array",
+    "jsonb_extract",
+    "jsonb_group_array",
+    "jsonb_group_object",
+    "jsonb_insert",
+    "jsonb_object",
+    "jsonb_patch",
+    "jsonb_remove",
+    "jsonb_replace",
+    "jsonb_set",
+    "jsonb_type",
+    "jsonb_valid",
+    "->",
+    "->>",
+    // Window.
+    "row_number",
+    "rank",
+    "dense_rank",
+    "percent_rank",
+    "cume_dist",
+    "ntile",
+    "lag",
+    "lead",
+    "first_value",
+    "last_value",
+    "nth_value",
+];
+
+/// Eponymous table-valued functions caller SQL may read (`SBX-02`). SQLite reports them as
+/// `SQLITE_READ` on `main.<name>`, or with no schema when no column is referenced (verified on
+/// SQLite 3.54.1); the schema has no table by either name.
+const ALLOWED_TABLE_VALUED_FUNCS: &[&str] = &["json_each", "json_tree"];
+
+/// Public scoped views caller SQL may name directly (`SBX-02`, `temp` schema).
+const PUBLIC_SCOPED_VIEWS: &[&str] = &["scoped_events", "scoped_items"];
+
+/// Base tables a private nonce view may read (`SBX-02`, `main` schema).
+const PRIVATE_VIEW_BASE_TABLES: &[&str] = &["events", "items", "tombstones"];
+
+fn eq_any(name: &str, candidates: &[&str]) -> bool {
+    candidates.iter().any(|c| c.eq_ignore_ascii_case(name))
+}
+
+/// The `SBX-02` default-deny truth table for one authorizer callback.
+///
+/// `v_ev` / `v_it` are the private `_cz_ev_<nonce>` / `_cz_it_<nonce>` view names. Base tables and
+/// `_ctx_scopes` are readable only when the innermost accessor is one of those private views, which
+/// defeats CTE masquerading (`RT-03`): a caller CTE named `scoped_events` is reported as the
+/// accessor, never the nonce view.
+fn authorize_query_sql(ctx: &AuthContext<'_>, v_ev: &str, v_it: &str) -> Authorization {
+    let allowed = match ctx.action {
+        AuthAction::Select => true,
+        AuthAction::Function { function_name } => eq_any(function_name, ALLOWED_SQL_FUNCS),
+        AuthAction::Read { table_name, .. } => {
+            authorize_read(ctx.database_name, table_name, ctx.accessor, v_ev, v_it)
+        }
+        _ => false,
+    };
+    if allowed {
+        Authorization::Allow
+    } else {
+        Authorization::Deny
+    }
+}
+
+fn authorize_read(
+    database: Option<&str>,
+    table: &str,
+    accessor: Option<&str>,
+    v_ev: &str,
+    v_it: &str,
+) -> bool {
+    let Some(db) = database else {
+        // A table-valued function whose columns are never referenced (`count(*)`) is reported
+        // with no schema name (verified on SQLite 3.54.1).
+        return eq_any(table, ALLOWED_TABLE_VALUED_FUNCS);
+    };
+    let from_private_view = accessor
+        .is_some_and(|acc| acc.eq_ignore_ascii_case(v_ev) || acc.eq_ignore_ascii_case(v_it));
+    if db.eq_ignore_ascii_case("temp") {
+        eq_any(table, PUBLIC_SCOPED_VIEWS)
+            || (table.eq_ignore_ascii_case(v_ev)
+                && accessor.is_some_and(|acc| acc.eq_ignore_ascii_case("scoped_events")))
+            || (table.eq_ignore_ascii_case(v_it)
+                && accessor.is_some_and(|acc| acc.eq_ignore_ascii_case("scoped_items")))
+            || (table.eq_ignore_ascii_case(READ_SCOPES.0) && from_private_view)
+    } else if db.eq_ignore_ascii_case("main") {
+        (eq_any(table, PRIVATE_VIEW_BASE_TABLES) && from_private_view)
+            || eq_any(table, ALLOWED_TABLE_VALUED_FUNCS)
+    } else {
+        false
+    }
+}
+
+/// A `SandboxedReadHandle` armed for caller-supplied SQL (`SBX-01` step 7, `SBX-02`..`SBX-04`).
+///
+/// Only this type can prepare untrusted SQL, so an unarmed handle can never run it.
+pub(crate) struct QuerySqlHandle {
+    conn: Connection,
+    nonce: String,
+}
+
+impl SandboxedReadHandle {
+    /// Complete `SBX-01` step 7 after `PRAGMA query_only = ON`: attach the `SBX-02` default-deny
+    /// authorizer and a progress handler that interrupts once `timeout_ms` of `monotonic` time pass.
+    pub(crate) fn arm_for_query_sql(
+        self,
+        monotonic: MonotonicReader,
+        timeout_ms: u64,
+    ) -> Result<QuerySqlHandle, KernelError> {
+        let Self { mut conn, nonce } = self;
+        let v_ev = format!("_cz_ev_{nonce}");
+        let v_it = format!("_cz_it_{nonce}");
+        conn.authorizer(Some(move |ctx: AuthContext<'_>| {
+            authorize_query_sql(&ctx, &v_ev, &v_it)
+        }))?;
+        let start_ms = monotonic();
+        conn.progress_handler(
+            PROGRESS_HANDLER_OPS,
+            Some(move || monotonic().saturating_sub(start_ms) >= timeout_ms),
+        )?;
+        Ok(QuerySqlHandle { conn, nonce })
+    }
+}
+
+impl QuerySqlHandle {
+    /// Prepare exactly one caller statement under the armed authorizer.
+    ///
+    /// Any non-empty text after the first statement (even text that fails to prepare) is reported
+    /// as `rusqlite::Error::MultipleStatement`, so the caller can map it to `ERR_SANDBOX_DENIED`.
+    pub(crate) fn prepare_untrusted(&self, sql: &str) -> Result<Statement<'_>, rusqlite::Error> {
+        let mut batch = Batch::new(&self.conn, sql);
+        let Some(stmt) = batch.next()? else {
+            return Err(rusqlite::Error::Empty);
+        };
+        match batch.next() {
+            Ok(None) => Ok(stmt),
+            Ok(Some(_)) | Err(_) => Err(rusqlite::Error::MultipleStatement),
+        }
+    }
+
+    /// Replace every case-insensitive occurrence of the view nonce in `msg` (`SBX-04`).
+    pub(crate) fn scrub(&self, msg: &str) -> String {
+        let needle = self.nonce.as_bytes();
+        let hay = msg.as_bytes();
+        let mut out = String::with_capacity(msg.len());
+        let mut last = 0;
+        let mut i = 0;
+        while i + needle.len() <= hay.len() {
+            let matched = hay
+                .get(i..i + needle.len())
+                .is_some_and(|w| w.eq_ignore_ascii_case(needle));
+            if matched {
+                // The nonce is ASCII, so both match edges fall on UTF-8 char boundaries.
+                out.push_str(msg.get(last..i).unwrap_or_default());
+                out.push_str("<nonce>");
+                i += needle.len();
+                last = i;
+            } else {
+                i += 1;
+            }
+        }
+        out.push_str(msg.get(last..).unwrap_or_default());
+        out
+    }
+
+    /// `true` iff `msg` contains the view nonce (any ASCII case).
+    ///
+    /// Also guards caller SQL: SQLite reports a CTE's name as the authorizer accessor, so a CTE
+    /// named `_cz_it_<nonce>` would pass the private-view accessor check. SQLite identifiers match
+    /// ASCII-case-insensitively with no escapes, so any such CTE spells the nonce in the SQL text.
+    pub(crate) fn leaks_nonce(&self, msg: &str) -> bool {
+        msg.to_ascii_lowercase().contains(&self.nonce)
+    }
+}
+
 pub(crate) fn hex_lower(bytes: &[u8]) -> String {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut out = String::with_capacity(bytes.len() * 2);
@@ -337,6 +595,82 @@ pub(crate) fn hex_lower(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    const TEST_NONCE: &str = "abababababababababababababababab";
+
+    /// An armed handle over an in-memory DB whose public `scoped_items` view is miswired onto the
+    /// private Event view: the authorizer denies that read and SQLite's own message names
+    /// `_cz_ev_<nonce>` without the caller ever typing it.
+    fn armed_handle_with_miswired_public_view() -> QuerySqlHandle {
+        let conn = Connection::open_in_memory().unwrap_or_else(|e| unreachable!("{e}"));
+        conn.execute_batch(&format!(
+            "CREATE TABLE events(id TEXT);\n\
+             CREATE TEMP VIEW _cz_ev_{TEST_NONCE} AS SELECT id FROM events;\n\
+             CREATE TEMP VIEW scoped_items AS SELECT * FROM _cz_ev_{TEST_NONCE};"
+        ))
+        .unwrap_or_else(|e| unreachable!("{e}"));
+        let handle = SandboxedReadHandle {
+            conn,
+            nonce: TEST_NONCE.to_owned(),
+        };
+        handle
+            .arm_for_query_sql(Arc::new(|| 0), 500)
+            .unwrap_or_else(|e| unreachable!("{e}"))
+    }
+
+    #[test]
+    fn sqlite_errors_naming_the_private_view_are_scrubbed() {
+        let handle = armed_handle_with_miswired_public_view();
+        let Err(err) = crate::query_sql::execute(&handle, "SELECT id FROM scoped_items") else {
+            unreachable!("miswired private view read must be denied");
+        };
+        assert!(matches!(err, KernelError::SandboxDenied(_)), "{err}");
+        let msg = err.to_string();
+        assert!(msg.contains("_cz_ev_<nonce>"), "scrub must fire: {msg}");
+        assert!(!handle.leaks_nonce(&msg), "{msg}");
+    }
+
+    #[test]
+    fn scrub_replaces_the_nonce_in_any_ascii_case_next_to_multibyte_text() {
+        let handle = armed_handle_with_miswired_public_view();
+        let upper = TEST_NONCE.to_ascii_uppercase();
+        let msg =
+            format!("é_cz_ev_{TEST_NONCE}é and {upper}✓ and AbAbabababababababababababababab");
+        assert_eq!(
+            handle.scrub(&msg),
+            "é_cz_ev_<nonce>é and <nonce>✓ and <nonce>"
+        );
+        assert_eq!(handle.scrub("no secret here"), "no secret here");
+        assert!(handle.leaks_nonce(&upper));
+    }
+
+    #[test]
+    fn allowlist_matches_sbx_03_and_excludes_dangerous_functions() {
+        assert_eq!(ALLOWED_SQL_FUNCS.len(), 86);
+        for denied in [
+            "load_extension",
+            "fts5",
+            "bm25",
+            "highlight",
+            "snippet",
+            "randomblob",
+            "zeroblob",
+            "sqlite_version",
+            "sqlite_source_id",
+            "changes",
+            "last_insert_rowid",
+            "total_changes",
+            "random",
+            "json_each",
+            "json_tree",
+        ] {
+            assert!(
+                !eq_any(denied, ALLOWED_SQL_FUNCS),
+                "{denied} must not be allowlisted"
+            );
+        }
+        assert!(eq_any("JSON_EXTRACT", ALLOWED_SQL_FUNCS));
+    }
 
     /// The read views generated from the shared visibility source are byte-identical to the
     /// hand-written v3 DDL (frozen here as the oracle).

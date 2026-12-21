@@ -7,6 +7,7 @@
 use std::fs::{self, File};
 use std::io::Read;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::error::KernelError;
@@ -54,6 +55,20 @@ impl Clock for OsClock {
     fn monotonic_us(&self) -> u64 {
         u64::try_from(self.origin.elapsed().as_micros()).unwrap_or(u64::MAX)
     }
+
+    fn monotonic_reader(&self) -> Option<Arc<dyn Fn() -> u64 + Send + Sync>> {
+        let origin = self.origin;
+        Some(Arc::new(move || {
+            u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX)
+        }))
+    }
+}
+
+/// OS monotonic-ms reader for a `Clock` whose `monotonic_reader` returns `None` (`SBX-01`).
+#[allow(clippy::disallowed_methods)]
+pub(crate) fn fallback_monotonic_reader() -> Arc<dyn Fn() -> u64 + Send + Sync> {
+    let origin = Instant::now();
+    Arc::new(move || u64::try_from(origin.elapsed().as_millis()).unwrap_or(u64::MAX))
 }
 
 /// Production CSPRNG backed by `getrandom`.

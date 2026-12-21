@@ -1,5 +1,6 @@
 //! Deterministic simulation clock (`SimClock`) for `cz-testkit` (`CON-05`).
 
+use std::sync::Arc;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 
 use cz_core::{Clock, EpochMs};
@@ -8,7 +9,8 @@ use cz_core::{Clock, EpochMs};
 #[derive(Debug)]
 pub struct SimClock {
     now_ms: AtomicI64,
-    mono_ms: AtomicU64,
+    /// Shared so `monotonic_reader` hands SQLite progress handlers this clock's own time (`SBX-01`).
+    mono_ms: Arc<AtomicU64>,
 }
 
 impl SimClock {
@@ -16,7 +18,7 @@ impl SimClock {
     pub fn new(initial_epoch_ms: i64) -> Self {
         Self {
             now_ms: AtomicI64::new(initial_epoch_ms),
-            mono_ms: AtomicU64::new(0),
+            mono_ms: Arc::new(AtomicU64::new(0)),
         }
     }
 
@@ -46,5 +48,10 @@ impl Clock for SimClock {
 
     fn monotonic_ms(&self) -> u64 {
         self.mono_ms.load(Ordering::SeqCst)
+    }
+
+    fn monotonic_reader(&self) -> Option<Arc<dyn Fn() -> u64 + Send + Sync>> {
+        let mono_ms = Arc::clone(&self.mono_ms);
+        Some(Arc::new(move || mono_ms.load(Ordering::SeqCst)))
     }
 }

@@ -11,8 +11,9 @@ use crate::sanitize::redact_secrets_str;
 use crate::seams::{Clock, Entropy};
 use crate::types::{
     ChangeOp, ChangeTargetKind, ForgetMode, ForgetTargetPreview, GateCandidatesPayload,
-    HumanApproval, ItemStatus, ResumeTracePayload, ScopeId, SearchTracePayload, SliceTracePayload,
-    TombstoneRecord, TombstoneTarget, TraceOpKind, TrustTier, VerifyTracePayload,
+    HumanApproval, ItemStatus, QueryTracePayload, ResumeTracePayload, ScopeId, SearchTracePayload,
+    SliceTracePayload, TombstoneRecord, TombstoneTarget, TraceOpKind, TrustTier,
+    VerifyTracePayload,
 };
 
 /// Inspect an erasure target before Human Approval without revealing hidden content (`CLI-02`).
@@ -557,6 +558,11 @@ fn scrub_candidates_json(
             }
         }
         Some(TraceOpKind::Save) => Ok(None),
+        // Metadata-only `{row_count, truncated}`: no IDs to strip; anything else is dropped.
+        Some(TraceOpKind::Query) => match serde_json::from_str::<QueryTracePayload>(raw) {
+            Ok(payload) => Ok(Some(serde_json::to_string(&payload)?)),
+            Err(_) => Ok(None),
+        },
         _ => scrub_legacy_candidates_json(raw, target_id),
     }
 }

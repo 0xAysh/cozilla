@@ -200,7 +200,7 @@ pub enum TraceOpKind {
     Resume,
     /// Scoped FTS5 + MMR search (`search`).
     Search,
-    /// Post-v1 sandboxed SQL query (`query_sql`).
+    /// Sandboxed read-only SQL query (`query_sql`, `M4a` `VS-06`).
     Query,
     /// Scoped causal Event slice (`slice_events`).
     Slice,
@@ -313,6 +313,19 @@ pub(crate) struct SearchTracePayload {
 pub(crate) struct SliceTracePayload {
     /// Sliced event citation entries.
     pub candidates: Vec<TraceCitationEntry>,
+}
+
+/// Stored `candidates_json` payload for a `query` trace (`TRC-01`, `SBX-04`).
+///
+/// Metadata only: never the caller SQL or returned row contents, so purged or secret values cannot
+/// persist in `traces` through a `query_sql` call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct QueryTracePayload {
+    /// Rows returned to the caller.
+    pub row_count: usize,
+    /// Whether the row or byte cap dropped rows.
+    pub truncated: bool,
 }
 
 /// Closed classification of Item kinds stored in `save` traces (never leaks free-form caller `kind`).
