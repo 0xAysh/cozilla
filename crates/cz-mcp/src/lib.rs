@@ -1,4 +1,4 @@
-//! MCP stdio adapter crate (`cz-mcp`, `M2`: 5 tools).
+//! MCP stdio adapter crate (`cz-mcp`, `M4a`: 6 tools).
 
 mod semantic;
 pub mod server;

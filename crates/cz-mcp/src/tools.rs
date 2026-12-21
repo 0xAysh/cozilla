@@ -1,4 +1,4 @@
-//! `M2` 5-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
+//! `M4a` 6-tool MCP registry and strict `serde(deny_unknown_fields)` handlers (`MCP-01`, `MCP-02`, `CON-08`).
 
 use std::io::Write;
 
@@ -8,13 +8,13 @@ use serde_json::{Value, json};
 use cz_coding::{CodingHarness, ResumeRequest, VerifyRequest};
 use cz_core::{
     AnchorInput, Clock, Entropy, EventId, ItemId, Kernel, KernelError, MAX_ANCHORS_PER_ITEM,
-    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SliceRequest,
-    WorkspaceFs, WorkspaceSnapshot,
+    QuerySqlRequest, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
+    SliceRequest, WorkspaceFs, WorkspaceSnapshot,
 };
 
 use crate::SemanticCandidates;
 
-/// Return the MCP `tools/list` schema array advertising the 5 `M2` tools (`MCP-01`).
+/// Return the MCP `tools/list` schema array advertising the 6 `M4a` tools (`MCP-01`).
 pub fn list_tools_json() -> Value {
     json!([
         {
@@ -124,6 +124,20 @@ pub fn list_tools_json() -> Value {
                     "parent_scopes": { "type": "array", "items": { "type": "string" } }
                 }
             }
+        },
+        {
+            "name": "memory_query",
+            "description": "Run one read-only SQL SELECT over the sandboxed scoped_events and scoped_items views (<= 50 rows, <= 16 KiB JSON, 500 ms).",
+            "inputSchema": {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["sql", "scope"],
+                "properties": {
+                    "sql": { "type": "string", "minLength": 1, "maxLength": 16384 },
+                    "scope": { "type": "string" },
+                    "parent_scopes": { "type": "array", "items": { "type": "string" } }
+                }
+            }
         }
     ])
 }
@@ -215,6 +229,15 @@ struct MemoryVerifyArgs {
     #[serde(default)]
     parent_scopes: Vec<String>,
     item_ids: Vec<ItemId>,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct MemoryQueryArgs {
+    sql: String,
+    scope: String,
+    #[serde(default)]
+    parent_scopes: Vec<String>,
 }
 
 fn parse_args<T: serde::de::DeserializeOwned>(name: &str, args: Value) -> Result<T, KernelError> {
@@ -372,6 +395,15 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 ctx: ctx.clone(),
                 scope_chain: parse_scope_chain(&args.scope, &args.parent_scopes)?,
                 item_ids: args.item_ids,
+            })?;
+            Ok(serde_json::to_value(resp)?)
+        }
+        "memory_query" => {
+            let args: MemoryQueryArgs = parse_args(tool_name, raw_args)?;
+            let resp = kernel.query_sql(QuerySqlRequest {
+                ctx: ctx.clone(),
+                scope_chain: parse_scope_chain(&args.scope, &args.parent_scopes)?,
+                sql: args.sql,
             })?;
             Ok(serde_json::to_value(resp)?)
         }

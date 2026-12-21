@@ -36,7 +36,7 @@ fn call_rpc(server: &McpServer<'_, SimClock, impl WorkspaceFs, SimEntropy>, req:
 }
 
 #[test]
-fn mcp_01_tools_list_advertises_exact_5_m2_tools_and_denies_unknown_fields() {
+fn mcp_01_tools_list_advertises_exact_6_m4a_tools_and_denies_unknown_fields() {
     let (_dir, kernel) = open_test_kernel();
     let scope = ScopeId::parse("repo:pay").unwrap();
     kernel
@@ -65,7 +65,7 @@ fn mcp_01_tools_list_advertises_exact_5_m2_tools_and_denies_unknown_fields() {
     );
     assert_eq!(init["result"]["serverInfo"]["name"], "cozilla-mcp");
 
-    // 2. tools/list: strictly 5 tools in M2, no unimplemented stubs!
+    // 2. tools/list: strictly 6 tools in M4a, no unimplemented stubs!
     let list = call_rpc(
         &server,
         json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
@@ -79,12 +79,23 @@ fn mcp_01_tools_list_advertises_exact_5_m2_tools_and_denies_unknown_fields() {
             "memory_slice",
             "memory_save",
             "memory_resume",
-            "memory_verify"
+            "memory_verify",
+            "memory_query"
         ]
     );
     for t in tools {
         assert_eq!(t["inputSchema"]["additionalProperties"], json!(false));
     }
+    let query_schema = &tools[5]["inputSchema"];
+    assert_eq!(query_schema["required"], json!(["sql", "scope"]));
+    assert_eq!(
+        query_schema["properties"]["sql"],
+        json!({"type": "string", "minLength": 1, "maxLength": 16384})
+    );
+    assert_eq!(
+        query_schema["properties"]["parent_scopes"],
+        json!({"type": "array", "items": {"type": "string"}})
+    );
 
     // 3. Caller-supplied trust_tier rejected with ERR_PRIVILEGE_VIOLATION.
     let bad_trust = call_rpc(
@@ -1064,6 +1075,88 @@ fn mcp_nested_inputs_require_named_fields() {
             call_tool(&server, name, args)["code"],
             "ERR_INVALID_INPUT",
             "{name}"
+        );
+    }
+}
+
+#[test]
+fn mcp_memory_query_runs_sandboxed_sql_with_bound_identity() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:app", None);
+    let _other = m2_server(&kernel, "user:private", None);
+    call_tool(
+        &server,
+        "memory_save",
+        json!({"scope":"repo:app","kind":"fact","title":"Timeout","body":"5 seconds"}),
+    );
+    let private = m2_server(&kernel, "user:private", None);
+    call_tool(
+        &private,
+        "memory_save",
+        json!({"scope":"user:private","kind":"fact","title":"PRIVATE_CANARY","body":"x"}),
+    );
+
+    let ok = call_tool(
+        &server,
+        "memory_query",
+        json!({"scope":"repo:app","sql":"SELECT title, kind FROM scoped_items ORDER BY title"}),
+    );
+    assert_eq!(ok["columns"], json!(["title", "kind"]));
+    assert_eq!(ok["rows"], json!([["Timeout", "fact"]]));
+    assert_eq!(ok["row_count"], json!(1));
+    assert_eq!(ok["truncated"], json!(false));
+    assert!(ok["elapsed_ms"].is_number());
+    assert!(ok["trace_id"].as_str().unwrap().starts_with("tr_"));
+
+    // Authorizer refusals surface as ERR_SANDBOX_DENIED; nothing private leaks.
+    for sql in [
+        "SELECT title FROM items",
+        "WITH scoped_items AS (SELECT * FROM items) SELECT title FROM scoped_items",
+        "SELECT * FROM sqlite_temp_master",
+        "SELECT 1; SELECT 2",
+        "EXPLAIN SELECT * FROM scoped_items",
+    ] {
+        let denied = call_tool(
+            &server,
+            "memory_query",
+            json!({"scope":"repo:app","sql":sql}),
+        );
+        assert_eq!(denied["code"], "ERR_SANDBOX_DENIED", "{sql}");
+        assert!(!denied.to_string().contains("PRIVATE_CANARY"), "{sql}");
+    }
+
+    // Scope may only narrow the launch binding.
+    for args in [
+        json!({"scope":"user:private","sql":"SELECT title FROM scoped_items"}),
+        json!({"scope":"repo:app","parent_scopes":["user:private"],"sql":"SELECT 1"}),
+        json!({"scope":"repo:app","sql":"SELECT 1","trust_tier":"trusted"}),
+    ] {
+        assert_eq!(
+            call_tool(&server, "memory_query", args.clone())["code"],
+            "ERR_PRIVILEGE_VIOLATION",
+            "{args}"
+        );
+    }
+    // Identity and unknown keys are never tool arguments.
+    for key in ["session_id", "author_id", "binding", "as_of", "extra"] {
+        let mut args = json!({"scope":"repo:app","sql":"SELECT 1"});
+        args[key] = json!("x");
+        assert_eq!(
+            call_tool(&server, "memory_query", args)["code"],
+            "ERR_INVALID_INPUT",
+            "{key}"
+        );
+    }
+    for args in [
+        json!({"scope":"repo:app"}),
+        json!({"scope":"repo:app","sql":""}),
+        json!({"sql":"SELECT 1"}),
+        json!({"scope":"repo:app","sql":format!("SELECT 1 --{}", "x".repeat(16_384))}),
+    ] {
+        assert_eq!(
+            call_tool(&server, "memory_query", args.clone())["code"],
+            "ERR_INVALID_INPUT",
+            "{args}"
         );
     }
 }

@@ -332,6 +332,7 @@ fn debug_log_mcp(
         "memory_save" => "memory_save",
         "memory_resume" => "memory_resume",
         "memory_verify" => "memory_verify",
+        "memory_query" => "memory_query",
         _ => "unknown_tool",
     };
     let record = json!({
