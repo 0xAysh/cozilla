@@ -63,7 +63,7 @@ A durable erasure marker that hides a forgotten `Event` or `Item` from all reads
 _Avoid_: Soft delete, archive flag, purge (a `Tombstone` hides; `--purge` removes bytes)
 
 **Recall Reranker**:
-An optional, caller-supplied scoring seam (`RecallReranker`) invoked after scoped FTS5 retrieval and `Origin Root` deduplication and before lexical MMR, enabling hybrid vector fusion, temporal decay, or vertical ranking without forking `cz-core`.
+An optional, caller-supplied scoring seam (`RecallReranker`) invoked strictly after `SandboxedReadHandle` revalidation of FTS5, external vector (`cz-embed`), and 1-hop `scoped_links` candidates and `Origin Root` deduplication, and before final packing/MMR, enabling local cross-encoder reranking or utility salience without putting ML inside `cz-core`.
 _Avoid_: Embedding plugin, RAG model, search filter
 
 **Lifecycle Hook**:
@@ -105,7 +105,7 @@ An explicit confirmation by the local human operator, required for high-blast-ra
 _Avoid_: Consent, sign-off, admin override, `--yes`
 
 **Sandbox**:
-The read-only query environment (`SandboxedReadHandle`) that restricts reads (and Post-v1 caller-supplied SQL) to scoped, non-tainted, non-tombstoned `TEMP VIEW`s under strict time and output limits.
+The read-only query environment (`SandboxedReadHandle`) that restricts reads and caller-supplied read-only SQL (`memory_query`, `M4a`) to scoped, non-tainted, non-tombstoned `TEMP VIEW`s under strict authorizer, time, and output limits.
 _Avoid_: SQL filter, query validator, read mode
 
 **Echo**:

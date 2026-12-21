@@ -38,7 +38,7 @@ Every `IngestRequest` enters `cz-core` exclusively through `IngestPipeline::vali
    - Derive `trust_tier` via `ChannelTrustPolicy` (`TNT-01`).
    - If `session_id` is `Some(sid)` and derived tier is `Tainted`, mark `session_state(sid).tainted = 1` atomically in the same transaction.
    - **Taint is contagious to Events**: If `session_state(sid).tainted == 1` (prior or newly flipped), store the Event as `trust_tier = 'tainted'` regardless of channel (`RT-23`).
-   - Atomically in the same `BEGIN IMMEDIATE` transaction: insert `events` with monotonic `lamport_ts` (`STO-03`), index valid `meta.resources[]` into `event_resources` (`WCH-02`, `RT-38`), and append a `change_log` `upsert` entry (`M3`, `STO-10`).
+   - Atomically in the same `BEGIN IMMEDIATE` transaction: insert `events` with monotonic `lamport_ts` (`STO-03`), index valid `meta.resources[]` into `event_resources` (`WCH-02`, `RT-38`), append a `change_log` `upsert` entry (`M3`, `STO-10`), and (`M4b`, skipping tainted Events) insert up to `16` deterministic entity-mention rows (`rel = 'mentions'`, `dst_id = entity:<norm>`) into `links` (`STO-12`, `SRC-08a`).
 
 ---
 

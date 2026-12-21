@@ -7,8 +7,8 @@ Normative wire contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-01`, `
 ## 1. `mem` CLI, Zero-Friction Setup, Canonical Auto-Binding & Catch-Up (`CLI-01`..`CLI-06`)
 
 - **`CLI-01` (Embedded Default & Optional Daemon Routing)**:
-  - Runs directly against embedded `Kernel<OsClock, OsWorkspaceFs, OsEntropy>` by default (`M0`–`M5`).
-  - When `memd` is running at `$MEM_SOCKET` / `$MEM_HOME/memd.sock` (`M4b`) and `--direct` is not passed, non-approval commands may forward over UDS with their launch-bound `RequestContext`.
+  - Runs directly against embedded `Kernel<OsClock, OsWorkspaceFs, OsEntropy>` by default (`M0`–`M5b`).
+  - When `memd` is running at `$MEM_SOCKET` / `$MEM_HOME/memd.sock` (`M5a`) and `--direct` is not passed, non-approval commands may forward over UDS with their launch-bound `RequestContext`.
   - Privileged approval commands (`mem approve`, `mem forget`, `mem save --pin`/`--approve`, `mem inbox --include-tainted`, `mem session prune`) ALWAYS execute locally in the CLI process after `CLI-02`.
 - **`CLI-02` (Low-Friction Human Approval & TTY-Gated Ingest)**:
   - Everyday commands (`mem search`, `mem resume`, `mem save` unpinned on normal scopes, `mem trace`, `mem diff`, `mem inbox` untainted listing) require zero TTY challenge.
@@ -63,21 +63,21 @@ Normative wire contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-01`, `
 
 ---
 
-## 2. Coding-Agent 6-Tool MCP Stdio Adapter (`MCP-01`..`MCP-05`)
+## 2. Coding-Agent 7-Tool MCP Stdio Adapter (`MCP-01`..`MCP-05`)
 
 `cz-mcp` (`mem mcp`) speaks newline-delimited JSON-RPC 2.0 on `stdin`/`stdout` (diagnostics strictly to `stderr`), delegating Core ops to `cz-core` and coding ops to `cz-coding`.
 
-- **`MCP-01` (Progressive Tool Registration & Strict Schemas)**: Advertise only implemented `CON-08` tools (`M0`/`M1`: 3 tools; `M2`: 5 tools adding `memory_resume`, `memory_verify`; `M4b`: all 6 v1 tools adding `memory_claim`). Every tool schema sets `additionalProperties: false` and enforces `serde(deny_unknown_fields)` (`trust_tier` → `ERR_PRIVILEGE_VIOLATION`, other unknown keys → `ERR_INVALID_INPUT`).
+- **`MCP-01` (Progressive Tool Registration & Strict Schemas)**: Advertise only implemented `CON-08` tools (`M0`/`M1`: 3 tools; `M2`: 5 tools adding `memory_resume`, `memory_verify`; `M4a`: 6 tools adding `memory_query`; `M5a`: all 7 v1 tools adding `memory_claim`). Every tool schema sets `additionalProperties: false` and enforces `serde(deny_unknown_fields)` (`trust_tier` → `ERR_PRIVILEGE_VIOLATION`, other unknown keys → `ERR_INVALID_INPUT`).
 - **`MCP-02` (Compile-Time Privilege Isolation)**: `cz-mcp` MUST NEVER reference or construct `HumanApproval` (enforced by `Makefile` + `ast-grep`).
-- **`MCP-03` (Embedded Default + Optional `memd` / `cz-embed` Integration)**: Runs directly on embedded `Kernel` by default; queries optional `cz-embed` within `<= 12 ms` in `M3` through a launch-injected `SemanticCandidates` seam (`cz-mcp` itself never depends on `cz-embed`, `ENG-01`); optionally routes over `$MEM_SOCKET` in `M4b`.
+- **`MCP-03` (Embedded Default + Optional `memd` / `cz-embed` Integration)**: Runs directly on embedded `Kernel` by default; queries optional `cz-embed` (and `M4b` local cross-encoder reranker) through launch-injected seams (`cz-mcp` itself never depends on `cz-embed`, `ENG-01`); optionally routes over `$MEM_SOCKET` in `M5a`.
 - **`MCP-04` (Structured Errors)**: Maps every `KernelError` to `{ "isError": true, "content": [{ "type": "text", "text": "{\"code\":\"ERR_...\",\"message\":\"...\"}" }] }` without panicking or dropping stdio.
 - **`MCP-05` (Transport-Bound Identity)**: Binds immutable `author_id` (`MEM_AUTHOR` / `--author`, required), `channel = "mcp-tool"`, `binding` (resolved via `LaunchConfig::resolve_binding`: explicit `MEM_SCOPE` + `MEM_EXTRA_ROOTS`, else strict error when `--strict-scope`/`MEM_STRICT_SCOPE=1`, else canonical auto-binding from `workspace_root`), and `workspace_root` at startup; resolves `session_id` from `MEM_SESSION_ID` or verified `$MEM_HOME/sessions/<harness_pid>.session` (probing the harness PID's live start token once at startup, `OPEN-06`). Never accepts identity fields from LLM arguments (`RT-24`, `RT-25`).
 
 ---
 
-## 3. Local Daemon `memd` & Streamable HTTP MCP (`DAE-01`..`DAE-03`, `M4b`)
+## 3. Local Daemon `memd` & Streamable HTTP MCP (`DAE-01`..`DAE-03`, `M5a`)
 
-Single-agent local workflows need zero daemon (`M0`–`M4a`). In `M4b`, `crates/cz-daemon` (`memd`) provides unified UDS + loopback HTTP ingest + **Streamable HTTP MCP** for remote/cloud ADEs (e.g., Devin) and multi-channel connectors, while settling `OPEN-05` empirically via `Fixture 6`.
+Single-agent local workflows need zero daemon (`M0`–`M4c`). In `M5a`, `crates/cz-daemon` (`memd`) provides unified UDS + loopback HTTP ingest + **Streamable HTTP MCP** for remote/cloud ADEs (e.g., Devin) and multi-channel connectors, hosts warm quantized `cz-embed`/reranker caches and optional idle-curation scheduling, and settles `OPEN-05` empirically via `Fixture 6`.
 
 - **`DAE-01` (Transport Security & Token Binding — `RT-22`)**:
   - `$MEM_HOME` MUST be `0700`; refuse to start if group- or world-writable.
@@ -93,7 +93,7 @@ Single-agent local workflows need zero daemon (`M0`–`M4a`). In `M4b`, `crates/
   - **Drop the 25 ms batcher permanently** if embedded WAL achieves `1,000 / 1,000` writes with `0` `SQLITE_BUSY` and acceptable p99 latency.
   - Build the on-demand 25 ms / 64-op / 512-queue batcher ONLY if embedded WAL fails `Fixture 6` (or for opt-in `synchronous = FULL`), with zero idle background timers, `SAVEPOINT`-isolated per-op errors, `503` backpressure on full queue, and `2 s` graceful shutdown drain.
 - **`DAE-03` (Streamable HTTP MCP at `POST /v1/mcp` — `RT-44`)**:
-  - Exposes the exact same 6-tool `cz-mcp` JSON-RPC 2.0 dispatcher over HTTP POST so remote/cloud ADEs (Devin, remote sandboxes over Tailscale/SSH tunnel) share the user's local Cozilla memory store securely.
+  - Exposes the exact same 7-tool `cz-mcp` JSON-RPC 2.0 dispatcher over HTTP POST so remote/cloud ADEs (Devin, remote sandboxes over Tailscale/SSH tunnel) share the user's local Cozilla memory store securely.
   - Requires a bearer token with `allow_mcp = true` in `connectors.toml`; binds `RequestContext` strictly from the token's `(author_id, channel = "mcp-tool", allowed_scopes, workspace_root)` + optional `Mcp-Session-Id` header (never widening scopes, never constructing `HumanApproval`, enforcing `RT-24`/`RT-25`/`RT-44`).
 
 ---
@@ -107,6 +107,6 @@ All connectors live strictly outside `cz-core` under `examples/` (zero third-par
    - `mem init --harness claude|codex|t3` installs user-level MCP, hooks, and deny rules for Claude Code, Codex CLI, and T3 Code (T3 MCP + conditional Claude/Codex provider hooks, since T3 has no native hooks).
 2. **`CNN-02` `examples/connectors/jsonl-import.sh` (`M2`)**: Idempotent JSONL importer. Its only edit is filling a missing/empty `external_ref = <channel>:<file>:<line_sha>`; all other fields pass through untouched so `mem ingest` rejects unknown fields per `CON-07` (`ERR_INVALID_INPUT`, reported in `errors`). The effective channel (`--channel`, default `jsonl`, else the record's own `channel`) is always passed to `mem ingest --channel`, so the `external_ref` channel matches the stored Event channel.
 3. **`CNN-03` `examples/connectors/markdown-watcher.py` (`M2`, Python stdlib)**: Watches Obsidian/Markdown folders, splits by `##` headings and ingests each section as an Event with revision-hashed `external_ref = <file>#<heading>@<sha256[:12]>` carrying an advisory `markdown_section` anchor in `meta.anchor` (`ref_json.heading` = the exact original heading line, trimmed of surrounding whitespace only); a user can promote it to a verified Item Anchor via `mem save --anchor '<that JSON>'` (verifiable Anchors exist only on curated Items). Sections over the `BODY_MAX_BYTES` cap are skipped with a warning, never truncated (`INV-01`), and a file whose sections `mem ingest --json` reports in `errors` is retried on the next poll.
-4. **`CNN-04` `examples/connectors/slack-connector.py` (`M4b`, Python stdlib)**: Ingests Slack channel exports or Events API webhooks into `--channel slack` (`external_ref = slack:<channel>:<ts>@<sha[:8]>`, default `tainted` unless `trusted_authors`).
-5. **`CNN-05` `examples/connectors/discord-connector.py` (`M4b`, Python stdlib)**: Ingests Discord channel exports or bot/webhook messages into `--channel discord` (`external_ref = discord:<channel>:<msg_id>@<sha[:8]>`, default `tainted` unless `trusted_authors`).
-6. **`CNN-06` `examples/connectors/github-pr-connector.py` (`M4b`, Python stdlib + `gh`)**: Ingests PR descriptions and review threads into `--channel github-pr` (`external_ref = gh:<repo>:pr<num>:<comment_id>@<sha[:8]>`, default `tainted` unless `trusted_authors`).
+4. **`CNN-04` `examples/connectors/slack-connector.py` (`M5a`, Python stdlib)**: Ingests Slack channel exports or Events API webhooks into `--channel slack` (`external_ref = slack:<channel>:<ts>@<sha[:8]>`, default `tainted` unless `trusted_authors`).
+5. **`CNN-05` `examples/connectors/discord-connector.py` (`M5a`, Python stdlib)**: Ingests Discord channel exports or bot/webhook messages into `--channel discord` (`external_ref = discord:<channel>:<msg_id>@<sha[:8]>`, default `tainted` unless `trusted_authors`).
+6. **`CNN-06` `examples/connectors/github-pr-connector.py` (`M5a`, Python stdlib + `gh`)**: Ingests PR descriptions and review threads into `--channel github-pr` (`external_ref = gh:<repo>:pr<num>:<comment_id>@<sha[:8]>`, default `tainted` unless `trusted_authors`).

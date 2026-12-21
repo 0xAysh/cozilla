@@ -1,10 +1,10 @@
-# 04 — Search, Hybrid Semantic Recall, `<50 ms` Gate, Two-Zone Compiler & Watchlist
+# 04 — Search, Hybrid Recall, Reranking, Gate, Two-Zone Compiler & Watchlist
 
-Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08`, `CON-10`, `CON-13`). Section 1 (`SRC-01`..`SRC-06`) lives in **`cz-core`** (with optional whole-record vector indexing in **`cz-embed`** outside `cz-core`). Sections 2–4 (`GAT-*`, `ZON-*`, `WCH-*`) live in **`cz-coding`** with zero `rusqlite` ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)).
+Normative contracts live in [01-CONTRACTS.md](01-CONTRACTS.md) (`CON-06`, `CON-08`, `CON-10`, `CON-13`). Section 1 (`SRC-01`..`SRC-08`) lives in **`cz-core`** (with optional local vector indexing and cross-encoder reranking in **`cz-embed`** outside `cz-core`). Sections 2–4 (`GAT-*`, `ZON-*`, `WCH-*`) live in **`cz-coding`** with zero `rusqlite` ([ADR-0005](../docs/adr/0005-two-zone-kv-split-and-session-state.md), [ADR-0009](../docs/adr/0009-layered-memory-kernel-sdk-and-verticals.md)).
 
 ---
 
-## 1. 4-Slot Weighted FTS5, Hybrid RRF & Scope-Local IDF (`SRC-01`..`SRC-06`)
+## 1. 4-Slot Weighted FTS5, Hybrid RRF, Graph Expansion & Reranking (`SRC-01`..`SRC-08`)
 
 ### Query Preprocessing & Safe FTS5 Escaping (`SRC-01`)
 
@@ -23,7 +23,7 @@ Execute inside `SandboxedReadHandle`, joining `events_fts` ONLY with `scoped_eve
 
 ### Positive-Is-Better Scoring Formula (`SRC-03`)
 
-SQLite FTS5 `bm25()` returns negative floats (and floors near `-1e-6` on 1–2 row stores, not `0.0`). All ranking converts to strictly positive-is-better scores (`ScoringProfile` supplies `item_base_bonus`, `item_kind_bonuses`, `event_base_bonus`, `event_kind_bonuses`, `mmr_lambda`; coding defaults below are priors calibrated in `M5` via `mem replay` + `VER-05`):
+SQLite FTS5 `bm25()` returns negative floats (and floors near `-1e-6` on 1–2 row stores, not `0.0`). All ranking converts to strictly positive-is-better scores (`ScoringProfile` supplies `item_base_bonus`, `item_kind_bonuses`, `event_base_bonus`, `event_kind_bonuses`, `mmr_lambda`; coding defaults below are priors calibrated in `M5b` via `mem replay` + `VER-05`):
 
 1. **BM25 normalization**: $\text{bm25\_mag} = \max(0.0, -\text{raw\_bm25}),\quad \text{bm25\_norm} = \frac{\text{bm25\_mag}}{\text{bm25\_mag} + 4.0}$.
 2. **Exact-entity boost**:
@@ -56,7 +56,7 @@ Solves natural-language paraphrase recall (e.g., *"why did login retries crash P
    - **Whole-record indexing (zero arbitrary chunking)**: embeds each active untainted L1 `Item` (`title + "\n" + body + "\n" + tags`) as **1 vector**, and each compact untainted L2 `Event` (`title + "\n" + body + "\n" + entities` — NEVER bulky `raw` logs) as **1 vector**.
    - Removal is split (orchestrator decision, `M3` fix batch 2b): `mem forget` (Hide or `--purge`) **immediately deletes** the forgotten record's vector from the store's vector file (`$MEM_HOME/vectors.db` or `vectors-<hash12>.db`, mode `0600`) right after the Kernel forget commits, when the backend is enabled and the file exists; this is best-effort (a failure prints one `warning:` line on stderr and the forget still succeeds) and leaves the watermark untouched. Every other `change_log` removal op (`'quarantine'`, `'retire'`, and `'tombstone'`/`'purge'` entries written by other surfaces) is applied by the next `mem embed sync`, which deletes the vector and never re-indexes the record; until then query-time Kernel revalidation already drops the ID (`RT-43`). `secure_delete` is always on for the vector file, and Purge as well as any sync page that deleted vectors finish with `PRAGMA wal_checkpoint(TRUNCATE)` so the embedding bytes leave the WAL (mirroring `STO-09`).
    - Pluggable local embedding backend (local ONNX / Ollama / loopback embedding server; zero required cloud API; offline deterministic stub embedder for CI/DST).
-   - At query time (`cz-cli` / `cz-mcp` / `memd`), if `cz-embed` is enabled, query top-`32` nearest IDs within a hard **`12 ms` timeout** and pass them as `req.external_candidates`; if disabled, unavailable, or slow, pass `[]` and proceed seamlessly on FTS5; when enabled but degraded for a reason other than "no candidates matched" or "no index yet", print one stderr line `warning: semantic recall degraded: <reason>` (stdout unchanged).
+   - At query time (`cz-cli` / `cz-mcp` / `memd`), if `cz-embed` is enabled, query top-`32` nearest IDs within the configured timeout (`12 ms` cap in `M3`; lifted to configurable `50–500 ms` in `M4b` per `SRC-05b`) and pass them as `req.external_candidates`; if disabled, unavailable, or slow, pass `[]` and proceed seamlessly on FTS5; when enabled but degraded for a reason other than "no candidates matched" or "no index yet", print one stderr line `warning: semantic recall degraded: <reason>` (stdout unchanged).
 2. **Fail-Closed Revalidation & RRF Inside `cz-core` (`RT-43`)**:
    - Accept up to `64` `ExternalCandidate { id, rank, similarity }` entries (`rank >= 1`, finite `similarity` in `[0.0, 1.0]`).
    - Fetch every external ID **strictly through the active `SandboxedReadHandle`** (`scoped_events` / `scoped_items` with `exclude_pinned_items` and `exclude_caller_session_events`). Any out-of-scope, tainted, quarantined, shadowed, or tombstoned ID is **silently dropped** before scoring (`RT-43`).
@@ -70,24 +70,49 @@ Solves natural-language paraphrase recall (e.g., *"why did login retries crash P
 
 SQLite FTS5 `bm25()` computes IDF globally across the base table, so adding rows in unrelated sibling `Scopes` inflates IDF and can push a silent turn across `score_threshold`.
 
-- When `ScoringProfile.use_scope_local_idf == true` (enabled by default in `ScoringProfile::default()` and `coding_scoring_profile()`; `M5` calibrates `score_threshold` and benchmarks scale-envelope latency, see *Default* below):
+- When `ScoringProfile.use_scope_local_idf == true` (enabled by default in `ScoringProfile::default()` and `coding_scoring_profile()`; `M5b` calibrates `score_threshold` and benchmarks scale-envelope latency, see *Default* below):
   - For each matched query term `t`, compute `df_local(t)` and `N_local` strictly inside the active `SandboxedReadHandle` (`scoped_items` / `scoped_events`), computing standard BM25 IDF $\ln\!\left(\frac{N_{\text{local}} - \text{df}_{\text{local}}(t) + 0.5}{\text{df}_{\text{local}}(t) + 0.5} + 1\right)$ over the fetched candidate set instead of relying on global FTS5 IDF.
   - Guarantee: adding arbitrary rows to an unrelated sibling `Scope` produces **zero change** (`0.0` delta) in candidate scores or Gate fire decisions inside the active `Scope` (`RT-43b`).
   - Computation (`M3` clarification): for EVERY scoped FTS5 match of the request's `MATCH` expression (per table, under the lexical path's `kind`, `exclude_pinned_items` and caller-Session filters), `cz-core` replaces FTS5's `bm25()` with $\text{mag} = \sum_{p} \text{idf}(p) \cdot \frac{F_p (k_1 + 1)}{F_p + k_1 (1 - b + b \cdot D / \text{avgdl})}$ over the `MATCH` phrases `p` (compound `code_tokens` phrases and kept `raw_terms`; the `SRC-01` 50%-df drop is unchanged), with `k1 = 1.2`, `b = 0.75`, and `raw_bm25 = -mag` feeding `bm25_norm = mag / (mag + 4)` unchanged. `N_local` = rows in `scoped_items` / `scoped_events`; `df_local(p)` = `COUNT(*)` of the FTS5 `MATCH` joined to the same scoped view (never `fts5vocab`, never FTS shadow tables). `F_p = \sum_{col} w_{col} \cdot tf_{col}(p)` uses the `SRC-02` weights (`events: entities 5.0, title 3.0, body 2.0, raw 0.5`; `items: tags 4.0, title 3.0, body 2.0`), counting phrase instances per column with FTS5 `highlight()` on a single-phrase `MATCH` joined to the same scoped view (so `porter unicode61` stemming applies exactly; that query's row count is `df_local(p)`). `D` is the row's token count over its indexed columns, counted in Rust as maximal runs of Unicode letters/numbers (approximating `unicode61`: Rust's Unicode tables stand in for SQLite's Unicode 6.1 categories and private-use `Co` characters count as separators); `avgdl` averages `D` over all filtered scoped matches of that table, not the whole scoped corpus. The table's lexical candidate set is then the top `40` of those matches by scope-local score (`raw_bm25 ASC`, ties `id ASC`), replacing the global-`bm25()` `LIMIT 40` pre-selection; with `<= 40` filtered matches the set and scores are identical to scoring the `LIMIT 40` rows. Cost when enabled: per table one unlimited fetch of the filtered scoped matches (with Event `raw`) plus one `highlight()` query per phrase (`<= 24`), each O(scoped matches) in rows and memory instead of O(40); zero extra queries and bit-identical scores when disabled.
   - *Exactness*: every input to the ranking, the `40`-row cut, `avgdl`, `N_local`, `df_local` and `F_p` is a function of rows visible in the active `SandboxedReadHandle` only, so the `RT-43b` zero-drift guarantee (identical candidate set, order and `f64` scores) holds for any number of scoped matches, not only `<= 40`.
-  - *Default*: Both `ScoringProfile::default()` and `cz-coding`'s `coding_scoring_profile()` default `use_scope_local_idf = true` (explicit user sign-off). The frozen `v3` `pv2a_parity_golden` test explicitly pins `use_scope_local_idf = false` to guard the historical baseline (`VER-05`), while a companion parity test runs all 8 scenario groups under the default `true` and verifies identical `gate_fired` verdicts, Zone 1 compilation, and `mem replay`. `M5` calibrates `score_threshold` from real traces and verifies Gate p99 `< 50 ms` at the `CON-13` scale envelope.
+  - *Default*: Both `ScoringProfile::default()` and `cz-coding`'s `coding_scoring_profile()` default `use_scope_local_idf = true` (explicit user confirmation). The frozen `v3` `pv2a_parity_golden` test explicitly pins `use_scope_local_idf = false` to guard the historical baseline (`VER-05`), while a companion parity test runs all 8 scenario groups under the default `true` and verifies identical `gate_fired` verdicts, Zone 1 compilation, and `mem replay`.
+  - *`M4a` Large-Scope Performance Optimization*: Replace per-phrase full-column `highlight()` text copying in `local_bm25.rs` (observed at `119 ms p50` on 12.5K single-scope Events in MemoryBench ATM-Bench) with lightweight per-column term-frequency counting (e.g., FTS5 auxiliary `xInstCount` / bounded rescoring) while preserving exact `0.0` sibling-Scope drift (`RT-43b`).
+
+### Temporal Range, Chronological Sort & Query-Adaptive MMR (`SRC-07`, `M4a`)
+
+Closes the chronological ordering (`BEAM-100K event_ordering`) and list/counting (`ATM-Bench list_recall` / `number`) failure modes at `$0` cost:
+
+1. **Time-Window Filtering**: Optional `since: Option<EpochMs>` and `until: Option<EpochMs>` on `SearchRequest` / `memory_search` push `event_time >= ?` / `event_time <= ?` (Events) and `updated_at >= ?` / `updated_at <= ?` (Items, or `[valid_from, valid_to)` overlap in `M4b`) directly into scoped SQL BEFORE `LIMIT`.
+2. **Chronological Ordering**: `sort_by = SearchSortOrder::Chronological` orders surviving hits by `(timestamp_ms ASC, id ASC)` instead of relevance score so timeline and event-ordering queries return exact causal sequences.
+3. **Deterministic `$0` Date-Range Hint Parser (`cz-coding`)**: When callers omit explicit `since`/`until`, an optional pure-Rust helper detects explicit ISO dates, month/year windows, and relative windows (*"last week"*, *"in March 2025"*) relative to `kernel.clock().now_ms()`.
+4. **Query-Adaptive MMR (`mmr_mode: Auto | On | Off`)**: `MmrMode::Off` skips Jaccard diversity suppression completely; `MmrMode::Auto` (default) disables Jaccard diversity penalty whenever `sort_by == Chronological` or the query matches deterministic aggregation/list/counting cues (*"list all"*, *"how many"*, *"every"*, *"in order"*) so repeated matching records are never dropped for unrelated diverse items.
+
+### `cz-embed` v2, 1-Hop Scoped `Links` Graph & Local Cross-Encoder Reranker (`SRC-05b`, `SRC-08`, `M4b`)
+
+Optimizes foundational **memory quality** at **$0.00 API cost** (trading rigid `12 ms` latency caps for dramatically stronger retrieval precision and multi-hop recall):
+
+1. **`SRC-05b` (8K Embedder, Passage Indexing, Quantized Scan & Exact-Identifier Floor)**:
+   - Upgrade `cz-embed`'s recommended local profile to 8K-context models (`nomic-embed-text-v1.5`, `Qwen3-Embedding-0.6B`, or `bge-m3`), eliminating 512-token truncation on long Events, and support optional sub-record passage vectors for Events with `body > 2 KiB` (folding best-passage cosine back to the parent `EventId` before Kernel revalidation; never mutating L2).
+   - Add int8/f16 quantized vector scanning (mmap in CLI, warm in-memory cache in `memd` in `M5a`) so 10K–100K vector Scopes never hit the linear BLOB scan timeout cliff, and lift `SemanticQuery`'s rigid `12 ms` clamp to a configurable `MEM_EMBED_TIMEOUT_MS` (default `50 ms`, up to `500 ms` with reranking).
+   - **Lexical-exact floor when reranker is off**: In `fusion.rs`, prevent semantic-only hits from displacing exact `code_token` or numeric/identifier FTS5 matches (fixing the `-1.4 pt` ATM-Bench `number` dilution observed when `sem_norm` beat BM25).
+2. **`SRC-08a` (1-Hop Scoped `Links` Entity Expansion — `$0`, Pure SQLite)**:
+   - Untainted ingest extracts up to `16` deterministic entity keys (`entity:<norm>` for code symbols, paths, proper nouns, dates) into `links` (`rel = 'mentions'`); `M4c` Idle Curator adds typed associative links (`rel = 'about' | 'depends_on' | 'fixes'`).
+   - When `SearchRequest.expand_links == true` (default on `search`), `cz-core` takes the top-`8` seed hits, traverses 1 hop through `scoped_links` (`STO-12`, automatically enforcing `_ctx_scopes`, taint isolation, and `Tombstone` filtering) to gather up to `24` linked `EventId`/`ItemId` neighbors, revalidates them inside the same `SandboxedReadHandle`, and merges them into the candidate pool before reranking.
+3. **`SRC-08b` (Local Cross-Encoder `RecallReranker` Seam & Utility Salience — `$0` API Cost)**:
+   - `cz-core` defines a zero-ML `RecallReranker` trait seam invoked after `SandboxedReadHandle` revalidation + `Origin Root` dedup over up to `80` surviving candidates (FTS5 + `cz-embed` + 1-hop `scoped_links`) and before final packing/MMR (`INV-05`).
+   - `cz-embed` implements `Reranker` against a local loopback ONNX/Ollama cross-encoder (`bge-reranker-v2-m3` or `Qwen3-Reranker-0.6B`, `$0.00` API cost), blending calibrated cross-encoder relevance with `scope_bonus`, `trust_mult`, live `anchor_mult`, and opt-in `item_utility` salience (`TRC-02b`, ACT-R/FSRS decay favoring proven useful `Items` while demoting repeatedly ignored or `hurt` `Items`).
 
 ---
 
-## 2. Calibrated `<50 ms` Proactive Gate (`GAT-01`..`GAT-03`, `cz-coding`)
+## 2. Calibrated Proactive Gate (`GAT-01`..`GAT-03`, `cz-coding`)
 
-`CodingHarness::run_gate(req)` targets `<30 ms` median and `<50 ms` p99 locally (including optional `<= 12 ms` `cz-embed` lookup), zero LLM calls.
+`CodingHarness::run_gate(req)` prioritizes **recall precision, silence on routine turns (`~80%`), and low reader token cost** over a hard `<50 ms` ceiling (zero write-time or Gate LLM calls; soft interactive target `<= 50 ms` p95 on FTS5-only and `<= 250 ms` p95 when hybrid + local cross-encoder reranking is enabled).
 
 ### `GatePolicy` (`GAT-01`)
 
 ```rust
 pub struct GatePolicy {
-    pub score_threshold: f64,             // default: 0.52 (calibrated in M5 via mem replay)
+    pub score_threshold: f64,             // default: 0.52 (calibrated in M5b via mem replay)
     pub margin_threshold: f64,            // default: 0.06
     pub mmr_lambda: f64,                  // default: 0.70
     pub max_card_tokens: u32,             // default: 180 (hard cap: 250; 400 w/ peer alerts)
@@ -101,7 +126,7 @@ pub struct GatePolicy {
 
 ### Exact 5-Phase Gate Decision (`GAT-02`)
 
-1. **Phase 1 — Collision & Watchlist (`M4b`, `WCH-01`..`WCH-03`)**: Check active peer `Claims` overlapping `open_files`/`active_resources` and reverse `Watchlist` peer `file_change`/`contract` Events since `last_watch_lamport_ts`. Any hit sets `gate_fired = true` immediately (bypassing recall silence).
+1. **Phase 1 — Collision & Watchlist (`M5a`, `WCH-01`..`WCH-03`)**: Check active peer `Claims` overlapping `open_files`/`active_resources` and reverse `Watchlist` peer `file_change`/`contract` Events since `last_watch_lamport_ts`. Any hit sets `gate_fired = true` immediately (bypassing recall silence).
 2. **Phase 2 — Candidate Recall & Live Anchor Verification**:
    - Call `kernel.retrieve_recall_candidates` (with `exclude_caller_session_events = true`, `exclude_pinned_items = true`, optional `external_candidates` in `M3`).
    - In `M2+`, verify top `<= 12` item candidates via `cz-coding::anchors`, applying `anchor_mult` and dropping `missing` anchored items (`anchor_mult = 0.00`).
@@ -144,7 +169,7 @@ pub struct GatePolicy {
 
 ---
 
-## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Breaker (`WCH-01`..`WCH-03`, `M4b`)
+## 4. 4-Layer Parallel Collision Watchlist & Ping-Pong Breaker (`WCH-01`..`WCH-03`, `M5a`)
 
 A peer has a distinct `AuthorId` (`author_id != ctx.author_id`). Uses native v3 `event_resources` joined with `scoped_events` (solving `PRV-11/12` & `RT-38` without wall-clock cursors).
 

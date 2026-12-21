@@ -1,10 +1,10 @@
 # 01 — Kernel, Coding Vertical, and Transport Contracts
 
-This file is the **single source of truth** for the authoritative SQLite schema (`v3` base + small additive migrations `v4`–`v6`), Rust domain/interface contracts (`cz-core` and `cz-coding`), wire protocols (Ingest JSONL, MCP stdio & Streamable HTTP, `memd` HTTP/UDS, CLI), error codes (`CON-12`), and every numeric limit (`CON-13`).
+This file is the **single source of truth** for the authoritative SQLite schema (`v3` base + small additive migrations `v4`–`v8`), Rust domain/interface contracts (`cz-core` and `cz-coding`), wire protocols (Ingest JSONL, MCP stdio & Streamable HTTP, `memd` HTTP/UDS, CLI), error codes (`CON-12`), and every numeric limit (`CON-13`).
 
-- **Live baseline (`M0`)**: Schema `user_version = 3` (`crates/cz-core/src/schema.sql`), `cz-core` + `cz-coding` split (`PV2-A`), 3 MCP tools, 169 passing tests.
-- **Additive evolution (`M1`–`M5`)**: Every schema addition is strictly additive (`v4` in `M3`, `v5` in `M4b`, `v6` in `M5`) with zero destructive table rewrites.
-- **Deferred Post-v1**: `VS-06` (`memory_query` raw SQL) and conditional `PV2-B` (`mem rpc`, `sdk/ts`, `state_slots`, `links`, bi-temporal `as_of`) are marked explicitly and do not block `M1`–`M5`.
+- **Shipped baseline (`M0`–`M3`)**: Schema `user_version = 4` (`crates/cz-core/src/schema.sql`), `cz-core` + `cz-coding` split (`PV2-A`), 5 MCP tools, `cz-embed` whole-record vector sidecar, scope-local IDF.
+- **Additive evolution (`M4a`–`M5b`)**: Every schema addition is strictly additive (`M4a` stays on `v4`; `v5` in `M4b`, `v6` in `M4c`, `v7` in `M5a`, `v8` in `M5b`) with zero destructive table rewrites.
+- **Deferred Post-v1**: OS Touch ID confirmation for `HumanApproval` and conditional external non-Rust SDK `PV2-B` (`mem rpc`, `sdk/ts`, generic `state_slots`, `RT-31..35`) do not block `M4a`–`M5b`. (`VS-06` `memory_query`, Bi-Temporal `Items`, and Scoped `Links` are promoted into v1 `M4a`/`M4b`.)
 
 ---
 
@@ -28,7 +28,7 @@ This file is the **single source of truth** for the authoritative SQLite schema 
 
 ## 2. Authoritative SQLite Schema (`CON-02`)
 
-### 2.1 Base Schema `v3` (Live in [`crates/cz-core/src/schema.sql`](../crates/cz-core/src/schema.sql))
+### 2.1 Base Schema `v3` Core Tables (Live `v4` in [`crates/cz-core/src/schema.sql`](../crates/cz-core/src/schema.sql) adds `change_log` per §2.2)
 
 Keep connection `PRAGMA`s outside transactions (`STO-01`) and scoped read views in `TEMP` (`CON-03`).
 
@@ -227,13 +227,15 @@ CREATE INDEX IF NOT EXISTS idx_session_turns_updated        ON session_turns(upd
 CREATE INDEX IF NOT EXISTS idx_session_turns_session_active ON session_turns(session_id, finalized, created_at DESC);
 ```
 
-### 2.2 Planned Strictly Additive Migrations (`v4`–`v6`, One Per Milestone)
+### 2.2 Planned Strictly Additive Migrations (`v4`–`v8`, One Per Schema Milestone)
 
 | Version | Milestone | Additive DDL | Purpose |
 | :--- | :--- | :--- | :--- |
-| **`v4`** | `M3` | `CREATE TABLE change_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, target_kind TEXT NOT NULL CHECK (target_kind IN ('event','item')), target_id TEXT NOT NULL, scope_id TEXT NOT NULL, op TEXT NOT NULL CHECK (op IN ('upsert','tombstone','purge','quarantine','retire')), updated_at INTEGER NOT NULL);` + `idx_change_log_target(target_id)` | Durable, restartable, deletion-aware mutation cursor for `cz-embed` (and later `cz-sync`), resolving `PRV-14` cleanly. |
-| **`v5`** | `M4b` | `ALTER TABLE claims ADD COLUMN generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1);` + `CREATE TABLE claim_seq (id INTEGER PRIMARY KEY CHECK (id = 1), next_gen INTEGER NOT NULL CHECK (next_gen >= 1));` | Guarantees strictly increasing lease generations across expiry, release, and reacquisition (`CLM-01`, `RT-38`, resolving `PRV-09/10`). |
-| **`v6`** | `M5` | `ALTER TABLE events ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE items ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE tombstones ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `CREATE TABLE sync_watermarks (replica_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL, updated_at INTEGER NOT NULL);` | Multi-device encrypted delta sync causal tie-breaker (`(lamport_ts, replica_id, id)`, `STO-03`, `SYN-01`). |
+| **`v4`** *(Done)* | `M3` | `CREATE TABLE change_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, target_kind TEXT NOT NULL CHECK (target_kind IN ('event','item')), target_id TEXT NOT NULL, scope_id TEXT NOT NULL, op TEXT NOT NULL CHECK (op IN ('upsert','tombstone','purge','quarantine','retire')), updated_at INTEGER NOT NULL);` + `idx_change_log_target(target_id)` | Durable, restartable, deletion-aware mutation cursor for `cz-embed` (and later `cz-sync`), resolving `PRV-14` cleanly. |
+| **`v5`** | `M4b` | `ALTER TABLE items ADD COLUMN valid_from INTEGER;` + `ALTER TABLE items ADD COLUMN valid_to INTEGER;` + `CREATE TABLE links (id TEXT PRIMARY KEY, scope_id TEXT NOT NULL REFERENCES scopes(id), src_id TEXT NOT NULL, rel TEXT NOT NULL CHECK (length(rel) BETWEEN 1 AND 64), dst_id TEXT NOT NULL, trust_tier TEXT NOT NULL CHECK (trust_tier IN ('trusted','provisional','tainted')), weight REAL NOT NULL DEFAULT 1.0 CHECK (weight > 0.0 AND weight <= 1000.0), meta_json TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)), created_at INTEGER NOT NULL);` + `idx_links_src(scope_id, src_id, rel)` + `idx_links_dst(scope_id, dst_id, rel)` + `CREATE TABLE item_utility (item_id TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE, shown_count INTEGER NOT NULL DEFAULT 0 CHECK (shown_count >= 0), cited_count INTEGER NOT NULL DEFAULT 0 CHECK (cited_count >= 0), helped_count INTEGER NOT NULL DEFAULT 0 CHECK (helped_count >= 0), hurt_count INTEGER NOT NULL DEFAULT 0 CHECK (hurt_count >= 0), last_shown_at INTEGER, last_useful_at INTEGER);` | Foundational memory quality & continual-learning storage: Bi-Temporal Validity (`STO-11`, `valid_to > valid_from` & `rel` charset Rust-enforced), Scoped `Links` 1-hop entity/associative graph (`STO-12`, `SRC-08`), and zero-cost `item_utility` outcome counters (`TRC-02b`). |
+| **`v6`** | `M4c` | `CREATE TABLE curation_state (scope_id TEXT PRIMARY KEY REFERENCES scopes(id), last_curated_lamport_ts INTEGER NOT NULL DEFAULT 0 CHECK (last_curated_lamport_ts >= 0), last_curated_at INTEGER, surprise_watermark_ts INTEGER NOT NULL DEFAULT 0 CHECK (surprise_watermark_ts >= 0), updated_at INTEGER NOT NULL);` + `CREATE TABLE curation_budget_log (id TEXT PRIMARY KEY, scope_id TEXT NOT NULL REFERENCES scopes(id), model_id TEXT NOT NULL, input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0), cached_input_tokens INTEGER NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0), output_tokens INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0), estimated_cost_micros INTEGER NOT NULL DEFAULT 0 CHECK (estimated_cost_micros >= 0), deltas_applied INTEGER NOT NULL DEFAULT 0 CHECK (deltas_applied >= 0), created_at INTEGER NOT NULL);` + `idx_curation_budget_time(created_at DESC)` | Tracks per-scope continual-learning watermarks and enforces hard per-session/daily token & dollar cost caps (`CUR-04`). |
+| **`v7`** | `M5a` | `ALTER TABLE claims ADD COLUMN generation INTEGER NOT NULL DEFAULT 1 CHECK (generation >= 1);` + `CREATE TABLE claim_seq (id INTEGER PRIMARY KEY CHECK (id = 1), next_gen INTEGER NOT NULL CHECK (next_gen >= 1));` | Guarantees strictly increasing lease generations across expiry, release, and reacquisition (`CLM-01`, `RT-38`, resolving `PRV-09/10`). |
+| **`v8`** | `M5b` | `ALTER TABLE events ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE items ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE tombstones ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `ALTER TABLE links ADD COLUMN replica_id TEXT NOT NULL DEFAULT 'local';` + `CREATE TABLE link_change_log (seq INTEGER PRIMARY KEY AUTOINCREMENT, link_id TEXT NOT NULL, scope_id TEXT NOT NULL, op TEXT NOT NULL CHECK (op IN ('upsert','tombstone','purge')), updated_at INTEGER NOT NULL);` + `CREATE TABLE sync_watermarks (replica_id TEXT PRIMARY KEY, last_seq INTEGER NOT NULL CHECK (last_seq >= 0), last_link_seq INTEGER NOT NULL DEFAULT 0 CHECK (last_link_seq >= 0), updated_at INTEGER NOT NULL);` | Multi-device encrypted delta sync causal tie-breaker (`(lamport_ts, replica_id, id)`, `STO-03`, `SYN-01`) + additive link delta cursor (preserving `v4` `change_log` without table rewrite). |
 
 The `3 → 4` migration backfills one `upsert` per existing Event and Item in the migration transaction, Events first and then Items, each in ascending `rowid` order and stamped with the migration's `clock.now_ms()`. Fresh stores start with an empty `change_log`.
 
@@ -281,7 +283,47 @@ WHERE t.target_id IS NULL
 
 CREATE TEMP VIEW scoped_items AS
 SELECT * FROM _cz_it_<nonce>;
+
+-- Added in M4b (schema v5): scoped, taint-isolated, endpoint-verified, tombstone-filtered Links view
+CREATE TEMP VIEW _cz_lk_<nonce> AS
+SELECT l.*, s.depth AS scope_depth
+FROM links l
+JOIN _ctx_scopes s ON s.scope_id = l.scope_id
+LEFT JOIN tombstones tl ON tl.target_id = l.id
+LEFT JOIN tombstones ts ON ts.target_id = l.src_id
+LEFT JOIN tombstones td ON td.target_id = l.dst_id
+WHERE tl.target_id IS NULL
+  AND ts.target_id IS NULL
+  AND td.target_id IS NULL
+  AND l.trust_tier != 'tainted'
+  -- Prevent non-tombstoned invisible (quarantined/retired/tainted/out-of-scope) endpoint ID leaks (RT-47)
+  AND (
+    (l.src_id NOT LIKE 'it_%' AND l.src_id NOT LIKE 'ev_%')
+    OR EXISTS (SELECT 1 FROM _cz_it_<nonce> vi WHERE vi.id = l.src_id)
+    OR EXISTS (SELECT 1 FROM _cz_ev_<nonce> ve WHERE ve.id = l.src_id)
+  )
+  AND (
+    (l.dst_id NOT LIKE 'it_%' AND l.dst_id NOT LIKE 'ev_%')
+    OR EXISTS (SELECT 1 FROM _cz_it_<nonce> vi WHERE vi.id = l.dst_id)
+    OR EXISTS (SELECT 1 FROM _cz_ev_<nonce> ve WHERE ve.id = l.dst_id)
+  )
+  AND NOT EXISTS (
+    SELECT 1 FROM links l2
+    JOIN _ctx_scopes s2 ON s2.scope_id = l2.scope_id
+    LEFT JOIN tombstones tl2 ON tl2.target_id = l2.id
+    WHERE l2.id != l.id
+      AND tl2.target_id IS NULL
+      AND l2.trust_tier != 'tainted'
+      AND l2.src_id = l.src_id AND l2.rel = l.rel AND l2.dst_id = l.dst_id
+      AND s2.depth < s.depth
+      AND (l2.trust_tier = 'trusted' OR l.trust_tier != 'trusted')
+  );
+
+CREATE TEMP VIEW scoped_links AS
+SELECT * FROM _cz_lk_<nonce>;
 ```
+
+*Bi-Temporal `as_of` variant (`M4b`, `STO-11`)*: When a read supplies `as_of = Some(ts)`, `_cz_it_<nonce>` restricts rows to `(i.valid_from IS NULL OR i.valid_from <= ts) AND (i.valid_to IS NULL OR ts < i.valid_to)` and splits shadowing in the `NOT EXISTS` subquery into `((c.corrects_id = i.id) OR (c.supersedes_id = i.id AND (c.valid_from IS NULL OR c.valid_from <= ts)))` — so `Correction`s (facts wrong when recorded) ALWAYS shadow regardless of `as_of`, while `Supersession`s whose `valid_from > ts` do not erase historical truth at `ts`. When `as_of = None` (default current truth) and `include_historical = false`, rows with `i.valid_to IS NOT NULL AND i.valid_to <= <now_ms>` are excluded.
 
 ---
 
@@ -296,6 +338,7 @@ pub struct ScopeId(String);        // 1..=128 ASCII [a-zA-Z0-9:._/-]
 pub struct EventId(String);        // "ev_" + 26-char Crockford ULID
 pub struct ItemId(String);         // "it_" + 26-char Crockford ULID
 pub struct AnchorId(String);       // "an_" + 26-char Crockford ULID (M2)
+pub struct LinkId(String);         // "lk_" + 26-char Crockford ULID (M4b)
 pub struct TraceId(String);        // "tr_" + 26-char Crockford ULID
 pub struct SessionId(String);      // 1..=128 non-control UTF-8; rejects leading/trailing whitespace at ingress
 pub struct AuthorId(String);       // 1..=128 non-control UTF-8; rejects leading/trailing whitespace at ingress
@@ -307,7 +350,7 @@ pub struct TokenCount(u32);        // Deterministic estimate: ceil(utf8_bytes / 
 pub struct Sha256Hex(String);      // Exactly 64 lowercase hex chars
 pub struct WorkspaceRoot(String);  // 1..=1024 canonical non-empty path without NUL (OPEN-03)
 
-pub enum TombstoneTarget { Event(EventId), Item(ItemId) }
+pub enum TombstoneTarget { Event(EventId), Item(ItemId), Link(LinkId) } // Link added in M4b
 pub enum ForgetMode { Hide, Purge }
 pub enum TrustTier { Tainted, Provisional, Trusted }
 pub enum ItemStatus { Active, Quarantined, Retired }
@@ -395,9 +438,10 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn fs(&self) -> &F;
     pub fn entropy(&self) -> &E;
 
-    // Scopes (M0)
+    // Scopes (M0; M4c adds list_child_scopes for repo-level cross-worktree promotion discovery)
     pub fn resolve_scope_chain(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ScopeId>, KernelError>; // M3
     pub fn ensure_scope(&self, req: EnsureScopeRequest) -> Result<ScopeRecord, KernelError>;
+    pub fn list_child_scopes(&self, ctx: &RequestContext, parent_scope: &ScopeId) -> Result<Vec<ScopeRecord>, KernelError>; // M4c (CUR-05)
     pub fn scope_stats(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<ScopeStatsReport, KernelError>;
     pub fn gc_ephemeral_scopes(&self, older_than_ms: EpochMs) -> Result<GcReport, KernelError>;
 
@@ -420,8 +464,11 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn inspect_forget_target(&self, target: &TombstoneTarget) -> Result<ForgetTargetPreview, KernelError>;
     pub fn forget(&self, target: TombstoneTarget, mode: ForgetMode, reason: &str, approval: HumanApproval) -> Result<TombstoneRecord, KernelError>;
 
-    // Scoped Retrieval, Bounded Reads & Atomic Recall Commits (M0; M3 adds external_candidates RRF)
+    // Scoped Retrieval, Bounded Reads, Sandboxed SQL & Atomic Recall Commits
+    // (M0; M3 adds external_candidates RRF; M4a adds query_sql + temporal/adaptive SearchRequest; M4b adds as_of, 1-hop links, RecallReranker & salience)
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError>;
+    pub fn search_with_reranker(&self, req: SearchRequest, reranker: Option<&dyn RecallReranker>) -> Result<SearchResponse, KernelError>; // M4b
+    pub fn query_sql(&self, req: QuerySqlRequest) -> Result<QuerySqlResponse, KernelError>; // M4a (VS-06)
     pub fn slice_events(&self, req: SliceRequest) -> Result<SliceResponse, KernelError>;
     pub fn list_events(&self, req: ListEventsRequest) -> Result<EventPage, KernelError>;
     pub fn get_events(&self, req: GetEventsRequest) -> Result<Vec<EventRecord>, KernelError>;
@@ -436,12 +483,22 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn read_anchor_cache(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, anchor_ids: &[AnchorId], root: &WorkspaceRoot) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError>;
     pub fn upsert_anchor_cache(&self, entries: &[AnchorCacheWrite]) -> Result<(), KernelError>;
 
-    // Durable Change Log (M3 — schema v4, powers cz-embed and M5 sync)
+    // Durable Change Log (M3 — schema v4, powers cz-embed and M5b sync)
     pub fn read_change_log(&self, after_seq: u64, limit: usize) -> Result<Vec<ChangeLogEntry>, KernelError>;
     pub fn latest_change_seq(&self) -> Result<u64, KernelError>;
     pub fn read_untainted_index_records(&self, ids: &[String]) -> Result<Vec<IndexableRecord>, KernelError>;
 
-    // Claims & Watchlist Storage Ops (M4b — schema v5 `claims.generation` + `event_resources`)
+    // Scoped Links & Item Utility Telemetry (M4b — schema v5)
+    pub fn upsert_links(&self, req: UpsertLinksRequest) -> Result<Vec<LinkRecord>, KernelError>;
+    pub fn list_links(&self, req: ListLinksRequest) -> Result<Vec<LinkRecord>, KernelError>;
+    pub fn get_item_utility(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, item_ids: &[ItemId]) -> Result<BTreeMap<ItemId, ItemUtility>, KernelError>;
+
+    // Continual Learning Curation State & Cost Ledger (M4c — schema v6)
+    pub fn read_curation_state(&self, scope_id: &ScopeId) -> Result<Option<CurationState>, KernelError>;
+    pub fn record_curation_run(&self, req: RecordCurationRunRequest) -> Result<CurationBudgetSummary, KernelError>;
+    pub fn curation_spend_since(&self, since_ms: EpochMs) -> Result<CurationBudgetSummary, KernelError>;
+
+    // Claims & Watchlist Storage Ops (M5a — schema v7 `claims.generation` + `event_resources`)
     pub fn claim_resource(&self, req: KernelClaimRequest) -> Result<KernelClaimResult, KernelError>;
     pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, resources: Option<&[ResourceKey]>) -> Result<Vec<ClaimRecord>, KernelError>;
     pub fn release_claim(&self, ctx: &RequestContext, scope_id: &ScopeId, resource: &ResourceKey, expected_generation: u64) -> Result<bool, KernelError>;
@@ -459,7 +516,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn diff(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest, since_ms: EpochMs) -> Result<DiffReport, KernelError>;
     pub fn doctor(&self) -> Result<DoctorReport, KernelError>;
 
-    // Encrypted Delta Sync Helpers (M5 — schema v6)
+    // Encrypted Delta Sync Helpers (M5b — schema v8)
     pub fn export_sync_delta(&self, after_seq: u64, limit: usize) -> Result<SyncDeltaBatch, KernelError>;
     pub fn apply_sync_delta(&self, batch: SyncDeltaBatch) -> Result<SyncApplyReport, KernelError>;
 }
@@ -478,19 +535,21 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     pub fn run_gate(&self, req: GateRequest) -> Result<GateResponse, KernelError>;
     pub fn replay_traces(&self, req: ReplayRequest) -> Result<ReplayReport, KernelError>;
 
-    // M2 (Live Anchors & Cross-Model Resume)
+    // M2 (Live Anchors & Cross-Model Resume; M4a adds temporal/adaptive search; M4b adds RecallReranker seam & semantic save hints)
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError>;
+    pub fn search_with_reranker(&self, req: SearchRequest, reranker: Option<&dyn RecallReranker>) -> Result<SearchResponse, KernelError>; // M4b
     pub fn fingerprint_anchors(&self, ctx: &RequestContext, anchors: Vec<AnchorInput>) -> Result<Vec<AnchorInput>, KernelError>;
     pub fn verify_items(&self, req: VerifyRequest) -> Result<VerifyResponse, KernelError>;
     pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>;
 
-    // M4b (Advisory Claims & 4-Layer Watchlist)
-    pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
-    pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
-
-    // M5 (Opt-In Closed-Loop Idle Curator)
+    // M4c (Opt-In Surprise-Gated 3-Strata Continual Learning Engine — pure Rust, zero HTTP/LLM/embedding deps)
+    pub fn detect_session_surprise(&self, req: SurpriseCheckRequest) -> Result<SurpriseReport, KernelError>;
     pub fn prepare_curation_batch(&self, req: CurationBatchRequest) -> Result<CurationBatch, KernelError>;
     pub fn apply_curation_deltas(&self, req: ApplyCurationRequest) -> Result<CurationReport, KernelError>;
+
+    // M5a (Advisory Claims & 4-Layer Watchlist)
+    pub fn claim_resource(&self, req: ClaimRequest) -> Result<ClaimResponse, KernelError>;
+    pub fn list_active_claims(&self, ctx: &RequestContext, scope_chain: &ScopeChainRequest) -> Result<Vec<ClaimRecord>, KernelError>;
 }
 ```
 
@@ -552,7 +611,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     - `WorkspaceSource` (`Reported` | `Live`, `#[serde(rename_all = "snake_case")]`) recording whether `workspace` came from the caller (`[WORKSPACE (reported)]`) or `kernel.fs().workspace_snapshot(root)` (`[WORKSPACE (live)]`).
     - `ItemSummary { id: ItemId, kind: String, title: String, body: String, author_id: Option<AuthorId>, updated_at: EpochMs, anchor_status: Option<AnchorStatus> }` (`author_id` read only from `ItemRecord.meta["author_id"]`, or `None` if absent or invalid on an older Item; `body` reflects any `RES-02` truncation or `Missing`-anchor withholding).
     - `EventPointer { event_id: EventId, kind: String, title: String, author_id: AuthorId, event_time: EpochMs, prompt_only: bool }`.
-    - `ResumeResponse { packet_xml: String, token_count: TokenCount, checkpoint: Option<ItemSummary>, anti_patterns: Vec<ItemSummary>, workspace: Option<WorkspaceSnapshot>, workspace_source: Option<WorkspaceSource>, l2_pointers: Vec<EventPointer>, trace_id: TraceId }` (`active_claims: Vec<ClaimRecord>` arrives in `M4b`).
+    - `ResumeResponse { packet_xml: String, token_count: TokenCount, checkpoint: Option<ItemSummary>, anti_patterns: Vec<ItemSummary>, workspace: Option<WorkspaceSnapshot>, workspace_source: Option<WorkspaceSource>, l2_pointers: Vec<EventPointer>, trace_id: TraceId }` (`active_claims: Vec<ClaimRecord>` arrives in `M5a`).
   - `CodingHarness::resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError>`:
     - Selects the latest visible `kind = "checkpoint"` Item strictly in `scope_chain.primary` (never substituting an ancestor/sibling checkpoint); verifies anchors for up to `12` total Items (checkpoint + `anti_pattern`/`warning` pool across `scope_chain`) in one `list_anchors_for_items` + `verify_freshness` pass.
     - Withholds `Missing`-anchored checkpoint body/instructions (`anchor_status = Some(Missing)`) and labels `Drifted`/`Unknown`. When no primary-scope checkpoint exists, sets `checkpoint = None` and surfaces the latest eligible primary-scope Event (`diff`/`file_change`/`outcome`/`turn`) labeled as an unverified last recorded turn, or states explicit absence if neither exists.
@@ -566,25 +625,42 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
   - `commit_recall` validates finite floats, `emitted_ids ⊆ candidates`, `gate_fired == !emitted_ids.is_empty()`, and `candidates_json <= 992 KiB` before acquiring the writer lock.
   - Under one `BEGIN IMMEDIATE` (with RAII `PRAGMA busy_timeout = min(25, config.busy_timeout_ms)`), revalidates visibility of every candidate, rendered Pin (`pinned = 1`), and referenced `source_id` using the **same SQL generator** as `sandbox.rs`. Any invalid ID rolls back and returns `ERR_CONFLICT`.
   - `cz-coding` handles `ERR_CONFLICT` by dropping the rejected snapshot and replanning from fresh reads up to 3 retries (4 attempts total). On `Busy`, renders the current attempt's unrejected snapshot with `trace_id: None, turn_id: None`.
-  - `M4b` extends `commit_recall` with optional `watch_cursor_advance: Option<LamportTs>` so Watchlist cursor updates commit atomically with the Gate Trace and `session_turns` (`WCH-02`).
+  - `M5a` extends `commit_recall` with optional `watch_cursor_advance: Option<LamportTs>` so Watchlist cursor updates commit atomically with the Gate Trace and `session_turns` (`WCH-02`).
+- **Temporal & Query-Adaptive Search + Read-Only SQL (`M4a`, `SRC-07`, `SBX-02..04`)**:
+  - `SearchRequest` adds optional `since: Option<EpochMs>`, `until: Option<EpochMs>`, `sort_by: SearchSortOrder` (`Relevance` default | `Chronological`), and `mmr_mode: MmrMode` (`Auto` default | `On` | `Off`, where `Auto` disables Jaccard diversity penalty on chronological or aggregation-style queries so list/count matches are not dropped). For `since`/`until` and `Chronological` ordering, `timestamp_ms` maps to `event_time` on Events and `COALESCE(valid_from, updated_at)` on Items (`updated_at` in `M4a`; in `M4b`, an Item's `[valid_from, valid_to)` window overlaps `[since, until]` when `(valid_to IS NULL OR valid_to >= since)` and `(valid_from IS NULL OR valid_from <= until)`).
+  - `Kernel::query_sql(QuerySqlRequest { ctx, scope_chain, sql, as_of }) -> Result<QuerySqlResponse, KernelError>` (`as_of: Option<EpochMs>` added in `M4b`) executes caller-supplied read-only SQL strictly inside `SandboxedReadHandle` armed with `SBX-02..04` (`sqlite3_set_authorizer` + `500 ms` `progress_handler`, `<= 50` rows, `<= 16,384` UTF-8 JSON bytes, `truncated: bool`, `<nonce>` scrubbed from errors, `TraceOpKind::Query`).
+- **Bi-Temporal `Items`, Scoped `Links`, `RecallReranker` Seam & `item_utility` (`M4b`, `STO-11`, `STO-12`, `SRC-05b`, `SRC-08`, `TRC-02b`)**:
+  - `SaveItemRequest` adds optional `valid_from: Option<EpochMs>` and `valid_to: Option<EpochMs>` (`valid_to > valid_from` when both present, Rust-enforced, else `ERR_INVALID_INPUT`). `SearchRequest` and `ListItemsRequest` add optional `as_of: Option<EpochMs>`, `include_historical: bool` (default `false`), and `expand_links: bool` (default `true` on `search`). `SearchResponse` adds `#[serde(default)] pub reranked: bool`.
+  - `upsert_links(UpsertLinksRequest { ctx, scope_id, links })` accepts `<= 64` typed edges `(src_id, rel, dst_id, weight, meta)` (`rel` `1..=64` ASCII `[a-z0-9_:-]`, finite `weight` in `(0.0, 1000.0]`, `meta_json <= 4 KiB`), enforces `RequestContext.binding` narrowing and `Session Taint` (`ERR_PRIVILEGE_VIOLATION` on explicit tainted link writes; automatic entity-mention extraction during untainted ingest skips tainted Events). `list_links` reads strictly via `scoped_links` (`<= 200` edges per call).
+  - `RecallReranker` trait (`cz-core`, zero ML per `INV-05`): `pub trait RecallReranker: Send + Sync { fn rerank(&self, query: &str, candidates: &[RerankCandidate]) -> Result<Vec<RerankScore>, KernelError>; }` where `RerankCandidate { id: String, title: String, body: String, base_score: f64 }` and `RerankScore { id: String, relevance: f64 }` (finite `[0.0, 1.0]`). Invoked by `Kernel::search_with_reranker` / `CodingHarness::search_with_reranker` strictly AFTER `SandboxedReadHandle` revalidation of FTS5 + `cz-embed` + 1-hop `scoped_links` candidates and `Origin Root` dedup (over `<= 80` candidates), and BEFORE final packing/MMR. Any unknown ID returned by a reranker is ignored (zero existence oracle). When no reranker is active, `SRC-05b` applies a lexical-exact floor in `fusion.rs` so semantic-only hits never displace exact `code_token` or numeric/identifier FTS5 matches.
+  - `item_utility` (`TRC-02b`): `commit_recall` increments `shown_count` / `last_shown_at`; `record_turn_outcome` increments `cited_count` / `last_useful_at`; `record_feedback` increments `helped_count` (+ `last_useful_at`) or `hurt_count` atomically inside the existing transaction (`$0` LLM cost).
+- **Continual Learning Curation State & Cost Ledger (`M4c`, `CUR-01..06`)**:
+  - `cz-core` exports `CurationState { scope_id: ScopeId, last_curated_lamport_ts: LamportTs, last_curated_at: Option<EpochMs>, surprise_watermark_ts: LamportTs, updated_at: EpochMs }`, `RecordCurationRunRequest { scope_id: ScopeId, last_curated_lamport_ts: LamportTs, surprise_watermark_ts: LamportTs, model_id: String, input_tokens: u64, cached_input_tokens: u64, output_tokens: u64, estimated_cost_micros: u64, deltas_applied: u32 }`, and `CurationBudgetSummary { run_count: u64, total_input_tokens: u64, total_cached_input_tokens: u64, total_output_tokens: u64, total_cost_micros: u64 }`.
+  - `read_curation_state(scope_id)` reads `CurationState`; `record_curation_run` atomically advances `curation_state` and appends a `curation_budget_log` row inside `BEGIN IMMEDIATE`; `curation_spend_since(since_ms)` returns aggregated `CurationBudgetSummary` so the caller/curator enforces hard per-session and rolling-24h cost ceilings before calling any LLM (`CUR-04`). `list_child_scopes(ctx, parent_scope)` returns child scopes of `parent_scope` visible within `ctx.binding()` (`CUR-05`).
+  - `cz-coding` exports pure-Rust, zero-network curation structs: `SurpriseCheckRequest { ctx, scope_chain, since_lamport_ts }`, `SurpriseReport { should_curate: bool, score: f64, signals: Vec<SurpriseSignal>, newest_lamport_ts: LamportTs }`, `CurationBatchRequest { ctx, scope_chain, max_events: usize, similar_active_hints: Vec<SimilarItemHint> }`, `CurationBatch { events: Vec<EventRecord>, existing_items: Vec<ItemRecord>, prompt_payload: String }`, `ApplyCurationRequest { ctx, scope_chain, deltas: Vec<CurationDelta>, policy_candidate: Option<GatePolicy> }`, and `CurationReport { applied_items: Vec<ItemId>, quarantined_items: Vec<ItemId>, added_links: usize, rejected_policy: bool }`.
 - **External Semantic Candidates (`M3`, `SRC-05`)**:
   - `ExternalCandidate { id: String, rank: u32, similarity: f64 }` (`Serialize`/`Deserialize`/`Clone`/`Debug`/`PartialEq`, exported from `cz-core`; at most `64` per request, `rank >= 1`, `similarity` finite in `[0.0, 1.0]`). Passed as `external_candidates: Vec<ExternalCandidate>` on `SearchRequest`, `RecallCandidatesRequest`, and `cz_coding::GateRequest` (handed unchanged to `retrieve_recall_candidates`; `CodingHarness::search` passes `SearchRequest` through unchanged). An empty list is the lexical-only path. Revalidated strictly through `SandboxedReadHandle` before RRF fusion.
   - Validation runs before any read (and before `ERR_PRIVILEGE_VIOLATION` narrowing checks): more than `64` entries, `rank == 0`, non-finite or out-of-range `similarity`, or a duplicate `id` → `ERR_INVALID_INPUT`. The check is the public `cz_core::validate_external_candidates(&[ExternalCandidate]) -> Result<(), KernelError>` (pure, no I/O); `Kernel::search` and `retrieve_recall_candidates` call it first, and `CodingHarness::run_gate` calls it before Zone 1 preparation or any other read, so an out-of-contract list is `ERR_INVALID_INPUT` even with an over-broad `scope_chain` and leaves no Trace or Zone 1 write. An `id` that does not parse as an `EventId`/`ItemId` is NOT an error: it is dropped exactly like a nonexistent or invisible ID (zero existence oracle).
   - Revalidation (`RT-43`, `INV-04`): external IDs are re-read ONLY through the request's `SandboxedReadHandle` (`scoped_items` / `scoped_events`, chunked `<= 60` IDs per statement under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`, at most two statements per table) with the lexical path's SQL filters applied before scoring: `include_events` / `include_items`, `kind`, `exclude_pinned_items` (`pinned = 0`), `exclude_caller_session_events`. Rows not returned (out-of-scope, tainted, quarantined, retired, shadowed, tombstoned, purged, nonexistent, malformed) are silently dropped, so a request containing an unauthorized ID returns exactly the response of the same request without it.
-  - Fusion (`SRC-05`): see [04 §1 `SRC-05`](04-SEARCH-GATE-AND-ZONES.md). `SearchHit.bm25_norm` reports the fused `max(bm25_norm, sem_norm)` actually used in `SRC-03`; `SearchHit.raw_bm25` stays the FTS5 value (`0.0` for semantic-only hits). No new field is added to `SearchHit`, `RecallCandidate`, trace candidate summaries, or any MCP / `--json` output.
-  - `ScoringProfile` gains `min_semantic_similarity: f64` (default `0.55`, validated finite in `[0.0, 1.0]`, `#[serde(default)]`) and `use_scope_local_idf: bool` (default `true`, `#[serde(default = "default_use_scope_local_idf")]`; `SRC-06`). When `true`, `Kernel::search` and `retrieve_recall_candidates` compute each FTS5 candidate's BM25 from rows visible in the request's `SandboxedReadHandle` only (`SearchHit.raw_bm25 = -mag` of that scope-local BM25), ranking every scoped FTS5 match by that scope-local score before the per-table `40`-row cut, so sibling-`Scope` writes change the candidate set and scores by exactly `0.0` for any number of scoped matches (`RT-43b`; cost O(scoped matches) when enabled, see [04 §1 `SRC-06`](04-SEARCH-GATE-AND-ZONES.md)). Both `ScoringProfile::default()` and `coding_scoring_profile()` enable `use_scope_local_idf = true` by default; frozen `v3` parity fixtures pin `use_scope_local_idf = false` explicitly while a companion parity test verifies all 8 scenario groups and Gate fire decisions under the default `true` (`M5` calibrates `score_threshold` and scale-envelope latency).
+  - Fusion (`SRC-05`): see [04 §1 `SRC-05`](04-SEARCH-GATE-AND-ZONES.md). `SearchHit.bm25_norm` reports the fused `max(bm25_norm, sem_norm)` actually used in `SRC-03`; `SearchHit.raw_bm25` stays the FTS5 value (`0.0` for semantic-only hits). In `M3`, no new field is added to `SearchHit`, `RecallCandidate`, trace candidate summaries, or any MCP / `--json` output (`M4b` adds optional `SearchResponse.reranked`).
+  - `ScoringProfile` gains `min_semantic_similarity: f64` (default `0.55`, validated finite in `[0.0, 1.0]`, `#[serde(default)]`) and `use_scope_local_idf: bool` (default `true`, `#[serde(default = "default_use_scope_local_idf")]`; `SRC-06`). When `true`, `Kernel::search` and `retrieve_recall_candidates` compute each FTS5 candidate's BM25 from rows visible in the request's `SandboxedReadHandle` only (`SearchHit.raw_bm25 = -mag` of that scope-local BM25), ranking every scoped FTS5 match by that scope-local score before the per-table `40`-row cut, so sibling-`Scope` writes change the candidate set and scores by exactly `0.0` for any number of scoped matches (`RT-43b`; cost O(scoped matches) when enabled, see [04 §1 `SRC-06`](04-SEARCH-GATE-AND-ZONES.md)). Both `ScoringProfile::default()` and `coding_scoring_profile()` enable `use_scope_local_idf = true` by default; frozen `v3` parity fixtures pin `use_scope_local_idf = false` explicitly while a companion parity test verifies all 8 scenario groups and Gate fire decisions under the default `true` (`M5b` calibrates `score_threshold` and scale-envelope latency).
 
 ---
 
-### 3.5 Optional Whole-Record Vector Sidecar (`M3`, `SRC-05`)
+### 3.5 Optional Vector & Reranker Sidecar (`M3`+`M4b`, `SRC-05`, `SRC-05b`, `SRC-08b`)
 
 - `HashEmbedder::with_model_id(model_id, dims)` labels the same deterministic vectors with a caller-supplied model ID for index compatibility checks.
-- `VectorReader::open_existing(path) -> Result<Option<VectorReader>, EmbedError>` uses a read-only connection with no busy wait or schema initialization. A missing file returns `None`. Its `query(kernel, embedder: Arc<dyn Embedder>, text, scope_ids, k, deadline)` returns the same `QueryOutcome` as `VectorIndex::query` and honors the supplied absolute deadline exactly. `SemanticQuery::new(path, embedder, timeout)` configures lazy access for launch adapters. Its `candidates(kernel, ctx, scope_chain, text)` resolves the request's narrowed Scope Chain with `Kernel::resolve_scope_chain` (one read-only connection, no sandbox views or Session reads) and returns `SemanticOutcome { candidates: Vec<ExternalCandidate>, degraded: Option<DegradeReason> }`: up to 32 untrusted hints within its timeout, which `new` clamps to 12 ms and which covers the whole request (opening the index, resolving the Scope Chain, embedding, and scanning), and, when it has none, why. A missing vector file is `MissingIndex`. An index whose cursor was initialized with another model ID or dimension than the configured embedder is `ModelMismatch` (checked right after opening and reported even past the deadline; the lower-level `query` reports such an index as `Empty`, since it holds no vector of the requested model). `SemanticOutcome::warning()` returns the reason an operator should be told about: every reason except `Empty` and `MissingIndex` (`DegradeReason::is_noteworthy`). Each `DegradeReason` displays as a one-line message; `StoreMismatch` and `ModelMismatch` name `mem embed rebuild`. `SemanticQuery` is the only production caller of the query methods, so it enforces the `CON-13` 12 ms cap; `cz-cli` additionally clamps `MEM_EMBED_TIMEOUT_MS` to `1..=12`. `QueryOutcome::into_external_candidates()` preserves similarity order with one-based rank and maps degraded outcomes to an empty list. `SemanticOutcome::from(QueryOutcome)` keeps the reason.
+- `VectorReader::open_existing(path) -> Result<Option<VectorReader>, EmbedError>` uses a read-only connection with no busy wait or schema initialization. A missing file returns `None`. Its `query(kernel, embedder: Arc<dyn Embedder>, text, scope_ids, k, deadline)` returns the same `QueryOutcome` as `VectorIndex::query` and honors the supplied absolute deadline exactly. `SemanticQuery::new(path, embedder, timeout)` configures lazy access for launch adapters. Its `candidates(kernel, ctx, scope_chain, text)` resolves the request's narrowed Scope Chain with `Kernel::resolve_scope_chain` (one read-only connection, no sandbox views or Session reads) and returns `SemanticOutcome { candidates: Vec<ExternalCandidate>, degraded: Option<DegradeReason> }`: up to 32 untrusted hints within its timeout (in `M3`, `new` clamps to `12 ms` and `cz-cli` clamps `MEM_EMBED_TIMEOUT_MS` to `1..=12`; `M4b` lifts this cap per `SRC-05b` below) covering the whole request (opening the index, resolving the Scope Chain, embedding, and scanning), and, when it has none, why. A missing vector file is `MissingIndex`. An index whose cursor was initialized with another model ID or dimension than the configured embedder is `ModelMismatch` (checked right after opening and reported even past the deadline; the lower-level `query` reports such an index as `Empty`, since it holds no vector of the requested model). `SemanticOutcome::warning()` returns the reason an operator should be told about: every reason except `Empty` and `MissingIndex` (`DegradeReason::is_noteworthy`). Each `DegradeReason` displays as a one-line message; `StoreMismatch` and `ModelMismatch` name `mem embed rebuild`. `QueryOutcome::into_external_candidates()` preserves similarity order with one-based rank and maps degraded outcomes to an empty list. `SemanticOutcome::from(QueryOutcome)` keeps the reason.
 - `Embedder: Send + Sync` supplies `model_id() -> &str`, `dims() -> usize`, and `embed(texts: &[&str], deadline: Option<Instant>) -> Result<Vec<Vec<f32>>, EmbedError>`. It returns one finite vector of the advertised dimension per input, in input order. `HashEmbedder` is deterministic lexical feature hashing (no semantic or paraphrase recall; intended for testing). `HashEmbedder::default()` has `HASH_DIMS = 256` dimensions and is labeled `HASH_MODEL_ID = "hash-256"`, the same label `mem` uses by default, so there is one hash model ID everywhere. Its work is linear and bounded: it reads only the first `HASH_MAX_INPUT_BYTES = 32 KiB` of each text (cut back to a character boundary) and hashes only the first `HASH_MAX_TOKEN_CHARS = 64` characters of each token. A text with no alphanumeric token (including an empty one) yields the all-zero vector, which the index treats as not embeddable; `embed` never fails on valid UTF-8 except on an expired deadline. `EmbedError::Unembeddable(String)` reports that a backend deterministically cannot embed an input; `OllamaEmbedder` returns it for HTTP `400`, `413`, and `422`, and `Http` for every other non-success status (a missing model is `404`). `OllamaEmbedder` uses an explicit `OllamaConfig { base_url: String, model_id: String, dims: usize }`. It accepts plain HTTP loopback addresses only and disables redirects and proxies. Its body limit is 32 bytes per requested coordinate plus 64 KiB for response metadata. It reads coordinates as `f64` and narrows them to `f32`, so a coordinate outside the `f32` range makes that one vector non-finite (`InvalidVector(NonFinite)`) instead of failing the whole response; a wrong count or dimension is `InvalidVector(Count | Dims)`.
 - `VectorIndex::open(path)` opens or creates a vector file named `vectors.db` or `vectors-<12 lowercase hex digits>.db` (any other name is `EmbedError::Config`; schema v3, WAL, Unix mode `0600`). Schema v2 adds `sync_state.store_path BLOB` and `sync_state.store_file TEXT` to v1 additively. Schema v3 drops the write-only `vectors.target_kind` and `vectors.updated_at` columns, leaving `vectors(id, scope_id, model_id, dims, vec)`. Opening a v1 or v2 file migrates it in place, keeping vectors, cursor, and binding. Rollback: an older binary refuses to open a v3 file for sync or rebuild (`unsupported vector schema 3`) while its queries keep working; delete the vector file and run `mem embed rebuild` to downgrade. **Store binding**: every index is bound to the store it is built from, identified by the canonical path of the Kernel's `db_path` and, on Unix, the store file's `<device>:<inode>`. `sync` and `rebuild` write that binding with the cursor. An index may serve a store only when its binding equals the store's identity, or when it is unbound and still empty (a fresh file, or a v1 file with a zero watermark and no vectors). `sync` additionally requires the watermark not to exceed the store's latest `change_log.seq` (checked with `Kernel::latest_change_seq()`; `seq` is `AUTOINCREMENT` and never deleted, so a shorter log means a store recreated at the same path). On a mismatch `sync` returns `EmbedError::StoreMismatch` (its message names `mem embed rebuild`) without reading or writing anything, and `rebuild(kernel, embedder)` rebinds the index to the Kernel's store. A recreated store that reuses the old inode and has already outgrown the old watermark is not detected; Kernel revalidation still drops any ID it does not hold. `sync(kernel, embedder, max_entries)` consumes up to that many cursor entries in pages of at most 500. The last operation for each ID in a page wins. Eligible upserts embed exactly the Kernel's whole-record text. Each page is embedded before the write lock is taken, with a deadline of the sync timeout (`DEFAULT_SYNC_TIMEOUT` = 30 s, changed with `set_sync_timeout(Duration)`). Its writes and watermark then commit atomically under the write lock only if the watermark, model, and dimensions are unchanged; otherwise the page is discarded and the cursor re-read. A page-level `Unembeddable` or `InvalidVector` error, or a non-finite coordinate in the batch, falls back to embedding the page's texts one at a time. A record is not embeddable when its text is empty after trimming, or when embedding it alone returns `Unembeddable`, `InvalidVector(VectorFault::NonFinite | VectorFault::ZeroNorm)`, a non-finite vector, or an all-zero vector. Like missing records and removal operations, it deletes any existing vector and the watermark advances. A wrong vector count or dimension (`VectorFault::Count | Dims`, a configuration error that `mem` reports as `ERR_INVALID_INPUT` naming `MEM_EMBED_DIMS`), a malformed response (`VectorFault::Malformed`), and every other embedder error (HTTP failure, timeout, unavailable model) fail the page without advancing. A failed page can be retried, and a model ID or dimension change requires `rebuild(kernel, embedder)`, which commits an empty index with the new model and replays from sequence zero. `SyncReport` has `last_seq: u64`, `entries: usize`, `upserted: usize`, and `deleted: usize`, counting cursor entries, vector writes, and removed rows separately. A committed page that deleted vectors is followed by `PRAGMA wal_checkpoint(TRUNCATE)` (waiting up to 500 ms for concurrent readers, then failing with `Storage`). `forget(kernel, id, mode: ForgetMode) -> Result<bool, EmbedError>` deletes one record's vector at once after a committed Kernel forget and reports whether one existed; it checks the store binding first (`StoreMismatch`, deleting nothing), leaves the watermark untouched (the next sync re-applies the deletion idempotently), and for `ForgetMode::Purge` finishes with the same WAL truncation. `secure_delete` is on for every write connection.
 - `status() -> EmbedStatus` reports the snapshot last observed by this handle. `VectorReader::status_with_kernel(kernel)` reads the same status as `VectorIndex::status_with_kernel` on the read-only connection without taking a lock, so a running sync never makes it fail. `status_with_kernel(kernel) -> Result<EmbedStatus, EmbedError>` reads the current index and sets `pending` to `Kernel::latest_change_seq()` minus the watermark (saturating at zero). `EmbedStatus::with_kernel_lag(kernel)` sets `pending` the same way on any status, so `EmbedStatus::default().with_kernel_lag(kernel)` describes an index that does not exist yet without creating it. Status fields are `last_seq: u64`, `vector_count: u64`, `model_id: Option<String>`, `dims: Option<usize>`, and `pending: Option<u64>`. Before the first committed page or rebuild, the model and dimensions are unset.
-- `query(kernel, embedder: Arc<dyn Embedder>, text, scope_ids, k, budget) -> QueryOutcome` accepts up to 32 Scopes. It first checks the store binding against the Kernel's store (canonical path and file identity only: the watermark check needs a Kernel read, which costs milliseconds of the budget under load, so it is left to `sync`) and returns `Degraded(StoreMismatch)` without embedding on a mismatch, so another store's IDs are never returned. The query text is embedded on a detached worker thread that the caller waits for with `std::sync::mpsc::Receiver::recv_timeout` up to the deadline, so caller-observed latency is bounded by the budget even when an embedder ignores its deadline. A late worker is abandoned and exits after delivering into a closed channel; `HashEmbedder` work is bounded and `OllamaEmbedder` caps its HTTP timeout at the same deadline, so abandoned workers end promptly. The cosine scan keeps checking the deadline. The default `k` is 32, capped at 64. The budget, including embedding and scanning, is honored exactly and not capped by the index; `DEFAULT_QUERY_BUDGET` is 12 ms, and production callers cap their budget at it (`CON-13`) while offline fixtures may grant more. `Candidates(Vec<Neighbor>)` contains `Neighbor { id: String, similarity: f64 }` in descending cosine similarity clamped to `[0.0, 1.0]`, then ascending ID. The 1-based position gives rank. An expired deadline, a store mismatch, an empty result or an error yields `Degraded(Timeout | StoreMismatch | Empty | Error(String))`. A disabled backend performs no query at all. A query text that is empty after trimming yields `Degraded(Empty)` without calling the embedder. Kernel revalidation is required before use in recall.
+- `query(kernel, embedder: Arc<dyn Embedder>, text, scope_ids, k, budget) -> QueryOutcome` accepts up to 32 Scopes. It first checks the store binding against the Kernel's store (canonical path and file identity only: the watermark check needs a Kernel read, which costs milliseconds of the budget under load, so it is left to `sync`) and returns `Degraded(StoreMismatch)` without embedding on a mismatch, so another store's IDs are never returned. The query text is embedded on a detached worker thread that the caller waits for with `std::sync::mpsc::Receiver::recv_timeout` up to the deadline, so caller-observed latency is bounded by the budget even when an embedder ignores its deadline. A late worker is abandoned and exits after delivering into a closed channel; `HashEmbedder` work is bounded and `OllamaEmbedder` caps its HTTP timeout at the same deadline, so abandoned workers end promptly. The cosine scan keeps checking the deadline. The default `k` is 32, capped at 64. The budget, including embedding and scanning, is honored exactly and not capped by the index; in `M3` `DEFAULT_QUERY_BUDGET` is 12 ms and production callers cap their budget at it (`M4b` lifts this cap per `SRC-05b` and `CON-13`) while offline fixtures may grant more. `Candidates(Vec<Neighbor>)` contains `Neighbor { id: String, similarity: f64 }` in descending cosine similarity clamped to `[0.0, 1.0]`, then ascending ID. The 1-based position gives rank. An expired deadline, a store mismatch, an empty result or an error yields `Degraded(Timeout | StoreMismatch | Empty | Error(String))`. A disabled backend performs no query at all. A query text that is empty after trimming yields `Degraded(Empty)` without calling the embedder. Kernel revalidation is required before use in recall.
 - `EmbedError` distinguishes `Config(String)`, `Storage(String)`, `Http(String)`, `ModelMismatch`, `StoreMismatch`, `Kernel(KernelError)`, `InvalidVector(VectorFault)`, `Timeout`, and `Unembeddable(String)`. `VectorFault` is `Count { expected, actual } | Dims { expected, actual } | NonFinite | ZeroNorm | Malformed(String)`.
+- **`M4b` Vector & Local Reranker Upgrades (`SRC-05b`, `SRC-08b`)**:
+  - **8K-context default & long-Event passage indexing**: `cz-embed` upgrades its recommended local Ollama/ONNX profile to 8K-context models (`nomic-embed-text-v1.5`, `Qwen3-Embedding-0.6B`, or `bge-m3`) and supports optional passage-level vectors for long L2 Events (`> 2 KiB` body), mapping passage hits back to their parent `EventId` (best-passage cosine) before Kernel revalidation — never mutating L2 `events`.
+  - **Quantized fast scan & relaxed query budget**: `VectorReader` supports an int8/f16 quantized vector cache (warm in `memd` in `M5a`, mmap-backed in CLI) so 10K–100K vector Scopes scan in `< 10 ms`. Because Cozilla prioritizes memory quality and low dollar cost over a hard `< 50 ms` Gate, `M4b` lifts the rigid `12 ms` query clamp on `SemanticQuery` / `MEM_EMBED_TIMEOUT_MS` to a configurable budget (default `50 ms` for vector lookup, up to `500 ms` when local cross-encoder reranking is enabled; still fail-closed/degraded cleanly on timeout).
+  - **Local cross-encoder `Reranker` seam (`cz-embed/src/rerank.rs`)**: `Reranker: Send + Sync` scores `(query, candidate_texts[..=80])` via a local loopback ONNX/Ollama cross-encoder (e.g., `bge-reranker-v2-m3` or `Qwen3-Reranker-0.6B`) at `$0.00` API cost, injected into `cz-core` / `cz-coding` via the `RecallReranker` seam (zero ML inside `cz-core` or `cz-coding`, `INV-05`).
+  - **Semantic write-time conflict helper**: `cz-embed` exposes a top-`3` active-Item similarity query (`sim >= 0.78`, `Item`-only) injected from launch adapters (`cz-cli` / `memd`) into `mem save`, `cz-mcp` (`McpServer::with_similar_item_lookup`), and `mem curate` (`CurationBatchRequest.similar_active_hints`) — keeping `cz-core`, `cz-coding`, and `cz-mcp` free of `cz-embed` dependencies (`ENG-01`).
 
 ---
 
@@ -614,47 +690,50 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
 - Optional: `external_ref` (unique per `(scope_id, external_ref)`), `entities`, `title`, `raw`, `kind` (default `"turn"`), `root_id` (default `external_ref` or generated `EventId`), `session_id` (must match transport-bound session if set), `meta` (JSON object; `meta.resources?: string[]` atomically indexed into `event_resources` in the same transaction).
 - **Prohibited**: Any `trust_tier` field MUST fail with `ERR_PRIVILEGE_VIOLATION`; any other unknown field MUST fail with `ERR_INVALID_INPUT`.
 
-### 4.2 Universal 6-Tool v1 MCP Surface (`CON-08`)
+### 4.2 Universal 7-Tool v1 MCP Surface (`CON-08`)
 
-Served over **stdio** (`mem mcp`, `M0`–`M4b`) AND **Streamable HTTP** (`POST /v1/mcp` on `memd`, `M4b` for cloud ADEs like Devin).
+Served over **stdio** (`mem mcp`, `M0`–`M5a`) AND **Streamable HTTP** (`POST /v1/mcp` on `memd`, `M5a` for cloud ADEs like Devin).
 
 - **Identity is NEVER a tool argument**: `session_id`, `author_id`, `channel = "mcp-tool"`, `binding`, and `workspace_root` come strictly from the launch/token `RequestContext`. Tool `scope`/`parent_scopes` may only narrow `binding` (`ERR_PRIVILEGE_VIOLATION` otherwise). Every schema declares `additionalProperties: false` and enforces `serde(deny_unknown_fields)`.
-- **Progressive rollout**: `M0`/`M1` advertise 3 tools (`memory_search`, `memory_slice`, `memory_save`); `M2` adds `memory_resume`, `memory_verify` (5 tools); `M4b` adds `memory_claim` (all 6 v1 tools).
+- **Progressive rollout**: `M0`/`M1` advertise 3 tools (`memory_search`, `memory_slice`, `memory_save`); `M2` adds `memory_resume`, `memory_verify` (5 tools); `M4a` adds `memory_query` (6 tools); `M5a` adds `memory_claim` (all 7 v1 tools).
 
-1. **`memory_search`** *(M0; M2 adds live anchors; M3 adds optional `cz-embed` hybrid fusion)*
-   - Input: `{ "query": string, "scope": string, "parent_scopes"?: string[], "kind"?: string, "limit"?: int (1..=25, default 8), "include_events"?: bool (default true), "include_items"?: bool (default true), "verify_anchors"?: bool (default true), "compact"?: bool (default true) }`
-   - Output: `{ "hits": SearchHit[], "total_candidates": int, "hybrid_used": bool, "trace_id": string }` (dispatched through `CodingHarness::search`; in the MCP output layer, `Missing` hits carry `stale_badge = "[STALE · MISSING]"` and prefix `title` with `"[STALE · MISSING] "`)
+1. **`memory_search`** *(M0; M2 adds live anchors; M3 adds optional `cz-embed` hybrid fusion; M4a adds temporal/adaptive args; M4b adds `as_of`, 1-hop links & local reranker)*
+   - Input: `{ "query": string, "scope": string, "parent_scopes"?: string[], "kind"?: string, "limit"?: int (1..=25, default 8), "include_events"?: bool (default true), "include_items"?: bool (default true), "verify_anchors"?: bool (default true), "compact"?: bool (default true), "since"?: int (M4a), "until"?: int (M4a), "sort_by"?: "relevance" | "chronological" (M4a, default "relevance"), "mmr_mode"?: "auto" | "on" | "off" (M4a, default "auto"), "as_of"?: int (M4b), "include_historical"?: bool (M4b, default false), "expand_links"?: bool (M4b, default true) }`
+   - Output: `{ "hits": SearchHit[], "total_candidates": int, "hybrid_used": bool, "reranked"?: bool, "trace_id": string }` (dispatched through `CodingHarness::search`; in the MCP output layer, `Missing` hits carry `stale_badge = "[STALE · MISSING]"` and prefix `title` with `"[STALE · MISSING] "`)
 2. **`memory_slice`** *(M0)*
    - Input: `{ "event_id": string, "scope": string, "parent_scopes"?: string[], "window"?: int (0..=20, default 6) }`
    - Output: `{ "center_event_id": string, "events": EventRecord[], "trace_id": string }`
-3. **`memory_save`** *(M0; M2 adds atomic multi-Anchor persistence)*
-   - Input: `{ "scope": string, "kind": string, "title": string, "body": string, "tags"?: string, "pinned"?: bool (default false), "supersedes_id"?: string, "corrects_id"?: string, "source_ids"?: string[], "relies_on"?: string[], "root_id"?: string, "anchors"?: AnchorInput[], "meta"?: object }`
+3. **`memory_save`** *(M0; M2 adds atomic multi-Anchor persistence; M4b adds Bi-Temporal validity & semantic `similar_active` hints)*
+   - Input: `{ "scope": string, "kind": string, "title": string, "body": string, "tags"?: string, "pinned"?: bool (default false), "supersedes_id"?: string, "corrects_id"?: string, "source_ids"?: string[], "relies_on"?: string[], "root_id"?: string, "anchors"?: AnchorInput[], "valid_from"?: int (M4b), "valid_to"?: int (M4b), "meta"?: object }`
    - Output: `{ "item": ItemRecord, "similar_active": SimilarItemHit[], "dependent_item_ids": string[], "quarantined_by_taint": bool, "requires_human_approval": bool, "shadowing_blocked": bool }`
    - Up to 16 Anchors. Each accepts `{"verifier": string, "ref_json": object, "fingerprint"?: Sha256Hex | null}`. Before `save_item`, `CodingHarness::fingerprint_anchors` fills missing code span and Markdown section fingerprints from the bound workspace when possible (`CON-06a`).
    - *Privilege rule*: `cz-mcp` NEVER constructs `HumanApproval`. `pinned == true` or any Item on `protected = 1` scopes enters Quarantine (`pinned = 0`, `requires_human_approval = true`).
-4. **`memory_resume`** *(M2; `active_claims` arrives in M4b)*
+4. **`memory_resume`** *(M2; `active_claims` arrives in M5a)*
    - Input: `{ "scope": string, "parent_scopes"?: string[], "workspace_snapshot"?: WorkspaceSnapshot }`. A reported snapshot accepts only `status_lines: string[]` (required), `branch`, `head_sha`, and `last_test_summary` (optional strings or null). It never changes the bound workspace root.
-   - Output: `{ "packet_xml": string, "token_count": int, "checkpoint": ItemSummary | null, "anti_patterns": ItemSummary[], "workspace": WorkspaceSnapshot | null, "workspace_source": "reported" | "live" | null, "l2_pointers": EventPointer[], "trace_id": string }` *(M4b adds `"active_claims": ClaimRecord[]`)*
+   - Output: `{ "packet_xml": string, "token_count": int, "checkpoint": ItemSummary | null, "anti_patterns": ItemSummary[], "workspace": WorkspaceSnapshot | null, "workspace_source": "reported" | "live" | null, "l2_pointers": EventPointer[], "trace_id": string }` *(M5a adds `"active_claims": ClaimRecord[]`)*
 5. **`memory_verify`** *(M2)*
    - Input: `{ "item_ids": string[] (1..=50), "scope": string, "parent_scopes"?: string[] }`
    - Output: `{ "results": ItemVerificationResult[], "elapsed_ms": number, "trace_id": string }`. Results follow deduplicated input order, omitting invisible and nonexistent Items identically.
-6. **`memory_claim`** *(M4b)*
-   - Input: `{ "scope": string, "resource": string, "intent": string, "ttl_sec"?: int (30..=3600, default 300), "expected_hash"?: string, "check_only"?: bool (default false) }`
-   - Output: `{ "granted": bool, "claim": ClaimRecord | null, "active_peer_claims": ClaimRecord[], "hash_conflict": HashConflict | null }`
-7. **`memory_query`** *(Post-v1 `VS-06`)* — Sandboxed read-only SQL over `scoped_events` / `scoped_items`.
+6. **`memory_query`** *(Promoted to `M4a` `VS-06`)* — Sandboxed read-only SQL over `scoped_events`, `scoped_items`, and (`M4b`) `scoped_links` (`SBX-02`..`SBX-04`).
+   - Input: `{ "sql": string (1..=16384 UTF-8 bytes), "scope": string, "parent_scopes"?: string[], "as_of"?: int (M4b) }`
+   - Output: `{ "columns": string[], "rows": JsonValue[][], "row_count": int (<= 50), "truncated": bool, "elapsed_ms": number, "trace_id": string }`
+7. **`memory_claim`** *(M5a)*
+   - Input: `{ "scope": string, "resource": string, "intent"?: string, "ttl_sec"?: int (30..=3600, default 300), "expected_hash"?: string, "check_only"?: bool (default false), "release"?: bool (default false), "expected_generation"?: int }` (`intent` required unless `release == true`; `release == true` requires `expected_generation` and delegates to `Kernel::release_claim`)
+   - Output: `{ "granted": bool, "released"?: bool, "claim": ClaimRecord | null, "active_peer_claims": ClaimRecord[], "hash_conflict": HashConflict | null }`
 
-### 4.3 `memd` Daemon Endpoints (UDS + Token-Bound HTTP + Streamable HTTP MCP, `CON-09`, `M4b`)
+### 4.3 `memd` Daemon Endpoints (UDS + Token-Bound HTTP + Streamable HTTP MCP, `CON-09`, `M5a`)
 
-Served on Unix socket (`$MEM_HOME/memd.sock`, mode `0600`) and optional loopback HTTP (`127.0.0.1:7742`, never `0.0.0.0` by default). Over HTTP, every request requires `Authorization: Bearer <token>` from `$MEM_HOME/connectors.toml` (mode `0600`, binding `(author_id, allowed_channels, allowed_scopes, workspace_root, allow_mcp)`), exact loopback `Host`, no `Origin` header, and JSON/NDJSON `Content-Type` (`DAE-01`, `RT-22`, `RT-44`). `memd` NEVER accepts `HumanApproval` over the wire.
+Served on Unix socket (`$MEM_HOME/memd.sock`, mode `0600`) and optional loopback HTTP (`127.0.0.1:7742`, never `0.0.0.0` by default). Over HTTP, every request requires `Authorization: Bearer <token>` from `$MEM_HOME/connectors.toml` (mode `0600`, binding `(author_id, allowed_channels, allowed_scopes, workspace_root, allow_mcp)`), exact loopback `Host`, no `Origin` header (`403`), and JSON/NDJSON `Content-Type` (`DAE-01`, `RT-22`, `RT-44`). `POST /v1/mcp` accepts optional `Mcp-Session-Id` header (`DAE-03`). `memd` NEVER accepts `HumanApproval` over the wire. When `cz-embed` or Idle Curator is enabled, `memd` may host the warm quantized vector/reranker cache and opt-in idle-curation scheduler.
 
 | Method & Path | Purpose | Durability |
 | :--- | :--- | :--- |
-| `GET /v1/health` | Liveness, schema version, WAL stats, hybrid sidecar status | Read-only |
-| `POST /v1/mcp` | **Streamable HTTP MCP** (JSON-RPC 2.0 over HTTP POST for remote/cloud ADEs like Devin, `DAE-03`) | Per-tool semantics |
+| `GET /v1/health` | Liveness, schema version, WAL stats, hybrid/reranker sidecar & curator budget status | Read-only |
+| `POST /v1/mcp` | **Streamable HTTP MCP** (7-tool JSON-RPC 2.0 over HTTP POST for remote/cloud ADEs like Devin, `DAE-03`) | Per-tool semantics |
 | `POST /v1/ingest` | Ingest 1 JSON object or NDJSON batch (`<= 500` lines) | Awaits WAL `COMMIT` |
-| `POST /v1/gate` | Execute `<50 ms` pre-turn Gate + Zone 1/2 | Read + atomic `commit_recall` |
+| `POST /v1/gate` | Execute pre-turn Gate + Zone 1/2 | Read + atomic `commit_recall` |
 | `POST /v1/resume` | Execute `memory_resume` | Read + trace |
 | `POST /v1/search` | Execute `memory_search` | Read + trace |
+| `POST /v1/query` | Execute sandboxed read-only SQL `memory_query` (`SBX-02..04`) | Read + trace |
 | `POST /v1/slice` | Execute `memory_slice` | Read + trace |
 | `POST /v1/items` | Execute `memory_save` | Awaits WAL `COMMIT` |
 | `POST /v1/verify` | Execute `memory_verify` | Read + `anchor_cache` update |
@@ -685,7 +764,7 @@ Served on Unix socket (`$MEM_HOME/memd.sock`, mode `0600`) and optional loopback
 
 Binary: `mem` (daemon: `memd`). All commands support global flags `--json`, `--db <path>`, `--socket <path>`, `--author <id>`, `--session <id>`, `--workspace-root <dir>`, `--strict-scope`, `--no-shared-learnings`, and `--thread-id <id>`.
 
-On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catchup`, `search`, `slice`, `save`, `resume`, `verify`, `diff`), the Scope (`<scope_id>` for `resume`, `--scope` otherwise) is optional and resolves via the unified §4.6 `LaunchBinding` precedence (explicit CLI Scope or `MEM_SCOPE` → `--strict-scope`/`MEM_STRICT_SCOPE=1` error → canonical auto-binding).
+On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catchup`, `search`, `query`, `slice`, `save`, `resume`, `verify`, `curate`, `claim`, `diff`), the Scope (`<scope_id>` for `resume`, `--scope` otherwise) is optional and resolves via the unified §4.6 `LaunchBinding` precedence (explicit CLI Scope or `MEM_SCOPE` → `--strict-scope`/`MEM_STRICT_SCOPE=1` error → canonical auto-binding).
 
 | Command | Milestone | Purpose |
 | :--- | :--- | :--- |
@@ -694,36 +773,37 @@ On every scope-taking command (`scope resolve`, `ingest`, `gate`, `hook`, `catch
 | `mem catchup [--scope <id>] [--extra-roots <csv>] [--session <id>] [--transcript <path>]` | `M1` | Recovers an unfinalized prior turn idempotently (`CLI-06c`); requires `--session`/`MEM_SESSION_ID` (`ERR_INVALID_INPUT`); `--transcript` is canonicalized without trimming whitespace and must match cursor `transcript_path` (`ERR_PRIVILEGE_VIOLATION` on mismatch). `--json` (also embedded under `"catchup"` in `mem hook user-prompt-submit --json`): `{"session_id","turn_id","status","event_id","bytes_read","finalized","error"?}`, `status` ∈ `nothing_to_recover` \| `current_turn` \| `scope_mismatch` \| `no_transcript` \| `unreadable` \| `tombstoned` \| `conflict` \| `recovered` \| `deduplicated` \| `truncated` \| `no_text` \| `failed` (`"error"` present on `failed`; hook catch-up errors emit a structured `failed` report instead of `null` while allowing the prompt to continue). Finalize rule: both triggers finalize on `recovered`/`deduplicated` (never on `tombstoned`/`conflict`/`unreadable`/`failed`/`current_turn`/`no_transcript`); `NextPrompt` (`user-prompt-submit`) also finalizes `scope_mismatch` (without reading the transcript), `truncated`, and `no_text` with empty text, whereas `Manual` (`mem catchup`) never finalizes without recovered ingested text. Exits `0` for all non-error statuses. |
 | `mem hook <user-prompt-submit\|post-tool-use\|stop> [--scope <id>] [--extra-roots <csv>]` | `M0`+`M1` | Harness lifecycle hook entrypoint (explicit scope or canonical auto-binding; hook errors always exit `1`, never `2`) |
 | `mem ingest [--scope <id>] [--channel <ch>] [--parent <id>] [--file <path>] [--strict]` | `M0`+`M1` | Stream JSONL from stdin (or `--file`) into Ingest Pipeline (TTY-gated `cli` vs `cli-unattended`; `--scope` optional) |
-| `mem gate [--scope <id>] [--extra-roots <csv>] [--files <csv>] [--force-cold]` | `M0`+`M1` | Run `<50 ms` Gate + Zone 1/2 (prompt read from stdin, never argv; `--scope` optional) |
-| `mem search <query> [--scope <id>] [--extra-roots <csv>] [--kind <k>] [--limit <n>] [--no-events] [--no-items] [--full]` | `M0`+`M1`+`M3` | Run 4-slot FTS5 (+ optional `cz-embed` RRF in `M3`) + MMR search (`--scope` optional) |
+| `mem gate [--scope <id>] [--extra-roots <csv>] [--files <csv>] [--force-cold]` | `M0`+`M1` | Run pre-turn Gate + Zone 1/2 (prompt read from stdin, never argv; `--scope` optional) |
+| `mem search <query> [--scope <id>] [--extra-roots <csv>] [--kind <k>] [--limit <n>] [--since <ts>] [--until <ts>] [--as-of <ts>] [--include-historical] [--sort relevance\|chronological] [--mmr auto\|on\|off] [--no-links] [--no-events] [--no-items] [--full]` | `M0`+`M1`+`M3`+`M4a`+`M4b` | Run 4-slot FTS5 (+ `cz-embed` RRF/reranker + 1-hop links + temporal/bi-temporal filters + adaptive MMR; `--scope` optional) |
+| `mem query <sql> [--scope <id>] [--extra-roots <csv>] [--as-of <ts>]` | `M4a` | Run sandboxed read-only SQL over `scoped_events` / `scoped_items` / (`M4b`) `scoped_links` (`SBX-02..04`) |
 | `mem slice <event_id> [--scope <id>] [--extra-roots <csv>] [--window <n>]` | `M0`+`M1` | Print raw L2 causal slice (`--scope` optional) |
-| `mem save [--scope <id>] --kind <k> --title <t> --body <b> [--tags <csv>] [--pin] [--supersedes <id>] [--corrects <id>] [--source <id>] [--anchor <spec>] [--approve] [--reason <r>]` | `M0`+`M1`+`M2` | Save curated `Item` (`--scope` optional; repeat `--anchor` up to 16 times using the inline JSON format below; `--pin`/`--approve` requires `/dev/tty` challenge) |
+| `mem save [--scope <id>] --kind <k> --title <t> --body <b> [--tags <csv>] [--pin] [--supersedes <id>] [--corrects <id>] [--source <id>] [--anchor <spec>] [--valid-from <ts>] [--valid-to <ts>] [--approve] [--reason <r>]` | `M0`+`M1`+`M2`+`M4b` | Save curated `Item` (`--scope` optional; repeat `--anchor` up to 16 times using the inline JSON format below; `--pin`/`--approve` requires `/dev/tty` challenge) |
 | `mem resume [<scope_id>] [--session <id>]` | `M2` | Print the Zone 2 Resume Packet XML (`<= 650` tokens). `--json` prints the full `ResumeResponse` |
 | `mem verify <item_id...> [--scope <id>]` | `M2` | Verify 1–50 Item IDs against the bound worktree. Print one line per visible Item in deduplicated request order, `<id> <current\|drifted\|missing\|unknown\|unanchored>`, appending ` shifted_to=<compact JSON>` for each relocated Anchor. `--json` prints the full `VerifyResponse` |
-| `mem embed sync [--max <n>] [--json]` | `M3` | Synchronize at most `n` positive change-log entries (default all pending). |
-| `mem embed status [--json]` | `M3` | Report whether the sidecar is enabled and its observed index status. |
-| `mem embed rebuild [--json]` | `M3` | Reset the derived index and replay the full change log using the configured model. |
-| `mem claim <resource> [--scope <id>] --intent <i> [--ttl <sec>] [--expected-hash <h>] [--check-only]` | `M4b` | Acquire/check advisory `Claim` |
+| `mem embed sync [--max <n>] [--json]` | `M3`+`M4b` | Synchronize at most `n` positive change-log entries (default all pending; `M4b` adds optional long-Event passage indexing). |
+| `mem embed status [--json]` | `M3`+`M4b` | Report whether the sidecar/reranker is enabled and its observed index status. |
+| `mem embed rebuild [--json]` | `M3`+`M4b` | Reset the derived index and replay the full change log using the configured model. |
+| `mem curate [--scope <id>] [--include-children] [--dry-run] [--force] [--budget-usd <f>]` | `M4c` | Run opt-in surprise-gated 3-Strata Idle Curator over untainted L2 `Events` (`CUR-01..06`, enforcing hard cost caps; `--budget-usd` overrides per-run cap, still bounded by 24h cap) |
+| `mem claim <resource> [--scope <id>] [--intent <i>] [--ttl <sec>] [--expected-hash <h>] [--check-only] [--release --generation <n>]` | `M5a` | Acquire, check, or release advisory `Claim` |
 | `mem inbox [--scope <id>] [--limit <n>] [--include-tainted]` | `M0`+`M4a` | Non-blocking review of quarantined/pending `Items` (`--include-tainted` requires TTY challenge) |
 | `mem approve <item_id...> [--pin] [--reason <r>]` / `mem approve --session-id <id>` | `M0`+`M4a` | Batch human approval promoting items or clearing `Session Taint` (one TTY challenge) |
 | `mem quarantine <item_id> --reason <r>` | `M4a` | Quarantine item, retire copies, cascade relying dependents |
-| `mem forget <target_id> --reason <r> --yes [--purge]` | `M0` | Hide via `Tombstone` or physically scrub SQLite/FTS5/WAL/anchors/vectors (`--purge`) |
+| `mem forget <target_id> --reason <r> --yes [--purge]` | `M0` | Hide via `Tombstone` or physically scrub SQLite/FTS5/WAL/anchors/links/vectors (`--purge`) |
 | `mem session prune --older-than <dur> [--include-tainted] --reason <r>` | `M4a` | Human-approved deletion of old `session_state` rows |
 | `mem trace [--last <n>] [--scope <id>] [--op <op>] [--explain <id>] [--stats]` | `M0` | Inspect recent `traces`, explain a Gate decision, or view dogfooding stats |
 | `mem diff [--scope <id>] [--extra-roots <csv>] --since <dur_or_ms>` | `M0`+`M1` | Show `Items`, `Events`, `Tombstones`, and `Anchors` changed since timestamp (`--scope` optional) |
 | `mem replay [--last <n>] [--threshold <f>] [--margin <f>] [--mmr-lambda <f>] [--max-card-tokens <n>]` | `M0` | Offline non-regression replay over logged `traces` |
 | `mem doctor` | `M0` | Verify WAL, FTS5 integrity, scoped view self-test, and optional sidecar/socket health |
-| `mem curate [--scope <id>] [--dry-run]` | `M5` | Run opt-in Idle Curator over untainted L2 `Events` (`CUR-01..03`) |
-| `mem sync <push\|pull\|status>` | `M5` | Run optional encrypted `replica_id` delta sync (`SYN-01..03`) |
-| `mem mcp` | `M0`..`M4b` | Run v1 Coding-Agent MCP stdio server |
+| `mem sync <push\|pull\|status>` | `M5b` | Run optional encrypted `replica_id` delta sync (`SYN-01..03`) |
+| `mem mcp` | `M0`..`M5a` | Run v1 7-tool Coding-Agent MCP stdio server |
 
 Each `mem save --anchor` argument is a single inline JSON object with the same fields and fingerprinting rules as a `memory_save` Anchor (`CON-08`). For example, `--anchor '{"verifier":"code_span","ref_json":{"path":"src/a.ts","start_line":12,"end_line":40}}'` binds lines 12–40 inclusive. Invalid JSON, unknown Anchor fields, and more than 16 Anchors return `ERR_INVALID_INPUT` (exit `2`).
 
-The process selects embeddings with `MEM_EMBED_BACKEND`: unset or `off` disables all vector access, `ollama` uses a local model whose dimension is `MEM_EMBED_DIMS` (default 768, matching `nomic-embed-text`; an integer in `1..=4096`, Ollama only), and `hash` uses the deterministic offline 256-dimensional adapter. The `hash` backend is lexical feature hashing intended for testing and smoke runs: it matches shared words and character trigrams only and gives no semantic or paraphrase recall (`mem embed --help` says so). `MEM_EMBED_MODEL` defaults to `nomic-embed-text` for Ollama and `hash-256` for hash. `MEM_EMBED_URL` applies to Ollama only and defaults to `http://127.0.0.1:11434`; it must be plain HTTP loopback. `MEM_EMBED_TIMEOUT_MS` applies to queries only, defaults to 12, and clamps unsigned integer values to `1..=12`. `MEM_EMBED_SYNC_TIMEOUT_MS` is the deadline for embedding one `mem embed sync` / `rebuild` page (a positive integer, default 30000); a stalled backend makes the command fail with `ERR_QUERY_TIMEOUT` (exit `6`) instead of hanging, without advancing the cursor. When off, the other embedding settings are ignored. Invalid configuration returns `ERR_INVALID_INPUT` (exit `2`, or exit `1` for hooks under `CLI-05`).
+The process selects embeddings with `MEM_EMBED_BACKEND`: unset or `off` disables all vector access, `ollama` uses a local model whose dimension is `MEM_EMBED_DIMS` (default 768, matching `nomic-embed-text`; an integer in `1..=4096`, Ollama only), and `hash` uses the deterministic offline 256-dimensional adapter. The `hash` backend is lexical feature hashing intended for testing and smoke runs: it matches shared words and character trigrams only and gives no semantic or paraphrase recall (`mem embed --help` says so). `MEM_EMBED_MODEL` defaults to `nomic-embed-text` for Ollama and `hash-256` for hash. `MEM_EMBED_URL` applies to Ollama only and defaults to `http://127.0.0.1:11434`; it must be plain HTTP loopback. `MEM_EMBED_TIMEOUT_MS` applies to queries only: in `M3` it defaults to `12` and clamps unsigned integer values to `1..=12`; in `M4b` (`SRC-05b`) the clamp lifts to `1..=500` (default `50` for vector lookup, configurable higher when local cross-encoder reranking is enabled via `MEM_RERANK_BACKEND` / `MEM_RERANK_MODEL` / `MEM_RERANK_URL`). `MEM_EMBED_SYNC_TIMEOUT_MS` is the deadline for embedding one `mem embed sync` / `rebuild` page (a positive integer, default 30000); a stalled backend makes the command fail with `ERR_QUERY_TIMEOUT` (exit `6`) instead of hanging, without advancing the cursor. When off, the other embedding settings are ignored. Invalid configuration returns `ERR_INVALID_INPUT` (exit `2`, or exit `1` for hooks under `CLI-05`).
 
 Each store has its own index: the default store (`$MEM_HOME/store.db`) uses `$MEM_HOME/vectors.db`, and any other store (`--db`, `MEM_DB_PATH`) uses `$MEM_HOME/vectors-<first 12 lowercase hex digits of sha256(canonical store path bytes)>.db`, so switching stores never shares or rebuilds an index. An index bound to another or a recreated store (§3.5 store binding) makes sync return `ERR_CONFLICT` (exit `5`) naming `mem embed rebuild`, while queries fall back to pure FTS5. Vectors whose size or shape does not match the configured model (for example a model that is not `MEM_EMBED_DIMS`-dimensional) return `ERR_INVALID_INPUT`. Disabled sync and rebuild return `ERR_INVALID_INPUT`. Successful sync and rebuild JSON is `{"enabled":true,"model_id","dims","processed","upserted","deleted","last_seq"}`; `processed` counts change-log entries. Enabled status opens the index read-only (never creating, migrating, or locking it, so a running sync cannot make it fail); when the file is absent it reports a zero cursor and vector count, null model and dimensions, and `pending` equal to the latest Kernel sequence. Status JSON is `{"enabled","model_id","dims","last_seq","vector_count","pending"}`. Model and dimensions reflect the stored index and are null before its cursor is initialized. Disabled status has null model, dimensions, and pending, with zero cursor and vector count.
 
-After a successful `mem forget <id>` (with or without `--purge`), when embeddings are enabled and the store's vector file exists, `mem` deletes that record's vector immediately with `VectorIndex::forget` (`SRC-05`); a failure prints one stderr line `warning: could not delete the forgotten record's vector: <error>` and the forget still exits `0` with unchanged stdout. With embeddings off or no vector file, forget never creates or opens one. `mem search`, `mem gate`, the prompt-submit hook, and MCP `memory_search` query existing vectors only. Index synchronization is explicit through `mem embed sync` or `mem embed rebuild`. `cz-mcp` does not depend on `cz-embed` (`ENG-01`): it defines `trait SemanticCandidates<C, F, E>: Send + Sync { fn candidates(&self, kernel, ctx, scope_chain, query) -> SemanticHints }` with `SemanticHints { candidates: Vec<ExternalCandidate>, warning: Option<String> }`, and `McpServer::with_semantic_candidates(Option<Box<dyn SemanticCandidates<C, F, E>>>)` takes the optional launch-bound lookup, which `mem mcp` implements with `cz-embed`'s `SemanticQuery`. The existing `hybrid_used` field is true when a returned, Kernel-revalidated hit matched a vector hint. When an enabled lookup degrades for a noteworthy reason (`SemanticOutcome::warning`: anything but `Empty` or `MissingIndex`), `mem search`, `mem gate`, the prompt-submit hook, and MCP `memory_search` (via `SemanticHints::warning`) each write exactly one line `warning: semantic recall degraded: <reason>` to stderr; stdout, `--json` output, hook stdout, and tool output are unchanged.
+After a successful `mem forget <id>` (with or without `--purge`), when embeddings are enabled and the store's vector file exists, `mem` deletes that record's vector immediately with `VectorIndex::forget` (`SRC-05`); a failure prints one stderr line `warning: could not delete the forgotten record's vector: <error>` and the forget still exits `0` with unchanged stdout. With embeddings off or no vector file, forget never creates or opens one. `mem search`, `mem gate`, the prompt-submit hook, and MCP `memory_search` query existing vectors only. Index synchronization is explicit through `mem embed sync` or `mem embed rebuild`. `cz-mcp` does not depend on `cz-embed` (`ENG-01`): it defines `trait SemanticCandidates<C, F, E>: Send + Sync { fn candidates(&self, kernel, ctx, scope_chain, query) -> SemanticHints }` with `SemanticHints { candidates: Vec<ExternalCandidate>, warning: Option<String> }`, and `McpServer::with_semantic_candidates(Option<Box<dyn SemanticCandidates<C, F, E>>>)` takes the optional launch-bound lookup, which `mem mcp` implements with `cz-embed`'s `SemanticQuery`. In `M4b`, `cz-mcp` adds matching optional launch-injected seams `McpServer::with_reranker(Option<Arc<dyn RecallReranker>>)` and `McpServer::with_similar_item_lookup(Option<Box<dyn SimilarItemLookup<C, F, E>>>)` so `memory_search` reranking and `memory_save` semantic `similar_active` hints run with zero `cz-embed` dependency in `cz-mcp`. The existing `hybrid_used` field is true when a returned, Kernel-revalidated hit matched a vector hint. When an enabled lookup degrades for a noteworthy reason (`SemanticOutcome::warning`: anything but `Empty` or `MissingIndex`), `mem search`, `mem gate`, the prompt-submit hook, and MCP `memory_search` (via `SemanticHints::warning`) each write exactly one line `warning: semantic recall degraded: <reason>` to stderr; stdout, `--json` output, hook stdout, and tool output are unchanged.
 
 **Canonical Exit Codes**: `0` OK · `1` hook error (`CLI-05`) · `2` invalid input/dry-run · `3` sandbox or privilege denied · `4` not found · `5` conflict (OCC hash mismatch or CAS/peer conflict) · `6` timeout / budget exceeded · `10` internal/storage error.
 
@@ -769,8 +849,8 @@ After a successful `mem forget <id>` (with or without `--purge`), when embedding
 | `ScopeNotFound` / `ItemNotFound` / `EventNotFound` / `TraceNotFound` | `ERR_NOT_FOUND` | `404` | `4` |
 | `Conflict` (conflicting `external_ref` or commit visibility/CAS conflict) | `ERR_CONFLICT` | `409` | `5` |
 | `ScopeCycle` / `LineageCycle` | `ERR_CYCLE_DETECTED` | `409` | `5` |
-| `PrivilegeViolation` | `ERR_PRIVILEGE_VIOLATION` | `403` | `3` |
-| `Unauthorized` (bad/missing `memd` bearer token, bad `Host`, `Origin` present) | `ERR_UNAUTHORIZED` | `401` | `3` |
+| `PrivilegeViolation` (incl. `memd` `Origin` header / scope-or-channel grant exceeded) | `ERR_PRIVILEGE_VIOLATION` | `403` | `3` |
+| `Unauthorized` (bad/missing `memd` bearer token or bad `Host`) | `ERR_UNAUTHORIZED` | `401` | `3` |
 | `SandboxDenied` | `ERR_SANDBOX_DENIED` | `403` | `3` |
 | `QueryTimeout` | `ERR_QUERY_TIMEOUT` | `408` | `6` |
 | `BudgetExceeded` | `ERR_BUDGET_EXCEEDED` | `422` | `6` |
@@ -797,16 +877,17 @@ Single source of truth for every numeric limit enforced across the kit. If any o
 | Item & Event `meta` | Item `meta_json <= 64 KiB`; JSON nesting `<= 127` levels for both (checked before sanitizing); undecodable stored `meta_json` reads back as `null` | `ING-03`, `ZON-01` |
 | Gate `commit_recall` & `commit_zone1` | `<= 50` candidates; serialized `candidates_json <= 992 KiB`; all `f64` finite; `trigger_candidate_id` in payload; `rendered_pin_ids`, `zone1_update.pinned_ids`, `referenced_source_ids` each `<= 256`; max 4 attempts (3 replans); per-commit `busy_timeout = min(25, config.busy_timeout_ms)` | `CON-06`, `GAT-02`, `TRC-01` |
 | Scoped reads | `list_events`: `1..=100`, `kinds <= 16`; `get_events`: `<= 128` (chunked `<= 60` under `SQLITE_LIMIT_VARIABLE_NUMBER = 64`); `list_items`: `1..=500`; `retrieve_recall_candidates`: `1..=50` | `CON-06a`, `RT-41` |
-| External semantic candidates (`M3`) | `<= 64` `ExternalCandidate`s per search/Gate; `cz-embed` query timeout `<= 12 ms`; `read_change_log` limit `1..=500`; `read_untainted_index_records` `<= 500` IDs, chunked `<= 60` | `SRC-05`, `STO-10` |
+| External semantic candidates & reranker (`M3`+`M4b`) | `<= 64` `ExternalCandidate`s per search/Gate (`M3` query clamp `<= 12 ms`; lifted in `M4b` to configurable `MEM_EMBED_TIMEOUT_MS` default `50 ms`, up to `500 ms` with local cross-encoder reranking over `<= 80` candidates); `read_change_log` limit `1..=500`; `read_untainted_index_records` `<= 500` IDs, chunked `<= 60` | `SRC-05`, `SRC-05b`, `SRC-08`, `STO-10` |
 | Catch-up & `Stop` transcript scan (`M1`) | max `2 MiB` (`2,097,152` bytes) read from tail window `[max(transcript_offset, len - 2 MiB), len)`; never reads before `transcript_offset` or rewinds to byte `0` on truncation | `CLI-05`, `CLI-06c` |
 | PID session file (`M1`) | max `4 KiB` (`4,096` bytes) read cap; file mode `0600` (no group/other bits) in `0700` same-UID directory | `CLI-05` |
 | Scope hierarchy | depth `<= 16`; bound chain `<= 32` scopes | `STO-05`, `STO-06` |
 | Anchors (`M2`) | file read `<= 1 MiB`; racy-clean `>= 2,000 ms`; relocation scan `<= 5,000` lines; `verify_items` `1..=50` Item IDs; FS-verify `<= 12` anchored Items per Gate/Zone 1/Search/Resume call; `<= 16` Anchors per Item (`verifier` `1..=64` `[a-z0-9_]`, `ref_json`/`shifted_ref_json` JSON object `<= 4 KiB`); `list_anchors_for_items <= 500` Item IDs; `read_anchor_cache`/`upsert_anchor_cache <= 1,000` entries | `ANC-01`..`ANC-03`, `CON-06a` |
-| Claims (`M4b`) | TTL `30..=3600 s`, default `300 s` | `CLM-01` |
-| Watchlist (`M4b`) | `<= 256` watched resources per session | `WCH-02` |
-| `memd` HTTP/UDS (`M4b`) | body `<= 4 MiB`, NDJSON `<= 500` lines; conditional batcher `25 ms` / `64` ops / queue `512` (`OPEN-05`) | `DAE-01`, `DAE-02` |
-| Idle Curator (`M5`) | max `100` untainted L2 Events per curation batch; max `10` proposed deltas per run | `CUR-01` |
-| Latency targets | Gate p50 `< 30 ms`, p99 `< 50 ms` (incl. optional `<= 12 ms` `cz-embed` query); Resume `< 25 ms` excluding snapshot acquisition | `GAT-*`, `RES-01` |
-| Scale envelope | `1M` events, `50k` items, `2 GB` store, laptop-class SSD | `M5` perf gate |
+| Sandboxed `memory_query` (`M4a`, `VS-06`) | `500 ms`, `50` rows, `16,384` bytes JSON output, `<= 16,384` bytes SQL text | `SBX-01`, `SBX-04` |
+| Scoped `Links` & 1-hop graph (`M4b`) | `<= 64` links per `upsert_links`; `<= 200` per `list_links`; `<= 16` auto-extracted entity links per Event; top-`8` seed hits expanding to `<= 24` 1-hop graph-expanded candidates per search; `rel` `1..=64` `[a-z0-9_:-]`; `weight` in `(0.0, 1000.0]`; `meta_json <= 4 KiB` | `STO-12`, `SRC-08a` |
+| Continual Learning / Idle Curator (`M4c`) | max `100` untainted L2 Events per batch; max `12` proposed deltas per run (digests + canonical state + playbooks + links); hard default spend caps (`<= $0.01/session`, `<= $0.25/24h`, or `$0.00` local Ollama); `>= 2` independent `Origin Root`s required to propose cross-Scope promotion | `CUR-01`..`CUR-05` |
+| Claims (`M5a`) | TTL `30..=3600 s`, default `300 s` | `CLM-01` |
+| Watchlist (`M5a`) | `<= 256` watched resources per session | `WCH-02` |
+| `memd` HTTP/UDS (`M5a`) | body `<= 4 MiB`, NDJSON `<= 500` lines; conditional batcher `25 ms` / `64` ops / queue `512` (`OPEN-05`) | `DAE-01`, `DAE-02` |
+| Latency & Cost Priorities | Memory quality, continual learning, and `$` cost take priority over sub-50 ms latency (`M4a`+): `$0` write-path LLM in core (`INV-01`), `$0` local embed/rerank, soft interactive search/Gate target (`<= 250 ms` p95 with hybrid + local reranker; FTS5-only `<= 50 ms` p95 on `<= 10K` scoped rows), Resume `< 25 ms` excluding snapshot acquisition | `INV-01`, `SRC-05b`, `SRC-08`, `CUR-04`, `RES-01` |
+| Scale envelope | `1M` events, `50k` items, `2 GB` store, laptop-class SSD | `M5b` perf & cost gate |
 | Trace retention | `30` days (`KernelConfig.trace_retention_days`) | `TRC-04` |
-| Post-v1 `memory_query` (`VS-06`) | `500 ms`, `50` rows, `16,384` bytes JSON output, `<= 16,384` bytes SQL text | `SBX-01`, `SBX-04` |
