@@ -1,15 +1,16 @@
 //! Harness hook handlers (`mem hook <user-prompt-submit|post-tool-use|stop>`, `CLI-05`, `OPEN-06`).
 
+use std::ffi::OsString;
 use std::fs;
-use std::io::BufRead;
-use std::path::Path;
+use std::io::{BufRead, ErrorKind};
+use std::path::{Component, Path, PathBuf};
 
 use serde_json::{Value, json};
 
 use cz_coding::{CodingHarness, GateRequest};
 use cz_core::{
     ChannelName, Clock, Entropy, FinalizeTurnRequest, Kernel, KernelError, ResourceKey, SessionId,
-    WorkspaceFs,
+    WorkspaceFs, WorkspaceRoot,
 };
 
 use crate::catchup::{CatchupReport, CatchupTrigger, catch_up_missed_turn};
@@ -295,7 +296,27 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
+            let disk_path_unsafe = if is_file_tool(tool_name)
+                && let Some(root) = launch.workspace_root.as_ref()
+            {
+                match tool_input
+                    .get("file_path")
+                    .or_else(|| tool_input.get("path"))
+                {
+                    Some(Value::String(raw_path)) => !verify_post_tool_path_on_disk(
+                        raw_path,
+                        root,
+                        hook_base_dir(payload, launch),
+                    ),
+                    Some(_) => true,
+                    None => false,
+                }
+            } else {
+                false
+            };
+
             let should_taint = outside_workspace
+                || disk_path_unsafe
                 || kernel.config().tool_taint_policy.should_taint(
                     tool_name,
                     &tool_input,
@@ -311,6 +332,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 )?;
             }
             if !outside_workspace
+                && !disk_path_unsafe
                 && let Some(path) = tool_input
                     .get("file_path")
                     .or_else(|| tool_input.get("path"))
@@ -544,6 +566,89 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
             Ok(())
         }
     }
+}
+
+fn is_file_tool(tool_name: &str) -> bool {
+    matches!(
+        tool_name,
+        "Read" | "Edit" | "Write" | "MultiEdit" | "Glob" | "Grep" | "LS"
+    )
+}
+
+/// Resolve `path` on disk, falling back to canonicalizing the nearest existing non-symlink
+/// ancestor for non-existent write targets (`TNT-08`). Returns `None` for dangling/cyclic symlinks,
+/// `..` suffixes, or I/O errors so callers fail closed and taint the session.
+fn canonicalize_with_existing_ancestor(path: &Path) -> Option<PathBuf> {
+    if let Ok(real) = fs::canonicalize(path) {
+        return Some(real);
+    }
+    let mut suffix: Vec<OsString> = Vec::new();
+    let mut cur = path;
+    loop {
+        match fs::symlink_metadata(cur) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    return None;
+                }
+                let mut base = fs::canonicalize(cur).ok()?;
+                for part in suffix.into_iter().rev() {
+                    base.push(part);
+                }
+                return Some(base);
+            }
+            Err(err) if err.kind() == ErrorKind::NotFound => {
+                let leaf = cur.file_name()?;
+                if leaf == ".." {
+                    return None;
+                }
+                suffix.push(leaf.to_os_string());
+                cur = cur.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+/// Verify on disk that a `PostToolUse` file-tool path stays strictly inside canonical
+/// `workspace_root` and contains no excluded segment (`TNT-08`).
+fn verify_post_tool_path_on_disk(
+    raw_path: &str,
+    workspace_root: &WorkspaceRoot,
+    base_dir: Option<&Path>,
+) -> bool {
+    if raw_path.is_empty() || raw_path.contains('\0') {
+        return false;
+    }
+    let Ok(canon_root) = fs::canonicalize(workspace_root.as_str()) else {
+        return false;
+    };
+    let path = Path::new(raw_path);
+    let candidate = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Some(base) = base_dir
+        && let Ok(canon_base) = fs::canonicalize(base)
+        && canon_base.starts_with(&canon_root)
+    {
+        canon_base.join(path)
+    } else {
+        canon_root.join(path)
+    };
+    let Some(resolved) = canonicalize_with_existing_ancestor(&candidate) else {
+        return false;
+    };
+    let Ok(rel) = resolved.strip_prefix(&canon_root) else {
+        return false;
+    };
+    !rel.components().any(|comp| {
+        matches!(
+            comp,
+            Component::Normal(seg)
+                if matches!(
+                    seg.to_str(),
+                    Some("node_modules" | "vendor" | ".venv" | "target")
+                )
+        )
+    })
 }
 
 fn hook_base_dir<'a>(payload: &'a Value, launch: &'a LaunchConfig) -> Option<&'a Path> {

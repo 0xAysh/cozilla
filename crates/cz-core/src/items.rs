@@ -1,6 +1,6 @@
 //! Curated L0/L1 Item writes, near-duplicate check, blast-radius governance, approval, and quarantine (`TNT-03`..`TNT-07`).
 
-use std::collections::{BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
 use rusqlite::{Connection, OptionalExtension, params};
@@ -669,6 +669,8 @@ pub(crate) fn approve_item(
     if let Some(map) = item.meta.as_object_mut() {
         map.remove("pending_approval");
         map.remove("quarantine_reason");
+        map.remove("quarantine_cause");
+        map.remove("review_cause");
         map.remove("requested_pinned");
     }
     let meta_json = serde_json::to_string(&item.meta)?;
@@ -788,7 +790,37 @@ pub(crate) fn quarantine_item(
         now_ms,
     )?;
 
-    // 2. Retire same-root echo copies (`id != target.id`), excluding legitimate superseding items (TNT-07 step 5).
+    // Compute the full transitive downstream supersession set (B -> target, C -> B, ...)
+    // so downstream successors are NEVER retired, quarantined, or flagged (TNT-07 step 5).
+    let protected_supersession: BTreeSet<String> = {
+        let mut children_by_parent: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        let mut stmt = tx.prepare(
+            "SELECT id, supersedes_id FROM items WHERE supersedes_id IS NOT NULL ORDER BY id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        for r in rows {
+            let (child_id, parent_id) = r?;
+            children_by_parent
+                .entry(parent_id)
+                .or_default()
+                .push(child_id);
+        }
+        let mut protected = BTreeSet::new();
+        let mut frontier = VecDeque::new();
+        frontier.push_back(item_id.as_str().to_owned());
+        while let Some(curr) = frontier.pop_front() {
+            if let Some(children) = children_by_parent.get(&curr) {
+                for child in children {
+                    if protected.insert(child.clone()) {
+                        frontier.push_back(child.clone());
+                    }
+                }
+            }
+        }
+        protected
+    };
+
+    // 2. Retire same-root echo copies (`id != target.id`), excluding transitive superseding items (TNT-07 step 5).
     let copy_ids: Vec<String> = {
         let mut stmt = tx.prepare(
             "SELECT id FROM items
@@ -796,7 +828,6 @@ pub(crate) fn quarantine_item(
                AND id != ?2
                AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)
                AND status != 'retired'
-               AND (supersedes_id IS NULL OR supersedes_id != ?2)
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![&target_root_id, item_id.as_str()], |r| {
@@ -804,7 +835,10 @@ pub(crate) fn quarantine_item(
         })?;
         let mut out = Vec::new();
         for r in rows {
-            out.push(r?);
+            let cid = r?;
+            if !protected_supersession.contains(&cid) {
+                out.push(cid);
+            }
         }
         out
     };
@@ -831,7 +865,6 @@ pub(crate) fn quarantine_item(
     // Load remaining candidate items for BFS relying-dependent discovery and evidence sibling flagging.
     struct QuarantineCandidate {
         id: String,
-        supersedes_id: Option<String>,
         sources_json: String,
         meta_json: String,
         scope_id: String,
@@ -839,7 +872,7 @@ pub(crate) fn quarantine_item(
     }
     let all_items = {
         let mut stmt = tx.prepare(
-            "SELECT id, supersedes_id, source_ids, meta_json, scope_id, status = 'quarantined'
+            "SELECT id, source_ids, meta_json, scope_id, status = 'quarantined'
              FROM items WHERE id != ?1
                AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)
              ORDER BY id ASC",
@@ -847,11 +880,10 @@ pub(crate) fn quarantine_item(
         let rows = stmt.query_map(params![item_id.as_str()], |r| {
             Ok(QuarantineCandidate {
                 id: r.get(0)?,
-                supersedes_id: r.get(1)?,
-                sources_json: r.get(2)?,
-                meta_json: r.get(3)?,
-                scope_id: r.get(4)?,
-                already_quarantined: r.get(5)?,
+                sources_json: r.get(1)?,
+                meta_json: r.get(2)?,
+                scope_id: r.get(3)?,
+                already_quarantined: r.get(4)?,
             })
         })?;
         let mut out = Vec::new();
@@ -862,7 +894,7 @@ pub(crate) fn quarantine_item(
     };
 
     // 3. Transitive BFS (depth <= 8) over items whose `relies_on`/`derived_from` contains an affected ID,
-    // excluding items with `supersedes_id == target.id` (Supersession protection!).
+    // excluding transitive downstream superseding items (Supersession protection!).
     let mut affected: BTreeSet<String> = BTreeSet::new();
     affected.insert(item_id.as_str().to_owned());
     for cid in &copy_ids {
@@ -881,10 +913,7 @@ pub(crate) fn quarantine_item(
         }
         for candidate in &all_items {
             let cand_id = &candidate.id;
-            if affected.contains(cand_id) {
-                continue;
-            }
-            if candidate.supersedes_id.as_deref() == Some(item_id.as_str()) {
+            if affected.contains(cand_id) || protected_supersession.contains(cand_id) {
                 continue;
             }
             let Ok(meta_val) = serde_json::from_str::<Value>(&candidate.meta_json) else {
@@ -926,13 +955,15 @@ pub(crate) fn quarantine_item(
         }
     }
 
-    // 4. Evidence siblings (overlapping non-empty source_ids, not already affected or superseding target).
+    // 4. Evidence siblings (overlapping non-empty source_ids, not affected, not already quarantined,
+    // and not in the transitive supersession set).
     let mut flagged_for_review = Vec::new();
     if !target_sources.is_empty() {
         for candidate in &all_items {
             let cand_id = &candidate.id;
             if affected.contains(cand_id)
-                || candidate.supersedes_id.as_deref() == Some(item_id.as_str())
+                || candidate.already_quarantined
+                || protected_supersession.contains(cand_id)
             {
                 continue;
             }

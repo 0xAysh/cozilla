@@ -1,5 +1,6 @@
 //! `cz-cli` — generic, testable `mem` CLI edge adapter (`CON-11`, `CLI-01`..`CLI-06`).
 
+mod approval;
 mod auto_scope;
 mod catchup;
 mod commands;
@@ -89,6 +90,23 @@ pub enum ScopeCommands {
         scope: Option<String>,
         #[arg(long, value_delimiter = ',')]
         extra_roots: Vec<String>,
+    },
+}
+
+/// Subcommands under `mem session`.
+#[derive(Debug, Subcommand)]
+pub enum SessionCommands {
+    /// Human-approved deletion of old `session_state` rows (`CON-11`, `CLI-02`, `STO-07`).
+    Prune {
+        /// Delete rows older than this duration (`10m`, `2h`, `7d`) or epoch ms.
+        #[arg(long)]
+        older_than: String,
+        /// Also delete tainted `session_state` rows (`tainted = 1`).
+        #[arg(long)]
+        include_tainted: bool,
+        /// Operator reason recorded in approval audit context.
+        #[arg(long)]
+        reason: String,
     },
 }
 
@@ -258,6 +276,17 @@ pub enum Commands {
         /// Operator approval reason recorded in the audit Event.
         #[arg(long)]
         reason: Option<String>,
+    },
+    /// Quarantine an item, retire same-root echo copies, and cascade to relying dependents (`TNT-07`).
+    Quarantine {
+        item_id: String,
+        #[arg(long)]
+        reason: String,
+    },
+    /// Manage persisted `session_state` rows (`CON-11`, `STO-07`, `CLI-02`).
+    Session {
+        #[command(subcommand)]
+        command: SessionCommands,
     },
     /// Inspect recent traces, explain a Gate decision (`--explain`), or view dogfooding stats (`--stats`).
     Trace {
@@ -714,6 +743,30 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                 },
             )
         }
+        Commands::Quarantine { item_id, reason } => {
+            let parsed_id = ItemId::parse(item_id)?;
+            commands::cmd_quarantine(
+                &mut env,
+                commands::QuarantineArgs {
+                    item_id: parsed_id,
+                    reason,
+                },
+            )
+        }
+        Commands::Session { command } => match command {
+            SessionCommands::Prune {
+                older_than,
+                include_tainted,
+                reason,
+            } => commands::cmd_session_prune(
+                &mut env,
+                commands::SessionPruneArgs {
+                    older_than,
+                    include_tainted,
+                    reason,
+                },
+            ),
+        },
         Commands::Trace {
             last,
             scope,

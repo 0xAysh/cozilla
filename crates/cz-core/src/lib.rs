@@ -19,6 +19,7 @@ mod seams;
 mod search;
 mod sessions;
 mod slice;
+mod taint;
 mod tokenizer;
 pub(crate) mod tombstones;
 mod traces;
@@ -28,6 +29,11 @@ mod types;
 mod recall;
 pub use search::{MmrKey, compact_snippet, select_mmr_indices, validate_external_candidates};
 pub use tokenizer::jaccard_similarity as lexical_jaccard;
+
+/// Deterministically redact secrets using the kernel's `ING-03` patterns (`CLI-02`).
+pub fn redact_secrets(input: &str) -> Result<String, KernelError> {
+    sanitize::redact_secrets_str(input).map(|(redacted, _)| redacted)
+}
 pub use types::{
     CommitRecallReceipt, CommitRecallRequest, CommitZone1Request, RecallCandidate,
     RecallCandidatesRequest, RecallCandidatesResponse, WarmZone1State, Zone1CommitUpdate,

@@ -14,7 +14,7 @@ use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode,
     InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, RequestContext,
     SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
-    TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
+    TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json, redact_secrets,
 };
 
 use crate::auto_scope::BindingSource;
@@ -103,6 +103,19 @@ pub(crate) struct ApproveArgs {
     pub pin: bool,
     pub session_id: Option<SessionId>,
     pub reason: Option<String>,
+}
+
+/// Parsed arguments for `mem quarantine`.
+pub(crate) struct QuarantineArgs {
+    pub item_id: ItemId,
+    pub reason: String,
+}
+
+/// Parsed arguments for `mem session prune`.
+pub(crate) struct SessionPruneArgs {
+    pub older_than: String,
+    pub include_tainted: bool,
+    pub reason: String,
 }
 
 /// Parsed arguments for `mem diff`.
@@ -848,17 +861,18 @@ pub(crate) fn cmd_approve<C: Clock, F: WorkspaceFs, E: Entropy>(
         .reason
         .as_deref()
         .unwrap_or("explicit CLI item approval");
+    let redacted_reason = redact_secrets(reason)?;
     let id_list: Vec<&str> = args.item_ids.iter().map(ItemId::as_str).collect();
-    let summary = format!(
-        "Approve {} quarantined item(s): [{}] (pin={}, reason=\"{reason}\")",
+    let summary = redact_secrets(&format!(
+        "Approve {} quarantined item(s): [{}] (pin={}, reason=\"{redacted_reason}\")",
         id_list.len(),
         id_list.join(", "),
         args.pin
-    );
+    ))?;
     // Single `/dev/tty` 4-word challenge for the entire batch (`CLI-02`).
     let approval =
         env.tty
-            .require_human_approval(env.kernel.entropy(), author, reason, &summary)?;
+            .require_human_approval(env.kernel.entropy(), author, &redacted_reason, &summary)?;
 
     let mut approved = Vec::with_capacity(args.item_ids.len());
     for item_id in &args.item_ids {
@@ -880,6 +894,61 @@ pub(crate) fn cmd_approve<C: Clock, F: WorkspaceFs, E: Entropy>(
                 ),
             )?;
         }
+    }
+    Ok(0)
+}
+
+/// Run `mem quarantine <item_id> --reason <r>` (`CON-11`, `TNT-07`).
+pub(crate) fn cmd_quarantine<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: QuarantineArgs,
+) -> Result<i32, KernelError> {
+    let report = env.kernel.quarantine_item(&args.item_id, &args.reason)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&report)?)?;
+    } else {
+        write_line(
+            env.io.stdout,
+            &format!(
+                "quarantined {} (retired_copies={}, quarantined_dependents={}, flagged_for_review={})",
+                report.target_id,
+                report.retired_copies.len(),
+                report.quarantined_dependents.len(),
+                report.flagged_for_review.len()
+            ),
+        )?;
+    }
+    Ok(0)
+}
+
+/// Run `mem session prune --older-than <dur> [--include-tainted] --reason <r>` (`CON-11`, `CLI-02`, `STO-07`).
+pub(crate) fn cmd_session_prune<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    args: SessionPruneArgs,
+) -> Result<i32, KernelError> {
+    let older_than_ms = parse_since_arg(&args.older_than, env.kernel.clock().now_ms())?;
+    let author = env.launch.author_or_default()?;
+    let redacted_reason = redact_secrets(&args.reason)?;
+    let summary = redact_secrets(&format!(
+        "Prune session_state older than {} ms (include_tainted={}, reason=\"{redacted_reason}\")",
+        older_than_ms.0, args.include_tainted
+    ))?;
+    let approval =
+        env.tty
+            .require_human_approval(env.kernel.entropy(), author, &redacted_reason, &summary)?;
+    let report = env
+        .kernel
+        .prune_sessions(older_than_ms, args.include_tainted, approval)?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&report)?)?;
+    } else {
+        write_line(
+            env.io.stdout,
+            &format!(
+                "pruned_sessions={} skipped_tainted={}",
+                report.pruned_sessions, report.skipped_tainted
+            ),
+        )?;
     }
     Ok(0)
 }
