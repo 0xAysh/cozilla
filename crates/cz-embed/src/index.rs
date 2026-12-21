@@ -288,6 +288,8 @@ impl VectorIndex {
             let page = kernel.read_change_log(status.last_seq, limit)?;
             let Some(last) = page.last() else {
                 self.status = status;
+                // Clean up any stale/unreadable `.qcache` left behind by a previously failed unlink.
+                QuantizedScanCache::remove_if_stale_for_conn(&self.path, &self.conn)?;
                 return Ok(report);
             };
             let mut seen = HashSet::new();
@@ -424,11 +426,12 @@ impl VectorIndex {
             let status = read_status(&tx)?;
             tx.commit()?;
             self.status = status;
-            QuantizedScanCache::remove_cache_file(&self.path)?;
             if report.deleted > deleted_before || deleted_passages > 0 {
-                // Removed embeddings must not linger in the WAL (SRC-05, STO-09).
+                // Removed embeddings must not linger in the WAL (SRC-05, STO-09); always truncate
+                // WAL before attempting `.qcache` removal so an unlink error cannot skip truncation.
                 checkpoint_truncate(&self.conn)?;
             }
+            QuantizedScanCache::remove_cache_file(&self.path)?;
             report.last_seq = last.seq;
             report.entries += page.len();
             if page.len() < limit || report.entries == max_entries {
@@ -462,10 +465,12 @@ impl VectorIndex {
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
-        QuantizedScanCache::remove_cache_file(&self.path)?;
         if mode == ForgetMode::Purge {
+            // Always scrub WAL pages before `.qcache` removal so an unlink failure never leaves
+            // purged bytes in SQLite's WAL (`STO-09`).
             checkpoint_truncate(&self.conn)?;
         }
+        QuantizedScanCache::remove_cache_file(&self.path)?;
         Ok(deleted)
     }
 
@@ -487,6 +492,7 @@ impl VectorIndex {
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
+        checkpoint_truncate(&self.conn)?;
         QuantizedScanCache::remove_cache_file(&self.path)?;
         self.sync(kernel, embedder, usize::MAX)
     }

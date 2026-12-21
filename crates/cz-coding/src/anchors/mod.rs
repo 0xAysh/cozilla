@@ -96,6 +96,20 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
     scope_chain: &ScopeChainRequest,
     listed: BTreeMap<ItemId, Vec<AnchorRecord>>,
 ) -> Result<BTreeMap<ItemId, ItemFreshness>, KernelError> {
+    verify_freshness_at(kernel, ctx, scope_chain, listed, None, false)
+}
+
+/// [`verify_freshness`] with an explicit Bi-Temporal Item filter (`STO-11`, `ANC-04`), so
+/// historical (`as_of` / `include_historical`) searches read cached anchor freshness and shifted
+/// spans for expired or superseded visible Items instead of repeatedly re-verifying them.
+pub(crate) fn verify_freshness_at<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    listed: BTreeMap<ItemId, Vec<AnchorRecord>>,
+    as_of: Option<EpochMs>,
+    include_historical: bool,
+) -> Result<BTreeMap<ItemId, ItemFreshness>, KernelError> {
     let anchors_by_item: BTreeMap<ItemId, Vec<AnchorRecord>> = listed
         .into_iter()
         .filter(|(_, anchors)| !anchors.is_empty())
@@ -133,7 +147,14 @@ pub(crate) fn verify_freshness<C: Clock, F: WorkspaceFs, E: Entropy>(
         .collect();
     let mut cache_map: BTreeMap<AnchorId, AnchorCacheEntry> = BTreeMap::new();
     for chunk in all_anchor_ids.chunks(ANCHOR_CACHE_BATCH) {
-        let partial = kernel.read_anchor_cache(ctx, scope_chain, chunk, root)?;
+        let partial = kernel.read_anchor_cache_at(
+            ctx,
+            scope_chain,
+            chunk,
+            root,
+            as_of,
+            include_historical,
+        )?;
         cache_map.extend(partial);
     }
 

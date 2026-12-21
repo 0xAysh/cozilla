@@ -15,8 +15,9 @@ use cz_core::{
     AuthorId, ChannelName, Clock, CommitRecallRequest, EnsureScopeRequest, EpochMs, EventId,
     ForgetMode, GateCandidatesPayload, GateDecisionReason, HitSource, HumanApproval, IngestRequest,
     ItemId, Kernel, KernelConfig, LinkId, LinkInput, ListItemsRequest, ListLinksRequest,
-    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, Sha256Hex, TokenCount,
-    TombstoneTarget, TraceCandidateSummary, TraceFeedback, TraceId, TrustTier, UpsertLinksRequest,
+    QuerySqlRequest, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, Sha256Hex,
+    TokenCount, TombstoneTarget, TraceCandidateSummary, TraceFeedback, TraceId, TrustTier,
+    UpsertLinksRequest,
 };
 use cz_testkit::oracle::{OracleItem, OracleLink, OracleUtility, ReferenceOracle};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -136,6 +137,33 @@ fn list_all_links(
         .collect()
 }
 
+fn query_id_depths<T: Ord>(
+    kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>,
+    chain: &ScopeChainRequest,
+    as_of: Option<EpochMs>,
+    view: &str,
+    parse: impl Fn(&str) -> T,
+) -> BTreeMap<T, usize> {
+    let ctx = ctx_for(&chain.primary, &chain.extra_roots, "cli");
+    let resp = kernel
+        .query_sql(QuerySqlRequest {
+            ctx,
+            scope_chain: chain.clone(),
+            sql: format!("SELECT id, scope_depth FROM {view} ORDER BY id"),
+            as_of,
+        })
+        .unwrap();
+    assert!(!resp.truncated, "{view} query unexpectedly truncated");
+    resp.rows
+        .into_iter()
+        .map(|row| {
+            let id = parse(row[0].as_str().unwrap());
+            let depth = usize::try_from(row[1].as_i64().unwrap()).unwrap();
+            (id, depth)
+        })
+        .collect()
+}
+
 fn assert_query_matches_oracle(
     label: &str,
     kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>,
@@ -166,14 +194,39 @@ fn assert_query_matches_oracle(
     }
 
     let actual_links = list_all_links(kernel, chain, as_of, include_historical);
-    let expected_links: BTreeSet<LinkId> = oracle
-        .visible_links_at(chain, as_of, include_historical, now_ms)
-        .into_keys()
-        .collect();
+    let expected_link_map = oracle.visible_links_at(chain, as_of, include_historical, now_ms);
+    let expected_links: BTreeSet<LinkId> = expected_link_map.keys().cloned().collect();
     assert_eq!(
         actual_links, expected_links,
         "{label}: scoped_links diverged for chain={chain:?} as_of={as_of:?} hist={include_historical}"
     );
+
+    // For Current and AsOf modes (what `scoped_items` / `scoped_links` / `scoped_events` expose),
+    // also assert exact `(id -> scope_depth)` map equality directly against the TEMP VIEWs (`VER-01`).
+    if !include_historical {
+        let sql_items = query_id_depths(kernel, chain, as_of, "scoped_items", |s| {
+            ItemId::parse(s).unwrap()
+        });
+        assert_eq!(
+            sql_items, expected_map,
+            "{label}: exact scoped_items (id, depth) diverged for chain={chain:?} as_of={as_of:?}"
+        );
+        let sql_links = query_id_depths(kernel, chain, as_of, "scoped_links", |s| {
+            LinkId::parse(s).unwrap()
+        });
+        assert_eq!(
+            sql_links, expected_link_map,
+            "{label}: exact scoped_links (id, depth) diverged for chain={chain:?} as_of={as_of:?}"
+        );
+        let sql_events = query_id_depths(kernel, chain, as_of, "scoped_events", |s| {
+            EventId::parse(s).unwrap()
+        });
+        let expected_events = oracle.visible_events(chain);
+        assert_eq!(
+            sql_events, expected_events,
+            "{label}: exact scoped_events (id, depth) diverged for chain={chain:?}"
+        );
+    }
 
     if as_of.is_none() && !include_historical && !all_items.is_empty() {
         let ctx = ctx_for(&chain.primary, &chain.extra_roots, "cli");

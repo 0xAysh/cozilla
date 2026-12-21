@@ -299,32 +299,95 @@ fn historical_as_of_search_verifies_anchors_and_badges_missing_files() {
         .item
         .id;
 
+    // First check: file is still present -> historical `as_of` search verifies `Current` and
+    // warms `anchor_cache`. A second historical search reuses `anchor_cache` (0 extra file reads).
+    let span_anchors = harness
+        .fingerprint_anchors(
+            &req_ctx,
+            vec![AnchorInput {
+                verifier: "code_span".to_owned(),
+                ref_json: json!({"path": "src/legacy.rs", "start_line": 1, "end_line": 1}),
+                fingerprint: None,
+            }],
+        )
+        .unwrap();
+    let expired_span = w
+        .kernel
+        .save_item(SaveItemRequest {
+            ctx: req_ctx.clone(),
+            scope: ScopeId::parse(WS).unwrap(),
+            kind: "fact".to_owned(),
+            title: "Legacy port span configuration".to_owned(),
+            body: "Helios legacy port constant lives in src/legacy.rs.".to_owned(),
+            tags: "legacy".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: span_anchors,
+            meta: json!({}),
+            approval: None,
+            valid_from: Some(EpochMs(now - 20_000)),
+            valid_to: Some(EpochMs(now - 5_000)),
+        })
+        .unwrap()
+        .item
+        .id;
+
+    let hist_req = || SearchRequest {
+        ctx: req_ctx.clone(),
+        scope_chain: ws_chain(),
+        query: "Legacy port".to_owned(),
+        kind: None,
+        limit: 8,
+        include_events: false,
+        include_items: true,
+        verify_anchors: true,
+        compact: false,
+        external_candidates: Vec::new(),
+        since: None,
+        until: None,
+        sort_by: SearchSortOrder::Relevance,
+        mmr_mode: MmrMode::Off,
+        as_of: Some(EpochMs(now - 10_000)),
+        include_historical: false,
+        expand_links: false,
+    };
+    let first = harness.search(hist_req()).unwrap();
+    assert_eq!(
+        first
+            .hits
+            .iter()
+            .find(|h| h.id == expired_span.as_str())
+            .unwrap()
+            .anchor_status,
+        Some(AnchorStatus::Current)
+    );
+    let reads_after_warm = w.kernel.fs().read_calls();
+    let second = harness.search(hist_req()).unwrap();
+    assert_eq!(
+        second
+            .hits
+            .iter()
+            .find(|h| h.id == expired_span.as_str())
+            .unwrap()
+            .anchor_status,
+        Some(AnchorStatus::Current)
+    );
+    assert_eq!(
+        w.kernel.fs().read_calls(),
+        reads_after_warm,
+        "historical as_of search must reuse anchor_cache without re-reading unchanged files"
+    );
+
     // Delete the anchored file from the worktree.
     w.kernel.fs().remove_file(&root, "src/legacy.rs");
 
     // Historical `as_of` search with `verify_anchors: true` MUST verify the expired Item's anchor
     // and demote + badge it as `[STALE · MISSING]` rather than silently treating it as unanchored.
-    let resp = harness
-        .search(SearchRequest {
-            ctx: req_ctx,
-            scope_chain: ws_chain(),
-            query: "Legacy port 8080".to_owned(),
-            kind: None,
-            limit: 8,
-            include_events: false,
-            include_items: true,
-            verify_anchors: true,
-            compact: false,
-            external_candidates: Vec::new(),
-            since: None,
-            until: None,
-            sort_by: SearchSortOrder::Relevance,
-            mmr_mode: MmrMode::Off,
-            as_of: Some(EpochMs(now - 10_000)),
-            include_historical: false,
-            expand_links: false,
-        })
-        .unwrap();
+    let resp = harness.search(hist_req()).unwrap();
     let hit = resp
         .hits
         .iter()

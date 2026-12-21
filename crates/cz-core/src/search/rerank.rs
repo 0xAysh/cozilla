@@ -63,11 +63,11 @@ pub(crate) fn apply_reranker(
     query: &str,
     pool: &mut Vec<ScoredCandidate>,
 ) -> Result<bool, KernelError> {
-    pool.truncate(MAX_RERANK_CANDIDATES);
     if pool.is_empty() {
         return Ok(false);
     }
-    let offered: Vec<RerankCandidate> = pool
+    let offer_len = pool.len().min(MAX_RERANK_CANDIDATES);
+    let offered: Vec<RerankCandidate> = pool[..offer_len]
         .iter()
         .map(|c| RerankCandidate {
             id: c.hit.id.clone(),
@@ -102,6 +102,7 @@ pub(crate) fn apply_reranker(
         return Ok(false);
     }
 
+    pool.truncate(offer_len);
     let blended: Vec<f64> = pool
         .iter()
         .map(|c| {

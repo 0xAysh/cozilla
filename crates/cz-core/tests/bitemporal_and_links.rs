@@ -2100,3 +2100,40 @@ fn purging_sole_cited_item_clears_trace_feedback_so_other_items_keep_their_credi
         "B must retain its genuine Helped credit from T2 and never have it decremented by T1"
     );
 }
+
+#[test]
+fn reranker_fallback_preserves_exact_hit_even_when_sharing_root_id_with_semantic_hit() {
+    let (_dir, kernel) = kernel();
+    let shared_root = "root_shared_exact_fallback".to_owned();
+    let mut exact_req = item_request(&ws_ctx(), WS, "Runbook for ERR_4092_CONN_RESET mitigation");
+    exact_req.root_id = Some(shared_root.clone());
+    exact_req.body = "Handle ERR_4092_CONN_RESET by resetting pool.".to_owned();
+    let exact_id = save(&kernel, exact_req);
+
+    // Semantic-only sibling sharing the SAME `root_id` with zero lexical overlap for the code token.
+    let mut sem_req = item_request(&ws_ctx(), WS, "General resilience summary");
+    sem_req.root_id = Some(shared_root);
+    sem_req.body = "Abstract overview with no identifier tokens.".to_owned();
+    let sem_id = save(&kernel, sem_req);
+
+    let req = SearchRequest {
+        external_candidates: vec![ExternalCandidate {
+            id: sem_id.as_str().to_owned(),
+            rank: 1,
+            similarity: 0.99,
+        }],
+        ..search_req("ERR_4092_CONN_RESET")
+    };
+    let no_reranker = kernel.search(req.clone()).unwrap();
+    assert_eq!(no_reranker.hits[0].id, exact_id.as_str());
+
+    // A configured reranker that returns empty scores (`reranked == false`) must fall back to the
+    // exact same pre-dedup lexical-exact floor so Origin Root dedup keeps `exact_id`, not `sem_id`.
+    let empty_reranker = StubReranker::new(&[]);
+    let fallback = kernel
+        .search_with_reranker(req, Some(&empty_reranker))
+        .unwrap();
+    assert!(!fallback.reranked);
+    assert_eq!(fallback.hits[0].id, exact_id.as_str());
+    assert_eq!(fallback.total_candidates, no_reranker.total_candidates);
+}

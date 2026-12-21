@@ -943,6 +943,15 @@ fn f16_exhaustive_roundtrip_and_subnormal_values() {
     assert!(f16_bits_to_f32(0x7c00).is_infinite() && f16_bits_to_f32(0x7c00).is_sign_positive());
     assert!(f16_bits_to_f32(0xfc00).is_infinite() && f16_bits_to_f32(0xfc00).is_sign_negative());
 
+    // IEEE-754 binary16 subnormal underflow rounding (round-to-nearest-even around 2^-25).
+    assert_eq!(f32_to_f16_bits(2.0_f32.powi(-25)), 0x0000);
+    assert_eq!(f32_to_f16_bits(-2.0_f32.powi(-25)), 0x8000);
+    assert_eq!(f32_to_f16_bits(2.0_f32.powi(-25).next_up()), 0x0001);
+    assert_eq!(f32_to_f16_bits(3.0 * 2.0_f32.powi(-26)), 0x0001);
+    assert_eq!(f32_to_f16_bits(-3.0 * 2.0_f32.powi(-26)), 0x8001);
+    assert_eq!(f32_to_f16_bits(1023.25 * 2.0_f32.powi(-24)), 0x03ff);
+    assert_eq!(f32_to_f16_bits(1023.5 * 2.0_f32.powi(-24)), 0x0400);
+
     // Exhaustive roundtrip over all 65,536 IEEE-754 binary16 bit patterns.
     for bits in 0u16..=u16::MAX {
         let f = f16_bits_to_f32(bits);
@@ -1133,7 +1142,11 @@ fn quantized_cache_enforces_deadline_and_propagates_delete_errors() {
         .unwrap_err();
     assert!(matches!(err, EmbedError::Storage(_)), "got {err:?}");
 
-    // Clean up blocker directory and verify remove_cache_file succeeds when absent.
+    // Clean up blocker directory and verify a no-op `sync` retry removes a stale `.qcache` even
+    // when the cursor has no pending `change_log` entries.
     std::fs::remove_dir_all(&qpath).unwrap();
+    std::fs::write(&qpath, b"stale-or-corrupt-qcache").unwrap();
+    let _ = index.sync(&kernel, &embedder, 500).unwrap();
+    assert!(!qpath.exists(), "sync retry must remove stale .qcache");
     QuantizedScanCache::remove_cache_file(&path).unwrap();
 }

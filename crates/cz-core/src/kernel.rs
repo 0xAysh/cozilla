@@ -533,42 +533,49 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         validate_as_of(req.as_of)?;
         let temporal =
             ItemTemporalFilter::for_request(req.as_of, req.include_historical, self.clock.now_ms());
-        let (handle, resolved) =
-            self.open_search_handle(&req.scope_chain, req.ctx.binding(), temporal)?;
+        type SearchPool = (Vec<search::ScoredCandidate>, Vec<(ScopeId, usize)>);
+        let retrieve_pool = |lexical_exact_floor: bool| -> Result<SearchPool, KernelError> {
+            let (handle, resolved) =
+                self.open_search_handle(&req.scope_chain, req.ctx.binding(), temporal)?;
+            // Hold one WAL read snapshot across match streaming, scope-local vocab counts, top-40
+            // row materialization, and external revalidation (`STO-02`, `SRC-06`, `SRC-07`).
+            let deduped = handle.read_snapshot(|| {
+                search::retrieve_scored_candidates(
+                    &handle,
+                    &RetrieveOptions {
+                        query: &req.query,
+                        kind: req.kind.as_deref(),
+                        include_events: req.include_events,
+                        include_items: req.include_items,
+                        compact: req.compact,
+                        exclude_session_id: None,
+                        exclude_pinned_items: false,
+                        scoring: &self.config.scoring_profile,
+                        external_candidates: &req.external_candidates,
+                        since: req.since,
+                        until: req.until,
+                        expand_links: req.expand_links,
+                        lexical_exact_floor,
+                    },
+                )
+            })?;
+            Ok((deduped, resolved))
+        };
 
-        // Hold one WAL read snapshot across match streaming, scope-local vocab counts, top-40
-        // row materialization, and external revalidation (`STO-02`, `SRC-06`, `SRC-07`).
-        let mut deduped = handle.read_snapshot(|| {
-            search::retrieve_scored_candidates(
-                &handle,
-                &RetrieveOptions {
-                    query: &req.query,
-                    kind: req.kind.as_deref(),
-                    include_events: req.include_events,
-                    include_items: req.include_items,
-                    compact: req.compact,
-                    exclude_session_id: None,
-                    exclude_pinned_items: false,
-                    scoring: &self.config.scoring_profile,
-                    external_candidates: &req.external_candidates,
-                    since: req.since,
-                    until: req.until,
-                    expand_links: req.expand_links,
-                    lexical_exact_floor: reranker.is_none(),
-                },
-            )
-        })?;
-        drop(handle);
-        let total_candidates = deduped.len();
+        let (mut deduped, mut resolved) = retrieve_pool(reranker.is_none())?;
+        let mut total_candidates = deduped.len();
         let reranked = match reranker {
             Some(reranker) => search::apply_reranker(reranker, &req.query, &mut deduped)?,
             None => false,
         };
         // If a configured reranker returned no usable scores (e.g. fail-open timeout/error),
-        // restore the `SRC-05b` lexical-exact floor so semantic-only hits never displace exact
-        // identifier FTS5 hits when `reranked == false`.
+        // re-run retrieval with `lexical_exact_floor: true` BEFORE Origin Root dedup and graph
+        // expansion so exact-identifier FTS5 hits are never lost or displaced on fallback (`SRC-05b`).
         if reranker.is_some() && !reranked {
-            search::apply_pool_lexical_exact_floor(&mut deduped);
+            let (fallback_pool, fallback_resolved) = retrieve_pool(true)?;
+            deduped = fallback_pool;
+            resolved = fallback_resolved;
+            total_candidates = deduped.len();
         }
         let diversify = match req.mmr_mode {
             MmrMode::On => true,
@@ -754,8 +761,26 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         anchor_ids: &[AnchorId],
         root: &WorkspaceRoot,
     ) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError> {
+        self.read_anchor_cache_at(ctx, scope_chain, anchor_ids, root, None, false)
+    }
+
+    /// [`Self::read_anchor_cache`] evaluated under an explicit Bi-Temporal Item filter (`STO-11`,
+    /// `ANC-04`), so historical (`as_of` / `include_historical`) searches reuse cached freshness
+    /// and shifted-span metadata for expired or superseded visible Items.
+    pub fn read_anchor_cache_at(
+        &self,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+        anchor_ids: &[AnchorId],
+        root: &WorkspaceRoot,
+        as_of: Option<EpochMs>,
+        include_historical: bool,
+    ) -> Result<BTreeMap<AnchorId, AnchorCacheEntry>, KernelError> {
         anchors::validate_cache_read_count(anchor_ids.len())?;
-        let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
+        validate_as_of(as_of)?;
+        let temporal =
+            ItemTemporalFilter::for_request(as_of, include_historical, self.clock.now_ms());
+        let (handle, _resolved) = self.open_read_handle_at(scope_chain, ctx.binding(), temporal)?;
         anchors::read_anchor_cache(&handle, anchor_ids, root)
     }
 

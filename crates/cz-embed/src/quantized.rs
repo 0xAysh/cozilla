@@ -94,7 +94,9 @@ pub fn f32_to_f16_bits(value: f32) -> u16 {
         return sign | half_exp | ((rounded >> 13) as u16);
     }
 
-    if unbiased < -24 {
+    // Smallest nonzero f16 subnormal is 2^-24, so halfway to zero is 2^-25 (unbiased == -25,
+    // frac == 0 -> rounds to even 0; unbiased == -25, frac > 0 -> rounds up to 0x0001).
+    if unbiased < -25 {
         return sign;
     }
 
@@ -547,6 +549,34 @@ impl QuantizedScanCache {
             bytes.extend_from_slice(&buf[..n]);
         }
         decode_cache(&bytes, deadline).map(Some)
+    }
+
+    /// Remove a sibling `.qcache` file if present and NOT matching the live DB signature (`STO-09`).
+    ///
+    /// Called by `VectorIndex::sync` when no new `change_log` entries are pending so a retry after
+    /// an earlier `.qcache` unlink failure still cleans up any stale or unreadable cache file.
+    pub(crate) fn remove_if_stale_for_conn(
+        index_path: &Path,
+        conn: &Connection,
+    ) -> Result<(), EmbedError> {
+        let cache_path = Self::cache_path(index_path);
+        match std::fs::symlink_metadata(&cache_path) {
+            Ok(_) => {}
+            Err(error) if error.kind() == ErrorKind::NotFound => return Ok(()),
+            Err(error) => return Err(error.into()),
+        }
+        let fresh = match Self::load(index_path) {
+            Ok(Some(cache)) => match read_signature(conn)? {
+                Some(live) => cache.sig == live,
+                None => false,
+            },
+            Ok(None) => return Ok(()),
+            Err(_) => false,
+        };
+        if !fresh {
+            Self::remove_cache_file(index_path)?;
+        }
+        Ok(())
     }
 
     /// Remove a sibling `.qcache` file if present (`US-09`, `STO-09`).

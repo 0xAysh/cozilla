@@ -80,8 +80,6 @@ pub(crate) struct ScoredCandidate {
     pub hit: SearchHit,
     pub word_set: BTreeSet<String>,
     pub citation_tokens: Vec<String>,
-    pub is_semantic_only: bool,
-    pub is_exact_identifier: bool,
 }
 
 /// Options controlling scoped candidate retrieval.
@@ -141,25 +139,32 @@ pub(crate) fn retrieve_scored_candidates(
     let external = revalidate_external_candidates(handle, opts)?;
     let fusion = fuse_semantic(&lexical, external, opts.scoring.min_semantic_similarity);
 
-    let identifier_tokens = exact_identifier_tokens(&qt);
+    let identifier_tokens = if opts.lexical_exact_floor {
+        exact_identifier_tokens(&qt)
+    } else {
+        Vec::new()
+    };
     let mut exact_floor: Option<f64> = None;
     let mut raw_candidates: Vec<ScoredCandidate> =
         Vec::with_capacity(lexical.len() + fusion.semantic_only.len());
     for row in lexical {
-        let exact = is_exact_identifier_hit(&row, &identifier_tokens);
+        let exact = opts.lexical_exact_floor && is_exact_identifier_hit(&row, &identifier_tokens);
         let semantic_norm = fusion.semantic_norm_by_id.get(&row.raw.id).copied();
-        let mut cand = build_candidate(handle, row.raw, &qt, opts, semantic_norm)?;
-        cand.is_exact_identifier = exact;
-        if opts.lexical_exact_floor && exact {
+        let cand = build_candidate(handle, row.raw, &qt, opts, semantic_norm)?;
+        if exact {
             exact_floor = Some(exact_floor.map_or(cand.hit.score, |f: f64| f.min(cand.hit.score)));
         }
         raw_candidates.push(cand);
     }
     let mut semantic_only = Vec::with_capacity(fusion.semantic_only.len());
     for (raw, semantic_norm) in fusion.semantic_only {
-        let mut cand = build_candidate(handle, raw, &qt, opts, Some(semantic_norm))?;
-        cand.is_semantic_only = true;
-        semantic_only.push(cand);
+        semantic_only.push(build_candidate(
+            handle,
+            raw,
+            &qt,
+            opts,
+            Some(semantic_norm),
+        )?);
     }
     apply_lexical_exact_floor(exact_floor, &mut semantic_only);
     raw_candidates.extend(semantic_only);
@@ -173,28 +178,6 @@ pub(crate) fn retrieve_scored_candidates(
         raw_candidates.extend(neighbors);
     }
     dedup_and_rank(raw_candidates)
-}
-
-/// Apply the `SRC-05b` lexical-exact floor over a post-dedup pool whenever a configured
-/// [`RecallReranker`] produced no usable scores (`reranked == false`), so semantic-only hits never
-/// displace exact `code_token` or numeric/identifier FTS5 hits on reranker fallback.
-pub(crate) fn apply_pool_lexical_exact_floor(pool: &mut [ScoredCandidate]) {
-    let floor = pool
-        .iter()
-        .filter(|c| c.is_exact_identifier)
-        .map(|c| c.hit.score)
-        .min_by(f64::total_cmp);
-    let Some(cap) = floor else { return };
-    let mut changed = false;
-    for cand in pool.iter_mut() {
-        if cand.is_semantic_only && cand.hit.score >= cap {
-            cand.hit.score = cap.next_down();
-            changed = true;
-        }
-    }
-    if changed {
-        pool.sort_by(cmp_score_desc);
-    }
 }
 
 /// `SRC-04` step 1 over the whole pool: `independent_roots`, Origin Root dedup, and score order.
@@ -569,8 +552,6 @@ fn build_candidate(
         },
         word_set,
         citation_tokens,
-        is_semantic_only: false,
-        is_exact_identifier: false,
     })
 }
 

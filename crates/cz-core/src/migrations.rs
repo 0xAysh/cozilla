@@ -73,8 +73,10 @@ const MIGRATIONS: &[Migration] = &[
          CREATE INDEX idx_change_log_target ON change_log(target_id);",
         backfill: Some(backfill_change_log_v4),
     },
-    // `M4b` (`STO-11`, `STO-12`, `TRC-02b`): purely additive, no backfill. Existing Items keep
-    // `valid_from = valid_to = NULL` (always valid); `links` and `item_utility` start empty.
+    // `M4b` (`STO-11`, `STO-12`, `TRC-02b`): additive DDL plus deterministic `item_utility`
+    // backfill from existing `traces` so migrated v4 traces never steal new v5 credits on
+    // feedback/citation updates. Existing Items keep `valid_from = valid_to = NULL`; `links`
+    // starts empty.
     Migration {
         version: 5,
         ddl: "ALTER TABLE items ADD COLUMN valid_from INTEGER;
@@ -101,7 +103,7 @@ const MIGRATIONS: &[Migration] = &[
            last_shown_at  INTEGER,
            last_useful_at INTEGER
          );",
-        backfill: None,
+        backfill: Some(backfill_item_utility_v5),
     },
 ];
 
@@ -117,6 +119,120 @@ fn backfill_change_log_v4(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> rusqli
          SELECT 'item', id, scope_id, 'upsert', ?1 FROM items ORDER BY rowid ASC",
         [now_ms],
     )?;
+    Ok(())
+}
+
+/// `v5` backfill: derive initial `item_utility` rows from pre-existing `traces` (`TRC-02b`),
+/// counting only live non-tombstoned Items so prior v4 feedback/citation state stays balanced
+/// with subsequent v5 delta updates.
+fn backfill_item_utility_v5(tx: &rusqlite::Transaction<'_>, _now_ms: i64) -> rusqlite::Result<()> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    use crate::types::ItemId;
+
+    #[derive(Default)]
+    struct Acc {
+        shown: i64,
+        cited: i64,
+        helped: i64,
+        hurt: i64,
+        last_shown: Option<i64>,
+        last_useful: Option<i64>,
+    }
+
+    let mut live_items: BTreeSet<String> = BTreeSet::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT i.id FROM items i
+             LEFT JOIN tombstones t ON t.target_id = i.id
+             WHERE t.target_id IS NULL",
+        )?;
+        let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+        for row in rows {
+            live_items.insert(row?);
+        }
+    }
+    if live_items.is_empty() {
+        return Ok(());
+    }
+
+    let parse_items = |raw: Option<String>| -> BTreeSet<String> {
+        raw.as_deref()
+            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|id| ItemId::parse(id.as_str()).is_ok() && live_items.contains(id))
+            .collect()
+    };
+
+    let mut accs: BTreeMap<String, Acc> = BTreeMap::new();
+    {
+        let mut stmt = tx.prepare(
+            "SELECT op_kind, emitted_ids_json, cited_ids_json, feedback, created_at
+             FROM traces ORDER BY rowid ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, Option<String>>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, Option<String>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?;
+        for row in rows {
+            let (op_kind, emitted_raw, cited_raw, feedback, created_at) = row?;
+            let emitted = parse_items(emitted_raw);
+            let cited = parse_items(cited_raw);
+
+            if op_kind == "gate" {
+                for id in &emitted {
+                    let a = accs.entry(id.clone()).or_default();
+                    a.shown += 1;
+                    a.last_shown = Some(a.last_shown.map_or(created_at, |p| p.max(created_at)));
+                }
+            }
+            for id in &cited {
+                let a = accs.entry(id.clone()).or_default();
+                a.cited += 1;
+                a.last_useful = Some(a.last_useful.map_or(created_at, |p| p.max(created_at)));
+            }
+            if let Some(fb) = feedback.as_deref() {
+                let targets = if cited.is_empty() { &emitted } else { &cited };
+                for id in targets {
+                    let a = accs.entry(id.clone()).or_default();
+                    match fb {
+                        "helped" => {
+                            a.helped += 1;
+                            a.last_useful =
+                                Some(a.last_useful.map_or(created_at, |p| p.max(created_at)));
+                        }
+                        "hurt" => {
+                            a.hurt += 1;
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
+    let mut insert = tx.prepare(
+        "INSERT INTO item_utility
+           (item_id, shown_count, cited_count, helped_count, hurt_count, last_shown_at, last_useful_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+    )?;
+    for (item_id, a) in accs {
+        insert.execute(rusqlite::params![
+            item_id,
+            a.shown,
+            a.cited,
+            a.helped,
+            a.hurt,
+            a.last_shown,
+            a.last_useful
+        ])?;
+    }
     Ok(())
 }
 

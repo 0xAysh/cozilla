@@ -827,3 +827,135 @@ fn migration_fails_closed_if_backup_target_is_a_symlink() {
     assert_eq!(table_rows(&path, &[]), rows_before);
     assert_eq!(std::fs::read_to_string(&decoy).unwrap(), "do-not-touch");
 }
+
+#[test]
+fn v4_to_v5_backfills_item_utility_so_old_trace_updates_never_steal_new_credits() {
+    use cz_core::{
+        CommitRecallRequest, GateCandidatesPayload, GateDecisionReason, HitSource, ItemId,
+        Sha256Hex, TokenCount, TraceCandidateSummary, TraceFeedback, TraceId,
+    };
+
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v4_with_traces.db");
+    create_prior_store(&path, 4);
+    populate_prior_store(&path, 4);
+
+    // Insert a pre-v5 Gate trace that emitted & cited ITEM_ID and already received `helped`.
+    let old_trace_id = "tr_01JF0000000000000000000099";
+    {
+        let conn = Connection::open(&path).unwrap();
+        conn.execute(
+            "INSERT INTO traces
+               (trace_id, op_kind, scope_id, channel, model_id, zone1_hash,
+                gate_fired, latency_ms, injected_tokens, emitted_ids_json, cited, cited_ids_json,
+                candidates_json, feedback, created_at)
+             VALUES (?1, 'gate', ?2, 'cli', 'unknown', ?3, 1, 1.0, 20, ?4, 1, ?4,
+                     '{}', 'helped', 1500)",
+            rusqlite::params![
+                old_trace_id,
+                SCOPE,
+                "0".repeat(64),
+                format!(r#"["{ITEM_ID}"]"#),
+            ],
+        )
+        .unwrap();
+    }
+
+    let kernel = open_kernel(&path);
+    let item_id = ItemId::parse(ITEM_ID).unwrap();
+    let scope_chain = chain(SCOPE, &[]);
+    let req_ctx = ctx(Some("sess_a"), scope_chain.clone());
+
+    // v4 -> v5 migration backfilled the existing v4 trace into item_utility.
+    let initial = kernel
+        .get_item_utility(&req_ctx, &scope_chain, std::slice::from_ref(&item_id))
+        .unwrap();
+    let u0 = &initial[&item_id];
+    assert_eq!(
+        (
+            u0.shown_count,
+            u0.cited_count,
+            u0.helped_count,
+            u0.hurt_count
+        ),
+        (1, 1, 1, 0)
+    );
+    assert_eq!(u0.last_shown_at, Some(EpochMs(1500)));
+    assert_eq!(u0.last_useful_at, Some(EpochMs(1500)));
+
+    // Commit a brand-new v5 trace crediting the same Item as Helped.
+    let new_trace = kernel
+        .commit_recall(CommitRecallRequest {
+            ctx: req_ctx.clone(),
+            scope_chain: scope_chain.clone(),
+            zone1_update: None,
+            rendered_pin_ids: Vec::new(),
+            zone1_hash: Sha256Hex::parse("0".repeat(64)).unwrap(),
+            candidates_payload: GateCandidatesPayload {
+                candidates: vec![TraceCandidateSummary {
+                    id: ITEM_ID.to_owned(),
+                    source: HitSource::Item,
+                    score: 0.9,
+                    raw_bm25: 1.0,
+                    bm25_norm: 0.9,
+                    entity_boost: 0.0,
+                    scope_bonus: 0.0,
+                    kind_bonus: 0.0,
+                    trust_mult: 1.0,
+                    anchor_mult: 1.0,
+                    scope_depth: 0,
+                    anchor_status: None,
+                    has_exact_entity_hit: false,
+                    token_cost: 10,
+                    byte_cost: Some(40),
+                    root_id: ITEM_ID.to_owned(),
+                    citation_tokens: vec!["additive".to_owned()],
+                    pinned: true,
+                }],
+                pairwise_jaccard: Vec::new(),
+                card_overhead_tokens: 10,
+                card_overhead_bytes: Some(40),
+                decision_reason: Some(GateDecisionReason::FiredUncontested {
+                    top_score: 0.9,
+                    threshold: 0.45,
+                }),
+                trigger_candidate_id: Some(ITEM_ID.to_owned()),
+                zone1_recompiled: Some(false),
+                zone1_critical_invalidation: Some(false),
+                erasure_affected: false,
+            },
+            emitted_ids: vec![ITEM_ID.to_owned()],
+            referenced_source_ids: Vec::new(),
+            exclude_caller_session_events: false,
+            exclude_pinned_items: false,
+            gate_fired: true,
+            injected_tokens: TokenCount(20),
+            turn_id: None,
+            turn_cursor: None,
+            start_us: 0,
+        })
+        .unwrap()
+        .trace_id;
+    kernel
+        .record_feedback(&new_trace, TraceFeedback::Helped)
+        .unwrap();
+
+    // Flipping the migrated v4 trace from Helped -> Hurt reverses ONLY the v4 trace's credit,
+    // preserving the new v5 trace's helped_count = 1.
+    kernel
+        .record_feedback(&TraceId::parse(old_trace_id).unwrap(), TraceFeedback::Hurt)
+        .unwrap();
+    let after = kernel
+        .get_item_utility(&req_ctx, &scope_chain, std::slice::from_ref(&item_id))
+        .unwrap();
+    let u1 = &after[&item_id];
+    assert_eq!(
+        (
+            u1.shown_count,
+            u1.cited_count,
+            u1.helped_count,
+            u1.hurt_count
+        ),
+        (2, 1, 1, 1)
+    );
+}

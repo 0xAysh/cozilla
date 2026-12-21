@@ -10,7 +10,7 @@ use cz_core::{
     SearchSortOrder, WorkspaceFs,
 };
 
-use super::{ItemFreshness, verify_freshness};
+use super::{ItemFreshness, verify_freshness_at};
 use crate::salience::{SalienceConfig, utility_salience_multiplier};
 
 /// Maximum anchored Items FS-verified per Gate, Zone 1, Search, or Resume call (`ANC-01`).
@@ -169,8 +169,14 @@ fn verify_capped_at<C: Clock, F: WorkspaceFs, E: Entropy>(
             to_verify.insert(id.clone(), anchors);
         }
     }
-    out.verified
-        .extend(verify_freshness(kernel, ctx, scope_chain, to_verify)?);
+    out.verified.extend(verify_freshness_at(
+        kernel,
+        ctx,
+        scope_chain,
+        to_verify,
+        as_of,
+        include_historical,
+    )?);
     Ok(out)
 }
 
