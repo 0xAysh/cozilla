@@ -294,7 +294,7 @@ impl Embedder for TestEmbedder {
     fn embed(&self, texts: &[&str], _: Option<Instant>) -> Result<Vec<Vec<f32>>, EmbedError> {
         match self {
             Self::Slow => {
-                std::thread::sleep(Duration::from_millis(30));
+                std::thread::sleep(Duration::from_millis(80));
                 Ok(vec![vec![1.0, 0.0]; texts.len()])
             }
             Self::Error => Err(EmbedError::Http("backend unavailable".to_owned())),
@@ -684,7 +684,7 @@ fn sleeping_embedder_cannot_stretch_query_latency_past_the_budget() {
     ));
 }
 
-/// Honors its deadline but needs 40 ms, longer than the 12 ms production cap.
+/// Honors its deadline and needs 40 ms — succeeds under the lifted M4b budget.
 struct DeliberateEmbedder;
 
 impl Embedder for DeliberateEmbedder {
@@ -708,6 +708,30 @@ impl Embedder for DeliberateEmbedder {
     }
 }
 
+/// Exceeds the M4b 500 ms `MAX_QUERY_BUDGET` cap.
+struct OverBudgetEmbedder;
+
+impl Embedder for OverBudgetEmbedder {
+    fn model_id(&self) -> &str {
+        HASH_MODEL_ID
+    }
+
+    fn dims(&self) -> usize {
+        HashEmbedder::default().dims()
+    }
+
+    fn embed(
+        &self,
+        texts: &[&str],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<f32>>, EmbedError> {
+        if deadline.is_some() {
+            std::thread::sleep(Duration::from_millis(600));
+        }
+        HashEmbedder::default().embed(texts, None)
+    }
+}
+
 #[test]
 fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
     let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
@@ -718,6 +742,9 @@ fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
     index.sync(&kernel, &DeliberateEmbedder, 500).unwrap();
     let scopes = std::slice::from_ref(&scope);
     let generous = Duration::from_secs(10);
+
+    assert_eq!(DEFAULT_QUERY_BUDGET, Duration::from_millis(50));
+    assert_eq!(cz_embed::MAX_QUERY_BUDGET, Duration::from_millis(500));
 
     assert!(matches!(
         index.query(
@@ -745,14 +772,24 @@ fn query_honors_the_caller_budget_and_semantic_query_caps_it() {
         QueryOutcome::Candidates(_)
     ));
 
-    // The launch-bound production adapter clamps any configured timeout to 12 ms (CON-13).
-    let semantic = cz_embed::SemanticQuery::new(path, Box::new(DeliberateEmbedder), generous);
+    // Under M4b (CON-13 / SRC-05b), 40 ms succeeds when SemanticQuery is given a 150 ms budget.
     let context = ctx(None, chain(scope.as_str(), &[]));
+    let allowed = cz_embed::SemanticQuery::new(
+        path.clone(),
+        Box::new(DeliberateEmbedder),
+        Duration::from_millis(150),
+    );
+    let ok_hints = allowed.candidates(&kernel, &context, &chain(scope.as_str(), &[]), "Retry");
+    assert_eq!(ok_hints.degraded, None);
+    assert!(!ok_hints.candidates.is_empty());
+
+    // The launch-bound production adapter clamps any configured timeout to MAX_QUERY_BUDGET (500 ms).
+    let semantic = cz_embed::SemanticQuery::new(path, Box::new(OverBudgetEmbedder), generous);
     let started = Instant::now();
     let hints = semantic.candidates(&kernel, &context, &chain(scope.as_str(), &[]), "Retry");
     assert!(hints.candidates.is_empty());
     assert_eq!(hints.degraded, Some(DegradeReason::Timeout));
-    assert!(started.elapsed() < DEFAULT_QUERY_BUDGET + Duration::from_millis(15));
+    assert!(started.elapsed() < cz_embed::MAX_QUERY_BUDGET + Duration::from_millis(100));
 }
 
 #[test]

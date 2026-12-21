@@ -1,10 +1,14 @@
-//! Whole-record vector sidecar. Returned IDs require Kernel visibility revalidation.
+//! Local vector and cross-encoder reranker sidecar. Returned IDs require Kernel visibility revalidation.
 
 #![deny(missing_docs)]
 
 mod embedder;
+mod http;
 mod index;
 mod ollama;
+mod passage;
+mod quantized;
+mod rerank;
 mod semantic_query;
 
 pub use embedder::{
@@ -12,11 +16,24 @@ pub use embedder::{
 };
 pub use index::{
     DEFAULT_QUERY_BUDGET, DEFAULT_QUERY_K, DEFAULT_SYNC_TIMEOUT, DegradeReason, EmbedStatus,
-    Neighbor, QueryOutcome, SyncReport, VectorIndex, VectorReader,
+    MAX_QUERY_BUDGET, Neighbor, QueryOutcome, SyncReport, VectorIndex, VectorReader,
 };
-
-pub use ollama::{OllamaConfig, OllamaEmbedder};
-pub use semantic_query::{SemanticOutcome, SemanticQuery};
+pub use ollama::{
+    DEFAULT_8K_OLLAMA_DIMS, DEFAULT_8K_OLLAMA_MODEL, ModelProfile, OllamaConfig, OllamaEmbedder,
+    RECOMMENDED_8K_PROFILES,
+};
+pub use passage::{
+    DEFAULT_MAX_PASSAGES, DEFAULT_PASSAGE_CHUNK_BYTES, DEFAULT_PASSAGE_OVERLAP_BYTES,
+    DEFAULT_PASSAGE_THRESHOLD_BYTES, PassageConfig, split_passages,
+};
+pub use quantized::{QuantizationMode, QuantizedScanCache, f16_bits_to_f32, f32_to_f16_bits};
+pub use rerank::{
+    DEFAULT_RERANK_MODEL, DEFAULT_RERANK_TIMEOUT, HttpReranker, HttpRerankerConfig,
+    LexicalReranker, MAX_RERANK_CANDIDATES, Reranker,
+};
+pub use semantic_query::{
+    DEFAULT_SIMILAR_ACTIVE_LIMIT, DEFAULT_SIMILAR_ACTIVE_THRESHOLD, SemanticOutcome, SemanticQuery,
+};
 
 use cz_core::KernelError;
 use thiserror::Error;

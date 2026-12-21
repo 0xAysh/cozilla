@@ -1,4 +1,4 @@
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -7,15 +7,20 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cz_core::{
-    ChangeOp, Clock, Entropy, ExternalCandidate, ForgetMode, Kernel, ScopeId, WorkspaceFs,
+    ChangeOp, ChangeTargetKind, Clock, Entropy, ExternalCandidate, ForgetMode, Kernel, ScopeId,
+    WorkspaceFs,
 };
 use rusqlite::{Connection, OpenFlags, TransactionBehavior, params, params_from_iter};
 
 use crate::embedder::{check_batch, normalize, now, remaining, validate_model, validate_vector};
+use crate::passage::{PassageConfig, split_passages};
+use crate::quantized::{QuantizationMode, QuantizedScanCache};
 use crate::{EmbedError, Embedder, VectorFault};
 
-/// Hard cap on one production query, from opening the index to the scan (CON-13).
-pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(12);
+/// Default time budget for one production vector query (CON-13, SRC-05b).
+pub const DEFAULT_QUERY_BUDGET: Duration = Duration::from_millis(50);
+/// Hard upper cap on configurable production query budgets (CON-13, SRC-05b).
+pub const MAX_QUERY_BUDGET: Duration = Duration::from_millis(500);
 /// Default number of nearest neighbors a query returns (at most 64).
 pub const DEFAULT_QUERY_K: usize = 32;
 /// Default deadline for embedding one sync page.
@@ -55,15 +60,33 @@ const MIGRATE_V3: &str = "
     PRAGMA user_version = 3;
 ";
 
-/// Local, derived index of whole Event and Item vectors.
+/// Additive passage storage table created inside schema v3 indexes without altering
+/// `PRAGMA user_version` or the `vectors` columns (SRC-05b).
+const ENSURE_EVENT_PASSAGES: &str = "
+    CREATE TABLE IF NOT EXISTS event_passages (
+        parent_id TEXT NOT NULL,
+        passage_idx INTEGER NOT NULL,
+        scope_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        dims INTEGER NOT NULL,
+        vec BLOB NOT NULL,
+        PRIMARY KEY (parent_id, passage_idx)
+    );
+    CREATE INDEX IF NOT EXISTS event_passages_scope_idx ON event_passages(scope_id);
+";
+
+/// Local, derived index of whole Event/Item vectors and optional Event passages.
 pub struct VectorIndex {
+    path: PathBuf,
     conn: Connection,
     status: EmbedStatus,
     sync_timeout: Duration,
+    passage_config: PassageConfig,
 }
 
 /// Read-only query handle for an existing index.
 pub struct VectorReader {
+    path: PathBuf,
     conn: Connection,
 }
 
@@ -154,7 +177,7 @@ impl VectorIndex {
         let path = index_file(path.as_ref())?;
         prepare_file(&path)?;
         let mut conn = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         // No implicit SQLite wait on the query path.
@@ -183,13 +206,20 @@ impl VectorIndex {
                 )));
             }
         }
+        tx.execute_batch(ENSURE_EVENT_PASSAGES)?;
         let status = read_status(&tx)?;
         tx.commit()?;
         Ok(Self {
+            path,
             conn,
             status,
             sync_timeout: DEFAULT_SYNC_TIMEOUT,
+            passage_config: PassageConfig::default(),
         })
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// Last status observed by this handle when opening or committing a change.
@@ -208,6 +238,19 @@ impl VectorIndex {
     /// Set the deadline each sync page gets for embedding (default [`DEFAULT_SYNC_TIMEOUT`]).
     pub fn set_sync_timeout(&mut self, timeout: Duration) {
         self.sync_timeout = timeout;
+    }
+
+    /// Configure optional long-Event passage indexing (disabled by default, `SRC-05b`).
+    pub fn set_passage_config(&mut self, config: PassageConfig) -> Result<(), EmbedError> {
+        config.validate()?;
+        self.passage_config = config;
+        Ok(())
+    }
+
+    /// Build and atomically write a sibling quantized scan cache (`.qcache`, mode `0600`).
+    pub fn write_quantized_cache(&self, mode: QuantizationMode) -> Result<PathBuf, EmbedError> {
+        let cache = QuantizedScanCache::build_from_index(self, mode)?;
+        cache.save(&self.path)
     }
 
     /// Synchronize at most `max_entries` changes, committing a page at a time.
@@ -263,13 +306,40 @@ impl VectorIndex {
             // Blank whole-record text (for example a raw-only Event) is not embeddable. It is
             // handled like a record the Kernel did not return: any old vector is deleted.
             records.retain(|record| !record.text.trim().is_empty());
+            let page_deadline = deadline_after(self.sync_timeout);
             let texts: Vec<_> = records.iter().map(|record| record.text.as_str()).collect();
-            let vectors = embed_page(embedder, &texts, deadline_after(self.sync_timeout))?;
-            let mut indexed = records
-                .into_iter()
-                .zip(vectors)
-                .filter_map(|(record, vector)| vector.map(|vector| (record, vector)))
-                .peekable();
+            let vectors = embed_page(embedder, &texts, page_deadline)?;
+
+            // When passage indexing is enabled, split long untainted Events and embed passages
+            // outside the write lock using the same page deadline and per-item fallback.
+            let mut passage_batches: HashMap<String, Vec<Vec<f32>>> = HashMap::new();
+            if self.passage_config.enabled {
+                let mut passage_owners: Vec<(String, usize)> = Vec::new();
+                let mut passage_texts: Vec<&str> = Vec::new();
+                for record in &records {
+                    if record.target_kind == ChangeTargetKind::Event
+                        && record.text.len() > self.passage_config.threshold_bytes
+                    {
+                        let slices = split_passages(&record.text, &self.passage_config);
+                        if !slices.is_empty() {
+                            passage_owners.push((record.id.clone(), slices.len()));
+                            passage_texts.extend(slices);
+                        }
+                    }
+                }
+                if !passage_texts.is_empty() {
+                    let embedded_passages = embed_page(embedder, &passage_texts, page_deadline)?;
+                    let mut iter = embedded_passages.into_iter();
+                    for (parent_id, count) in passage_owners {
+                        let kept: Vec<Vec<f32>> = iter.by_ref().take(count).flatten().collect();
+                        if !kept.is_empty() {
+                            passage_batches.insert(parent_id, kept);
+                        }
+                    }
+                }
+            }
+
+            let mut indexed = records.into_iter().zip(vectors).peekable();
 
             // Serialize cursor writes across handles, including rebuilds, only after embedding.
             let tx = self
@@ -283,36 +353,79 @@ impl VectorIndex {
                 continue;
             }
             let deleted_before = report.deleted;
+            let mut deleted_passages = 0usize;
             let sql_dims = sql_int(dims)?;
             for change in changes.into_iter().rev() {
                 let record = indexed.next_if(|(record, _)| record.id == change.target_id);
-                if let Some((record, vector)) = record {
-                    let blob: Vec<u8> = vector
-                        .iter()
-                        .flat_map(|value| value.to_le_bytes())
-                        .collect();
-                    tx.execute(
-                        "INSERT OR REPLACE INTO vectors (id, scope_id, model_id, dims, vec)
-                         VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            record.id,
-                            record.scope_id.as_str(),
-                            model_id,
-                            sql_dims,
-                            blob
-                        ],
-                    )?;
-                    report.upserted += 1;
+                let removed_passages = tx.execute(
+                    "DELETE FROM event_passages WHERE parent_id = ?1",
+                    [&change.target_id],
+                )?;
+                if let Some((record, whole_vector)) = record {
+                    let mut wrote_any = false;
+                    if let Some(vector) = whole_vector {
+                        let blob: Vec<u8> = vector
+                            .iter()
+                            .flat_map(|value| value.to_le_bytes())
+                            .collect();
+                        tx.execute(
+                            "INSERT OR REPLACE INTO vectors (id, scope_id, model_id, dims, vec)
+                             VALUES (?1, ?2, ?3, ?4, ?5)",
+                            params![
+                                record.id,
+                                record.scope_id.as_str(),
+                                model_id,
+                                sql_dims,
+                                blob
+                            ],
+                        )?;
+                        wrote_any = true;
+                    } else {
+                        report.deleted +=
+                            tx.execute("DELETE FROM vectors WHERE id = ?1", [&change.target_id])?;
+                    }
+                    if let Some(passages) = passage_batches.remove(&record.id) {
+                        for (idx, pvec) in passages.into_iter().enumerate() {
+                            let blob: Vec<u8> =
+                                pvec.iter().flat_map(|value| value.to_le_bytes()).collect();
+                            tx.execute(
+                                "INSERT INTO event_passages
+                                    (parent_id, passage_idx, scope_id, model_id, dims, vec)
+                                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                                params![
+                                    record.id,
+                                    sql_int(idx)?,
+                                    record.scope_id.as_str(),
+                                    model_id,
+                                    sql_dims,
+                                    blob
+                                ],
+                            )?;
+                        }
+                        wrote_any = true;
+                    } else if removed_passages > 0 {
+                        deleted_passages += removed_passages;
+                    }
+                    if wrote_any {
+                        report.upserted += 1;
+                    }
                 } else {
-                    report.deleted +=
+                    let removed_whole =
                         tx.execute("DELETE FROM vectors WHERE id = ?1", [&change.target_id])?;
+                    if removed_whole > 0 {
+                        report.deleted += removed_whole;
+                    } else if removed_passages > 0 {
+                        deleted_passages += removed_passages;
+                        report.deleted += 1;
+                    }
                 }
             }
             write_cursor(&tx, last.seq, model_id, dims, &store)?;
             let status = read_status(&tx)?;
             tx.commit()?;
             self.status = status;
-            if report.deleted > deleted_before {
+            QuantizedScanCache::remove_cache_file(&self.path);
+            if report.deleted > deleted_before || deleted_passages > 0 {
                 // Removed embeddings must not linger in the WAL (SRC-05, STO-09).
                 checkpoint_truncate(&self.conn)?;
             }
@@ -324,9 +437,9 @@ impl VectorIndex {
         }
     }
 
-    /// Delete one record's vector at once, after the Kernel committed its forget (SRC-05, US-09).
+    /// Delete one record's vector (and any passages) at once, after the Kernel committed its forget (SRC-05, US-09).
     ///
-    /// Returns whether a vector was deleted. The watermark is untouched: the next sync re-applies
+    /// Returns whether a vector or passage was deleted. The watermark is untouched: the next sync re-applies
     /// the deletion idempotently. With [`ForgetMode::Purge`] the deleted bytes are also
     /// checkpointed out of the WAL (`wal_checkpoint(TRUNCATE)`), mirroring STO-09 for the store;
     /// `secure_delete` is always on. An index bound to another store returns `StoreMismatch`
@@ -342,10 +455,14 @@ impl VectorIndex {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         check_binding(&tx, &store)?;
-        let deleted = tx.execute("DELETE FROM vectors WHERE id = ?1", [id])? > 0;
+        let deleted_whole = tx.execute("DELETE FROM vectors WHERE id = ?1", [id])? > 0;
+        let deleted_passages =
+            tx.execute("DELETE FROM event_passages WHERE parent_id = ?1", [id])? > 0;
+        let deleted = deleted_whole || deleted_passages;
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
+        QuantizedScanCache::remove_cache_file(&self.path);
         if mode == ForgetMode::Purge {
             checkpoint_truncate(&self.conn)?;
         }
@@ -365,17 +482,20 @@ impl VectorIndex {
             .conn
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute("DELETE FROM vectors", [])?;
+        tx.execute("DELETE FROM event_passages", [])?;
         write_cursor(&tx, 0, embedder.model_id(), embedder.dims(), &store)?;
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
+        QuantizedScanCache::remove_cache_file(&self.path);
         self.sync(kernel, embedder, usize::MAX)
     }
 
     /// Return ranked candidate IDs within exactly the requested budget.
     ///
-    /// The budget is not capped here: production callers enforce the 12 ms cap (CON-13), as
-    /// [`crate::SemanticQuery`] does, while offline fixtures may grant more time.
+    /// The budget is not capped here: production callers enforce [`MAX_QUERY_BUDGET`]
+    /// (500 ms, CON-13 / SRC-05b), as [`crate::SemanticQuery`] does, while offline fixtures may
+    /// grant more time.
     ///
     /// The query text is embedded on a detached worker thread. When the deadline passes first,
     /// this returns `Degraded(Timeout)` at once and the worker finishes in the background, so
@@ -424,11 +544,15 @@ impl VectorReader {
             Err(error) => return Err(error.into()),
         }
         let conn = Connection::open_with_flags(
-            path,
+            &path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
         )?;
         conn.busy_timeout(Duration::ZERO)?;
-        Ok(Some(Self { conn }))
+        Ok(Some(Self { path, conn }))
+    }
+
+    pub(crate) fn conn(&self) -> &Connection {
+        &self.conn
     }
 
     /// Fail with `ModelMismatch` when the index was built with another model or dimension than
@@ -466,6 +590,66 @@ impl VectorReader {
             return QueryOutcome::Degraded(DegradeReason::Error(error.to_string()));
         }
         query(&self.conn, kernel, embedder, text, scope_ids, k, deadline)
+    }
+
+    /// Query using a validated sibling `.qcache` (or an in-memory quantized table built within
+    /// `deadline`), folding passage matches back to parent `EventId`s.
+    #[allow(clippy::too_many_arguments)]
+    pub fn query_quantized<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &mut self,
+        kernel: &Kernel<C, F, E>,
+        embedder: Arc<dyn Embedder>,
+        text: &str,
+        scope_ids: &[ScopeId],
+        k: usize,
+        deadline: Instant,
+        mode: QuantizationMode,
+    ) -> QueryOutcome {
+        if let Err(error) = self
+            .conn
+            .progress_handler(1000, Some(move || now() >= deadline))
+        {
+            return QueryOutcome::Degraded(DegradeReason::Error(error.to_string()));
+        }
+        let result = store_identity(kernel)
+            .and_then(|store| check_binding(&self.conn, &store))
+            .and_then(|_| {
+                remaining(Some(deadline))?;
+                if scope_ids.is_empty() || k == 0 || text.trim().is_empty() {
+                    return Ok(Vec::new());
+                }
+                if scope_ids.len() > MAX_SCOPES {
+                    return Err(EmbedError::Config(
+                        "query accepts at most 32 Scopes".to_owned(),
+                    ));
+                }
+                let model_id = embedder.model_id();
+                let dims = embedder.dims();
+                validate_model(model_id, dims)?;
+                let cache = QuantizedScanCache::load_or_build(&self.path, self, mode)?;
+                if cache.model_id() != model_id || cache.dims() != dims || cache.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut vectors = embed_before(embedder, text, deadline)?;
+                check_batch(&vectors, 1)?;
+                let vector = &mut vectors[0];
+                validate_vector(vector, dims)?;
+                if vector.iter().all(|&value| value == 0.0) {
+                    return Ok(Vec::new());
+                }
+                normalize(vector, dims)?;
+                cache.query(vector, scope_ids, k.min(MAX_K), Some(deadline))
+            });
+        if remaining(Some(deadline)).is_err() {
+            return QueryOutcome::Degraded(DegradeReason::Timeout);
+        }
+        match result {
+            Ok(neighbors) if neighbors.is_empty() => QueryOutcome::Degraded(DegradeReason::Empty),
+            Ok(neighbors) => QueryOutcome::Candidates(neighbors),
+            Err(EmbedError::Timeout) => QueryOutcome::Degraded(DegradeReason::Timeout),
+            Err(EmbedError::StoreMismatch) => QueryOutcome::Degraded(DegradeReason::StoreMismatch),
+            Err(error) => QueryOutcome::Degraded(DegradeReason::Error(error.to_string())),
+        }
     }
 }
 
@@ -535,6 +719,14 @@ fn query<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 }
 
+pub(crate) fn has_event_passages(conn: &Connection) -> Result<bool, EmbedError> {
+    Ok(conn.query_row(
+        "SELECT EXISTS (SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'event_passages')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )?)
+}
+
 fn neighbors(
     conn: &Connection,
     embedder: Arc<dyn Embedder>,
@@ -556,9 +748,6 @@ fn neighbors(
     let dims = embedder.dims();
     validate_model(model_id, dims)?;
     let placeholders = vec!["?"; scope_ids.len()].join(", ");
-    let mut stmt = conn.prepare(&format!(
-            "SELECT id, vec FROM vectors WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders})"
-        ))?;
     let mut params = vec![
         rusqlite::types::Value::Text(model_id.to_owned()),
         rusqlite::types::Value::Integer(sql_int(dims)?),
@@ -568,10 +757,29 @@ fn neighbors(
             .iter()
             .map(|scope| scope.as_str().to_owned().into()),
     );
-    let mut rows = stmt.query(params_from_iter(params))?;
-    let Some(mut row) = rows.next()? else {
-        return Ok(Vec::new());
+
+    let mut vec_stmt = conn.prepare(&format!(
+        "SELECT id, vec FROM vectors WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders})"
+    ))?;
+    let mut vec_rows = vec_stmt.query(params_from_iter(params.clone()))?;
+    let first_vec = vec_rows.next()?;
+
+    let has_passages_table = has_event_passages(conn)?;
+    let has_passages = if has_passages_table {
+        conn.query_row(
+            &format!(
+                "SELECT EXISTS (SELECT 1 FROM event_passages WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders}))"
+            ),
+            params_from_iter(params.clone()),
+            |row| row.get::<_, bool>(0),
+        )?
+    } else {
+        false
     };
+
+    if first_vec.is_none() && !has_passages {
+        return Ok(Vec::new());
+    }
 
     let mut vectors = embed_before(embedder, text, deadline)?;
     check_batch(&vectors, 1)?;
@@ -583,8 +791,33 @@ fn neighbors(
     }
     normalize(vector, dims)?;
 
-    let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
-    loop {
+    if !has_passages {
+        // Fast path: no passages present for this query; keep direct top-k insertion.
+        let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
+        let mut current = first_vec;
+        while let Some(row) = current {
+            remaining(Some(deadline))?;
+            let id: String = row.get(0)?;
+            let blob = row
+                .get_ref(1)?
+                .as_blob()
+                .map_err(|error| EmbedError::Storage(error.to_string()))?;
+            if blob.len() % 4 != 0 || blob.len() / 4 != dims {
+                return Err(EmbedError::InvalidVector(VectorFault::Malformed(
+                    "invalid stored vector length".to_owned(),
+                )));
+            }
+            let similarity = dot(vector, blob)?;
+            insert_neighbor(&mut neighbors, id, similarity, k);
+            current = vec_rows.next()?;
+        }
+        return Ok(neighbors);
+    }
+
+    // Passage folding path: take max(whole_sim, max_passage_sim) per record ID before top-k.
+    let mut best_by_id: HashMap<String, f64> = HashMap::new();
+    let mut current_vec = first_vec;
+    while let Some(row) = current_vec {
         remaining(Some(deadline))?;
         let id: String = row.get(0)?;
         let blob = row
@@ -597,21 +830,62 @@ fn neighbors(
             )));
         }
         let similarity = dot(vector, blob)?;
-        let position = neighbors.partition_point(|other| {
-            other.similarity > similarity || (other.similarity == similarity && other.id < id)
-        });
-        if position < k {
-            if neighbors.len() == k {
-                neighbors.pop();
-            }
-            neighbors.insert(position, Neighbor { id, similarity });
+        best_by_id
+            .entry(id)
+            .and_modify(|best| {
+                if similarity > *best {
+                    *best = similarity;
+                }
+            })
+            .or_insert(similarity);
+        current_vec = vec_rows.next()?;
+    }
+
+    let mut passage_stmt = conn.prepare(&format!(
+        "SELECT parent_id, vec FROM event_passages WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders})"
+    ))?;
+    let mut passage_rows = passage_stmt.query(params_from_iter(params))?;
+    while let Some(row) = passage_rows.next()? {
+        remaining(Some(deadline))?;
+        let parent_id: String = row.get(0)?;
+        let blob = row
+            .get_ref(1)?
+            .as_blob()
+            .map_err(|error| EmbedError::Storage(error.to_string()))?;
+        if blob.len() % 4 != 0 || blob.len() / 4 != dims {
+            return Err(EmbedError::InvalidVector(VectorFault::Malformed(
+                "invalid stored passage vector length".to_owned(),
+            )));
         }
-        let Some(next) = rows.next()? else {
-            break;
-        };
-        row = next;
+        let similarity = dot(vector, blob)?;
+        best_by_id
+            .entry(parent_id)
+            .and_modify(|best| {
+                if similarity > *best {
+                    *best = similarity;
+                }
+            })
+            .or_insert(similarity);
+    }
+
+    let mut neighbors: Vec<Neighbor> = Vec::with_capacity(k);
+    for (id, similarity) in best_by_id {
+        remaining(Some(deadline))?;
+        insert_neighbor(&mut neighbors, id, similarity, k);
     }
     Ok(neighbors)
+}
+
+fn insert_neighbor(neighbors: &mut Vec<Neighbor>, id: String, similarity: f64, k: usize) {
+    let position = neighbors.partition_point(|other| {
+        other.similarity > similarity || (other.similarity == similarity && other.id < id)
+    });
+    if position < k {
+        if neighbors.len() == k {
+            neighbors.pop();
+        }
+        neighbors.insert(position, Neighbor { id, similarity });
+    }
 }
 
 /// Embed one sync page, returning a normalized vector or `None` (not embeddable) per text.
