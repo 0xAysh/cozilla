@@ -196,6 +196,14 @@ pub enum Commands {
         #[arg(long)]
         full: bool,
     },
+    /// Run one sandboxed read-only SQL statement over scoped_events / scoped_items.
+    Query {
+        sql: String,
+        #[arg(long)]
+        scope: Option<String>,
+        #[arg(long, value_delimiter = ',')]
+        extra_roots: Vec<String>,
+    },
     /// Print raw L2 causal slice around an event_id.
     Slice {
         event_id: String,
@@ -332,7 +340,7 @@ pub enum Commands {
     },
     /// Verify SQLite WAL integrity, FTS5 sync, and scoped view health.
     Doctor,
-    /// Run the M2 5-tool MCP JSON-RPC 2.0 stdio server.
+    /// Run the M4a 6-tool MCP JSON-RPC 2.0 stdio server.
     Mcp,
 }
 
@@ -625,6 +633,14 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                     compact: !full,
                 },
             )
+        }
+        Commands::Query {
+            sql,
+            scope,
+            extra_roots,
+        } => {
+            let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
+            commands::cmd_query(&mut env, binding, sql)
         }
         Commands::Slice {
             event_id,

@@ -1321,9 +1321,146 @@ fn mcp_command_serves_stdio_through_generic_kernel() {
             "memory_slice",
             "memory_save",
             "memory_resume",
-            "memory_verify"
+            "memory_verify",
+            "memory_query"
         ]
     );
+}
+
+#[test]
+fn query_command_prints_text_and_json_and_maps_sandbox_errors_to_exit_codes() {
+    let (_dir, launch, kernel) = open_sim_kernel_with_seed(4242);
+    let scope = ensure_scope(&kernel, "repo:query_cli");
+    let private = ensure_scope(&kernel, "user:private");
+    for (scope, title) in [(&scope, "Use WAL mode"), (&private, "PRIVATE_CANARY")] {
+        kernel
+            .save_item(SaveItemRequest {
+                ctx: read_ctx(scope),
+                scope: scope.clone(),
+                kind: "decision".to_owned(),
+                title: title.to_owned(),
+                body: "body".to_owned(),
+                tags: String::new(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: Vec::new(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({}),
+                approval: Some(
+                    HumanApproval::from_explicit_human(
+                        AuthorId::parse("local:human").unwrap(),
+                        "seed",
+                    )
+                    .unwrap(),
+                ),
+            })
+            .unwrap();
+    }
+    let mut tty = ScriptedTtyApproval::Unattended;
+    let sql = "SELECT title, kind FROM scoped_items ORDER BY title";
+
+    // Text: header, rows, no truncation notice.
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "query", sql, "--scope", "repo:query_cli"],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    assert_eq!(io.stdout_str(), "title\tkind\nUse WAL mode\tdecision\n");
+
+    // JSON: full QuerySqlResponse.
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "query", sql, "--scope", "repo:query_cli"],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let resp = parse_stdout_json(&io);
+    assert_eq!(resp["columns"], json!(["title", "kind"]));
+    assert_eq!(resp["rows"], json!([["Use WAL mode", "decision"]]));
+    assert_eq!(resp["row_count"], 1);
+    assert_eq!(resp["truncated"], false);
+    assert!(resp["trace_id"].as_str().unwrap().starts_with("tr_"));
+
+    // Truncation notice in text mode (1 Item × 64 rows > 50).
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "query",
+            "SELECT a.title FROM scoped_items a, scoped_items b, \
+             (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 \
+              UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8) x, \
+             (SELECT 1 UNION ALL SELECT 2 UNION ALL SELECT 3 UNION ALL SELECT 4 UNION ALL SELECT 5 \
+              UNION ALL SELECT 6 UNION ALL SELECT 7 UNION ALL SELECT 8) y",
+            "--scope",
+            "repo:query_cli",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let lines: Vec<&str> = io.stdout_str().lines().collect();
+    assert_eq!(lines.len(), 1 + 50 + 1, "header + 50 rows + notice");
+    assert_eq!(lines.last().copied(), Some("[truncated]"));
+
+    // Sandbox denials exit 3 (ERR_SANDBOX_DENIED) without leaking other Scopes.
+    for sql in [
+        "SELECT title FROM items",
+        "WITH scoped_items AS (SELECT * FROM items) SELECT title FROM scoped_items",
+        "DELETE FROM items",
+        "SELECT 1; SELECT 2",
+    ] {
+        let (code, io) = run_cli(
+            &kernel,
+            &launch,
+            &["mem", "--json", "query", sql, "--scope", "repo:query_cli"],
+            "",
+            &mut tty,
+        );
+        assert_eq!(code, 3, "{sql}");
+        assert_eq!(
+            parse_stdout_json(&io)["code"],
+            "ERR_SANDBOX_DENIED",
+            "{sql}"
+        );
+        assert!(!io.stdout_str().contains("PRIVATE_CANARY"));
+    }
+
+    // Malformed SQL exits 2; an unknown explicit Scope exits 4.
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "query",
+            "SELEC 1",
+            "--scope",
+            "repo:query_cli",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 2);
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_INVALID_INPUT");
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "query", "SELECT 1", "--scope", "repo:nope"],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 4);
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_NOT_FOUND");
 }
 
 #[test]

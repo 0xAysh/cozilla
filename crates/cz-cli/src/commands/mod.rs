@@ -12,9 +12,10 @@ use serde_json::{Value, json};
 use cz_coding::{CodingHarness, GateRequest, ResumeRequest, VerifyRequest};
 use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode,
-    InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, SliceRequest,
-    TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json, redact_secrets,
+    InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, QuerySqlRequest,
+    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId,
+    SliceRequest, TombstoneTarget, TrustTier, WorkspaceFs, parse_ingest_envelope_json,
+    redact_secrets,
 };
 
 use crate::auto_scope::BindingSource;
@@ -497,6 +498,57 @@ pub(crate) fn cmd_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
     }
     Ok(0)
+}
+
+/// Run `mem query`: sandboxed read-only SQL over `scoped_events` / `scoped_items` (`CON-11`, `VS-06`).
+///
+/// Text mode prints a tab-separated header and rows (tabs, newlines, and backslashes in values
+/// escaped) and a final `[truncated]` line when a cap dropped rows; `--json` prints the full response.
+pub(crate) fn cmd_query<C: Clock, F: WorkspaceFs, E: Entropy>(
+    env: &mut CommandEnv<'_, '_, C, F, E>,
+    binding: LaunchBinding,
+    sql: String,
+) -> Result<i32, KernelError> {
+    let (ctx, scope_chain) = read_context(env, binding)?;
+    let resp = env.kernel.query_sql(QuerySqlRequest {
+        ctx,
+        scope_chain,
+        sql,
+    })?;
+    if env.as_json {
+        write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
+        return Ok(0);
+    }
+    let header: Vec<String> = resp.columns.iter().map(|c| escape_cell(c)).collect();
+    write_line(env.io.stdout, &header.join("\t"))?;
+    for row in &resp.rows {
+        let cells: Vec<String> = row
+            .iter()
+            .map(|value| match value {
+                serde_json::Value::String(s) => escape_cell(s),
+                other => other.to_string(),
+            })
+            .collect();
+        write_line(env.io.stdout, &cells.join("\t"))?;
+    }
+    if resp.truncated {
+        write_line(env.io.stdout, "[truncated]")?;
+    }
+    Ok(0)
+}
+
+fn escape_cell(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '\t' => out.push_str("\\t"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            other => out.push(other),
+        }
+    }
+    out
 }
 
 /// Run `mem resume` with a live workspace snapshot when available.
