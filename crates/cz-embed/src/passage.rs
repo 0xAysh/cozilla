@@ -8,6 +8,8 @@ pub const DEFAULT_PASSAGE_CHUNK_BYTES: usize = 1536;
 pub const DEFAULT_PASSAGE_OVERLAP_BYTES: usize = 256;
 /// Default maximum number of passage vectors stored for a single Event.
 pub const DEFAULT_MAX_PASSAGES: usize = 8;
+/// Hard upper bound on `PassageConfig::max_passages` so public callers cannot trigger OOM (`ENG-02`).
+pub const MAX_ALLOWED_PASSAGES: usize = 64;
 
 /// Optional sub-record passage indexing configuration for long L2 Events (`SRC-05b`).
 ///
@@ -53,10 +55,10 @@ impl PassageConfig {
                 "passage overlap_bytes must be smaller than chunk_bytes".to_owned(),
             ));
         }
-        if self.max_passages == 0 {
-            return Err(EmbedError::Config(
-                "passage max_passages must be greater than zero".to_owned(),
-            ));
+        if self.max_passages == 0 || self.max_passages > MAX_ALLOWED_PASSAGES {
+            return Err(EmbedError::Config(format!(
+                "passage max_passages must be in 1..={MAX_ALLOWED_PASSAGES}"
+            )));
         }
         Ok(())
     }
@@ -75,11 +77,12 @@ pub fn split_passages<'a>(text: &'a str, config: &PassageConfig) -> Vec<&'a str>
         return Vec::new();
     }
 
-    let mut passages = Vec::with_capacity(config.max_passages);
+    let max_passages = config.max_passages.min(MAX_ALLOWED_PASSAGES);
+    let mut passages = Vec::with_capacity(max_passages);
     let mut start = 0usize;
     let total = text.len();
 
-    while start < total && passages.len() < config.max_passages {
+    while start < total && passages.len() < max_passages {
         let raw_end = start.saturating_add(config.chunk_bytes).min(total);
         let mut end = floor_char_boundary(text, raw_end);
         if end <= start {

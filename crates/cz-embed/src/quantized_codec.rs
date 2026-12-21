@@ -1,8 +1,9 @@
 use std::collections::HashMap;
 use std::io::Write;
+use std::time::Instant;
 
 use crate::EmbedError;
-use crate::embedder::validate_model;
+use crate::embedder::{remaining, validate_model};
 use crate::quantized::{
     CACHE_MAGIC, CACHE_VERSION, CacheEntry, CacheSignature, MAX_ENTRIES, MAX_SCOPES_IN_CACHE,
     MAX_STRING_BYTES, PayloadBuffer, QuantizationMode, QuantizedScanCache,
@@ -64,7 +65,11 @@ pub(crate) fn encode_cache(
     Ok(())
 }
 
-pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedError> {
+pub(crate) fn decode_cache(
+    bytes: &[u8],
+    deadline: Option<Instant>,
+) -> Result<QuantizedScanCache, EmbedError> {
+    remaining(deadline)?;
     let mut cursor = Cursor::new(bytes);
     let magic = cursor.read_slice(8)?;
     if magic != CACHE_MAGIC {
@@ -96,9 +101,13 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedErro
     if scope_count > MAX_SCOPES_IN_CACHE {
         return Err(EmbedError::Storage("too many scopes in cache".to_owned()));
     }
-    let mut scopes = Vec::with_capacity(scope_count);
-    let mut scope_index = HashMap::with_capacity(scope_count);
+    let init_scopes = scope_count.min(cursor.remaining_len() / 4);
+    let mut scopes = Vec::with_capacity(init_scopes);
+    let mut scope_index = HashMap::with_capacity(init_scopes);
     for idx in 0..scope_count {
+        if idx & 255 == 0 {
+            remaining(deadline)?;
+        }
         let scope = cursor.read_string(MAX_STRING_BYTES)?;
         scope_index.insert(scope.clone(), idx as u32);
         scopes.push(scope);
@@ -108,8 +117,12 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedErro
     if entry_count > MAX_ENTRIES {
         return Err(EmbedError::Storage("too many entries in cache".to_owned()));
     }
-    let mut entries = Vec::with_capacity(entry_count);
-    for _ in 0..entry_count {
+    let init_entries = entry_count.min(cursor.remaining_len() / 8);
+    let mut entries = Vec::with_capacity(init_entries);
+    for idx in 0..entry_count {
+        if idx & 255 == 0 {
+            remaining(deadline)?;
+        }
         let id = cursor.read_string(MAX_STRING_BYTES)?;
         let scope_idx = cursor.read_u32()?;
         if (scope_idx as usize) >= scope_count {
@@ -127,6 +140,7 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedErro
     }
     let has_duplicate_ids = dup_flag == 1;
 
+    remaining(deadline)?;
     let total_coords = entry_count
         .checked_mul(dims)
         .ok_or_else(|| EmbedError::Storage("cache coordinate count overflow".to_owned()))?;
@@ -137,7 +151,10 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedErro
                     EmbedError::Storage("cache byte count overflow".to_owned())
                 })?)?;
                 let mut data = Vec::with_capacity(total_coords);
-                for &chunk in raw.as_chunks::<4>().0 {
+                for (i, &chunk) in raw.as_chunks::<4>().0.iter().enumerate() {
+                    if i & 16_383 == 0 {
+                        remaining(deadline)?;
+                    }
                     let value = f32::from_le_bytes(chunk);
                     if !value.is_finite() {
                         return Err(EmbedError::Storage(
@@ -154,13 +171,17 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedErro
                         EmbedError::Storage("cache scale count overflow".to_owned())
                     })?)?;
                 let mut scales = Vec::with_capacity(entry_count);
-                for &chunk in raw_scales.as_chunks::<4>().0 {
+                for (i, &chunk) in raw_scales.as_chunks::<4>().0.iter().enumerate() {
+                    if i & 4095 == 0 {
+                        remaining(deadline)?;
+                    }
                     let scale = f32::from_le_bytes(chunk);
                     if !scale.is_finite() || scale < 0.0 {
                         return Err(EmbedError::Storage("invalid cache scale".to_owned()));
                     }
                     scales.push(scale);
                 }
+                remaining(deadline)?;
                 let raw = cursor.read_slice(total_coords)?;
                 let data = raw.iter().map(|&b| b as i8).collect();
                 PayloadBuffer::Int8 { data, scales }
@@ -169,16 +190,18 @@ pub(crate) fn decode_cache(bytes: &[u8]) -> Result<QuantizedScanCache, EmbedErro
                 let raw = cursor.read_slice(total_coords.checked_mul(2).ok_or_else(|| {
                     EmbedError::Storage("cache byte count overflow".to_owned())
                 })?)?;
-                let data = raw
-                    .as_chunks::<2>()
-                    .0
-                    .iter()
-                    .map(|&chunk| u16::from_le_bytes(chunk))
-                    .collect();
+                let mut data = Vec::with_capacity(total_coords);
+                for (i, &chunk) in raw.as_chunks::<2>().0.iter().enumerate() {
+                    if i & 16_383 == 0 {
+                        remaining(deadline)?;
+                    }
+                    data.push(u16::from_le_bytes(chunk));
+                }
                 PayloadBuffer::F16(data)
             }
         };
 
+    remaining(deadline)?;
     if !cursor.is_eof() {
         return Err(EmbedError::Storage(
             "trailing bytes in quantized cache".to_owned(),
@@ -241,6 +264,10 @@ impl<'a> Cursor<'a> {
 
     fn is_eof(&self) -> bool {
         self.pos == self.bytes.len()
+    }
+
+    fn remaining_len(&self) -> usize {
+        self.bytes.len().saturating_sub(self.pos)
     }
 
     fn read_slice(&mut self, len: usize) -> Result<&'a [u8], EmbedError> {

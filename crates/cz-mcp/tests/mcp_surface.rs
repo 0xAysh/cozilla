@@ -1662,23 +1662,73 @@ fn mcp_memory_save_bitemporal_validation_and_similar_item_lookup_merge() {
         assert_eq!(err["code"], "ERR_INVALID_INPUT");
     }
 
-    // Seed an item to supersede + 4 semantic candidates.
+    // Seed an item to supersede + 4 REAL visible items + 1 foreign-scope item + 1 nonexistent ID
+    // to prove `memory_save` revalidates semantic hints strictly through Kernel (`INV-04`).
+    let foreign_scope = ScopeId::parse("repo:m4bsave_foreign").unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: foreign_scope.clone(),
+            parent_id: None,
+            ephemeral: false,
+            protected: false,
+        })
+        .unwrap();
+    let foreign_ctx = RequestContext::new(
+        Some(SessionId::parse("sess_foreign_save").unwrap()),
+        AuthorId::parse("bob:agent").unwrap(),
+        ChannelName::parse("mcp-tool").unwrap(),
+        ScopeChainRequest::single(foreign_scope.clone()),
+        None,
+    );
+    let foreign_item = kernel
+        .save_item(SaveItemRequest {
+            ctx: foreign_ctx,
+            scope: foreign_scope,
+            kind: "fact".to_owned(),
+            title: "Secret foreign item".to_owned(),
+            body: "must never leak".to_owned(),
+            tags: String::new(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: None,
+            valid_from: None,
+            valid_to: None,
+        })
+        .unwrap()
+        .item
+        .id;
+
     let old = call_tool(
         &plain_server,
         "memory_save",
         json!({"scope": "repo:m4bsave", "kind": "fact", "title": "old retry rule", "body": "max 1 retry"}),
     );
     let old_id = ItemId::parse(old["item"]["id"].as_str().unwrap()).unwrap();
-    let sem_a = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAA").unwrap();
-    let sem_b = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAB").unwrap();
-    let sem_c = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAC").unwrap();
-    let sem_d = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAD").unwrap();
+    let save_real = |title: &str| -> ItemId {
+        let resp = call_tool(
+            &plain_server,
+            "memory_save",
+            json!({"scope": "repo:m4bsave", "kind": "fact", "title": title, "body": "disjoint alpha beta"}),
+        );
+        ItemId::parse(resp["item"]["id"].as_str().unwrap()).unwrap()
+    };
+    let sem_a = save_real("Kernel Title A");
+    let sem_b = save_real("Kernel Title B");
+    let sem_c = save_real("Kernel Title C");
+    let sem_d = save_real("Kernel Title D");
+    let nonexistent = ItemId::parse("it_01ARZ3NDEKTSV4RRFFQ69G5FAA").unwrap();
 
-    let mk_hit = |id: &ItemId, title: &str| SimilarItemHit {
+    let mk_hit = |id: &ItemId, spoofed_title: &str| SimilarItemHit {
         item_id: id.clone(),
         scope_id: scope.clone(),
-        kind: "fact".to_owned(),
-        title: title.to_owned(),
+        kind: "spoofed_kind".to_owned(),
+        title: spoofed_title.to_owned(),
     };
     let seen_query = Arc::new(Mutex::new(None));
     let seen_excludes = Arc::new(Mutex::new(Vec::new()));
@@ -1687,11 +1737,13 @@ fn mcp_memory_save_bitemporal_validation_and_similar_item_lookup_merge() {
         .with_similar_item_lookup(Some(Box::new(FixedSimilarLookup {
             hits: vec![
                 mk_hit(&old_id, "Superseded must be excluded"),
-                mk_hit(&sem_a, "Semantic A"),
+                mk_hit(&nonexistent, "Nonexistent must be dropped"),
+                mk_hit(&foreign_item, "Foreign must be dropped"),
+                mk_hit(&sem_a, "Spoofed A"),
                 mk_hit(&sem_a, "Duplicate A"),
-                mk_hit(&sem_b, "Semantic B"),
-                mk_hit(&sem_c, "Semantic C"),
-                mk_hit(&sem_d, "Semantic D capped out"),
+                mk_hit(&sem_b, "Spoofed B"),
+                mk_hit(&sem_c, "Spoofed C"),
+                mk_hit(&sem_d, "Spoofed D capped out"),
             ],
             warning: Some("vector index warm-up pending".to_owned()),
             seen_query: Arc::clone(&seen_query),
@@ -1723,14 +1775,17 @@ fn mcp_memory_save_bitemporal_validation_and_similar_item_lookup_merge() {
     assert!(excludes.contains(&saved_id));
     assert!(excludes.contains(&old_id.as_str().to_owned()));
 
-    let sim: Vec<&str> = saved["similar_active"]
-        .as_array()
-        .unwrap()
+    let sim_arr = saved["similar_active"].as_array().unwrap();
+    let sim: Vec<&str> = sim_arr
         .iter()
         .map(|h| h["item_id"].as_str().unwrap())
         .collect();
-    assert_eq!(sim.len(), 3, "similar_active must be capped at 3");
     assert_eq!(sim, vec![sem_a.as_str(), sem_b.as_str(), sem_c.as_str()]);
+    // Reconstructed fields MUST come from Kernel, never from spoofed adapter titles/kinds.
+    assert_eq!(sim_arr[0]["title"], "Kernel Title A");
+    assert_eq!(sim_arr[0]["kind"], "fact");
+    assert_eq!(sim_arr[1]["title"], "Kernel Title B");
+    assert_eq!(sim_arr[2]["title"], "Kernel Title C");
     assert!(
         saved.get("warning").is_none(),
         "warning must never leak into tool output"

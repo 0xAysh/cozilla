@@ -565,6 +565,9 @@ fn upsert_links_validates_every_edge_before_writing_anything() {
         )],
         vec![edge("it_not_a_ulid", "about", "entity:b")],
         vec![edge("entity:a", "about", "ev_0000")],
+        vec![edge("opaque_endpoint", "about", "entity:b")],
+        vec![edge("entity:", "about", "entity:b")],
+        vec![edge("entity:has space", "about", "entity:b")],
         vec![LinkInput {
             meta: json!([1, 2]),
             ..good.clone()
@@ -1526,16 +1529,27 @@ fn lexical_exact_floor_keeps_numeric_and_code_hits_above_semantic_only_hits() {
         };
         assert!(score(&paraphrase) < score(lexical), "{query}");
 
-        // Without the floor (reranker active) the semantic-only hit's raw SRC-05 score wins.
-        let stub = StubReranker::new(&[]);
-        let unfloored = kernel
-            .search_with_reranker(hybrid(query), Some(&stub))
+        // Empty / degraded reranker (`reranked == false`) MUST preserve the exact-identifier floor
+        // (`SRC-05b`, `CON-06`: semantic-only hits never displace exact matches on fallback).
+        let empty_stub = StubReranker::new(&[]);
+        let fallback = kernel
+            .search_with_reranker(hybrid(query), Some(&empty_stub))
             .unwrap();
         assert!(
-            !unfloored.reranked,
+            !fallback.reranked,
             "an empty reranker answer degrades cleanly"
         );
-        assert_eq!(unfloored.hits[0].id, paraphrase.as_str(), "{query}");
+        assert_eq!(fallback.hits[0].id, lexical.as_str(), "{query}");
+
+        // Only when the reranker actually scores candidates (`reranked == true`) may it promote
+        // the paraphrase above the exact-identifier hit.
+        let active_stub =
+            StubReranker::new(&[(paraphrase.as_str(), 0.99), (lexical.as_str(), 0.10)]);
+        let reranked = kernel
+            .search_with_reranker(hybrid(query), Some(&active_stub))
+            .unwrap();
+        assert!(reranked.reranked);
+        assert_eq!(reranked.hits[0].id, paraphrase.as_str(), "{query}");
     }
 
     // A paraphrase query with no code or numeric token keeps the exact SRC-05 formula.
@@ -2011,4 +2025,78 @@ fn graph_neighbors_never_outrank_the_weakest_exact_lexical_hit() {
     // ...but it stays strictly below every exact lexical hit.
     assert!(runbook.score < weak.score && weak.score < seed.score);
     assert_eq!(runbook.score, weak.score.next_down());
+}
+
+#[test]
+fn feedback_then_citation_then_feedback_switch_reconciles_utility_without_leaking() {
+    let (_dir, kernel) = kernel();
+    let item_a = save(
+        &kernel,
+        item_request(&ws_ctx(), WS, "Helios alpha rate limit rule"),
+    );
+    let item_b = save(
+        &kernel,
+        item_request(&ws_ctx(), WS, "Helios beta pool sizing rule"),
+    );
+
+    let tid = gate_commit(&kernel, "Helios rule", &[item_a.as_str(), item_b.as_str()]);
+
+    // 1. Feedback before any citation credits both emitted items A and B.
+    kernel.record_feedback(&tid, TraceFeedback::Helped).unwrap();
+    assert_eq!(counters(&kernel, &item_a), (1, 0, 1, 0));
+    assert_eq!(counters(&kernel, &item_b), (1, 0, 1, 0));
+
+    // 2. Turn outcome later cites ONLY item A: existing Helped feedback moves off B onto A only.
+    kernel
+        .record_turn_outcome(&tid, &format!("Applied {}", item_a.as_str()))
+        .unwrap();
+    assert_eq!(counters(&kernel, &item_a), (1, 1, 1, 0));
+    assert_eq!(
+        counters(&kernel, &item_b),
+        (1, 0, 0, 0),
+        "uncited B must release prior emitted-level helped_count"
+    );
+
+    // 3. Switching feedback to Hurt moves A from helped->hurt and leaves B at 0/0.
+    kernel.record_feedback(&tid, TraceFeedback::Hurt).unwrap();
+    assert_eq!(counters(&kernel, &item_a), (1, 1, 0, 1));
+    assert_eq!(counters(&kernel, &item_b), (1, 0, 0, 0));
+}
+
+#[test]
+fn purging_sole_cited_item_clears_trace_feedback_so_other_items_keep_their_credits() {
+    let (_dir, kernel) = kernel();
+    let item_a = save(&kernel, item_request(&ws_ctx(), WS, "Helios purge target"));
+    let item_b = save(&kernel, item_request(&ws_ctx(), WS, "Helios bystander"));
+
+    // Separate trace T2 gives bystander B a genuine Helped credit.
+    let t2 = gate_commit(&kernel, "Helios bystander", &[item_b.as_str()]);
+    kernel.record_feedback(&t2, TraceFeedback::Helped).unwrap();
+    assert_eq!(counters(&kernel, &item_b), (1, 0, 1, 0));
+
+    // Trace T1 emits [A, B], cites ONLY A, and gets Helped feedback (credited to A only).
+    let t1 = gate_commit(&kernel, "Helios", &[item_a.as_str(), item_b.as_str()]);
+    kernel
+        .record_turn_outcome(&t1, &format!("Used {}", item_a.as_str()))
+        .unwrap();
+    kernel.record_feedback(&t1, TraceFeedback::Helped).unwrap();
+    assert_eq!(counters(&kernel, &item_a), (1, 1, 1, 0));
+    assert_eq!(counters(&kernel, &item_b), (2, 0, 1, 0));
+
+    // Purge A: T1's sole cited item is scrubbed and T1's feedback clears so switching T1's
+    // feedback later cannot steal T2's Helped credit from bystander B.
+    kernel
+        .forget(
+            TombstoneTarget::Item(item_a),
+            ForgetMode::Purge,
+            "purge sole cited",
+            approval(),
+        )
+        .unwrap();
+    kernel.record_feedback(&t1, TraceFeedback::Hurt).unwrap();
+    assert_eq!(
+        counters(&kernel, &item_b),
+        (2, 0, 1, 1),
+        "B must retain its genuine Helped credit from T2 and never have it decremented by T1"
+    );
 }

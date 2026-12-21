@@ -215,6 +215,20 @@ impl RerankConfig {
         Ok(Some(config))
     }
 
+    pub(crate) fn backend_name(&self) -> &'static str {
+        match self.backend {
+            RerankBackend::Lexical => "lexical",
+            RerankBackend::Http { .. } => "http",
+        }
+    }
+
+    pub(crate) fn model_id(&self) -> &str {
+        match &self.backend {
+            RerankBackend::Lexical => "lexical-overlap-v1",
+            RerankBackend::Http { model_id, .. } => model_id.as_str(),
+        }
+    }
+
     pub(crate) fn reranker(&self) -> Result<Arc<EmbedReranker>, KernelError> {
         let inner: Arc<dyn Reranker> = match &self.backend {
             RerankBackend::Lexical => Arc::new(LexicalReranker),

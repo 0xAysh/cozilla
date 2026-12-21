@@ -5,7 +5,7 @@ use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
-    AnchorStatus, Clock, Entropy, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
+    AnchorStatus, Clock, Entropy, EpochMs, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
     RecallReranker, RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse,
     SearchSortOrder, WorkspaceFs,
 };
@@ -114,12 +114,33 @@ pub(crate) fn verify_capped_reusing<C: Clock, F: WorkspaceFs, E: Entropy>(
     ordered_ids: &[ItemId],
     prior: &CappedVerification,
 ) -> Result<CappedVerification, KernelError> {
+    verify_capped_at(kernel, ctx, scope_chain, ordered_ids, prior, None, false)
+}
+
+/// [`verify_capped_reusing`] under an explicit Bi-Temporal Item filter (`STO-11`, `SRC-03`) so
+/// historical (`as_of` / `include_historical`) searches verify anchors on expired or superseded
+/// visible Items instead of treating them as unanchored.
+fn verify_capped_at<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    ordered_ids: &[ItemId],
+    prior: &CappedVerification,
+    as_of: Option<EpochMs>,
+    include_historical: bool,
+) -> Result<CappedVerification, KernelError> {
     if ordered_ids.is_empty() {
         return Ok(CappedVerification::default());
     }
     let mut listed = BTreeMap::new();
     for chunk in ordered_ids.chunks(LIST_ANCHORS_BATCH) {
-        listed.extend(kernel.list_anchors_for_items(ctx, scope_chain, chunk)?);
+        listed.extend(kernel.list_anchors_for_items_at(
+            ctx,
+            scope_chain,
+            chunk,
+            as_of,
+            include_historical,
+        )?);
     }
     let budget = if ctx.workspace_root().is_some() {
         MAX_VERIFIED_ANCHORED_ITEMS
@@ -201,6 +222,8 @@ fn apply_capped_verification<T: HasHit, C: Clock, F: WorkspaceFs, E: Entropy>(
     scope_chain: &ScopeChainRequest,
     entries: &mut Vec<T>,
     missing: MissingPolicy,
+    as_of: Option<EpochMs>,
+    include_historical: bool,
 ) -> Result<Applied, KernelError> {
     let item_ids: Vec<ItemId> = entries
         .iter()
@@ -208,7 +231,15 @@ fn apply_capped_verification<T: HasHit, C: Clock, F: WorkspaceFs, E: Entropy>(
         .filter(|h| h.source == HitSource::Item)
         .filter_map(|h| ItemId::parse(h.id.clone()).ok())
         .collect();
-    let capped = verify_capped(kernel, ctx, scope_chain, &item_ids)?;
+    let capped = verify_capped_at(
+        kernel,
+        ctx,
+        scope_chain,
+        &item_ids,
+        &CappedVerification::default(),
+        as_of,
+        include_historical,
+    )?;
 
     let mut applied = Applied::default();
     entries.retain_mut(|entry| {
@@ -300,8 +331,15 @@ pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     candidates: &mut Vec<RecallCandidate>,
     salience: Option<&SalienceConfig>,
 ) -> Result<(), KernelError> {
-    let applied =
-        apply_capped_verification(kernel, ctx, scope_chain, candidates, MissingPolicy::Drop)?;
+    let applied = apply_capped_verification(
+        kernel,
+        ctx,
+        scope_chain,
+        candidates,
+        MissingPolicy::Drop,
+        None,
+        false,
+    )?;
     let salient = match salience {
         Some(config) => apply_utility_salience(kernel, ctx, scope_chain, candidates, config)?,
         None => false,
@@ -325,6 +363,8 @@ pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
 ) -> Result<SearchResponse, KernelError> {
     let verify = req.verify_anchors;
     let sort_by = req.sort_by;
+    let as_of = req.as_of;
+    let include_historical = req.include_historical;
     let post_ctx =
         (verify || salience.is_some()).then(|| (req.ctx.clone(), req.scope_chain.clone()));
 
@@ -340,6 +380,8 @@ pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
             &scope_chain,
             &mut resp.hits,
             MissingPolicy::Demote,
+            as_of,
+            include_historical,
         )?;
         rescored |= applied.rescored;
     }

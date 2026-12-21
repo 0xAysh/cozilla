@@ -59,8 +59,8 @@ fn validate_rel(rel: &str) -> Result<(), KernelError> {
     }
 }
 
-/// An endpoint is non-empty, trimmed, `<= 256` bytes, control-free, and a well-formed `EventId` /
-/// `ItemId` whenever it carries that prefix; anything else is an opaque key (`entity:...`).
+/// An endpoint must be a valid `EventId`, `ItemId`, or canonical entity key (`entity:<key>`),
+/// trimmed, `<= 256` bytes, and free of control characters (`STO-12`).
 fn validate_endpoint(id: &str, what: &str) -> Result<(), KernelError> {
     if id.is_empty()
         || id.trim() != id
@@ -74,10 +74,21 @@ fn validate_endpoint(id: &str, what: &str) -> Result<(), KernelError> {
     }
     if id.starts_with("ev_") {
         EventId::parse(id)?;
-    } else if id.starts_with("it_") {
-        ItemId::parse(id)?;
+        return Ok(());
     }
-    Ok(())
+    if id.starts_with("it_") {
+        ItemId::parse(id)?;
+        return Ok(());
+    }
+    if let Some(rest) = id.strip_prefix(crate::entity_mentions::ENTITY_PREFIX)
+        && !rest.is_empty()
+        && !rest.chars().any(char::is_whitespace)
+    {
+        return Ok(());
+    }
+    Err(KernelError::InvalidInput(format!(
+        "link {what} must be an EventId, ItemId, or canonical entity:<key>"
+    )))
 }
 
 fn validate_link_input(input: &LinkInput, echo: &EchoStripper) -> Result<ValidLink, KernelError> {

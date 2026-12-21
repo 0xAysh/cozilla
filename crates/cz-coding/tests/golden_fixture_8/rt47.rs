@@ -235,3 +235,102 @@ fn rt47_links_reranker_and_purge_never_leak() {
         ));
     }
 }
+
+#[test]
+fn historical_as_of_search_verifies_anchors_and_badges_missing_files() {
+    use cz_core::{
+        AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, EpochMs, MmrMode, RequestContext,
+        ScopeId, SearchRequest, SearchSortOrder, SessionId, WorkspaceRoot,
+    };
+    use serde_json::json;
+
+    let w = world();
+    let root = WorkspaceRoot::parse("/workspace/helios").unwrap();
+    w.kernel.fs().write_file(
+        &root,
+        "src/legacy.rs",
+        b"pub const LEGACY_PORT: u16 = 8080;\n",
+        1000,
+    );
+
+    let req_ctx = RequestContext::new(
+        Some(SessionId::parse("sess_hist_anchor").unwrap()),
+        AuthorId::parse("alice:human").unwrap(),
+        ChannelName::parse("cli").unwrap(),
+        ws_chain(),
+        Some(root.clone()),
+    );
+    let harness = CodingHarness::with_default_policy(&w.kernel).unwrap();
+    let anchors = harness
+        .fingerprint_anchors(
+            &req_ctx,
+            vec![AnchorInput {
+                verifier: "file_exists".to_owned(),
+                ref_json: json!({"path": "src/legacy.rs"}),
+                fingerprint: None,
+            }],
+        )
+        .unwrap();
+
+    // Save an item whose validity window has ALREADY closed relative to `now_ms`.
+    let now = w.kernel.clock().now_ms().0;
+    let expired = w
+        .kernel
+        .save_item(SaveItemRequest {
+            ctx: req_ctx.clone(),
+            scope: ScopeId::parse(WS).unwrap(),
+            kind: "fact".to_owned(),
+            title: "Legacy port 8080 configuration".to_owned(),
+            body: "Helios legacy listener ran on port 8080.".to_owned(),
+            tags: "legacy".to_owned(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors,
+            meta: json!({}),
+            approval: None,
+            valid_from: Some(EpochMs(now - 20_000)),
+            valid_to: Some(EpochMs(now - 5_000)),
+        })
+        .unwrap()
+        .item
+        .id;
+
+    // Delete the anchored file from the worktree.
+    w.kernel.fs().remove_file(&root, "src/legacy.rs");
+
+    // Historical `as_of` search with `verify_anchors: true` MUST verify the expired Item's anchor
+    // and demote + badge it as `[STALE · MISSING]` rather than silently treating it as unanchored.
+    let resp = harness
+        .search(SearchRequest {
+            ctx: req_ctx,
+            scope_chain: ws_chain(),
+            query: "Legacy port 8080".to_owned(),
+            kind: None,
+            limit: 8,
+            include_events: false,
+            include_items: true,
+            verify_anchors: true,
+            compact: false,
+            external_candidates: Vec::new(),
+            since: None,
+            until: None,
+            sort_by: SearchSortOrder::Relevance,
+            mmr_mode: MmrMode::Off,
+            as_of: Some(EpochMs(now - 10_000)),
+            include_historical: false,
+            expand_links: false,
+        })
+        .unwrap();
+    let hit = resp
+        .hits
+        .iter()
+        .find(|h| h.id == expired.as_str())
+        .expect("expired anchored item must appear at historical as_of");
+    assert_eq!(hit.anchor_status, Some(AnchorStatus::Missing));
+    assert!((hit.anchor_mult - 0.25).abs() < 1e-9);
+    assert_eq!(hit.stale_badge.as_deref(), Some("[STALE · MISSING]"));
+}

@@ -8,8 +8,8 @@ use super::ids::{EpochMs, LinkId, ScopeId};
 
 /// One typed directed edge to upsert (`STO-12`).
 ///
-/// `src_id` / `dst_id` are `EventId`s, `ItemId`s (validated when prefixed `ev_` / `it_`), or opaque
-/// entity keys such as `entity:pgbouncer` (non-empty, trimmed, `<= 256` bytes, no control chars).
+/// `src_id` / `dst_id` are `EventId`s, `ItemId`s, or canonical entity keys
+/// (`entity:<normalized_key>`, trimmed, `<= 256` bytes, no whitespace or control chars).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct LinkInput {

@@ -15,10 +15,10 @@ use cz_embed::{
     DEFAULT_8K_OLLAMA_DIMS, DEFAULT_8K_OLLAMA_MODEL, DEFAULT_QUERY_BUDGET, DEFAULT_RERANK_MODEL,
     DEFAULT_RERANK_TIMEOUT, DEFAULT_SIMILAR_ACTIVE_LIMIT, DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
     DegradeReason, EmbedError, EmbedReranker, Embedder, HASH_MODEL_ID, HashEmbedder, HttpReranker,
-    HttpRerankerConfig, LexicalReranker, MAX_QUERY_BUDGET, MAX_RERANK_CANDIDATES,
-    MAX_RERANK_TIMEOUT, OllamaConfig, OllamaEmbedder, PassageConfig, QuantizationMode,
-    QuantizedScanCache, QueryOutcome, RECOMMENDED_8K_PROFILES, Reranker, SemanticQuery,
-    VectorIndex, VectorReader, f16_bits_to_f32, f32_to_f16_bits, split_passages,
+    HttpRerankerConfig, LexicalReranker, MAX_ALLOWED_PASSAGES, MAX_QUERY_BUDGET,
+    MAX_RERANK_CANDIDATES, MAX_RERANK_TIMEOUT, OllamaConfig, OllamaEmbedder, PassageConfig,
+    QuantizationMode, QuantizedScanCache, QueryOutcome, RECOMMENDED_8K_PROFILES, Reranker,
+    SemanticQuery, VectorIndex, VectorReader, f16_bits_to_f32, f32_to_f16_bits, split_passages,
 };
 use cz_testkit::kernel_fixtures::{
     approval, chain, ctx, ensure_scope, item_request, temp_sim_kernel,
@@ -927,4 +927,213 @@ fn embed_reranker_bridges_kernel_search_and_fails_open_on_timeout() {
     assert!(!degraded.hits.is_empty());
     assert!(slow_adapter.take_last_degraded().is_some());
     server.join().unwrap();
+}
+
+#[test]
+fn f16_exhaustive_roundtrip_and_subnormal_values() {
+    // Exact IEEE-754 binary16 special/subnormal/boundary values (regression for 0x0001 -> 2^-24).
+    assert_eq!(f16_bits_to_f32(0x0000).to_bits(), 0.0_f32.to_bits());
+    assert_eq!(f16_bits_to_f32(0x8000).to_bits(), (-0.0_f32).to_bits());
+    assert_eq!(f16_bits_to_f32(0x0001), 2.0_f32.powi(-24));
+    assert_eq!(f16_bits_to_f32(0x8001), -2.0_f32.powi(-24));
+    assert_eq!(f16_bits_to_f32(0x03ff), 1023.0 * 2.0_f32.powi(-24));
+    assert_eq!(f16_bits_to_f32(0x0400), 2.0_f32.powi(-14));
+    assert_eq!(f16_bits_to_f32(0x3c00), 1.0_f32);
+    assert_eq!(f16_bits_to_f32(0x7bff), 65_504.0_f32);
+    assert!(f16_bits_to_f32(0x7c00).is_infinite() && f16_bits_to_f32(0x7c00).is_sign_positive());
+    assert!(f16_bits_to_f32(0xfc00).is_infinite() && f16_bits_to_f32(0xfc00).is_sign_negative());
+
+    // Exhaustive roundtrip over all 65,536 IEEE-754 binary16 bit patterns.
+    for bits in 0u16..=u16::MAX {
+        let f = f16_bits_to_f32(bits);
+        let exp = (bits >> 10) & 0x1f;
+        let mant = bits & 0x03ff;
+        if exp == 0x1f && mant != 0 {
+            assert!(f.is_nan(), "bits={bits:#06x} must decode to NaN");
+            let re = f32_to_f16_bits(f);
+            assert!(
+                f16_bits_to_f32(re).is_nan(),
+                "bits={bits:#06x} NaN re-encode"
+            );
+        } else {
+            let re = f32_to_f16_bits(f);
+            assert_eq!(re, bits, "bits={bits:#06x} -> {f} -> {re:#06x}");
+        }
+    }
+}
+
+#[test]
+fn panic_free_public_bounds_for_passages_and_quantized_k() {
+    let huge = PassageConfig {
+        enabled: true,
+        max_passages: usize::MAX,
+        ..Default::default()
+    };
+    assert!(matches!(huge.validate(), Err(EmbedError::Config(_))));
+    assert!(split_passages(&"x".repeat(4096), &huge).is_empty());
+
+    let just_over = PassageConfig {
+        enabled: true,
+        max_passages: MAX_ALLOWED_PASSAGES + 1,
+        ..Default::default()
+    };
+    assert!(matches!(just_over.validate(), Err(EmbedError::Config(_))));
+
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:bounds", None);
+    let context = ctx(None, chain(scope.as_str(), &[]));
+    let item_id = kernel
+        .save_item(item_request(&context, scope.as_str(), "Bounds check item"))
+        .unwrap()
+        .item
+        .id;
+    let path = dir.path().join("vectors.db");
+    let mut index = VectorIndex::open(&path).unwrap();
+    let embedder = HashEmbedder::default();
+    index.sync(&kernel, &embedder, 500).unwrap();
+    let cache = QuantizedScanCache::build_from_index(&index, QuantizationMode::Int8).unwrap();
+    let q = embedder
+        .embed(&["Bounds check item"], None)
+        .unwrap()
+        .remove(0);
+    let hits = cache
+        .query(&q, std::slice::from_ref(&scope), usize::MAX, None)
+        .unwrap();
+    assert_eq!(hits.len(), 1);
+    assert_eq!(hits[0].id, item_id.as_str());
+}
+
+#[test]
+fn similar_active_is_never_crowded_out_by_matching_events() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:crowd", None);
+    let context = ctx(None, chain(scope.as_str(), &[]));
+
+    // Ingest 70 identical-text Events (exceeding the 64-candidate RRF pool cap) plus 1 Item.
+    for i in 0..70usize {
+        kernel
+            .ingest(vec![long_event(
+                &scope,
+                &format!("ev:crowd:{i}"),
+                "PgBouncer retry cap",
+                "Body for PgBouncer retry cap auth",
+            )])
+            .unwrap();
+    }
+    let item_id = kernel
+        .save_item(item_request(
+            &context,
+            scope.as_str(),
+            "PgBouncer retry cap",
+        ))
+        .unwrap()
+        .item
+        .id;
+
+    let path = dir.path().join("vectors.db");
+    let mut index = VectorIndex::open(&path).unwrap();
+    index.sync(&kernel, &HashEmbedder::default(), 500).unwrap();
+    index.write_quantized_cache(QuantizationMode::Int8).unwrap();
+
+    for mode in [QuantizationMode::None, QuantizationMode::Int8] {
+        let sq = SemanticQuery::new(
+            path.clone(),
+            Box::new(HashEmbedder::with_model_id(HASH_MODEL_ID.to_owned(), 256).unwrap()),
+            DEFAULT_QUERY_BUDGET,
+        )
+        .with_quantization(mode);
+        let cands = sq.similar_active_candidates(
+            &kernel,
+            &context,
+            &chain(scope.as_str(), &[]),
+            "PgBouncer retry cap\nBody for PgBouncer retry cap\nauth",
+            DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
+            DEFAULT_SIMILAR_ACTIVE_LIMIT,
+        );
+        assert_eq!(cands.degraded, None, "{mode:?}");
+        assert_eq!(cands.candidates.len(), 1, "{mode:?}");
+        assert_eq!(cands.candidates[0].id, item_id.as_str(), "{mode:?}");
+
+        let items = sq.similar_active_items(
+            &kernel,
+            &context,
+            &chain(scope.as_str(), &[]),
+            "PgBouncer retry cap\nBody for PgBouncer retry cap\nauth",
+            DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
+            DEFAULT_SIMILAR_ACTIVE_LIMIT,
+            &[],
+        );
+        assert_eq!(items.degraded, None, "{mode:?}");
+        assert_eq!(items.items.len(), 1, "{mode:?}");
+        assert_eq!(items.items[0].item_id, item_id, "{mode:?}");
+    }
+}
+
+#[test]
+fn quantized_cache_enforces_deadline_and_propagates_delete_errors() {
+    let (dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:deadline", None);
+    let context = ctx(None, chain(scope.as_str(), &[]));
+    let item_id = kernel
+        .save_item(item_request(&context, scope.as_str(), "Deadline vector"))
+        .unwrap()
+        .item
+        .id;
+    let path = dir.path().join("vectors.db");
+    let mut index = VectorIndex::open(&path).unwrap();
+    let embedder = HashEmbedder::default();
+    index.sync(&kernel, &embedder, 500).unwrap();
+    let qpath = index.write_quantized_cache(QuantizationMode::Int8).unwrap();
+    assert!(qpath.exists());
+
+    // 1. An already-expired deadline must abort cache load, load_or_build, and reader query.
+    let expired = Instant::now()
+        .checked_sub(Duration::from_millis(5))
+        .unwrap_or_else(Instant::now);
+    assert!(matches!(
+        QuantizedScanCache::load_with_deadline(&path, Some(expired)),
+        Err(EmbedError::Timeout)
+    ));
+    let mut reader = VectorReader::open_existing(&path).unwrap().unwrap();
+    assert!(matches!(
+        QuantizedScanCache::load_or_build_with_deadline(
+            &path,
+            &reader,
+            QuantizationMode::Int8,
+            Some(expired),
+        ),
+        Err(EmbedError::Timeout)
+    ));
+    let degraded = reader.query_quantized(
+        &kernel,
+        Arc::new(HashEmbedder::default()),
+        "Deadline vector",
+        std::slice::from_ref(&scope),
+        5,
+        expired,
+        QuantizationMode::Int8,
+    );
+    assert_eq!(degraded, QueryOutcome::Degraded(DegradeReason::Timeout));
+    drop(reader);
+
+    // 2. Non-NotFound errors deleting `.qcache` during `forget` must propagate (never swallow).
+    QuantizedScanCache::remove_cache_file(&path).unwrap();
+    std::fs::create_dir(&qpath).unwrap();
+    std::fs::write(qpath.join("blocker"), b"keep").unwrap();
+    kernel
+        .forget(
+            TombstoneTarget::Item(item_id.clone()),
+            ForgetMode::Purge,
+            "purge should fail when .qcache cannot be unlinked",
+            approval(),
+        )
+        .unwrap();
+    let err = index
+        .forget(&kernel, item_id.as_str(), ForgetMode::Purge)
+        .unwrap_err();
+    assert!(matches!(err, EmbedError::Storage(_)), "got {err:?}");
+
+    // Clean up blocker directory and verify remove_cache_file succeeds when absent.
+    std::fs::remove_dir_all(&qpath).unwrap();
+    QuantizedScanCache::remove_cache_file(&path).unwrap();
 }

@@ -5,7 +5,10 @@ use std::io::Write;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use cz_coding::{CodingHarness, ResumeRequest, VerifyRequest, merge_similar_active};
+use cz_coding::{
+    CodingHarness, ResumeRequest, VerifyRequest, enrich_similar_active, similar_item_exclude_ids,
+    similar_item_query_text,
+};
 use cz_core::{
     AnchorInput, Clock, Entropy, EpochMs, EventId, ItemId, Kernel, KernelError,
     MAX_ANCHORS_PER_ITEM, MmrMode, QuerySqlRequest, RecallReranker, RequestContext,
@@ -433,21 +436,16 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 valid_to,
             })?;
             if let Some(lookup) = services.similar_items {
-                let mut exclude_ids: Vec<&ItemId> = vec![&receipt.item.id];
-                if let Some(ref sup) = supersedes_id {
-                    exclude_ids.push(sup);
-                }
-                if let Some(ref cor) = corrects_id {
-                    exclude_ids.push(cor);
-                }
-                let query_text = format!(
-                    "{}\n{}\n{}",
-                    receipt.item.title, receipt.item.body, receipt.item.tags
+                let exclude_ids = similar_item_exclude_ids(
+                    &receipt.item.id,
+                    supersedes_id.as_ref(),
+                    corrects_id.as_ref(),
                 );
+                let query_text = similar_item_query_text(&receipt.item);
                 let hints = lookup.similar_active(
                     kernel,
                     ctx,
-                    &ScopeChainRequest::single(scope),
+                    &ScopeChainRequest::single(scope.clone()),
                     &query_text,
                     &exclude_ids,
                 );
@@ -458,13 +456,18 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                         "warning: similar-item lookup degraded: {reason}"
                     );
                 }
-                receipt.similar_active = merge_similar_active(
-                    receipt.similar_active,
-                    hints.items,
-                    &receipt.item.id,
-                    &exclude_ids,
+                let candidate_ids: Vec<ItemId> =
+                    hints.items.into_iter().map(|hit| hit.item_id).collect();
+                enrich_similar_active(
+                    kernel,
+                    ctx,
+                    &scope,
+                    &mut receipt,
+                    supersedes_id.as_ref(),
+                    corrects_id.as_ref(),
+                    &candidate_ids,
                     3,
-                );
+                )?;
             }
             Ok(serde_json::to_value(receipt)?)
         }

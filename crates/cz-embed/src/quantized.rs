@@ -125,7 +125,7 @@ pub fn f16_bits_to_f32(bits: u16) -> f32 {
             shift += 1;
         }
         norm_frac &= 0x03ff;
-        let f32_exp = (127 - 15 - shift) << 23;
+        let f32_exp = (127 - 14 - shift) << 23;
         return f32::from_bits(sign | f32_exp | (norm_frac << 13));
     }
     if exp == 0x1f {
@@ -275,7 +275,7 @@ impl QuantizedScanCache {
         index: &VectorIndex,
         mode: QuantizationMode,
     ) -> Result<Self, EmbedError> {
-        Self::build_from_conn(index.conn(), mode)
+        Self::build_from_conn(index.conn(), mode, None)
     }
 
     /// Build a quantized scan cache directly from an open [`VectorReader`].
@@ -283,13 +283,15 @@ impl QuantizedScanCache {
         reader: &VectorReader,
         mode: QuantizationMode,
     ) -> Result<Self, EmbedError> {
-        Self::build_from_conn(reader.conn(), mode)
+        Self::build_from_conn(reader.conn(), mode, None)
     }
 
     pub(crate) fn build_from_conn(
         conn: &Connection,
         mode: QuantizationMode,
+        deadline: Option<Instant>,
     ) -> Result<Self, EmbedError> {
+        remaining(deadline)?;
         let sig = read_signature(conn)?.ok_or_else(|| {
             EmbedError::Storage("vector index has no initialized model".to_owned())
         })?;
@@ -365,7 +367,12 @@ impl QuantizedScanCache {
             "SELECT id, scope_id, vec FROM vectors WHERE model_id = ?1 AND dims = ?2 ORDER BY id ASC",
         )?;
         let mut rows = stmt.query(rusqlite::params![sig.model_id, sql_dims])?;
+        let mut row_idx = 0usize;
         while let Some(row) = rows.next()? {
+            if row_idx & 63 == 0 {
+                remaining(deadline)?;
+            }
+            row_idx += 1;
             let id: String = row.get(0)?;
             let scope: String = row.get(1)?;
             let blob = row
@@ -383,6 +390,10 @@ impl QuantizedScanCache {
             )?;
             let mut rows = stmt.query(rusqlite::params![sig.model_id, sql_dims])?;
             while let Some(row) = rows.next()? {
+                if row_idx & 63 == 0 {
+                    remaining(deadline)?;
+                }
+                row_idx += 1;
                 let id: String = row.get(0)?;
                 let scope: String = row.get(1)?;
                 let blob = row
@@ -457,11 +468,20 @@ impl QuantizedScanCache {
     }
 
     /// Load a quantized cache from the sibling `.qcache` file if it exists.
-    #[allow(clippy::disallowed_methods)]
     pub fn load(index_path: &Path) -> Result<Option<Self>, EmbedError> {
+        Self::load_with_deadline(index_path, None)
+    }
+
+    /// Load a quantized cache from the sibling `.qcache` file while honoring `deadline` (`CON-13`).
+    #[allow(clippy::disallowed_methods)]
+    pub fn load_with_deadline(
+        index_path: &Path,
+        deadline: Option<Instant>,
+    ) -> Result<Option<Self>, EmbedError> {
         use std::fs::{self, OpenOptions};
         use std::io::Read;
 
+        remaining(deadline)?;
         let path = Self::cache_path(index_path);
         let metadata = match fs::symlink_metadata(&path) {
             Ok(meta) => meta,
@@ -487,7 +507,7 @@ impl QuantizedScanCache {
                 options.custom_flags(flags);
             }
         }
-        let file = options.open(&path)?;
+        let mut file = options.open(&path)?;
         let opened_meta = file.metadata()?;
         if !opened_meta.is_file() {
             return Err(EmbedError::Storage(
@@ -508,21 +528,39 @@ impl QuantizedScanCache {
                 "quantized cache exceeds maximum allowed size".to_owned(),
             ));
         }
-        let mut bytes = Vec::with_capacity(opened_meta.len() as usize);
-        file.take(MAX_CACHE_BYTES + 1).read_to_end(&mut bytes)?;
-        if (bytes.len() as u64) > MAX_CACHE_BYTES {
-            return Err(EmbedError::Storage(
-                "quantized cache exceeds maximum allowed size".to_owned(),
-            ));
+        // Read in bounded 256 KiB chunks so an expired deadline aborts immediately rather than
+        // blocking for up to MAX_CACHE_BYTES.
+        const READ_CHUNK_BYTES: usize = 256 * 1024;
+        let mut bytes = Vec::with_capacity((opened_meta.len() as usize).min(READ_CHUNK_BYTES));
+        let mut buf = [0u8; READ_CHUNK_BYTES];
+        loop {
+            remaining(deadline)?;
+            let n = file.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            if (bytes.len() as u64).saturating_add(n as u64) > MAX_CACHE_BYTES {
+                return Err(EmbedError::Storage(
+                    "quantized cache exceeds maximum allowed size".to_owned(),
+                ));
+            }
+            bytes.extend_from_slice(&buf[..n]);
         }
-        Self::decode(&bytes).map(Some)
+        decode_cache(&bytes, deadline).map(Some)
     }
 
-    /// Remove a sibling `.qcache` file if present (best-effort invalidation on mutation).
+    /// Remove a sibling `.qcache` file if present (`US-09`, `STO-09`).
+    ///
+    /// Returns `Ok(())` if the file was removed or did not exist; propagates non-`NotFound` I/O
+    /// errors so `forget`/`Purge` cannot silently leave derived vectors behind on disk.
     #[allow(clippy::disallowed_methods)]
-    pub fn remove_cache_file(index_path: &Path) {
+    pub fn remove_cache_file(index_path: &Path) -> Result<(), EmbedError> {
         let path = Self::cache_path(index_path);
-        let _ = std::fs::remove_file(path);
+        match std::fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
     }
 
     /// Load a valid sibling `.qcache` matching `reader` and `mode`, or rebuild from `reader`.
@@ -531,12 +569,24 @@ impl QuantizedScanCache {
         reader: &VectorReader,
         mode: QuantizationMode,
     ) -> Result<Self, EmbedError> {
-        if let Ok(Some(cache)) = Self::load(index_path)
-            && cache.matches_conn(reader.conn(), mode)?
-        {
-            return Ok(cache);
+        Self::load_or_build_with_deadline(index_path, reader, mode, None)
+    }
+
+    /// [`Self::load_or_build`] enforcing `deadline` across file load, decode, and fallback build.
+    pub fn load_or_build_with_deadline(
+        index_path: &Path,
+        reader: &VectorReader,
+        mode: QuantizationMode,
+        deadline: Option<Instant>,
+    ) -> Result<Self, EmbedError> {
+        remaining(deadline)?;
+        match Self::load_with_deadline(index_path, deadline) {
+            Ok(Some(cache)) if cache.matches_conn(reader.conn(), mode)? => return Ok(cache),
+            Ok(_) => {}
+            Err(EmbedError::Timeout) => return Err(EmbedError::Timeout),
+            Err(_) => {}
         }
-        Self::build_from_reader(reader, mode)
+        Self::build_from_conn(reader.conn(), mode, deadline)
     }
 
     /// Whether this cache's metadata matches the live index database and precision mode.
@@ -564,10 +614,24 @@ impl QuantizedScanCache {
         k: usize,
         deadline: Option<Instant>,
     ) -> Result<Vec<Neighbor>, EmbedError> {
+        self.query_filtered(query_vec, scope_ids, k, false, deadline)
+    }
+
+    /// Scan cached vectors for `scope_ids`, optionally restricting to `Item` records (`it_*`)
+    /// before top-`k` selection so high-scoring Events never crowd out matching Items.
+    pub(crate) fn query_filtered(
+        &self,
+        query_vec: &[f32],
+        scope_ids: &[ScopeId],
+        k: usize,
+        items_only: bool,
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Neighbor>, EmbedError> {
         remaining(deadline)?;
         if scope_ids.is_empty() || k == 0 || self.entries.is_empty() {
             return Ok(Vec::new());
         }
+        let effective_k = k.min(self.entries.len());
         let mut normalized = query_vec.to_vec();
         validate_vector(&normalized, self.sig.dims)?;
         if normalized.iter().all(|&value| value == 0.0) {
@@ -593,18 +657,22 @@ impl QuantizedScanCache {
             QuantizationMode::None | QuantizationMode::F16 => None,
         };
 
-        let mut best_by_id: HashMap<&str, f64> = if self.has_duplicate_ids {
+        let fold_duplicates = self.has_duplicate_ids && !items_only;
+        let mut best_by_id: HashMap<&str, f64> = if fold_duplicates {
             HashMap::with_capacity(self.entries.len().min(4096))
         } else {
             HashMap::new()
         };
-        let mut top: Vec<Neighbor> = Vec::with_capacity(k);
+        let mut top: Vec<Neighbor> = Vec::with_capacity(effective_k.min(1024));
 
         for (index, entry) in self.entries.iter().enumerate() {
             if index & 255 == 0 {
                 remaining(deadline)?;
             }
             if !allowed_scope[entry.scope_idx as usize] {
+                continue;
+            }
+            if items_only && !entry.id.starts_with("it_") {
                 continue;
             }
             let offset = index * dims;
@@ -616,7 +684,7 @@ impl QuantizedScanCache {
                 (PayloadBuffer::F16(data), _) => dot_f16(&normalized, &data[offset..offset + dims]),
                 (PayloadBuffer::Int8 { .. }, None) => continue,
             };
-            if self.has_duplicate_ids {
+            if fold_duplicates {
                 best_by_id
                     .entry(entry.id.as_str())
                     .and_modify(|best| {
@@ -626,14 +694,14 @@ impl QuantizedScanCache {
                     })
                     .or_insert(similarity);
             } else {
-                insert_top_k(&mut top, &entry.id, similarity, k);
+                insert_top_k(&mut top, &entry.id, similarity, effective_k);
             }
         }
 
-        if self.has_duplicate_ids {
+        if fold_duplicates {
             for (id, similarity) in best_by_id {
                 remaining(deadline)?;
-                insert_top_k(&mut top, id, similarity, k);
+                insert_top_k(&mut top, id, similarity, effective_k);
             }
         }
         Ok(top)
@@ -641,10 +709,6 @@ impl QuantizedScanCache {
 
     fn encode_into(&self, writer: &mut impl std::io::Write) -> Result<(), EmbedError> {
         encode_cache(self, writer)
-    }
-
-    fn decode(bytes: &[u8]) -> Result<Self, EmbedError> {
-        decode_cache(bytes)
     }
 }
 

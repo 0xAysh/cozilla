@@ -564,6 +564,12 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             Some(reranker) => search::apply_reranker(reranker, &req.query, &mut deduped)?,
             None => false,
         };
+        // If a configured reranker returned no usable scores (e.g. fail-open timeout/error),
+        // restore the `SRC-05b` lexical-exact floor so semantic-only hits never displace exact
+        // identifier FTS5 hits when `reranked == false`.
+        if reranker.is_some() && !reranked {
+            search::apply_pool_lexical_exact_floor(&mut deduped);
+        }
         let diversify = match req.mmr_mode {
             MmrMode::On => true,
             MmrMode::Off => false,
@@ -715,8 +721,25 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         scope_chain: &ScopeChainRequest,
         item_ids: &[ItemId],
     ) -> Result<BTreeMap<ItemId, Vec<AnchorRecord>>, KernelError> {
+        self.list_anchors_for_items_at(ctx, scope_chain, item_ids, None, false)
+    }
+
+    /// [`Self::list_anchors_for_items`] evaluated under an explicit Bi-Temporal Item filter
+    /// (`STO-11`, `SRC-03`), so historical (`as_of` / `include_historical`) searches verify
+    /// anchors on expired or superseded visible Items instead of treating them as unanchored.
+    pub fn list_anchors_for_items_at(
+        &self,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+        item_ids: &[ItemId],
+        as_of: Option<EpochMs>,
+        include_historical: bool,
+    ) -> Result<BTreeMap<ItemId, Vec<AnchorRecord>>, KernelError> {
         anchors::validate_list_anchors_count(item_ids.len())?;
-        let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
+        validate_as_of(as_of)?;
+        let temporal =
+            ItemTemporalFilter::for_request(as_of, include_historical, self.clock.now_ms());
+        let (handle, _resolved) = self.open_read_handle_at(scope_chain, ctx.binding(), temporal)?;
         anchors::list_anchors_for_items(&handle, item_ids)
     }
 

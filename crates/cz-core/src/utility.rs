@@ -165,6 +165,29 @@ pub(crate) fn record_feedback_delta_in_tx(
     increment(tx, Counter::from(feedback), &items, now_ms)
 }
 
+/// Move an already-recorded `feedback` verdict when `record_turn_outcome` / `finalize_turn` changes
+/// the Trace's cited set (`TRC-02b`), keeping feedback counters aligned with current feedback targets
+/// so a subsequent feedback reassignment can never strand stale counts on uncited Items.
+pub(crate) fn reconcile_feedback_targets_in_tx(
+    tx: &Transaction<'_>,
+    previous_targets: &[String],
+    current_targets: &[String],
+    feedback: TraceFeedback,
+    now_ms: EpochMs,
+) -> Result<(), KernelError> {
+    let before = item_ids_of(previous_targets);
+    let after = item_ids_of(current_targets);
+    let dropped: BTreeSet<&str> = before.difference(&after).copied().collect();
+    let added: BTreeSet<&str> = after.difference(&before).copied().collect();
+    if !dropped.is_empty() {
+        decrement(tx, Counter::from(feedback), &dropped)?;
+    }
+    if !added.is_empty() {
+        increment(tx, Counter::from(feedback), &added, now_ms)?;
+    }
+    Ok(())
+}
+
 /// `?1..?60` Item IDs (NULL padded): visible Items LEFT JOIN their counters.
 const SQL_ITEM_UTILITY: &str =
     "SELECT i.id, COALESCE(u.shown_count, 0), COALESCE(u.cited_count, 0),

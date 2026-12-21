@@ -6,7 +6,8 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
-    EventId, ForgetMode, ItemId, ItemStatus, ScopeChainRequest, ScopeId, TombstoneTarget, TrustTier,
+    EpochMs, EventId, ForgetMode, ItemId, ItemStatus, LinkId, ScopeChainRequest, ScopeId,
+    TombstoneTarget, TrustTier,
 };
 
 /// Minimal scope row mirrored by `ReferenceOracle`.
@@ -52,7 +53,38 @@ pub struct OracleItem {
     pub pinned: bool,
 }
 
-/// Pure in-memory reference model of `scopes`, `events`, `items`, and `tombstones`.
+/// Minimal scoped link row mirrored by `ReferenceOracle` (`VER-01`, `STO-12`, `M4b`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct OracleLink {
+    /// Link ID.
+    pub id: LinkId,
+    /// Owning scope.
+    pub scope_id: ScopeId,
+    /// Source endpoint.
+    pub src_id: String,
+    /// Relation name.
+    pub rel: String,
+    /// Destination endpoint.
+    pub dst_id: String,
+    /// Trust tier.
+    pub trust_tier: TrustTier,
+}
+
+/// Minimal `item_utility` counters mirrored by `ReferenceOracle` (`VER-01`, `TRC-02b`, `M4b`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct OracleUtility {
+    /// Gate show count.
+    pub shown_count: u64,
+    /// Turn citation count.
+    pub cited_count: u64,
+    /// Helped feedback count.
+    pub helped_count: u64,
+    /// Hurt feedback count.
+    pub hurt_count: u64,
+}
+
+/// Pure in-memory reference model of `scopes`, `events`, `items`, `links`, `item_utility`, and
+/// `tombstones` (`VER-01`).
 #[derive(Default, Debug)]
 pub struct ReferenceOracle {
     /// Stored scopes.
@@ -61,7 +93,13 @@ pub struct ReferenceOracle {
     pub events: BTreeMap<EventId, OracleEvent>,
     /// Stored items.
     pub items: BTreeMap<ItemId, OracleItem>,
-    /// Tombstoned IDs (`EventId` or `ItemId` strings).
+    /// Optional Bi-Temporal `[valid_from, valid_to)` validity windows by `ItemId` (`STO-11`).
+    pub item_validity: BTreeMap<ItemId, (Option<EpochMs>, Option<EpochMs>)>,
+    /// Stored scoped links (`STO-12`).
+    pub links: BTreeMap<LinkId, OracleLink>,
+    /// Stored `item_utility` counters (`TRC-02b`).
+    pub item_utility: BTreeMap<ItemId, OracleUtility>,
+    /// Tombstoned IDs (`EventId`, `ItemId`, or `LinkId` strings).
     pub tombstones: BTreeSet<String>,
 }
 
@@ -122,15 +160,111 @@ impl ReferenceOracle {
         self.items.insert(item.id.clone(), item);
     }
 
-    /// Record a `forget` (`Hide` or `Purge`) operation (`STO-09`, `OPEN-04`).
-    pub fn forget(&mut self, target: &TombstoneTarget, _mode: ForgetMode) {
-        self.tombstones.insert(target.as_str().to_owned());
+    /// Record a saved item with explicit Bi-Temporal validity bounds (`STO-11`, `M4b`).
+    pub fn record_item_with_validity(
+        &mut self,
+        item: OracleItem,
+        valid_from: Option<EpochMs>,
+        valid_to: Option<EpochMs>,
+    ) {
+        self.item_validity
+            .insert(item.id.clone(), (valid_from, valid_to));
+        self.items.insert(item.id.clone(), item);
+    }
+
+    /// Record a scoped link (`STO-12`, `M4b`).
+    pub fn record_link(&mut self, link: OracleLink) {
+        self.links.insert(link.id.clone(), link);
+    }
+
+    /// Increment `shown_count` for each existing non-tombstoned Item (`TRC-02b`).
+    pub fn record_shown(&mut self, item_ids: &[ItemId]) {
+        let unique: BTreeSet<&ItemId> = item_ids.iter().collect();
+        for id in unique {
+            if self.items.contains_key(id) && !self.tombstones.contains(id.as_str()) {
+                self.item_utility.entry(id.clone()).or_default().shown_count += 1;
+            }
+        }
+    }
+
+    /// Apply a citation delta (`TRC-02b`).
+    pub fn record_cited_delta(&mut self, before: &[ItemId], after: &[ItemId]) {
+        let prev: BTreeSet<&ItemId> = before.iter().collect();
+        let next: BTreeSet<&ItemId> = after.iter().collect();
+        for id in next.difference(&prev) {
+            if self.items.contains_key(*id) && !self.tombstones.contains(id.as_str()) {
+                self.item_utility
+                    .entry((*id).clone())
+                    .or_default()
+                    .cited_count += 1;
+            }
+        }
+        for id in prev.difference(&next) {
+            if let Some(u) = self.item_utility.get_mut(*id) {
+                u.cited_count = u.cited_count.saturating_sub(1);
+            }
+        }
+    }
+
+    /// Apply a feedback delta (`helped` = `true`, `hurt` = `false`) (`TRC-02b`).
+    pub fn record_feedback_delta(
+        &mut self,
+        prev_targets: &[ItemId],
+        prev_helped: Option<bool>,
+        next_targets: &[ItemId],
+        next_helped: Option<bool>,
+    ) {
+        if let Some(old_h) = prev_helped {
+            let unique: BTreeSet<&ItemId> = prev_targets.iter().collect();
+            for id in unique {
+                if let Some(u) = self.item_utility.get_mut(id) {
+                    if old_h {
+                        u.helped_count = u.helped_count.saturating_sub(1);
+                    } else {
+                        u.hurt_count = u.hurt_count.saturating_sub(1);
+                    }
+                }
+            }
+        }
+        if let Some(new_h) = next_helped {
+            let unique: BTreeSet<&ItemId> = next_targets.iter().collect();
+            for id in unique {
+                if self.items.contains_key(id) && !self.tombstones.contains(id.as_str()) {
+                    let u = self.item_utility.entry(id.clone()).or_default();
+                    if new_h {
+                        u.helped_count += 1;
+                    } else {
+                        u.hurt_count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    /// Record a `forget` (`Hide` or `Purge`) operation (`STO-09`, `STO-12`, `OPEN-04`).
+    pub fn forget(&mut self, target: &TombstoneTarget, mode: ForgetMode) {
+        let target_str = target.as_str().to_owned();
+        self.tombstones.insert(target_str.clone());
         if let TombstoneTarget::Item(id) = target
             && let Some(item) = self.items.get_mut(id)
         {
             item.pinned = false;
             if item.status == ItemStatus::Active {
                 item.status = ItemStatus::Retired;
+            }
+        }
+        if mode == ForgetMode::Purge {
+            match target {
+                TombstoneTarget::Item(id) => {
+                    self.item_utility.remove(id);
+                    self.links
+                        .retain(|_, l| l.src_id != target_str && l.dst_id != target_str);
+                }
+                TombstoneTarget::Event(_) => {
+                    self.links
+                        .retain(|_, l| l.src_id != target_str && l.dst_id != target_str);
+                }
+                TombstoneTarget::Link(_) => {}
             }
         }
     }
@@ -178,6 +312,17 @@ impl ReferenceOracle {
 
     /// Exact pure-Rust `scoped_items` visibility & CoW shadowing predicate (`STO-08`, `OPEN-04`).
     pub fn visible_items(&self, req: &ScopeChainRequest) -> BTreeMap<ItemId, usize> {
+        self.visible_items_at(req, None, true, EpochMs(0))
+    }
+
+    /// Exact pure-Rust Bi-Temporal `scoped_items` predicate (`STO-08`, `STO-11`, `CON-03`).
+    pub fn visible_items_at(
+        &self,
+        req: &ScopeChainRequest,
+        as_of: Option<EpochMs>,
+        include_historical: bool,
+        now_ms: EpochMs,
+    ) -> BTreeMap<ItemId, usize> {
         let depths = self.resolve_scope_chain(req);
         let mut out = BTreeMap::new();
 
@@ -192,6 +337,21 @@ impl ReferenceOracle {
                 continue;
             }
             if i.status != ItemStatus::Active {
+                continue;
+            }
+            let (valid_from, valid_to) = self
+                .item_validity
+                .get(&i.id)
+                .copied()
+                .unwrap_or((None, None));
+            let valid_at = match (as_of, include_historical) {
+                (Some(ts), _) => {
+                    valid_from.is_none_or(|f| f <= ts) && valid_to.is_none_or(|t| ts < t)
+                }
+                (None, true) => true,
+                (None, false) => valid_to.is_none_or(|t| t > now_ms),
+            };
+            if !valid_at {
                 continue;
             }
 
@@ -215,7 +375,22 @@ impl ReferenceOracle {
                 if !trust_ok {
                     return false;
                 }
-                c.supersedes_id.as_ref() == Some(&i.id) || c.corrects_id.as_ref() == Some(&i.id)
+                let (c_from, _) = self
+                    .item_validity
+                    .get(&c.id)
+                    .copied()
+                    .unwrap_or((None, None));
+                match as_of {
+                    Some(ts) => {
+                        c.corrects_id.as_ref() == Some(&i.id)
+                            || (c.supersedes_id.as_ref() == Some(&i.id)
+                                && c_from.is_none_or(|f| f <= ts))
+                    }
+                    None => {
+                        c.supersedes_id.as_ref() == Some(&i.id)
+                            || c.corrects_id.as_ref() == Some(&i.id)
+                    }
+                }
             });
 
             if !shadowed {
@@ -223,6 +398,82 @@ impl ReferenceOracle {
             }
         }
 
+        out
+    }
+
+    /// Exact pure-Rust `scoped_links` predicate (`STO-12`, `CON-03`, `RT-47`).
+    pub fn visible_links_at(
+        &self,
+        req: &ScopeChainRequest,
+        as_of: Option<EpochMs>,
+        include_historical: bool,
+        now_ms: EpochMs,
+    ) -> BTreeMap<LinkId, usize> {
+        let depths = self.resolve_scope_chain(req);
+        let vis_events = self.visible_events(req);
+        let vis_items = self.visible_items_at(req, as_of, include_historical, now_ms);
+        let endpoint_visible = |ep: &str| -> bool {
+            if let Ok(item_id) = ItemId::parse(ep) {
+                vis_items.contains_key(&item_id)
+            } else if let Ok(event_id) = EventId::parse(ep) {
+                vis_events.contains_key(&event_id)
+            } else {
+                !ep.starts_with("it_") && !ep.starts_with("ev_")
+            }
+        };
+
+        let mut out = BTreeMap::new();
+        for l in self.links.values() {
+            let Some(&s_depth) = depths.get(&l.scope_id) else {
+                continue;
+            };
+            if self.tombstones.contains(l.id.as_str())
+                || self.tombstones.contains(l.src_id.as_str())
+                || self.tombstones.contains(l.dst_id.as_str())
+                || l.trust_tier == TrustTier::Tainted
+            {
+                continue;
+            }
+            if !endpoint_visible(&l.src_id) || !endpoint_visible(&l.dst_id) {
+                continue;
+            }
+            let shadowed = self.links.values().any(|l2| {
+                let Some(&s2_depth) = depths.get(&l2.scope_id) else {
+                    return false;
+                };
+                l2.id != l.id
+                    && !self.tombstones.contains(l2.id.as_str())
+                    && l2.trust_tier != TrustTier::Tainted
+                    && l2.src_id == l.src_id
+                    && l2.rel == l.rel
+                    && l2.dst_id == l.dst_id
+                    && s2_depth < s_depth
+                    && (l2.trust_tier == TrustTier::Trusted || l.trust_tier != TrustTier::Trusted)
+            });
+            if !shadowed {
+                out.insert(l.id.clone(), s_depth);
+            }
+        }
+        out
+    }
+
+    /// Exact pure-Rust `get_item_utility` over current-truth visible Items (`TRC-02b`).
+    pub fn visible_utility(
+        &self,
+        req: &ScopeChainRequest,
+        item_ids: &[ItemId],
+        now_ms: EpochMs,
+    ) -> BTreeMap<ItemId, OracleUtility> {
+        let vis = self.visible_items_at(req, None, false, now_ms);
+        let mut out = BTreeMap::new();
+        for id in item_ids {
+            if vis.contains_key(id) {
+                out.insert(
+                    id.clone(),
+                    self.item_utility.get(id).copied().unwrap_or_default(),
+                );
+            }
+        }
         out
     }
 }

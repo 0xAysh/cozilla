@@ -837,4 +837,26 @@ fn cli_and_mcp_save_similar_active_and_mcp_reranker_wiring() {
             .get("reranked")
             .is_none()
     );
+
+    // `mem embed status` reports reranker status in both text and JSON modes when enabled (CON-11).
+    let status_json = mem.json(
+        &[("MEM_RERANK_BACKEND", "lexical")],
+        &["embed", "status", "--json"],
+        "",
+    );
+    assert_eq!(status_json["reranker"]["enabled"], true);
+    assert_eq!(status_json["reranker"]["backend"], "lexical");
+    assert_eq!(status_json["reranker"]["model_id"], "lexical-overlap-v1");
+
+    let status_text = mem.run(
+        &[("MEM_RERANK_BACKEND", "lexical")],
+        &["embed", "status"],
+        "",
+    );
+    assert!(status_text.status.success());
+    let text = String::from_utf8_lossy(&status_text.stdout);
+    assert!(
+        text.contains("reranker enabled (lexical: lexical-overlap-v1)"),
+        "{text}"
+    );
 }

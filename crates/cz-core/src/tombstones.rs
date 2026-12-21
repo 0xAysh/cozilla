@@ -446,6 +446,7 @@ struct TraceScrubRow {
     cited_opt: Option<i64>,
     cited_raw: Option<String>,
     cand_raw: Option<String>,
+    feedback_raw: Option<String>,
 }
 
 fn scrub_purged_target_from_traces(
@@ -455,7 +456,7 @@ fn scrub_purged_target_from_traces(
     let like_pat = format!("%{target_id}%");
     let matching: Vec<TraceScrubRow> = {
         let mut stmt = tx.prepare(
-            "SELECT trace_id, op_kind, emitted_ids_json, cited, cited_ids_json, candidates_json
+            "SELECT trace_id, op_kind, emitted_ids_json, cited, cited_ids_json, candidates_json, feedback
              FROM traces
              WHERE emitted_ids_json LIKE ?1
                 OR cited_ids_json LIKE ?1
@@ -469,6 +470,7 @@ fn scrub_purged_target_from_traces(
                 cited_opt: r.get(3)?,
                 cited_raw: r.get(4)?,
                 cand_raw: r.get(5)?,
+                feedback_raw: r.get(6)?,
             })
         })?;
         let mut out = Vec::new();
@@ -488,6 +490,7 @@ fn scrub_purged_target_from_traces(
         cited_opt,
         cited_raw,
         cand_raw,
+        feedback_raw,
     } in matching
     {
         // An undecodable list may still hold `target_id`; scrub it to NULL rather than keep it.
@@ -502,8 +505,10 @@ fn scrub_purged_target_from_traces(
             .map(|ids| serde_json::to_string(&ids))
             .transpose()?;
 
-        // Remove purged ID from cited_ids_json; if erasure removed the sole cited evidence, clear `cited = NULL`.
-        let (new_cited_flag, new_cited_json): (Option<i64>, Option<String>) =
+        // Remove purged ID from cited_ids_json; if erasure removed the sole cited evidence, clear
+        // `cited = NULL` and `feedback = NULL` so a verdict given strictly for the purged cited
+        // Item can never be misattributed to remaining uncited emitted Items (`TRC-02b`).
+        let (new_cited_flag, new_cited_json, clear_feedback): (Option<i64>, Option<String>, bool) =
             match cited_raw.as_deref() {
                 Some(raw) => {
                     if let Ok(ids) = serde_json::from_str::<Vec<String>>(raw) {
@@ -511,21 +516,22 @@ fn scrub_purged_target_from_traces(
                         let remaining: Vec<String> =
                             ids.into_iter().filter(|id| id != target_id).collect();
                         if had_target && remaining.is_empty() {
-                            (None, None)
+                            (None, None, true)
                         } else {
                             let flag = if !remaining.is_empty() {
                                 Some(1)
                             } else {
                                 cited_opt
                             };
-                            (flag, Some(serde_json::to_string(&remaining)?))
+                            (flag, Some(serde_json::to_string(&remaining)?), false)
                         }
                     } else {
-                        (None, None)
+                        (None, None, true)
                     }
                 }
-                None => (cited_opt, None),
+                None => (cited_opt, None, false),
             };
+        let new_feedback = if clear_feedback { None } else { feedback_raw };
 
         let new_cand: Option<String> = match cand_raw.as_deref() {
             Some(s) => scrub_candidates_json(&op_kind, s, target_id, &removed_set)?,
@@ -537,14 +543,16 @@ fn scrub_purged_target_from_traces(
              SET emitted_ids_json = ?2,
                  cited = ?3,
                  cited_ids_json = ?4,
-                 candidates_json = ?5
+                 candidates_json = ?5,
+                 feedback = ?6
              WHERE trace_id = ?1",
             params![
                 trace_id,
                 new_emitted,
                 new_cited_flag,
                 new_cited_json,
-                new_cand
+                new_cand,
+                new_feedback
             ],
         )?;
     }

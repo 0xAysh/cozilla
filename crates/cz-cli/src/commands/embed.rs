@@ -62,23 +62,44 @@ fn status<C: Clock, F: WorkspaceFs, E: Entropy>(
         EmbedStatus::default()
     };
     let output = if env.as_json {
-        serde_json::to_string(&json!({
-            "enabled": enabled,
-            "model_id": status.model_id,
-            "dims": status.dims,
-            "last_seq": status.last_seq,
-            "vector_count": status.vector_count,
-            "pending": status.pending,
-        }))?
-    } else if enabled {
-        format!(
-            "Embeddings enabled, {} vectors, cursor {}, {} pending",
-            status.vector_count,
-            status.last_seq,
-            status.pending.unwrap_or_default()
-        )
+        let mut obj = serde_json::Map::new();
+        obj.insert("enabled".to_owned(), json!(enabled));
+        obj.insert("model_id".to_owned(), json!(status.model_id));
+        obj.insert("dims".to_owned(), json!(status.dims));
+        obj.insert("last_seq".to_owned(), json!(status.last_seq));
+        obj.insert("vector_count".to_owned(), json!(status.vector_count));
+        obj.insert("pending".to_owned(), json!(status.pending));
+        // Report reranker status when configured (CON-11) while keeping pre-M4b JSON keys exact when off.
+        if let Some(ref rerank) = env.launch.rerank {
+            obj.insert(
+                "reranker".to_owned(),
+                json!({
+                    "enabled": true,
+                    "backend": rerank.backend_name(),
+                    "model_id": rerank.model_id(),
+                }),
+            );
+        }
+        serde_json::to_string(&serde_json::Value::Object(obj))?
     } else {
-        "Embeddings disabled".to_owned()
+        let embed_part = if enabled {
+            format!(
+                "Embeddings enabled, {} vectors, cursor {}, {} pending",
+                status.vector_count,
+                status.last_seq,
+                status.pending.unwrap_or_default()
+            )
+        } else {
+            "Embeddings disabled".to_owned()
+        };
+        match &env.launch.rerank {
+            Some(rerank) => format!(
+                "{embed_part}; reranker enabled ({}: {})",
+                rerank.backend_name(),
+                rerank.model_id()
+            ),
+            None => format!("{embed_part}; reranker disabled"),
+        }
     };
     write_line(env.io.stdout, &output)?;
     Ok(0)

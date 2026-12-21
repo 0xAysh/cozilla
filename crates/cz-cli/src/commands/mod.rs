@@ -10,8 +10,8 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use cz_coding::{
-    CodingHarness, GateRequest, ResumeRequest, VerifyRequest, merge_similar_active,
-    parse_date_range_hint,
+    CodingHarness, GateRequest, ResumeRequest, VerifyRequest, enrich_similar_active,
+    parse_date_range_hint, similar_item_exclude_ids, similar_item_query_text,
 };
 use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode,
@@ -745,21 +745,16 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
         valid_to,
     })?;
     if let (Some(sq), Some(sctx)) = (similar_query.as_ref(), similar_ctx.as_ref()) {
-        let mut exclude_ids: Vec<&ItemId> = vec![&receipt.item.id];
-        if let Some(ref sup) = args.supersedes {
-            exclude_ids.push(sup);
-        }
-        if let Some(ref cor) = args.corrects {
-            exclude_ids.push(cor);
-        }
-        let query_text = format!(
-            "{}\n{}\n{}",
-            receipt.item.title, receipt.item.body, receipt.item.tags
+        let exclude_ids = similar_item_exclude_ids(
+            &receipt.item.id,
+            args.supersedes.as_ref(),
+            args.corrects.as_ref(),
         );
+        let query_text = similar_item_query_text(&receipt.item);
         let outcome = sq.similar_active_items(
             env.kernel,
             sctx,
-            &ScopeChainRequest::single(scope),
+            &ScopeChainRequest::single(scope.clone()),
             &query_text,
             DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
             DEFAULT_SIMILAR_ACTIVE_LIMIT,
@@ -772,13 +767,17 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
             )
             .ok();
         }
-        receipt.similar_active = merge_similar_active(
-            receipt.similar_active,
-            outcome.items,
-            &receipt.item.id,
-            &exclude_ids,
+        let candidate_ids: Vec<ItemId> = outcome.items.into_iter().map(|hit| hit.item_id).collect();
+        enrich_similar_active(
+            env.kernel,
+            sctx,
+            &scope,
+            &mut receipt,
+            args.supersedes.as_ref(),
+            args.corrects.as_ref(),
+            &candidate_ids,
             DEFAULT_SIMILAR_ACTIVE_LIMIT,
-        );
+        )?;
     }
 
     if env.as_json {

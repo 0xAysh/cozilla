@@ -173,13 +173,13 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         req: CommitRecallRequest,
     ) -> Result<CommitRecallReceipt, KernelError> {
         let (validated_cursor_json, candidates_json) = validate_commit_recall(&req)?;
-        let now_ms = self.clock().now_ms();
 
         let mut writer = self.lock_writer()?;
         let mut busy = CommitBusyTimeout::install(&mut writer, self.config().busy_timeout_ms)?;
         let tx = busy
             .conn()
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let now_ms = self.clock().now_ms();
         let resolved = resolve_and_validate_narrowing(&tx, &req.scope_chain, req.ctx.binding())?;
 
         let mut vis = WriterVisibility::bind(&tx, &resolved, now_ms)?;

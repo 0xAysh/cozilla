@@ -424,7 +424,7 @@ impl VectorIndex {
             let status = read_status(&tx)?;
             tx.commit()?;
             self.status = status;
-            QuantizedScanCache::remove_cache_file(&self.path);
+            QuantizedScanCache::remove_cache_file(&self.path)?;
             if report.deleted > deleted_before || deleted_passages > 0 {
                 // Removed embeddings must not linger in the WAL (SRC-05, STO-09).
                 checkpoint_truncate(&self.conn)?;
@@ -462,7 +462,7 @@ impl VectorIndex {
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
-        QuantizedScanCache::remove_cache_file(&self.path);
+        QuantizedScanCache::remove_cache_file(&self.path)?;
         if mode == ForgetMode::Purge {
             checkpoint_truncate(&self.conn)?;
         }
@@ -487,7 +487,7 @@ impl VectorIndex {
         let status = read_status(&tx)?;
         tx.commit()?;
         self.status = status;
-        QuantizedScanCache::remove_cache_file(&self.path);
+        QuantizedScanCache::remove_cache_file(&self.path)?;
         self.sync(kernel, embedder, usize::MAX)
     }
 
@@ -519,6 +519,7 @@ impl VectorIndex {
             text,
             scope_ids,
             k,
+            false,
             deadline_after(budget),
         )
     }
@@ -583,13 +584,31 @@ impl VectorReader {
         k: usize,
         deadline: Instant,
     ) -> QueryOutcome {
+        self.query_filtered(kernel, embedder, text, scope_ids, k, false, deadline)
+    }
+
+    /// [`Self::query`] restricted to `Item` records (`it_*`) before top-`k` selection so high-scoring
+    /// Events never crowd out matching Items during `similar_active` lookup (`CON-06`).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_filtered<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &mut self,
+        kernel: &Kernel<C, F, E>,
+        embedder: Arc<dyn Embedder>,
+        text: &str,
+        scope_ids: &[ScopeId],
+        k: usize,
+        items_only: bool,
+        deadline: Instant,
+    ) -> QueryOutcome {
         if let Err(error) = self
             .conn
             .progress_handler(1000, Some(move || now() >= deadline))
         {
             return QueryOutcome::Degraded(DegradeReason::Error(error.to_string()));
         }
-        query(&self.conn, kernel, embedder, text, scope_ids, k, deadline)
+        query(
+            &self.conn, kernel, embedder, text, scope_ids, k, items_only, deadline,
+        )
     }
 
     /// Query using a validated sibling `.qcache` (or an in-memory quantized table built within
@@ -602,6 +621,22 @@ impl VectorReader {
         text: &str,
         scope_ids: &[ScopeId],
         k: usize,
+        deadline: Instant,
+        mode: QuantizationMode,
+    ) -> QueryOutcome {
+        self.query_quantized_filtered(kernel, embedder, text, scope_ids, k, false, deadline, mode)
+    }
+
+    /// [`Self::query_quantized`] with optional `items_only` filtering before top-`k` selection.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn query_quantized_filtered<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &mut self,
+        kernel: &Kernel<C, F, E>,
+        embedder: Arc<dyn Embedder>,
+        text: &str,
+        scope_ids: &[ScopeId],
+        k: usize,
+        items_only: bool,
         deadline: Instant,
         mode: QuantizationMode,
     ) -> QueryOutcome {
@@ -626,7 +661,12 @@ impl VectorReader {
                 let model_id = embedder.model_id();
                 let dims = embedder.dims();
                 validate_model(model_id, dims)?;
-                let cache = QuantizedScanCache::load_or_build(&self.path, self, mode)?;
+                let cache = QuantizedScanCache::load_or_build_with_deadline(
+                    &self.path,
+                    self,
+                    mode,
+                    Some(deadline),
+                )?;
                 if cache.model_id() != model_id || cache.dims() != dims || cache.is_empty() {
                     return Ok(Vec::new());
                 }
@@ -638,7 +678,7 @@ impl VectorReader {
                     return Ok(Vec::new());
                 }
                 normalize(vector, dims)?;
-                cache.query(vector, scope_ids, k.min(MAX_K), Some(deadline))
+                cache.query_filtered(vector, scope_ids, k.min(MAX_K), items_only, Some(deadline))
             });
         if remaining(Some(deadline)).is_err() {
             return QueryOutcome::Degraded(DegradeReason::Timeout);
@@ -692,6 +732,7 @@ impl QueryOutcome {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn query<C: Clock, F: WorkspaceFs, E: Entropy>(
     conn: &Connection,
     kernel: &Kernel<C, F, E>,
@@ -699,14 +740,25 @@ fn query<C: Clock, F: WorkspaceFs, E: Entropy>(
     text: &str,
     scope_ids: &[ScopeId],
     k: usize,
+    items_only: bool,
     deadline: Instant,
 ) -> QueryOutcome {
     // Never hand out IDs of another store: they could collide with this store's records.
     // Only the binding is checked here: the watermark check needs a Kernel read, which costs
-    // milliseconds of the 12 ms budget under load. Sync checks both.
+    // milliseconds of the query budget under load. Sync checks both.
     let result = store_identity(kernel)
         .and_then(|store| check_binding(conn, &store))
-        .and_then(|_| neighbors(conn, embedder, text, scope_ids, k.min(MAX_K), deadline));
+        .and_then(|_| {
+            neighbors(
+                conn,
+                embedder,
+                text,
+                scope_ids,
+                k.min(MAX_K),
+                items_only,
+                deadline,
+            )
+        });
     if remaining(Some(deadline)).is_err() {
         return QueryOutcome::Degraded(DegradeReason::Timeout);
     }
@@ -733,6 +785,7 @@ fn neighbors(
     text: &str,
     scope_ids: &[ScopeId],
     k: usize,
+    items_only: bool,
     deadline: Instant,
 ) -> Result<Vec<Neighbor>, EmbedError> {
     remaining(Some(deadline))?;
@@ -758,14 +811,18 @@ fn neighbors(
             .map(|scope| scope.as_str().to_owned().into()),
     );
 
+    let item_filter = if items_only {
+        " AND id LIKE 'it\\_%' ESCAPE '\\'"
+    } else {
+        ""
+    };
     let mut vec_stmt = conn.prepare(&format!(
-        "SELECT id, vec FROM vectors WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders})"
+        "SELECT id, vec FROM vectors WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders}){item_filter}"
     ))?;
     let mut vec_rows = vec_stmt.query(params_from_iter(params.clone()))?;
     let first_vec = vec_rows.next()?;
 
-    let has_passages_table = has_event_passages(conn)?;
-    let has_passages = if has_passages_table {
+    let has_passages = if !items_only && has_event_passages(conn)? {
         conn.query_row(
             &format!(
                 "SELECT EXISTS (SELECT 1 FROM event_passages WHERE model_id = ? AND dims = ? AND scope_id IN ({placeholders}))"

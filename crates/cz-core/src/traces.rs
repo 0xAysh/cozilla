@@ -18,7 +18,9 @@ use crate::types::{
     SearchTracePayload, SessionId, SliceTracePayload, TraceCitationEntry, TraceFeedback, TraceId,
     TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
 };
-use crate::utility::{record_cited_delta_in_tx, record_feedback_delta_in_tx};
+use crate::utility::{
+    reconcile_feedback_targets_in_tx, record_cited_delta_in_tx, record_feedback_delta_in_tx,
+};
 
 const MS_PER_DAY: i64 = 86_400_000;
 const MAX_RESUME_EMITTED_IDS: usize = 64;
@@ -217,8 +219,8 @@ pub(crate) fn record_op_trace(
         }
     }
 
-    let now_ms = clock.now_ms();
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let now_ms = clock.now_ms();
     let resolved = resolve_and_validate_narrowing(&tx, &req.scope_chain, req.ctx.binding())?;
 
     let op_kind = req.payload.op_kind();
@@ -580,19 +582,28 @@ pub(crate) fn record_turn_outcome_in_tx(
     assistant_text: &str,
     now_ms: EpochMs,
 ) -> Result<TurnOutcomeReceipt, KernelError> {
-    type OutcomeRow = (Option<String>, Option<String>, Option<String>);
+    type OutcomeRow = (
+        Option<String>,
+        Option<String>,
+        Option<String>,
+        Option<String>,
+    );
     let row: Option<OutcomeRow> = tx
         .query_row(
-            "SELECT emitted_ids_json, candidates_json, cited_ids_json FROM traces
+            "SELECT emitted_ids_json, candidates_json, cited_ids_json, feedback FROM traces
              WHERE trace_id = ?1",
             params![trace_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
 
-    let Some((emitted_raw, candidates_raw, previous_cited_raw)) = row else {
+    let Some((emitted_raw, candidates_raw, previous_cited_raw, feedback_raw)) = row else {
         return Err(KernelError::TraceNotFound(trace_id.to_string()));
     };
+    let existing_feedback = feedback_raw
+        .as_deref()
+        .map(TraceFeedback::parse_db)
+        .transpose()?;
     let previous_cited: Vec<String> = previous_cited_raw
         .as_deref()
         .and_then(|s| serde_json::from_str(s).ok())
@@ -636,6 +647,19 @@ pub(crate) fn record_turn_outcome_in_tx(
     )?;
     // TRC-02b: only newly cited Items count, so re-evaluating one Trace never double-counts.
     record_cited_delta_in_tx(tx, &previous_cited, &cited_ids, now_ms)?;
+    if let Some(fb) = existing_feedback {
+        let prev_targets = if previous_cited.is_empty() {
+            &emitted_ids
+        } else {
+            &previous_cited
+        };
+        let next_targets = if cited_ids.is_empty() {
+            &emitted_ids
+        } else {
+            &cited_ids
+        };
+        reconcile_feedback_targets_in_tx(tx, prev_targets, next_targets, fb, now_ms)?;
+    }
 
     Ok(TurnOutcomeReceipt {
         trace_id: trace_id.clone(),

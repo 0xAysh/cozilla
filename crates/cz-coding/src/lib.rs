@@ -22,7 +22,9 @@ pub use policy::{
 };
 pub use salience::{SalienceConfig, utility_salience_multiplier};
 pub use search_hints::{DateRangeHint, parse_date_range_hint};
-pub use similar::merge_similar_active;
+pub use similar::{
+    enrich_similar_active, merge_similar_active, similar_item_exclude_ids, similar_item_query_text,
+};
 pub use types::{
     AnchorVerification, EventPointer, GatePolicy, GateRequest, GateResponse, ItemSummary,
     ItemVerificationResult, OverflowWarning, ReplayReport, ReplayRequest, ResumeRequest,

@@ -60,7 +60,7 @@ impl SemanticQuery {
         scope_chain: &ScopeChainRequest,
         text: &str,
     ) -> SemanticOutcome {
-        self.query_with_k(kernel, ctx, scope_chain, text, DEFAULT_QUERY_K)
+        self.query_with_k(kernel, ctx, scope_chain, text, DEFAULT_QUERY_K, false)
     }
 
     /// Find up to `limit` (capped at 16) similar active `Item` candidates (`it_*` IDs only) with
@@ -82,11 +82,19 @@ impl SemanticQuery {
         if limit == 0 {
             return SemanticOutcome::degraded(DegradeReason::Empty);
         }
-        let outcome = self.query_with_k(kernel, ctx, scope_chain, text, 64);
+        let cap = limit.min(MAX_SIMILAR_ACTIVE_LIMIT);
+        // Filter to `it_*` rows BEFORE top-k selection so Events never crowd out matching Items.
+        let outcome = self.query_with_k(
+            kernel,
+            ctx,
+            scope_chain,
+            text,
+            MAX_SIMILAR_ACTIVE_LIMIT,
+            true,
+        );
         if outcome.degraded.is_some() {
             return outcome;
         }
-        let cap = limit.min(MAX_SIMILAR_ACTIVE_LIMIT);
         let filtered: Vec<ExternalCandidate> = outcome
             .candidates
             .into_iter()
@@ -216,6 +224,7 @@ impl SemanticQuery {
         scope_chain: &ScopeChainRequest,
         text: &str,
         k: usize,
+        items_only: bool,
     ) -> SemanticOutcome {
         let deadline = now() + self.timeout;
         let mut index = match VectorReader::open_existing(&self.path) {
@@ -247,20 +256,22 @@ impl SemanticQuery {
             }
         };
         let result = match self.quantization {
-            QuantizationMode::None => index.query(
+            QuantizationMode::None => index.query_filtered(
                 kernel,
                 Arc::clone(&self.embedder),
                 text,
                 &scopes,
                 k,
+                items_only,
                 deadline,
             ),
-            mode => index.query_quantized(
+            mode => index.query_quantized_filtered(
                 kernel,
                 Arc::clone(&self.embedder),
                 text,
                 &scopes,
                 k,
+                items_only,
                 deadline,
                 mode,
             ),

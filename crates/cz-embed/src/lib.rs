@@ -25,7 +25,7 @@ pub use ollama::{
 };
 pub use passage::{
     DEFAULT_MAX_PASSAGES, DEFAULT_PASSAGE_CHUNK_BYTES, DEFAULT_PASSAGE_OVERLAP_BYTES,
-    DEFAULT_PASSAGE_THRESHOLD_BYTES, PassageConfig, split_passages,
+    DEFAULT_PASSAGE_THRESHOLD_BYTES, MAX_ALLOWED_PASSAGES, PassageConfig, split_passages,
 };
 pub use quantized::{QuantizationMode, QuantizedScanCache, f16_bits_to_f32, f32_to_f16_bits};
 pub use rerank::{
