@@ -53,6 +53,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     let pin_b = kernel
@@ -72,6 +74,8 @@ fn rt_29_warm_zone1_pull_verified_pin_invalidation_on_forget_and_purge() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -194,6 +198,8 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -214,6 +220,8 @@ fn rt_30_replay_fails_when_tighter_token_cap_drops_cited_id() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -353,6 +361,8 @@ fn gate_replay_parity_pin_exclusion_and_scoped_source_ids() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -386,6 +396,8 @@ fn gate_replay_parity_pin_exclusion_and_scoped_source_ids() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -483,6 +495,8 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -566,6 +580,8 @@ fn live_vs_replay_parity_for_token_budget_exceeded_and_margin_too_small() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -651,6 +667,8 @@ fn legacy_pre_byte_cost_stored_trace_replays_cleanly() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -831,6 +849,8 @@ fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -862,6 +882,9 @@ fn hiding_origin_keeps_visible_descendant_citation_tokens_and_replay_eligibility
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(search.hits.len(), 1);

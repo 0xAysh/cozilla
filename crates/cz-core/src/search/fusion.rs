@@ -2,7 +2,8 @@
 
 use std::collections::BTreeMap;
 
-use super::{LexicalRow, RawCandidate, bm25_norm};
+use super::{LexicalRow, RawCandidate, ScoredCandidate, bm25_norm};
+use crate::tokenizer::{QueryTokens, haystack_token_set, lexical_word_set};
 use crate::types::ExternalCandidate;
 
 /// RRF smoothing constant and fusion weights (`SRC-05`).
@@ -79,4 +80,44 @@ pub(super) fn fuse_semantic(
         }
     }
     fusion
+}
+
+/// Query tokens whose exact presence makes a lexical hit authoritative (`SRC-05b`): compound
+/// `code_tokens` of `>= 4` chars (the `SRC-03` exact-entity rule) and numeric / identifier
+/// `raw_terms` carrying an ASCII digit (`8443`, `429`, `64`, `v2`).
+pub(super) fn exact_identifier_tokens(qt: &QueryTokens) -> Vec<&str> {
+    qt.code_tokens
+        .iter()
+        .filter(|t| t.chars().count() >= 4)
+        .chain(
+            qt.raw_terms
+                .iter()
+                .filter(|t| t.bytes().any(|b| b.is_ascii_digit())),
+        )
+        .map(String::as_str)
+        .collect()
+}
+
+/// `true` iff an FTS5 row contains one of `tokens` as a whole token of its entity/tag slot, title,
+/// or body (the same tokenization as `SRC-03` haystacks and `SRC-04` word sets).
+pub(super) fn is_exact_identifier_hit(row: &LexicalRow, tokens: &[&str]) -> bool {
+    if !row.fts || tokens.is_empty() {
+        return false;
+    }
+    let haystack = haystack_token_set(&row.raw.entity_field, &row.raw.title);
+    let words = lexical_word_set(&row.raw.title, &row.raw.body);
+    tokens
+        .iter()
+        .any(|t| haystack.contains(*t) || words.contains(*t))
+}
+
+/// Lexical-exact floor (`SRC-05b`, reranker off): cap every semantic-only candidate strictly
+/// below the weakest exact-identifier FTS5 hit, so `sem_norm` can never displace it.
+pub(super) fn apply_lexical_exact_floor(floor: Option<f64>, semantic_only: &mut [ScoredCandidate]) {
+    let Some(cap) = floor else { return };
+    for cand in semantic_only {
+        if cand.hit.score >= cap {
+            cand.hit.score = cap.next_down();
+        }
+    }
 }

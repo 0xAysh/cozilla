@@ -5,7 +5,7 @@ use std::path::Path;
 use rusqlite::Connection;
 
 use crate::error::KernelError;
-use crate::sandbox::{SandboxedReadHandle, TrustedSql};
+use crate::sandbox::{ItemTemporalFilter, SandboxedReadHandle, TrustedSql};
 use crate::seams::Entropy;
 use crate::types::DoctorReport;
 
@@ -14,6 +14,7 @@ pub(crate) fn run_doctor(
     writer: &Connection,
     db_path: &Path,
     busy_timeout_ms: u32,
+    temporal: ItemTemporalFilter,
     entropy: &dyn Entropy,
 ) -> Result<DoctorReport, KernelError> {
     let mut errors = Vec::new();
@@ -24,10 +25,10 @@ pub(crate) fn run_doctor(
     }
 
     let user_version: i64 = writer.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-    if user_version != crate::kernel::CURRENT_SCHEMA_VERSION {
+    if user_version != crate::migrations::CURRENT_SCHEMA_VERSION {
         errors.push(format!(
             "expected user_version={}, got {user_version}",
-            crate::kernel::CURRENT_SCHEMA_VERSION
+            crate::migrations::CURRENT_SCHEMA_VERSION
         ));
     }
 
@@ -74,36 +75,35 @@ pub(crate) fn run_doctor(
         }
     };
 
-    let view_self_test_ok = match SandboxedReadHandle::open(db_path, &[], busy_timeout_ms, entropy)
-    {
-        Ok(handle) => {
-            let ev_ok = handle
-                .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM scoped_events"))
-                .and_then(|mut s| {
-                    let c: i64 = s.query_row([], |r| r.get(0))?;
-                    Ok(c == 0)
-                });
-            let it_ok = handle
-                .prepare_trusted(TrustedSql("SELECT COUNT(*) FROM scoped_items"))
-                .and_then(|mut s| {
-                    let c: i64 = s.query_row([], |r| r.get(0))?;
-                    Ok(c == 0)
-                });
-            match (ev_ok, it_ok) {
-                (Ok(true), Ok(true)) => true,
-                (res_e, res_i) => {
-                    errors.push(format!(
-                        "scoped view self-test failed: events={res_e:?}, items={res_i:?}"
-                    ));
-                    false
+    let view_self_test_ok =
+        match SandboxedReadHandle::open(db_path, &[], temporal, busy_timeout_ms, entropy) {
+            Ok(handle) => {
+                // With no bound Scope every scoped view must compile and return zero rows (`CON-03`).
+                let empty = |sql: &'static str| {
+                    handle.prepare_trusted(TrustedSql(sql)).and_then(|mut s| {
+                        let c: i64 = s.query_row([], |r| r.get(0))?;
+                        Ok(c == 0)
+                    })
+                };
+                let ev_ok = empty("SELECT COUNT(*) FROM scoped_events");
+                let it_ok = empty("SELECT COUNT(*) FROM scoped_items");
+                let lk_ok = empty("SELECT COUNT(*) FROM scoped_links");
+                match (ev_ok, it_ok, lk_ok) {
+                    (Ok(true), Ok(true), Ok(true)) => true,
+                    (res_e, res_i, res_l) => {
+                        errors.push(format!(
+                            "scoped view self-test failed: events={res_e:?}, items={res_i:?}, \
+                         links={res_l:?}"
+                        ));
+                        false
+                    }
                 }
             }
-        }
-        Err(err) => {
-            errors.push(format!("failed to open SandboxedReadHandle: {err}"));
-            false
-        }
-    };
+            Err(err) => {
+                errors.push(format!("failed to open SandboxedReadHandle: {err}"));
+                false
+            }
+        };
 
     let ok = errors.is_empty();
     Ok(DoctorReport {

@@ -68,7 +68,9 @@ CREATE TABLE IF NOT EXISTS items (
   corrects_id   TEXT REFERENCES items(id) CHECK (corrects_id IS NULL OR corrects_id != id),
   source_ids    TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(source_ids)),
   meta_json     TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
-  updated_at    INTEGER NOT NULL
+  updated_at    INTEGER NOT NULL,
+  valid_from    INTEGER,
+  valid_to      INTEGER
 );
 CREATE INDEX IF NOT EXISTS idx_items_scope      ON items(scope_id, pinned, status, trust_tier);
 CREATE INDEX IF NOT EXISTS idx_items_kind_time  ON items(scope_id, kind, updated_at DESC);
@@ -209,3 +211,30 @@ CREATE TABLE IF NOT EXISTS change_log (
   updated_at  INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_change_log_target ON change_log(target_id);
+
+-- v5 (M4b): Scoped typed Links between Events, Items, and `entity:<norm>` keys (STO-12).
+-- `rel` charset `[a-z0-9_:-]` is Rust-enforced (`links.rs`), like `anchors.verifier`.
+CREATE TABLE IF NOT EXISTS links (
+  id         TEXT PRIMARY KEY,
+  scope_id   TEXT NOT NULL REFERENCES scopes(id),
+  src_id     TEXT NOT NULL,
+  rel        TEXT NOT NULL CHECK (length(rel) BETWEEN 1 AND 64),
+  dst_id     TEXT NOT NULL,
+  trust_tier TEXT NOT NULL CHECK (trust_tier IN ('trusted','provisional','tainted')),
+  weight     REAL NOT NULL DEFAULT 1.0 CHECK (weight > 0.0 AND weight <= 1000.0),
+  meta_json  TEXT NOT NULL DEFAULT '{}' CHECK (json_valid(meta_json)),
+  created_at INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_links_src ON links(scope_id, src_id, rel);
+CREATE INDEX IF NOT EXISTS idx_links_dst ON links(scope_id, dst_id, rel);
+
+-- v5 (M4b): Zero-cost per-Item outcome counters (TRC-02b).
+CREATE TABLE IF NOT EXISTS item_utility (
+  item_id        TEXT PRIMARY KEY REFERENCES items(id) ON DELETE CASCADE,
+  shown_count    INTEGER NOT NULL DEFAULT 0 CHECK (shown_count >= 0),
+  cited_count    INTEGER NOT NULL DEFAULT 0 CHECK (cited_count >= 0),
+  helped_count   INTEGER NOT NULL DEFAULT 0 CHECK (helped_count >= 0),
+  hurt_count     INTEGER NOT NULL DEFAULT 0 CHECK (hurt_count >= 0),
+  last_shown_at  INTEGER,
+  last_useful_at INTEGER
+);

@@ -296,6 +296,8 @@ fn load_primary_checkpoint<C: Clock, F: WorkspaceFs, E: Entropy>(
         pinned: None,
         cursor: None,
         limit: 1,
+        as_of: None,
+        include_historical: false,
     })?;
     Ok(page
         .items
@@ -321,6 +323,8 @@ fn load_anti_pattern_candidates<C: Clock, F: WorkspaceFs, E: Entropy>(
         pinned: None,
         cursor: None,
         limit: slots,
+        as_of: None,
+        include_historical: false,
     })?;
     let warnings = kernel.list_items(ListItemsRequest {
         ctx: ctx.clone(),
@@ -329,6 +333,8 @@ fn load_anti_pattern_candidates<C: Clock, F: WorkspaceFs, E: Entropy>(
         pinned: None,
         cursor: None,
         limit: slots,
+        as_of: None,
+        include_historical: false,
     })?;
 
     let mut merged: Vec<ItemRecord> =

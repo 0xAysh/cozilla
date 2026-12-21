@@ -53,6 +53,8 @@ fn save_trace_drops_freeform_kind_hides_quarantined_id_and_purge_scrubs_search_a
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     assert!(q_saved.requires_human_approval);
@@ -93,6 +95,8 @@ fn save_trace_drops_freeform_kind_hides_quarantined_id_and_purge_scrubs_search_a
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -112,6 +116,9 @@ fn save_trace_drops_freeform_kind_hides_quarantined_id_and_purge_scrubs_search_a
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(s.hits.len(), 1);
@@ -200,6 +207,8 @@ fn record_op_trace_supports_resume_and_verify_rejects_others_and_scrubs_on_purge
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap()
             .item
@@ -416,6 +425,8 @@ fn record_op_trace_resume_conflicts_on_any_emitted_id_no_longer_visible() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap()
             .item
@@ -515,6 +526,8 @@ fn purge_scrubs_target_from_undecodable_trace_id_lists() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item

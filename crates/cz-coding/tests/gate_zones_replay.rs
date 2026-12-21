@@ -61,6 +61,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -81,6 +83,8 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -100,6 +104,9 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert!(!resp.hits.is_empty());
@@ -273,6 +280,8 @@ fn p5_zone1_800_token_cap_overflow_warning_and_p6_compile_determinism() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -433,6 +442,8 @@ fn rt_26_scope_chain_change_forces_zone1_recompile_and_drops_private_pins() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -583,6 +594,9 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: false,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(search.hits.len(), 1);
@@ -660,6 +674,8 @@ fn gate_skips_trace_under_writer_contention_and_restores_busy_timeout() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -812,6 +828,8 @@ fn gate_completes_under_50ms_on_seeded_store() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -959,6 +977,8 @@ proptest! {
                     anchors: Vec::new(),
                     meta: json!({}),
                     approval: Some(approval()),
+                    valid_from: None,
+                    valid_to: None,
                 })
                 .unwrap();
         }
@@ -1047,6 +1067,8 @@ fn fixed_vectors_strip_each_marker_family_like_the_historical_stripper() {
                 anchors: Vec::new(),
                 meta: json!({"echo": input}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
         assert_eq!(saved.item.body, expected, "input {input:?}");

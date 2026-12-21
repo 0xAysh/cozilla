@@ -350,6 +350,8 @@ fn rt_25_pair_session_mcp_blocks_scope_widening_into_private_user_scopes() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: None,
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
         assert_eq!(r.item.status, ItemStatus::Active);
@@ -729,6 +731,8 @@ fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
             }],
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item
@@ -754,6 +758,8 @@ fn mcp_memory_search_verifies_anchors_badges_missing_and_respects_flag() {
             }],
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item

@@ -105,6 +105,8 @@ fn save_seeded_item(
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     let id = receipt.item.id.as_str().to_owned();
@@ -991,6 +993,8 @@ export class RefreshMutex {\n\
             }],
             meta: json!({"author_id": "alice:human"}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     aliases.register(ap_receipt.item.id.as_str(), "<it:jwt_retry_ap>");
@@ -1030,6 +1034,8 @@ Next: Wire RefreshMutex into src/auth/middleware.ts request guard, add a 5s dead
             anchors: cp_anchors,
             meta: json!({"author_id": "alice:codex"}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     aliases.register(cp_receipt.item.id.as_str(), "<it:jwt_checkpoint>");
@@ -1205,6 +1211,8 @@ fn fixture3_cross_model_resume_variants_m2() {
             }],
             meta: json!({"author_id": "alice:codex"}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     aliases.register(cp_missing.item.id.as_str(), "<it:missing_anchor_cp>");
@@ -1230,6 +1238,8 @@ fn fixture3_cross_model_resume_variants_m2() {
             }],
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     kernel.clock().advance_ms(60_000);
@@ -1345,6 +1355,8 @@ fn fixture_fact(ctx: &cz_core::RequestContext, title: &str, body: &str) -> SaveI
         anchors: Vec::new(),
         meta: json!({}),
         approval: Some(approval()),
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -1364,6 +1376,9 @@ fn fixture_item_search(ctx: &cz_core::RequestContext, query: &str) -> cz_core::S
         mmr_mode: cz_core::MmrMode::Auto,
         compact: true,
         external_candidates: Vec::new(),
+        as_of: None,
+        include_historical: false,
+        expand_links: true,
     }
 }
 
@@ -1456,6 +1471,8 @@ fn fixture1_maya_personal_fact_shift() {
             pinned: None,
             cursor: None,
             limit: 10,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap();
     assert_eq!(page.items.len(), 1);

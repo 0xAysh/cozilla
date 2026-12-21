@@ -74,6 +74,8 @@ fn save_item_replaces_forged_author_with_bound_author() {
             pinned: None,
             cursor: None,
             limit: 1,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap();
     assert_eq!(page.items[0].meta, expected);
@@ -258,7 +260,7 @@ fn sto_01_init_doctor_and_scope_cycle_guard() {
     let doc = kernel.doctor().unwrap();
     assert!(doc.ok, "doctor errors: {:?}", doc.errors);
     assert_eq!(doc.journal_mode.to_lowercase(), "wal");
-    assert_eq!(doc.user_version, 4);
+    assert_eq!(doc.user_version, 5);
     assert!(doc.events_fts_ok);
     assert!(doc.items_fts_ok);
     assert!(doc.view_self_test_ok);
@@ -962,8 +964,9 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
     let dir = TempDir::new().unwrap();
     let db_path = dir.path().join("v1_store.db");
 
-    // 1. Construct a genuine v1 database (no session_turns table, user_version = 1).
-    let v1_schema = include_str!("../src/schema.sql")
+    // 1. Construct a genuine v1 database (no session_turns table, user_version = 1) from the frozen
+    //    v2 DDL: the live schema.sql gained `items.valid_from` / `valid_to` in v5 (`STO-11`).
+    let v1_schema = include_str!("fixtures/schema_v2.sql")
         .split("-- Sidecar 5:")
         .next()
         .expect("schema.sql must contain Sidecar 5 marker");
@@ -1039,7 +1042,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
             "doctor failed after v1->v3 migration: {:?}",
             doc.errors
         );
-        assert_eq!(doc.user_version, 4);
+        assert_eq!(doc.user_version, 5);
 
         // Verify seeded v1 rows are intact and readable.
         let scope = ScopeId::parse("repo:legacy").unwrap();
@@ -1105,7 +1108,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         .unwrap();
         let d2 = k2.doctor().unwrap();
         assert!(d2.ok, "doctor after v2->v3: {:?}", d2.errors);
-        assert_eq!(d2.user_version, 4);
+        assert_eq!(d2.user_version, 5);
         let preserved = k2
             .get_turn(
                 &SessionId::parse("sess_v2").unwrap(),
@@ -1117,10 +1120,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         assert_eq!(preserved.cursor, Some(json!({"offset": 7})));
     }
 
-    // 3. Future schema version (user_version = 5) MUST fail closed with KernelError::Storage.
+    // 3. Future schema version (user_version = 6) MUST fail closed with KernelError::Storage.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 5;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
     }
     let future_err = Kernel::open(
         KernelConfig::for_db(&db_path),
@@ -1129,10 +1132,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         SimEntropy::default(),
     )
     .err()
-    .expect("user_version = 5 must be rejected");
+    .expect("user_version = 6 must be rejected");
     assert!(
         matches!(future_err, KernelError::Storage(_)),
-        "expected Storage error for user_version=5, got {future_err:?}"
+        "expected Storage error for user_version=6, got {future_err:?}"
     );
 
     // 4. Negative schema version (user_version = -1) MUST also fail closed with KernelError::Storage.
@@ -1504,6 +1507,8 @@ proptest! {
                         anchors: Vec::new(),
                         meta: json!({}),
                         approval: if with_approval { Some(approval.clone()) } else { None },
+                        valid_from: None,
+                        valid_to: None,
                     });
                     if let Ok(rec) = res {
                         oracle.record_item(OracleItem {

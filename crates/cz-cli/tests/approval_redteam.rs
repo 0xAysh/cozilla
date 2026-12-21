@@ -145,6 +145,8 @@ fn save_item(
             anchors: Vec::new(),
             meta: json!({}),
             approval,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item
@@ -294,6 +296,8 @@ fn rt_21_all_five_privileged_commands_fail_without_tty_and_mutate_nothing() {
             pinned: None,
             cursor: None,
             limit: 50,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap()
         .items;
@@ -508,6 +512,8 @@ fn mem_quarantine_and_mem_session_prune_end_to_end() {
         anchors: Vec::new(),
         meta: json!({}),
         approval: Some(approval),
+        valid_from: None,
+        valid_to: None,
     };
     let dep = kernel.save_item(dep_req.clone()).unwrap().item;
     dep_req.relies_on.clear();
@@ -966,6 +972,8 @@ fn cli_validation_rejects_duplicate_approve_ids_bad_older_than_and_pathless_read
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item

@@ -15,10 +15,14 @@ fn is_crockford_ulid(s: &str) -> bool {
 
 /// Encode a 48-bit millisecond timestamp + 80-bit random payload into a 26-char Crockford ULID.
 pub(crate) fn generate_ulid(clock: &dyn Clock, entropy: &dyn Entropy) -> String {
-    let ts_ms = u64::try_from(clock.now_ms().0.max(0)).unwrap_or(0) & ((1u64 << 48) - 1);
     let mut rand_bytes = [0u8; 10];
     entropy.fill(&mut rand_bytes);
+    encode_ulid(clock.now_ms(), rand_bytes)
+}
 
+/// Encode `now_ms` (clamped to 48 bits) and an 80-bit payload as a 26-char Crockford ULID.
+pub(crate) fn encode_ulid(now_ms: EpochMs, rand_bytes: [u8; 10]) -> String {
+    let ts_ms = u64::try_from(now_ms.0.max(0)).unwrap_or(0) & ((1u64 << 48) - 1);
     let mut value: u128 = u128::from(ts_ms) << 80;
     for (idx, byte) in rand_bytes.iter().enumerate() {
         let shift = (9 - idx) * 8;
@@ -180,6 +184,11 @@ define_ulid_id!(
     AnchorId,
     "an_",
     "Validated Anchor identifier (`an_<ULID>`)."
+);
+define_ulid_id!(
+    LinkId,
+    "lk_",
+    "Validated scoped Link identifier (`lk_<ULID>`, `M4b`)."
 );
 
 /// Validated Session identifier (`1..=128` non-control UTF-8).

@@ -72,8 +72,10 @@ impl FtsTable {
                  WHERE items_fts MATCH ?1
                    AND (?2 IS NULL OR i.kind = ?2)
                    AND (?3 = 0 OR i.pinned = 0)
-                   AND (?4 IS NULL OR i.updated_at >= ?4)
-                   AND (?5 IS NULL OR i.updated_at <= ?5)",
+                   AND (?4 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+                        THEN i.updated_at >= ?4 ELSE (i.valid_to IS NULL OR i.valid_to >= ?4) END)
+                   AND (?5 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+                        THEN i.updated_at <= ?5 ELSE (i.valid_from IS NULL OR i.valid_from <= ?5) END)",
             ),
             Self::Events => TrustedSql(
                 "SELECT f.rowid, e.id, e.entities, e.title, e.body, e.raw
@@ -93,7 +95,8 @@ impl FtsTable {
         match self {
             Self::Items => TrustedSql(
                 "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
-                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
+                        i.pinned, i.tags, i.title, i.body, i.source_ids,
+                        COALESCE(i.valid_from, i.updated_at)
                  FROM scoped_items i
                  WHERE i.id = ?1",
             ),

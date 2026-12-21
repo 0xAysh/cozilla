@@ -60,6 +60,9 @@ fn mcp_search(kernel: &SimKernel, session: &str, scope: &str, query: &str) {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
 }
@@ -364,6 +367,8 @@ fn rt40_threaded_writer_racing_gate_never_renders_unpersisted_ids() {
                     anchors: Vec::new(),
                     meta: json!({}),
                     approval: Some(approval()),
+                    valid_from: None,
+                    valid_to: None,
                 })
                 .unwrap()
                 .item

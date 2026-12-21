@@ -112,6 +112,8 @@ fn save_pin(kernel: &SimKernel, title: &str) -> ItemId {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item

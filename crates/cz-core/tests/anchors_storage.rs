@@ -55,6 +55,8 @@ fn count_all_items(kernel: &SimKernel, ctx: &RequestContext, scope: &ScopeId) ->
             pinned: None,
             cursor: None,
             limit: 500,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap()
         .items
@@ -737,6 +739,8 @@ fn list_anchors_enforces_scope_isolation_narrowing_bounds_and_chunking() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     let after_supersede = kernel

@@ -4,7 +4,9 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use super::ids::{AuthorId, ChannelName, EventId, ItemId, ScopeId, SessionId, WorkspaceRoot};
+use super::ids::{
+    AuthorId, ChannelName, EventId, ItemId, LinkId, ScopeId, SessionId, WorkspaceRoot,
+};
 use crate::error::KernelError;
 
 /// Target of `Kernel::forget`: strictly an `EventId` or `ItemId`.
@@ -15,18 +17,22 @@ pub enum TombstoneTarget {
     Event(EventId),
     /// Erase an L0/L1 Item.
     Item(ItemId),
+    /// Erase a scoped Link (`M4b`, `STO-12`).
+    Link(LinkId),
 }
 
 impl TombstoneTarget {
-    /// Parse a target string starting with `ev_` or `it_`.
+    /// Parse a target string starting with `ev_`, `it_`, or `lk_`.
     pub fn parse(raw: &str) -> Result<Self, KernelError> {
         if raw.starts_with("ev_") {
             Ok(Self::Event(EventId::parse(raw)?))
         } else if raw.starts_with("it_") {
             Ok(Self::Item(ItemId::parse(raw)?))
+        } else if raw.starts_with("lk_") {
+            Ok(Self::Link(LinkId::parse(raw)?))
         } else {
             Err(KernelError::InvalidInput(format!(
-                "tombstone target must start with 'ev_' or 'it_': {raw}"
+                "tombstone target must start with 'ev_', 'it_', or 'lk_': {raw}"
             )))
         }
     }
@@ -36,6 +42,7 @@ impl TombstoneTarget {
         match self {
             Self::Event(id) => id.as_str(),
             Self::Item(id) => id.as_str(),
+            Self::Link(id) => id.as_str(),
         }
     }
 }
@@ -52,6 +59,7 @@ impl From<TombstoneTarget> for String {
         match value {
             TombstoneTarget::Event(id) => id.into(),
             TombstoneTarget::Item(id) => id.into(),
+            TombstoneTarget::Link(id) => id.into(),
         }
     }
 }

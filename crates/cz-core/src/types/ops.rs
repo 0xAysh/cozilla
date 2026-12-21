@@ -167,6 +167,10 @@ pub struct SaveItemRequest {
     pub meta: Value,
     /// Explicit local human approval token (never constructible by `cz-mcp`).
     pub approval: Option<HumanApproval>,
+    /// Inclusive start of the Item's Bi-Temporal validity window (`STO-11`); `None` = unbounded.
+    pub valid_from: Option<EpochMs>,
+    /// Exclusive end of the validity window (`STO-11`); must be `> valid_from` when both are set.
+    pub valid_to: Option<EpochMs>,
 }
 
 /// Receipt returned by `Kernel::save_item`.
@@ -255,6 +259,15 @@ pub struct SearchRequest {
     pub sort_by: SearchSortOrder,
     /// Query-adaptive Jaccard diversity suppression mode (`SRC-07`).
     pub mmr_mode: MmrMode,
+    /// Bi-Temporal read time (`STO-11`): only Items whose `[valid_from, valid_to)` covers `as_of`,
+    /// shadowed only by Corrections or by Supersessions already valid at `as_of`. `None` = now.
+    pub as_of: Option<EpochMs>,
+    /// With `as_of = None`, also return Items whose validity window already closed
+    /// (`valid_to <= now`) (`STO-11`). Ignored when `as_of` is set.
+    pub include_historical: bool,
+    /// Merge up to `24` 1-hop `scoped_links` neighbors of the top `8` hits into the candidate pool
+    /// (`SRC-08a`); `true` for ordinary searches.
+    pub expand_links: bool,
 }
 
 /// Ordering of `Kernel::search` hits (`SRC-07`).
@@ -357,6 +370,10 @@ pub struct SearchResponse {
     pub total_candidates: usize,
     /// Recorded Trace ID.
     pub trace_id: TraceId,
+    /// True when a `RecallReranker` rescored the candidate pool (`SRC-08b`). Serialized only when
+    /// `true`, so reranker-free responses keep their pre-`M4b` wire bytes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub reranked: bool,
 }
 
 /// Request for `Kernel::slice_events` (`CON-08`).
@@ -390,8 +407,11 @@ pub struct QuerySqlRequest {
     pub ctx: RequestContext,
     /// Scope chain (must narrow `ctx.binding`).
     pub scope_chain: ScopeChainRequest,
-    /// One read-only SQL statement over `scoped_events` / `scoped_items` (`1..=16_384` UTF-8 bytes).
+    /// One read-only SQL statement over `scoped_events` / `scoped_items` / `scoped_links`
+    /// (`1..=16_384` UTF-8 bytes).
     pub sql: String,
+    /// Bi-Temporal read time applied to `scoped_items` (`STO-11`); `None` = current truth.
+    pub as_of: Option<EpochMs>,
 }
 
 /// Response from `Kernel::query_sql` (`CON-08` `memory_query`).

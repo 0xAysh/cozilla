@@ -468,6 +468,8 @@ fn file_exists_current_missing_worst_wins_and_item_status_stays_active() {
             pinned: None,
             cursor: None,
             limit: 50,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap();
     assert_eq!(listed.items.len(), 3);
@@ -563,6 +565,8 @@ fn code_span_literal_sha256_crlf_drifted_missing_and_no_rolling() {
             pinned: None,
             cursor: None,
             limit: 10,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap();
     assert_eq!(listed.items[0].status, ItemStatus::Active);

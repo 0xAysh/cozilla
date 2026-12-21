@@ -392,6 +392,8 @@ fn load_visible_pins<C: Clock, F: WorkspaceFs, E: Entropy>(
             pinned: Some(true),
             cursor,
             limit: PIN_PAGE_LIMIT,
+            as_of: None,
+            include_historical: false,
         })?;
         pins.extend(page.items);
         match page.next_cursor {

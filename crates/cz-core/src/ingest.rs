@@ -4,7 +4,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::{Map, Value};
 
 use crate::change_log;
+use crate::entity_mentions::extract_entity_keys;
 use crate::error::KernelError;
+use crate::links::{EntityMentions, insert_entity_mentions_in_tx};
 use crate::sanitize::{
     EchoStripper, ensure_meta_depth, redact_secrets_json, redact_secrets_str, truncate_raw,
 };
@@ -50,6 +52,8 @@ pub(crate) struct ValidatedEnvelope {
     redaction_count: usize,
     skipped_echo_only: bool,
     derived_trust_tier: TrustTier,
+    /// Deterministic `entity:<norm>` mention keys (`SRC-08a`), linked only if the Event is untainted.
+    entity_keys: Vec<String>,
 }
 
 pub(crate) struct IngestPipeline;
@@ -183,6 +187,7 @@ impl IngestPipeline {
                 redaction_count: 0,
                 skipped_echo_only: true,
                 derived_trust_tier,
+                entity_keys: Vec::new(),
             });
         }
 
@@ -198,6 +203,8 @@ impl IngestPipeline {
 
         // ING-04: Deterministic code-identifier tokenization into `entities` (NOT from `raw`).
         let final_entities = enrich_entities(&redacted_entities, &redacted_title, &redacted_body);
+        // ING-06 / SRC-08a: mention keys from the caller's own fields, before enrichment.
+        let entity_keys = extract_entity_keys(&redacted_entities, &redacted_title, &redacted_body);
 
         // Extract valid meta.resources[] entries for event_resources sidecar (ING-06).
         let mut resources = Vec::new();
@@ -258,6 +265,7 @@ impl IngestPipeline {
             redaction_count,
             skipped_echo_only: false,
             derived_trust_tier,
+            entity_keys,
         })
     }
 }
@@ -488,6 +496,20 @@ pub(crate) fn persist_envelopes(
             tx.execute(
                 "INSERT OR IGNORE INTO event_resources(resource, event_id) VALUES (?1, ?2)",
                 params![rk.as_str(), event_id.as_str()],
+            )?;
+        }
+
+        // ING-06 / SRC-08a: tainted content never populates `links`.
+        if effective_trust != TrustTier::Tainted && !env.entity_keys.is_empty() {
+            insert_entity_mentions_in_tx(
+                &tx,
+                EntityMentions {
+                    scope_id: &env.scope,
+                    event_id: &event_id,
+                    entity_keys: &env.entity_keys,
+                    trust: effective_trust,
+                },
+                now_ms,
             )?;
         }
 

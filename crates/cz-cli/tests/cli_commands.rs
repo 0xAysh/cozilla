@@ -440,6 +440,8 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval.clone()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -461,6 +463,8 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -546,6 +550,9 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(visible.hits.len(), 1);
@@ -610,6 +617,9 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert!(after_hide.hits.is_empty());
@@ -1364,6 +1374,8 @@ fn query_command_prints_text_and_json_and_maps_sandbox_errors_to_exit_codes() {
                     )
                     .unwrap(),
                 ),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -1537,6 +1549,8 @@ fn inbox_and_batch_approve_flow_including_tainted_and_session_clear() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     assert_eq!(pending_pin.item.status, ItemStatus::Quarantined);
@@ -1576,6 +1590,8 @@ fn inbox_and_batch_approve_flow_including_tainted_and_session_clear() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     assert_eq!(tainted_item.item.status, ItemStatus::Quarantined);
@@ -1742,6 +1758,8 @@ fn cli_forget_purge_warns_on_stderr_when_migration_backups_exist() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     let saved_purge = kernel
@@ -1761,6 +1779,8 @@ fn cli_forget_purge_warns_on_stderr_when_migration_backups_exist() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 

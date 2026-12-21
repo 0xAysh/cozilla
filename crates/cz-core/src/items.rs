@@ -8,9 +8,10 @@ use serde_json::{Map, Value};
 
 use crate::anchors::validate_anchor_inputs;
 use crate::change_log;
+use crate::diff::row_to_item_record;
 use crate::error::KernelError;
 use crate::ingest::{AuditEvent, append_audit_event_in_tx};
-use crate::sandbox::{SandboxedReadHandle, TrustedSql};
+use crate::sandbox::{ItemTemporalFilter, SandboxedReadHandle, TrustedSql};
 use crate::sanitize::{EchoStripper, ensure_meta_depth, redact_secrets_json, redact_secrets_str};
 use crate::scopes::validate_scope_in_binding;
 use crate::seams::{Clock, Entropy};
@@ -122,6 +123,7 @@ pub(crate) fn save_item(
             "cannot set both supersedes_id and corrects_id".to_owned(),
         ));
     }
+    validate_validity_window(req.valid_from, req.valid_to)?;
     if !req.meta.is_object() {
         return Err(KernelError::InvalidInput(
             "item meta must be a JSON object".to_owned(),
@@ -164,8 +166,15 @@ pub(crate) fn save_item(
     //    - Validate supersedes_id / corrects_id target visibility within caller Scope Binding (STO-08)
     //    - similar_active (TNT-04)
     //    - visibility-filtered corrects_id dependents (TNT-06)
-    let read_handle =
-        SandboxedReadHandle::open(db_path, &bound_chain, config.busy_timeout_ms, entropy)?;
+    let read_handle = SandboxedReadHandle::open(
+        db_path,
+        &bound_chain,
+        ItemTemporalFilter::Current {
+            now_ms: clock.now_ms(),
+        },
+        config.busy_timeout_ms,
+        entropy,
+    )?;
     let lineage_target = req.supersedes_id.as_ref().or(req.corrects_id.as_ref());
     let target_visible_info: Option<(TrustTier, usize)> = if let Some(target_id) = lineage_target {
         let row: Option<(String, i64)> = read_handle
@@ -316,9 +325,9 @@ pub(crate) fn save_item(
     tx.execute(
         "INSERT INTO items(
            id, scope_id, kind, pinned, status, trust_tier, root_id, title, body, tags,
-           supersedes_id, corrects_id, source_ids, meta_json, updated_at
+           supersedes_id, corrects_id, source_ids, meta_json, updated_at, valid_from, valid_to
          ) VALUES (
-           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15
+           ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17
          )",
         params![
             item_id.as_str(),
@@ -336,6 +345,8 @@ pub(crate) fn save_item(
             source_ids_json,
             meta_json,
             now_ms.0,
+            req.valid_from.map(|t| t.0),
+            req.valid_to.map(|t| t.0),
         ],
     )?;
 
@@ -421,6 +432,8 @@ pub(crate) fn save_item(
             source_ids: req.source_ids.clone(),
             meta: clean_meta,
             updated_at: now_ms,
+            valid_from: req.valid_from,
+            valid_to: req.valid_to,
         },
         similar_active,
         dependent_item_ids,
@@ -428,6 +441,32 @@ pub(crate) fn save_item(
         requires_human_approval,
         shadowing_blocked,
     })
+}
+
+/// Bi-Temporal validity bounds (`STO-11`): non-negative epoch ms (like `event_time`), and
+/// `valid_to > valid_from` when both are present (Rust-enforced; `ALTER TABLE ADD COLUMN` cannot
+/// carry the cross-column `CHECK`).
+fn validate_validity_window(
+    valid_from: Option<EpochMs>,
+    valid_to: Option<EpochMs>,
+) -> Result<(), KernelError> {
+    if [valid_from, valid_to]
+        .into_iter()
+        .flatten()
+        .any(|t| t.0 < 0)
+    {
+        return Err(KernelError::InvalidInput(
+            "item valid_from/valid_to must be >= 0".to_owned(),
+        ));
+    }
+    if let (Some(from), Some(to)) = (valid_from, valid_to)
+        && to <= from
+    {
+        return Err(KernelError::InvalidInput(
+            "item valid_to must be > valid_from".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 fn check_lineage_acyclic(conn: &Connection, start: &ItemId) -> Result<(), KernelError> {
@@ -585,7 +624,7 @@ pub(crate) fn list_quarantined(
     let mut stmt = conn.prepare(
         "SELECT i.id, i.scope_id, i.kind, i.pinned, i.status, i.trust_tier, i.root_id,
                 i.title, i.body, i.tags, i.supersedes_id, i.corrects_id, i.source_ids,
-                i.meta_json, i.updated_at
+                i.meta_json, i.updated_at, i.valid_from, i.valid_to
          FROM items i
          LEFT JOIN tombstones t ON t.target_id = i.id
          WHERE i.status = 'quarantined'
@@ -622,7 +661,7 @@ pub(crate) fn approve_item(
         .query_row(
             "SELECT id, scope_id, kind, pinned, status, trust_tier, root_id,
                     title, body, tags, supersedes_id, corrects_id, source_ids,
-                    meta_json, updated_at
+                    meta_json, updated_at, valid_from, valid_to
              FROM items WHERE id = ?1",
             params![item_id.as_str()],
             row_to_item_record,
@@ -1006,50 +1045,4 @@ pub(crate) fn quarantine_item(
         quarantined_dependents,
         flagged_for_review,
     })
-}
-
-/// Decode one `items` row. Undecodable `meta_json` (e.g. deeper than serde_json's recursion limit,
-/// written by a store older than the ingress depth bound) degrades to `Value::Null` rather than
-/// failing the read: one bad row must not make a whole scope's Zone 1 uncompilable. Callers that
-/// rewrite `meta` (`approve_item`) normalize a non-object back to `{}`.
-pub(crate) fn row_to_item_record(
-    row: &rusqlite::Row<'_>,
-) -> rusqlite::Result<Result<ItemRecord, KernelError>> {
-    let id_raw: String = row.get(0)?;
-    let scope_raw: String = row.get(1)?;
-    let kind: String = row.get(2)?;
-    let pinned_int: i64 = row.get(3)?;
-    let status_raw: String = row.get(4)?;
-    let trust_raw: String = row.get(5)?;
-    let root_id: String = row.get(6)?;
-    let title: String = row.get(7)?;
-    let body: String = row.get(8)?;
-    let tags: String = row.get(9)?;
-    let supersedes_raw: Option<String> = row.get(10)?;
-    let corrects_raw: Option<String> = row.get(11)?;
-    let source_ids_raw: String = row.get(12)?;
-    let meta_raw: String = row.get(13)?;
-    let updated_at: i64 = row.get(14)?;
-
-    Ok((|| {
-        let source_ids: Vec<String> = serde_json::from_str(&source_ids_raw)?;
-        let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
-        Ok(ItemRecord {
-            id: ItemId::parse(id_raw)?,
-            scope_id: ScopeId::parse(scope_raw)?,
-            kind,
-            pinned: pinned_int != 0,
-            status: ItemStatus::parse_db(&status_raw)?,
-            trust_tier: TrustTier::parse_db(&trust_raw)?,
-            root_id,
-            title,
-            body,
-            tags,
-            supersedes_id: supersedes_raw.map(ItemId::parse).transpose()?,
-            corrects_id: corrects_raw.map(ItemId::parse).transpose()?,
-            source_ids,
-            meta,
-            updated_at: EpochMs(updated_at),
-        })
-    })())
 }

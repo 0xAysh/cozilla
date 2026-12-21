@@ -1025,6 +1025,9 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(kernel.fs().stat_calls(), stats_before);
@@ -1056,6 +1059,9 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(verified.hits.len(), 4);
@@ -1111,6 +1117,9 @@ fn search_applies_anchor_multipliers_sets_badge_and_resorts() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(kernel.fs().stat_calls(), stats_u);
@@ -1186,6 +1195,9 @@ fn search_verifies_top_12_anchored_hits_and_excludes_the_rest() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     // The 13th and 14th anchored hits exceed the verification budget and are excluded rather
@@ -1516,6 +1528,9 @@ fn search_with_all_current_anchors_preserves_kernel_mmr_order() {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: true,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
     };

@@ -13,7 +13,7 @@ use rusqlite::{Batch, Connection, OpenFlags, OptionalExtension, Statement, Trans
 use crate::error::KernelError;
 use crate::scopes::resolve_and_validate_narrowing;
 use crate::seams::Entropy;
-use crate::types::{ScopeChainRequest, ScopeId, SessionId};
+use crate::types::{EpochMs, ScopeChainRequest, ScopeId, SessionId};
 
 /// Compile-time-constant SQL executed only by internal `cz-core` read helpers (`SBX-01`).
 #[derive(Clone, Copy, Debug)]
@@ -43,10 +43,73 @@ fn visible_events_select(scopes: ScopeDepthTable) -> String {
     )
 }
 
+/// Bi-Temporal read time baked into `_cz_it_<nonce>` / writer revalidation (`STO-11`, `CON-03`).
+///
+/// Timestamps are `i64` epoch ms rendered as SQL integer literals: the generator never sees caller
+/// text, and a handle's views are fixed for its single request (`SBX-05`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ItemTemporalFilter {
+    /// Default current truth: drop Items whose validity window closed at or before `now_ms`.
+    Current { now_ms: EpochMs },
+    /// Historical truth at `ts`: the validity window must cover `ts`, and only Corrections or
+    /// Supersessions already valid at `ts` shadow.
+    AsOf(EpochMs),
+    /// Current shadowing without any validity cutoff (the exact `v3` Item view).
+    IncludeHistorical,
+}
+
+impl ItemTemporalFilter {
+    /// Map a request's `as_of` / `include_historical` onto a filter; `as_of` wins.
+    pub(crate) fn for_request(
+        as_of: Option<EpochMs>,
+        include_historical: bool,
+        now_ms: EpochMs,
+    ) -> Self {
+        match (as_of, include_historical) {
+            (Some(ts), _) => Self::AsOf(ts),
+            (None, true) => Self::IncludeHistorical,
+            (None, false) => Self::Current { now_ms },
+        }
+    }
+
+    /// Extra outer `WHERE` terms restricting `i` to its validity window.
+    fn validity_terms(self) -> String {
+        match self {
+            Self::Current { now_ms } => format!(
+                "\n           AND (i.valid_to IS NULL OR i.valid_to > {})",
+                now_ms.0
+            ),
+            Self::AsOf(ts) => format!(
+                "\n           AND (i.valid_from IS NULL OR i.valid_from <= {ts})\
+                 \n           AND (i.valid_to IS NULL OR {ts} < i.valid_to)",
+                ts = ts.0
+            ),
+            Self::IncludeHistorical => String::new(),
+        }
+    }
+
+    /// The successor relation `c` → `i` that shadows `i` (`STO-08` item 5, `STO-11`).
+    fn shadow_term(self) -> String {
+        match self {
+            Self::AsOf(ts) => format!(
+                "(c.corrects_id = i.id OR (c.supersedes_id = i.id AND \
+                 (c.valid_from IS NULL OR c.valid_from <= {})))",
+                ts.0
+            ),
+            Self::Current { .. } | Self::IncludeHistorical => {
+                "(c.supersedes_id = i.id OR c.corrects_id = i.id)".to_owned()
+            }
+        }
+    }
+}
+
 /// The ONE SQL source of `Item` visibility (`CON-03`, `SBX-01`): scope chain, Tombstones, Trust Tier,
-/// Quarantine/status, and Supersession/Correction shadowing by a visible-depth successor.
-fn visible_items_select(scopes: ScopeDepthTable) -> String {
+/// Quarantine/status, Bi-Temporal validity, and Supersession/Correction shadowing by a
+/// visible-depth successor.
+fn visible_items_select(scopes: ScopeDepthTable, temporal: ItemTemporalFilter) -> String {
     let t = scopes.0;
+    let validity = temporal.validity_terms();
+    let shadow = temporal.shadow_term();
     format!(
         "SELECT i.*, s.depth AS scope_depth\n\
          FROM items i\n\
@@ -54,7 +117,7 @@ fn visible_items_select(scopes: ScopeDepthTable) -> String {
          LEFT JOIN tombstones t ON t.target_id = i.id\n\
          WHERE t.target_id IS NULL\n\
            AND i.trust_tier != 'tainted'\n\
-           AND i.status = 'active'\n\
+           AND i.status = 'active'{validity}\n\
            AND NOT EXISTS (\n\
              SELECT 1\n\
              FROM items c\n\
@@ -65,20 +128,61 @@ fn visible_items_select(scopes: ScopeDepthTable) -> String {
                AND (c.status = 'active' OR (c.status = 'retired' AND t2.target_id IS NOT NULL))\n\
                AND s2.depth <= s.depth\n\
                AND (c.trust_tier = 'trusted' OR i.trust_tier != 'trusted')\n\
-               AND (c.supersedes_id = i.id OR c.corrects_id = i.id)\n\
+               AND {shadow}\n\
            )"
     )
 }
 
 /// Double-layer nonce TEMP VIEW DDL for a read handle, generated from the shared visibility source.
-fn scoped_views_sql(nonce: &str) -> String {
+fn scoped_views_sql(nonce: &str, temporal: ItemTemporalFilter) -> String {
     let ev = visible_events_select(READ_SCOPES);
-    let it = visible_items_select(READ_SCOPES);
+    let it = visible_items_select(READ_SCOPES, temporal);
     format!(
         "CREATE TEMP VIEW _cz_ev_{nonce} AS\n{ev};\n\n\
          CREATE TEMP VIEW scoped_events AS\nSELECT * FROM _cz_ev_{nonce};\n\n\
          CREATE TEMP VIEW _cz_it_{nonce} AS\n{it};\n\n\
          CREATE TEMP VIEW scoped_items AS\nSELECT * FROM _cz_it_{nonce};"
+    )
+}
+
+/// `_cz_lk_<nonce>` / `scoped_links` DDL, verbatim `CON-03` (`STO-12`, `M4b`): scope chain, Trust
+/// Tier, Tombstones on the link and both endpoints, endpoint visibility through the same handle's
+/// `_cz_it_<nonce>` / `_cz_ev_<nonce>` (`RT-47`), and trust-preserving CoW shadowing.
+fn scoped_links_sql(nonce: &str) -> String {
+    format!(
+        "CREATE TEMP VIEW _cz_lk_{nonce} AS\n\
+         SELECT l.*, s.depth AS scope_depth\n\
+         FROM links l\n\
+         JOIN _ctx_scopes s ON s.scope_id = l.scope_id\n\
+         LEFT JOIN tombstones tl ON tl.target_id = l.id\n\
+         LEFT JOIN tombstones ts ON ts.target_id = l.src_id\n\
+         LEFT JOIN tombstones td ON td.target_id = l.dst_id\n\
+         WHERE tl.target_id IS NULL\n\
+           AND ts.target_id IS NULL\n\
+           AND td.target_id IS NULL\n\
+           AND l.trust_tier != 'tainted'\n\
+           AND (\n\
+             (l.src_id NOT LIKE 'it_%' AND l.src_id NOT LIKE 'ev_%')\n\
+             OR EXISTS (SELECT 1 FROM _cz_it_{nonce} vi WHERE vi.id = l.src_id)\n\
+             OR EXISTS (SELECT 1 FROM _cz_ev_{nonce} ve WHERE ve.id = l.src_id)\n\
+           )\n\
+           AND (\n\
+             (l.dst_id NOT LIKE 'it_%' AND l.dst_id NOT LIKE 'ev_%')\n\
+             OR EXISTS (SELECT 1 FROM _cz_it_{nonce} vi WHERE vi.id = l.dst_id)\n\
+             OR EXISTS (SELECT 1 FROM _cz_ev_{nonce} ve WHERE ve.id = l.dst_id)\n\
+           )\n\
+           AND NOT EXISTS (\n\
+             SELECT 1 FROM links l2\n\
+             JOIN _ctx_scopes s2 ON s2.scope_id = l2.scope_id\n\
+             LEFT JOIN tombstones tl2 ON tl2.target_id = l2.id\n\
+             WHERE l2.id != l.id\n\
+               AND tl2.target_id IS NULL\n\
+               AND l2.trust_tier != 'tainted'\n\
+               AND l2.src_id = l.src_id AND l2.rel = l.rel AND l2.dst_id = l.dst_id\n\
+               AND s2.depth < s.depth\n\
+               AND (l2.trust_tier = 'trusted' OR l.trust_tier != 'trusted')\n\
+           );\n\n\
+         CREATE TEMP VIEW scoped_links AS\nSELECT * FROM _cz_lk_{nonce};"
     )
 }
 
@@ -107,9 +211,13 @@ pub(crate) struct WriterVisibility<'t> {
 
 impl<'t> WriterVisibility<'t> {
     /// Bind `resolved_scopes` into the writer-side scope-depth table (replacing any previous binding).
+    ///
+    /// Item verdicts use the default current-truth filter at `now_ms`, exactly like a default
+    /// read handle opened at the same instant (`STO-11`).
     pub(crate) fn bind(
         tx: &'t Transaction<'_>,
         resolved_scopes: &[(ScopeId, usize)],
+        now_ms: EpochMs,
     ) -> Result<Self, KernelError> {
         let t = WRITER_SCOPES.0;
         tx.execute_batch(&format!(
@@ -136,7 +244,7 @@ impl<'t> WriterVisibility<'t> {
             ))?,
             item_stmt: conn.prepare(&format!(
                 "SELECT v.pinned FROM ({}) v WHERE v.id = ?1",
-                visible_items_select(WRITER_SCOPES)
+                visible_items_select(WRITER_SCOPES, ItemTemporalFilter::Current { now_ms })
             ))?,
         })
     }
@@ -281,6 +389,7 @@ impl SandboxedReadHandle {
     fn finalize_with_scopes(
         conn: Connection,
         resolved_scopes: &[(ScopeId, usize)],
+        temporal: ItemTemporalFilter,
         entropy: &dyn Entropy,
         with_search_vocab: bool,
     ) -> Result<Self, KernelError> {
@@ -305,8 +414,8 @@ impl SandboxedReadHandle {
             }
         }
 
-        let views_sql = scoped_views_sql(&nonce);
-        conn.execute_batch(&views_sql)?;
+        conn.execute_batch(&scoped_views_sql(&nonce, temporal))?;
+        conn.execute_batch(&scoped_links_sql(&nonce))?;
         // Search-only TEMP `fts5vocab` tables (`SRC-06`); no other handle ever has them.
         let vocab = if with_search_vocab {
             Some(SearchVocab::create(&conn, &nonce)?)
@@ -324,11 +433,12 @@ impl SandboxedReadHandle {
     pub(crate) fn open(
         db_path: &Path,
         resolved_scopes: &[(ScopeId, usize)],
+        temporal: ItemTemporalFilter,
         busy_timeout_ms: u32,
         entropy: &dyn Entropy,
     ) -> Result<Self, KernelError> {
         let conn = Self::open_base(db_path, busy_timeout_ms)?;
-        Self::finalize_with_scopes(conn, resolved_scopes, entropy, false)
+        Self::finalize_with_scopes(conn, resolved_scopes, temporal, entropy, false)
     }
 
     /// Resolve `scope_chain` against `binding` (`CON-08`, `STO-06`) on a fresh `SBX-01` read-only
@@ -349,12 +459,13 @@ impl SandboxedReadHandle {
         db_path: &Path,
         scope_chain: &ScopeChainRequest,
         binding: &ScopeChainRequest,
+        temporal: ItemTemporalFilter,
         busy_timeout_ms: u32,
         entropy: &dyn Entropy,
     ) -> Result<(Self, Vec<(ScopeId, usize)>), KernelError> {
         let conn = Self::open_base(db_path, busy_timeout_ms)?;
         let resolved = resolve_and_validate_narrowing(&conn, scope_chain, binding)?;
-        let handle = Self::finalize_with_scopes(conn, &resolved, entropy, false)?;
+        let handle = Self::finalize_with_scopes(conn, &resolved, temporal, entropy, false)?;
         Ok((handle, resolved))
     }
 
@@ -364,12 +475,13 @@ impl SandboxedReadHandle {
         db_path: &Path,
         scope_chain: &ScopeChainRequest,
         binding: &ScopeChainRequest,
+        temporal: ItemTemporalFilter,
         busy_timeout_ms: u32,
         entropy: &dyn Entropy,
     ) -> Result<(Self, Vec<(ScopeId, usize)>), KernelError> {
         let conn = Self::open_base(db_path, busy_timeout_ms)?;
         let resolved = resolve_and_validate_narrowing(&conn, scope_chain, binding)?;
-        let handle = Self::finalize_with_scopes(conn, &resolved, entropy, true)?;
+        let handle = Self::finalize_with_scopes(conn, &resolved, temporal, entropy, true)?;
         Ok((handle, resolved))
     }
 
@@ -526,27 +638,40 @@ pub(crate) const ALLOWED_SQL_FUNCS: &[&str] = &[
 const ALLOWED_TABLE_VALUED_FUNCS: &[&str] = &["json_each", "json_tree"];
 
 /// Public scoped views caller SQL may name directly (`SBX-02`, `temp` schema).
-const PUBLIC_SCOPED_VIEWS: &[&str] = &["scoped_events", "scoped_items"];
+const PUBLIC_SCOPED_VIEWS: &[&str] = &["scoped_events", "scoped_items", "scoped_links"];
 
-/// Base tables a private nonce view may read (`SBX-02`, `main` schema).
+/// Base tables the private Event / Item nonce views may read (`SBX-02`, `main` schema).
 const PRIVATE_VIEW_BASE_TABLES: &[&str] = &["events", "items", "tombstones"];
+
+/// Base tables the private Link nonce view may read (`SBX-02`, `M4b`, `main` schema).
+const PRIVATE_LINK_VIEW_BASE_TABLES: &[&str] = &["links", "tombstones"];
 
 fn eq_any(name: &str, candidates: &[&str]) -> bool {
     candidates.iter().any(|c| c.eq_ignore_ascii_case(name))
 }
 
+/// The private nonce view names of one armed handle (`SBX-02`).
+struct PrivateViews {
+    /// `_cz_ev_<nonce>`.
+    ev: String,
+    /// `_cz_it_<nonce>`.
+    it: String,
+    /// `_cz_lk_<nonce>` (`M4b`).
+    lk: String,
+}
+
 /// The `SBX-02` default-deny truth table for one authorizer callback.
 ///
-/// `v_ev` / `v_it` are the private `_cz_ev_<nonce>` / `_cz_it_<nonce>` view names. Base tables and
-/// `_ctx_scopes` are readable only when the innermost accessor is one of those private views, which
-/// defeats CTE masquerading (`RT-03`): a caller CTE named `scoped_events` is reported as the
-/// accessor, never the nonce view.
-fn authorize_query_sql(ctx: &AuthContext<'_>, v_ev: &str, v_it: &str) -> Authorization {
+/// Base tables and `_ctx_scopes` are readable only when the innermost accessor is one of the
+/// private nonce views, which defeats CTE masquerading (`RT-03`): a caller CTE named
+/// `scoped_events` / `scoped_links` is reported as the accessor, never the nonce view. Every
+/// other relation (`item_utility`, `traces`, FTS tables, `sqlite_master`, ...) is denied.
+fn authorize_query_sql(ctx: &AuthContext<'_>, views: &PrivateViews) -> Authorization {
     let allowed = match ctx.action {
         AuthAction::Select => true,
         AuthAction::Function { function_name } => eq_any(function_name, ALLOWED_SQL_FUNCS),
         AuthAction::Read { table_name, .. } => {
-            authorize_read(ctx.database_name, table_name, ctx.accessor, v_ev, v_it)
+            authorize_read(ctx.database_name, table_name, ctx.accessor, views)
         }
         _ => false,
     };
@@ -561,25 +686,29 @@ fn authorize_read(
     database: Option<&str>,
     table: &str,
     accessor: Option<&str>,
-    v_ev: &str,
-    v_it: &str,
+    views: &PrivateViews,
 ) -> bool {
     let Some(db) = database else {
         // A table-valued function whose columns are never referenced (`count(*)`) is reported
         // with no schema name (verified on SQLite 3.54.1).
         return eq_any(table, ALLOWED_TABLE_VALUED_FUNCS);
     };
-    let from_private_view = accessor
-        .is_some_and(|acc| acc.eq_ignore_ascii_case(v_ev) || acc.eq_ignore_ascii_case(v_it));
+    let accessed_by = |names: &[&str]| accessor.is_some_and(|acc| eq_any(acc, names));
+    let from_item_or_event_view = accessed_by(&[&views.ev, &views.it]);
+    let from_link_view = accessed_by(&[&views.lk]);
     if db.eq_ignore_ascii_case("temp") {
         eq_any(table, PUBLIC_SCOPED_VIEWS)
-            || (table.eq_ignore_ascii_case(v_ev)
-                && accessor.is_some_and(|acc| acc.eq_ignore_ascii_case("scoped_events")))
-            || (table.eq_ignore_ascii_case(v_it)
-                && accessor.is_some_and(|acc| acc.eq_ignore_ascii_case("scoped_items")))
-            || (table.eq_ignore_ascii_case(READ_SCOPES.0) && from_private_view)
+            // Endpoint visibility subqueries of `_cz_lk_<nonce>` read the Event / Item views.
+            || (table.eq_ignore_ascii_case(&views.ev)
+                && accessed_by(&["scoped_events", &views.lk]))
+            || (table.eq_ignore_ascii_case(&views.it)
+                && accessed_by(&["scoped_items", &views.lk]))
+            || (table.eq_ignore_ascii_case(&views.lk) && accessed_by(&["scoped_links"]))
+            || (table.eq_ignore_ascii_case(READ_SCOPES.0)
+                && (from_item_or_event_view || from_link_view))
     } else if db.eq_ignore_ascii_case("main") {
-        (eq_any(table, PRIVATE_VIEW_BASE_TABLES) && from_private_view)
+        (eq_any(table, PRIVATE_VIEW_BASE_TABLES) && from_item_or_event_view)
+            || (eq_any(table, PRIVATE_LINK_VIEW_BASE_TABLES) && from_link_view)
             || eq_any(table, ALLOWED_TABLE_VALUED_FUNCS)
     } else {
         false
@@ -611,10 +740,13 @@ impl SandboxedReadHandle {
             vocab.is_none(),
             "query_sql sandbox must never attach fts5vocab tables"
         );
-        let v_ev = format!("_cz_ev_{nonce}");
-        let v_it = format!("_cz_it_{nonce}");
+        let views = PrivateViews {
+            ev: format!("_cz_ev_{nonce}"),
+            it: format!("_cz_it_{nonce}"),
+            lk: format!("_cz_lk_{nonce}"),
+        };
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
-            authorize_query_sql(&ctx, &v_ev, &v_it)
+            authorize_query_sql(&ctx, &views)
         }))?;
         let start_ms = monotonic();
         conn.progress_handler(
@@ -808,6 +940,9 @@ mod tests {
              CREATE TEMP VIEW scoped_items AS\n\
              SELECT * FROM _cz_it_{nonce};"
         );
-        assert_eq!(scoped_views_sql(nonce), v3);
+        assert_eq!(
+            scoped_views_sql(nonce, ItemTemporalFilter::IncludeHistorical),
+            v3
+        );
     }
 }

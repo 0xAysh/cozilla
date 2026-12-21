@@ -4,11 +4,11 @@ use rusqlite::params;
 use serde_json::Value;
 
 use crate::error::KernelError;
-use crate::items::row_to_item_record;
 use crate::sandbox::{SandboxedReadHandle, TrustedSql};
 use crate::types::{
-    AuthorId, ChannelName, DiffReport, EpochMs, EventId, EventRecord, ForgetMode, LamportTs,
-    ScopeId, SessionId, TombstoneRecord, TombstoneTarget, TrustTier,
+    AuthorId, ChannelName, DiffReport, EpochMs, EventId, EventRecord, ForgetMode, ItemId,
+    ItemRecord, ItemStatus, LamportTs, ScopeId, SessionId, TombstoneRecord, TombstoneTarget,
+    TrustTier,
 };
 use crate::verify_invariant;
 
@@ -36,7 +36,7 @@ pub(crate) fn compute_diff(
         let mut stmt = handle.prepare_trusted(TrustedSql(
             "SELECT id, scope_id, kind, pinned, status, trust_tier, root_id,
                     title, body, tags, supersedes_id, corrects_id, source_ids,
-                    meta_json, updated_at
+                    meta_json, updated_at, valid_from, valid_to
              FROM scoped_items
              WHERE updated_at >= ?1
              ORDER BY scope_depth ASC, updated_at DESC, id ASC",
@@ -151,6 +151,58 @@ pub(crate) fn row_to_event_record(
             meta,
             event_time: EpochMs(event_time),
             ingested_at: EpochMs(ingested_at),
+        })
+    })())
+}
+
+/// Decode one `items` row projected as `id, scope_id, kind, pinned, status, trust_tier, root_id,
+/// title, body, tags, supersedes_id, corrects_id, source_ids, meta_json, updated_at, valid_from,
+/// valid_to` (columns `0..=16`). Undecodable `meta_json` (e.g. deeper than serde_json's recursion limit,
+/// written by a store older than the ingress depth bound) degrades to `Value::Null` rather than
+/// failing the read: one bad row must not make a whole scope's Zone 1 uncompilable. Callers that
+/// rewrite `meta` (`approve_item`) normalize a non-object back to `{}`.
+pub(crate) fn row_to_item_record(
+    row: &rusqlite::Row<'_>,
+) -> rusqlite::Result<Result<ItemRecord, KernelError>> {
+    let id_raw: String = row.get(0)?;
+    let scope_raw: String = row.get(1)?;
+    let kind: String = row.get(2)?;
+    let pinned_int: i64 = row.get(3)?;
+    let status_raw: String = row.get(4)?;
+    let trust_raw: String = row.get(5)?;
+    let root_id: String = row.get(6)?;
+    let title: String = row.get(7)?;
+    let body: String = row.get(8)?;
+    let tags: String = row.get(9)?;
+    let supersedes_raw: Option<String> = row.get(10)?;
+    let corrects_raw: Option<String> = row.get(11)?;
+    let source_ids_raw: String = row.get(12)?;
+    let meta_raw: String = row.get(13)?;
+    let updated_at: i64 = row.get(14)?;
+    let valid_from: Option<i64> = row.get(15)?;
+    let valid_to: Option<i64> = row.get(16)?;
+
+    Ok((|| {
+        let source_ids: Vec<String> = serde_json::from_str(&source_ids_raw)?;
+        let meta: Value = serde_json::from_str(&meta_raw).unwrap_or(Value::Null);
+        Ok(ItemRecord {
+            id: ItemId::parse(id_raw)?,
+            scope_id: ScopeId::parse(scope_raw)?,
+            kind,
+            pinned: pinned_int != 0,
+            status: ItemStatus::parse_db(&status_raw)?,
+            trust_tier: TrustTier::parse_db(&trust_raw)?,
+            root_id,
+            title,
+            body,
+            tags,
+            supersedes_id: supersedes_raw.map(ItemId::parse).transpose()?,
+            corrects_id: corrects_raw.map(ItemId::parse).transpose()?,
+            source_ids,
+            meta,
+            updated_at: EpochMs(updated_at),
+            valid_from: valid_from.map(EpochMs),
+            valid_to: valid_to.map(EpochMs),
         })
     })())
 }

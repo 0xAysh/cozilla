@@ -9,10 +9,10 @@ use rusqlite::types::Value as SqlValue;
 use rusqlite::{OptionalExtension, params, params_from_iter};
 
 use crate::Kernel;
-use crate::diff::{row_to_event_record, scoped_events_sql};
+use crate::diff::{row_to_event_record, row_to_item_record, scoped_events_sql};
 use crate::error::KernelError;
-use crate::items::row_to_item_record;
-use crate::sandbox::{SandboxedReadHandle, TrustedSql};
+use crate::kernel::validate_as_of;
+use crate::sandbox::{ItemTemporalFilter, SandboxedReadHandle, TrustedSql};
 use crate::scopes::scope_chain_hash;
 use crate::seams::{Clock, Entropy, WorkspaceFs};
 use crate::search::filter_visible_source_ids;
@@ -47,7 +47,7 @@ const SQL_EVENTS_BY_IDS: &str = scoped_events_sql!(
 /// `?1` kind (nullable), `?2` pinned (nullable), `?3` limit, `?4..=?6` keyset cursor `(depth, updated_at, id)` (all NULL = first page).
 const SQL_LIST_ITEMS: &str = "SELECT id, scope_id, kind, pinned, status, trust_tier, root_id,
         title, body, tags, supersedes_id, corrects_id, source_ids,
-        meta_json, updated_at, scope_depth
+        meta_json, updated_at, valid_from, valid_to, scope_depth
  FROM scoped_items
  WHERE (?1 IS NULL OR kind = ?1) AND (?2 IS NULL OR pinned = ?2)
    AND (?4 IS NULL OR scope_depth > ?4
@@ -264,7 +264,14 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         if let Some(kind) = &req.kind {
             validate_kind(kind)?;
         }
-        let (handle, _resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        validate_as_of(req.as_of)?;
+        let temporal = ItemTemporalFilter::for_request(
+            req.as_of,
+            req.include_historical,
+            self.clock().now_ms(),
+        );
+        let (handle, _resolved) =
+            self.open_read_handle_at(&req.scope_chain, req.ctx.binding(), temporal)?;
 
         let (depth, updated_at, item_id) = match &req.cursor {
             Some(c) => (
@@ -288,7 +295,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                     updated_at,
                     item_id
                 ],
-                |row| Ok((row_to_item_record(row)?, row.get::<_, i64>(15)?)),
+                |row| Ok((row_to_item_record(row)?, row.get::<_, i64>(17)?)),
             )?;
             let mut items: Vec<(ItemRecord, i64)> = Vec::with_capacity(req.limit + 1);
             for row in rows {
@@ -433,6 +440,8 @@ mod tests {
                 anchors: Vec::new(),
                 meta: serde_json::json!({}),
                 approval: Some(HumanApproval::from_explicit_human(author, "test").unwrap()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap()
             .item

@@ -18,6 +18,7 @@ use crate::types::{
     SearchTracePayload, SessionId, SliceTracePayload, TraceCitationEntry, TraceFeedback, TraceId,
     TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
 };
+use crate::utility::{record_cited_delta_in_tx, record_feedback_delta_in_tx};
 
 const MS_PER_DAY: i64 = 86_400_000;
 const MAX_RESUME_EMITTED_IDS: usize = 64;
@@ -223,7 +224,7 @@ pub(crate) fn record_op_trace(
     let op_kind = req.payload.op_kind();
     let (emitted_ids, injected_tokens, candidates_json) = match req.payload {
         OpTracePayload::Resume(p) => {
-            revalidate_resume_ids(&tx, &resolved, &p)?;
+            revalidate_resume_ids(&tx, &resolved, &p, now_ms)?;
             let json = serde_json::to_string(&p)?;
             (p.emitted_ids, p.token_count, json)
         }
@@ -272,8 +273,9 @@ fn revalidate_resume_ids(
     tx: &Transaction<'_>,
     resolved: &[(ScopeId, usize)],
     payload: &ResumeTracePayload,
+    now_ms: EpochMs,
 ) -> Result<(), KernelError> {
-    let mut vis = WriterVisibility::bind(tx, resolved)?;
+    let mut vis = WriterVisibility::bind(tx, resolved, now_ms)?;
     let ids = payload
         .emitted_ids
         .iter()
@@ -576,18 +578,25 @@ pub(crate) fn record_turn_outcome_in_tx(
     tx: &Transaction<'_>,
     trace_id: &TraceId,
     assistant_text: &str,
+    now_ms: EpochMs,
 ) -> Result<TurnOutcomeReceipt, KernelError> {
-    let row: Option<(Option<String>, Option<String>)> = tx
+    type OutcomeRow = (Option<String>, Option<String>, Option<String>);
+    let row: Option<OutcomeRow> = tx
         .query_row(
-            "SELECT emitted_ids_json, candidates_json FROM traces WHERE trace_id = ?1",
+            "SELECT emitted_ids_json, candidates_json, cited_ids_json FROM traces
+             WHERE trace_id = ?1",
             params![trace_id.as_str()],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
         )
         .optional()?;
 
-    let Some((emitted_raw, candidates_raw)) = row else {
+    let Some((emitted_raw, candidates_raw, previous_cited_raw)) = row else {
         return Err(KernelError::TraceNotFound(trace_id.to_string()));
     };
+    let previous_cited: Vec<String> = previous_cited_raw
+        .as_deref()
+        .and_then(|s| serde_json::from_str(s).ok())
+        .unwrap_or_default();
 
     let emitted_ids: Vec<String> = emitted_raw
         .as_deref()
@@ -625,6 +634,8 @@ pub(crate) fn record_turn_outcome_in_tx(
         "UPDATE traces SET cited = ?2, cited_ids_json = ?3 WHERE trace_id = ?1",
         params![trace_id.as_str(), i64::from(cited), cited_ids_json],
     )?;
+    // TRC-02b: only newly cited Items count, so re-evaluating one Trace never double-counts.
+    record_cited_delta_in_tx(tx, &previous_cited, &cited_ids, now_ms)?;
 
     Ok(TurnOutcomeReceipt {
         trace_id: trace_id.clone(),
@@ -640,29 +651,56 @@ pub(crate) fn record_turn_outcome(
     conn: &mut Connection,
     trace_id: &TraceId,
     assistant_text: &str,
+    now_ms: EpochMs,
 ) -> Result<TurnOutcomeReceipt, KernelError> {
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let receipt = record_turn_outcome_in_tx(&tx, trace_id, assistant_text)?;
+    let receipt = record_turn_outcome_in_tx(&tx, trace_id, assistant_text, now_ms)?;
     tx.commit()?;
     Ok(receipt)
 }
 
-/// Record explicit `helped` or `hurt` feedback on a trace (`TRC-03`).
+/// Record explicit `helped` or `hurt` feedback on a trace (`TRC-03`) and move the trace's
+/// `item_utility` credit to the new verdict in the same `BEGIN IMMEDIATE` (`TRC-02b`).
 pub(crate) fn record_feedback(
-    conn: &Connection,
+    conn: &mut Connection,
     trace_id: &TraceId,
     feedback: TraceFeedback,
+    now_ms: EpochMs,
 ) -> Result<FeedbackReceipt, KernelError> {
-    let op_kind_raw: Option<String> = conn
+    type FeedbackRow = (String, Option<String>, Option<String>, Option<String>);
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let row: Option<FeedbackRow> = tx
         .query_row(
-            "UPDATE traces SET feedback = ?2 WHERE trace_id = ?1 RETURNING op_kind",
-            params![trace_id.as_str(), feedback.as_str()],
-            |r| r.get(0),
+            "SELECT op_kind, feedback, emitted_ids_json, cited_ids_json FROM traces
+             WHERE trace_id = ?1",
+            params![trace_id.as_str()],
+            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
         )
         .optional()?;
-    let Some(op_kind_raw) = op_kind_raw else {
+    let Some((op_kind_raw, previous_raw, emitted_raw, cited_raw)) = row else {
         return Err(KernelError::TraceNotFound(trace_id.to_string()));
     };
+    tx.execute(
+        "UPDATE traces SET feedback = ?2 WHERE trace_id = ?1",
+        params![trace_id.as_str(), feedback.as_str()],
+    )?;
+    let previous = previous_raw
+        .as_deref()
+        .map(TraceFeedback::parse_db)
+        .transpose()?;
+    let decode = |raw: Option<String>| -> Vec<String> {
+        raw.as_deref()
+            .and_then(|s| serde_json::from_str(s).ok())
+            .unwrap_or_default()
+    };
+    let cited = decode(cited_raw);
+    let targets = if cited.is_empty() {
+        decode(emitted_raw)
+    } else {
+        cited
+    };
+    record_feedback_delta_in_tx(&tx, &targets, previous, feedback, now_ms)?;
+    tx.commit()?;
     let op_kind = TraceOpKind::parse(&op_kind_raw)?;
     let affects_replay = op_kind == TraceOpKind::Gate;
     Ok(FeedbackReceipt {

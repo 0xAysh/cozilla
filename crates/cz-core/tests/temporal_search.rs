@@ -80,6 +80,9 @@ fn request(w: &World, query: &str) -> SearchRequest {
         until: None,
         sort_by: SearchSortOrder::Relevance,
         mmr_mode: MmrMode::Auto,
+        as_of: None,
+        include_historical: false,
+        expand_links: true,
     }
 }
 

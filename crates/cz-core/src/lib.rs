@@ -5,11 +5,14 @@ mod brand;
 mod change_log;
 mod diff;
 mod doctor;
+mod entity_mentions;
 mod error;
 mod ingest;
 mod invariants;
 mod items;
 mod kernel;
+mod links;
+mod migrations;
 mod os_adapters;
 mod query_sql;
 mod reads;
@@ -25,10 +28,14 @@ mod tokenizer;
 pub(crate) mod tombstones;
 mod traces;
 mod types;
+mod utility;
 
 // PV2-A typed recall seams + pure lexical/digest helpers for the coding vertical (`CON-06`, `PRV-04`).
 mod recall;
-pub use search::{MmrKey, compact_snippet, select_mmr_indices, validate_external_candidates};
+pub use search::{
+    MmrKey, RecallReranker, RerankCandidate, RerankScore, compact_snippet, select_mmr_indices,
+    validate_external_candidates,
+};
 pub use tokenizer::jaccard_similarity as lexical_jaccard;
 
 /// Deterministically redact secrets using the kernel's `ING-03` patterns (`CLI-02`).
@@ -68,6 +75,8 @@ pub use types::{
     TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier,
     TurnOutcomeReceipt, UnboundSessionPolicy, VerifyTracePayload, WorkspaceRoot,
 };
+// Scoped Links and Item utility counters (`M4b`, `STO-12`, `TRC-02b`).
+pub use types::{ItemUtility, LinkId, LinkInput, LinkRecord, ListLinksRequest, UpsertLinksRequest};
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
 pub use types::{ChangeLogEntry, ChangeOp, ChangeTargetKind, IndexableRecord};
 pub use types::{

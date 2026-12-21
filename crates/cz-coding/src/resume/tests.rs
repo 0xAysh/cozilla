@@ -72,6 +72,8 @@ fn save(kernel: &SimKernel, kind: &str, title: &str) -> ItemId {
             anchors: Vec::new(),
             meta: json!({}),
             approval: None,
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item

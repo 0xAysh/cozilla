@@ -1051,6 +1051,9 @@ fn mid_turn_search(kernel: &SimKernel, sid: &str) {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
 }

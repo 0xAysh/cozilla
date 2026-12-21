@@ -51,6 +51,9 @@ mod hybrid {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: false,
             external_candidates,
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         }
     }
 
@@ -1073,6 +1076,9 @@ mod scope_local_idf {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: false,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
             .hits
@@ -1233,6 +1239,9 @@ mod scope_local_idf {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: false,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
             .hits
@@ -1333,6 +1342,9 @@ mod scope_local_idf {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: false,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
             .hits;
@@ -1383,6 +1395,9 @@ mod scope_local_idf {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: false,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
             .hits;
@@ -2096,6 +2111,9 @@ mod sidecar_reads {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: false,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
             .hits;

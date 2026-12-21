@@ -140,6 +140,8 @@ pub fn item_request(ctx: &RequestContext, scope: &str, title: &str) -> SaveItemR
         anchors: Vec::new(),
         meta: serde_json::json!({}),
         approval: Some(approval()),
+        valid_from: None,
+        valid_to: None,
     }
 }
 

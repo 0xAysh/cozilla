@@ -460,6 +460,9 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         until,
         sort_by: args.sort_by,
         mmr_mode: args.mmr_mode,
+        as_of: None,
+        include_historical: false,
+        expand_links: true,
     })?;
 
     if env.as_json {
@@ -534,6 +537,7 @@ pub(crate) fn cmd_query<C: Clock, F: WorkspaceFs, E: Entropy>(
         ctx,
         scope_chain,
         sql,
+        as_of: None,
     })?;
     if env.as_json {
         write_line(env.io.stdout, &serde_json::to_string(&resp)?)?;
@@ -697,6 +701,8 @@ pub(crate) fn cmd_save<C: Clock, F: WorkspaceFs, E: Entropy>(
         anchors,
         meta: json!({}),
         approval,
+        valid_from: None,
+        valid_to: None,
     })?;
 
     if env.as_json {

@@ -9,8 +9,8 @@ use rusqlite::types::ValueRef;
 use serde_json::{Number, Value};
 
 use crate::error::KernelError;
-use crate::kernel::Kernel;
-use crate::sandbox::{QuerySqlHandle, hex_lower};
+use crate::kernel::{Kernel, validate_as_of};
+use crate::sandbox::{ItemTemporalFilter, QuerySqlHandle, hex_lower};
 use crate::seams::{Clock, Entropy, WorkspaceFs};
 use crate::traces::{self, CommitReadTraceParams, ReadTracePayload};
 use crate::types::{QuerySqlRequest, QuerySqlResponse};
@@ -64,7 +64,11 @@ pub(crate) fn run_query_sql<C: Clock, F: WorkspaceFs, E: Entropy>(
 ) -> Result<QuerySqlResponse, KernelError> {
     let start_us = kernel.clock().monotonic_us();
     validate_sql(&req.sql)?;
-    let (handle, resolved) = kernel.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+    validate_as_of(req.as_of)?;
+    // `as_of` only re-dates `scoped_items` (and the Item endpoints of `scoped_links`) (`STO-11`).
+    let temporal = ItemTemporalFilter::for_request(req.as_of, false, kernel.clock().now_ms());
+    let (handle, resolved) =
+        kernel.open_read_handle_at(&req.scope_chain, req.ctx.binding(), temporal)?;
     let monotonic = kernel.clock().monotonic_reader();
     let handle = handle.arm_for_query_sql(monotonic, QUERY_TIMEOUT_MS)?;
     let output = execute(&handle, &req.sql)?;
@@ -269,6 +273,7 @@ fn map_message(err: KernelError, f: impl Fn(&str) -> String) -> KernelError {
         KernelError::ItemNotFound(m) => KernelError::ItemNotFound(f(&m)),
         KernelError::EventNotFound(m) => KernelError::EventNotFound(f(&m)),
         KernelError::TraceNotFound(m) => KernelError::TraceNotFound(f(&m)),
+        KernelError::LinkNotFound(m) => KernelError::LinkNotFound(f(&m)),
         KernelError::ScopeCycle(m) => KernelError::ScopeCycle(f(&m)),
         KernelError::LineageCycle(m) => KernelError::LineageCycle(f(&m)),
         KernelError::PrivilegeViolation(m) => KernelError::PrivilegeViolation(f(&m)),

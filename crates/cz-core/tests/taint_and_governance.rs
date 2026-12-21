@@ -105,6 +105,8 @@ fn save_item_req(
         anchors: Vec::new(),
         meta: json!({}),
         approval: None,
+        valid_from: None,
+        valid_to: None,
     }
 }
 
@@ -131,6 +133,8 @@ fn visible_item_ids(kernel: &SimKernel, c: RequestContext, sc: ScopeChainRequest
             pinned: None,
             cursor: None,
             limit: 100,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap()
         .items
@@ -560,6 +564,9 @@ fn rt_16_minja_taint_persists_across_kernel_reopen() {
             sort_by: SearchSortOrder::Relevance,
             mmr_mode: MmrMode::Auto,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert!(search.hits.is_empty());
@@ -741,6 +748,9 @@ fn rt_23_contagious_taint_forces_trusted_channel_events_tainted() {
             sort_by: SearchSortOrder::Relevance,
             mmr_mode: MmrMode::Auto,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert!(search.hits.is_empty());

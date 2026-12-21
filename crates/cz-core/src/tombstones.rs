@@ -91,6 +91,36 @@ pub(crate) fn inspect_forget_target(
                 already_tombstoned,
             })
         }
+        TombstoneTarget::Link(link_id) => {
+            // `kind` previews the relation and `title` the edge, withheld once hidden or tainted.
+            let row: Option<(String, String, String, String, bool)> = conn
+                .query_row(
+                    "SELECT l.scope_id,
+                            CASE WHEN t.target_id IS NULL AND l.trust_tier != 'tainted' THEN l.rel ELSE '[withheld]' END,
+                            CASE WHEN t.target_id IS NULL AND l.trust_tier != 'tainted'
+                                 THEN l.src_id || ' -> ' || l.dst_id ELSE '[withheld]' END,
+                            l.trust_tier, (t.target_id IS NOT NULL)
+                     FROM links l
+                     LEFT JOIN tombstones t ON t.target_id = l.id
+                     WHERE l.id = ?1",
+                    params![link_id.as_str()],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
+                )
+                .optional()?;
+            let Some((scope_raw, kind, title, trust_raw, already_tombstoned)) = row else {
+                return Err(KernelError::LinkNotFound(link_id.to_string()));
+            };
+            Ok(ForgetTargetPreview {
+                target_id: target.clone(),
+                scope_id: ScopeId::parse(scope_raw)?,
+                kind,
+                title,
+                status: None,
+                pinned: None,
+                trust_tier: TrustTier::parse_db(&trust_raw)?,
+                already_tombstoned,
+            })
+        }
     }
 }
 
@@ -194,10 +224,11 @@ fn forget_target_inner(
                     "DELETE FROM event_resources WHERE event_id = ?1",
                     params![event_id.as_str()],
                 )?;
+                delete_incident_links(&tx, event_id.as_str())?;
                 tx.execute("INSERT INTO events_fts(events_fts) VALUES('optimize')", [])?;
             }
 
-            (ChangeTargetKind::Event, scope_id, inserted)
+            (Some(ChangeTargetKind::Event), scope_id, inserted)
         }
         TombstoneTarget::Item(item_id) => {
             let row: Option<(String, String)> = tx
@@ -241,6 +272,12 @@ fn forget_target_inner(
                      WHERE id = ?1",
                     params![item_id.as_str(), new_status, now_ms.0],
                 )?;
+                // The purged row stays for lineage, so `ON DELETE CASCADE` never fires (`STO-09`).
+                tx.execute(
+                    "DELETE FROM item_utility WHERE item_id = ?1",
+                    params![item_id.as_str()],
+                )?;
+                delete_incident_links(&tx, item_id.as_str())?;
                 tx.execute("INSERT INTO items_fts(items_fts) VALUES('optimize')", [])?;
             } else {
                 tx.execute(
@@ -249,7 +286,36 @@ fn forget_target_inner(
                 )?;
             }
 
-            (ChangeTargetKind::Item, scope_id, inserted)
+            (Some(ChangeTargetKind::Item), scope_id, inserted)
+        }
+        TombstoneTarget::Link(link_id) => {
+            let scope: Option<String> = tx
+                .query_row(
+                    "SELECT scope_id FROM links WHERE id = ?1",
+                    params![link_id.as_str()],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            let Some(scope_id) = scope else {
+                return Err(KernelError::LinkNotFound(link_id.to_string()));
+            };
+            let inserted = tx.execute(
+                "INSERT INTO tombstones(target_id, deleted_at, reason) VALUES (?1, ?2, ?3)
+                 ON CONFLICT(target_id) DO NOTHING",
+                params![link_id.as_str(), now_ms.0, reason],
+            )?;
+            if mode == ForgetMode::Purge {
+                // Scrub the edge in place (keeping `id` / `scope_id`, like Events and Items) so a
+                // purge retried after a busy checkpoint still finds its target.
+                tx.execute(
+                    "UPDATE links SET src_id = '', rel = '-', dst_id = '', weight = 1.0,
+                                      meta_json = '{}'
+                     WHERE id = ?1",
+                    params![link_id.as_str()],
+                )?;
+            }
+            // Links enter a durable delta cursor only with `link_change_log` (`v8`, `M5b`).
+            (None, scope_id, inserted)
         }
     };
 
@@ -258,7 +324,7 @@ fn forget_target_inner(
         ForgetMode::Hide => Some(ChangeOp::Tombstone),
         ForgetMode::Purge => Some(ChangeOp::Purge),
     };
-    if let Some(op) = change_op {
+    if let (Some(op), Some(target_kind)) = (change_op, target_kind) {
         change_log::append(
             &tx,
             target_kind,
@@ -336,6 +402,18 @@ fn forget_target_inner(
         reason: stored_reason,
         purge_audit_event_id: audit_id,
     })
+}
+
+/// `STO-09` / `STO-12`: physically delete every edge whose `src_id` or `dst_id` is a purged target.
+fn delete_incident_links(
+    tx: &rusqlite::Transaction<'_>,
+    target_id: &str,
+) -> Result<(), KernelError> {
+    tx.execute(
+        "DELETE FROM links WHERE src_id = ?1 OR dst_id = ?1",
+        params![target_id],
+    )?;
+    Ok(())
 }
 
 /// Return the subset of `ids` that already have a row in `tombstones` inside the active write transaction.

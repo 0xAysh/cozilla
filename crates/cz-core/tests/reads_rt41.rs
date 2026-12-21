@@ -255,6 +255,8 @@ fn rt41_scope_widening_fails_with_privilege_violation_even_for_empty_inputs() {
             pinned: None,
             cursor: None,
             limit: 10,
+            as_of: None,
+            include_historical: false,
         });
         assert!(is_privilege_violation(&items), "list_items: {items:?}");
 
@@ -305,6 +307,8 @@ fn rt41_limits_are_enforced_as_invalid_input() {
             pinned: None,
             cursor: None,
             limit: bad,
+            as_of: None,
+            include_historical: false,
         });
         assert!(matches!(r, Err(KernelError::InvalidInput(_))), "{r:?}");
     }
@@ -315,6 +319,8 @@ fn rt41_limits_are_enforced_as_invalid_input() {
         pinned: None,
         cursor: None,
         limit: 500,
+        as_of: None,
+        include_historical: false,
     });
     assert!(ok.is_ok());
 }
@@ -836,6 +842,8 @@ fn rt41_list_items_hides_unseen_internal_source_ids_but_keeps_external_reference
             pinned: Some(true),
             cursor: None,
             limit: 10,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap();
     assert_eq!(page.items.len(), 1);
@@ -887,6 +895,8 @@ fn rt41_list_items_keyset_pages_over_500_pins_in_zone1_order() {
                 pinned: Some(true),
                 cursor,
                 limit,
+                as_of: None,
+                include_historical: false,
             })
             .unwrap()
     };
@@ -1016,6 +1026,8 @@ fn save_with_meta(
         anchors: Vec::new(),
         meta,
         approval: Some(approval()),
+        valid_from: None,
+        valid_to: None,
     })
 }
 
@@ -1043,6 +1055,8 @@ fn rt41_save_item_accepts_meta_up_to_the_serde_json_round_trip_limit() {
             pinned: Some(true),
             cursor: None,
             limit: 10,
+            as_of: None,
+            include_historical: false,
         })
         .unwrap();
     let stored = page.items.iter().find(|i| i.id == at_limit).unwrap();
@@ -1191,6 +1205,8 @@ fn rt41_list_items_tolerates_stored_meta_that_cannot_be_decoded() {
             pinned: Some(true),
             cursor: None,
             limit: 10,
+            as_of: None,
+            include_historical: false,
         })
         .expect("one undecodable meta must not fail the scoped read");
     let by_id: BTreeMap<_, _> = page.items.iter().map(|i| (i.id.clone(), i)).collect();

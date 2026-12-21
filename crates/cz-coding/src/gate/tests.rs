@@ -391,6 +391,8 @@ fn save(
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item
@@ -754,6 +756,9 @@ fn mcp_search(kernel: &SimKernel, session: &str) {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
 }

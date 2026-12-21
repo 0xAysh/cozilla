@@ -23,6 +23,7 @@ use crate::types::{
     ScopeChainRequest, ScopeId, SessionId, Sha256Hex, TraceOpKind, WarmZone1State,
     Zone1CommitUpdate, Zone1Status,
 };
+use crate::utility::record_shown_in_tx;
 
 /// Short commit `busy_timeout` so writer contention never stalls a prompt (`<50 ms` Gate, `RT-36`).
 const COMMIT_BUSY_TIMEOUT_MS: u32 = 25;
@@ -90,7 +91,9 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             )));
         }
         validate_external_candidates(&req.external_candidates)?;
-        let (handle, resolved) = self.open_search_handle(&req.scope_chain, req.ctx.binding())?;
+        // The Gate recalls current truth only (`STO-11` default; v3 parity for undated Items).
+        let (handle, resolved) =
+            self.open_search_handle(&req.scope_chain, req.ctx.binding(), self.current_truth())?;
         let exclude_session_id = if req.exclude_caller_session_events {
             req.ctx.session_id()
         } else {
@@ -111,6 +114,10 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                     external_candidates: &req.external_candidates,
                     since: None,
                     until: None,
+                    // The Gate stays on the `v3` retrieval path (`VER-05`, `TRC-03` parity).
+                    expand_links: false,
+                    // No reranker ever rescores Gate candidates (`SRC-05b`).
+                    lexical_exact_floor: true,
                 },
             )
         })?;
@@ -145,7 +152,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resolved = resolve_and_validate_narrowing(&tx, &req.scope_chain, req.ctx.binding())?;
 
-        let mut vis = WriterVisibility::bind(&tx, &resolved)?;
+        let mut vis = WriterVisibility::bind(&tx, &resolved, self.clock().now_ms())?;
         revalidate_pins(&mut vis, req.update.pinned_ids.iter())?;
         vis.release()?;
 
@@ -175,7 +182,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .transaction_with_behavior(TransactionBehavior::Immediate)?;
         let resolved = resolve_and_validate_narrowing(&tx, &req.scope_chain, req.ctx.binding())?;
 
-        let mut vis = WriterVisibility::bind(&tx, &resolved)?;
+        let mut vis = WriterVisibility::bind(&tx, &resolved, now_ms)?;
         revalidate_recall(&mut vis, &req)?;
         vis.release()?;
 
@@ -209,6 +216,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             self.clock(),
             self.entropy(),
         )?;
+        // TRC-02b: every emitted Item was shown once more, atomically with the Gate Trace.
+        record_shown_in_tx(&tx, &req.emitted_ids, now_ms)?;
         let turn_id = if let Some(sid) = req.ctx.session_id() {
             let turn_id = req
                 .turn_id
@@ -523,6 +532,7 @@ mod tests {
 
     use super::*;
     use crate::os_adapters::{OsClock, OsEntropy, OsWorkspaceFs};
+    use crate::sandbox::ItemTemporalFilter;
     use crate::types::{
         AuthorId, ChannelName, GateCandidatesPayload, KernelConfig, TokenCount,
         TraceCandidateSummary,
@@ -586,7 +596,12 @@ mod tests {
         /// `(earlier item selector, true = supersedes / false = corrects)`.
         link: Option<(usize, bool)>,
         tombstoned: bool,
+        /// Bi-Temporal `valid_to` around [`VALIDITY_NOW`] (`STO-11`): before, at, or after it.
+        valid_to: Option<i64>,
     }
+
+    /// The `now_ms` both sides of the parity check use for the default current-truth filter.
+    const VALIDITY_NOW: i64 = 100;
 
     fn event_spec() -> impl Strategy<Value = EventSpec> {
         (
@@ -611,15 +626,17 @@ mod tests {
             any::<bool>(),
             proptest::option::weighted(0.5, (0..64usize, any::<bool>())),
             proptest::bool::weighted(0.2),
+            proptest::option::weighted(0.3, prop_oneof![Just(50i64), Just(100), Just(150)]),
         )
             .prop_map(
-                |(scope, trust, status, pinned, link, tombstoned)| ItemSpec {
+                |(scope, trust, status, pinned, link, tombstoned, valid_to)| ItemSpec {
                     scope,
                     trust,
                     status,
                     pinned,
                     link,
                     tombstoned,
+                    valid_to,
                 },
             )
     }
@@ -669,8 +686,8 @@ mod tests {
             };
             conn.execute(
                 "INSERT INTO items(id, scope_id, kind, pinned, status, trust_tier, root_id, title,
-                                   body, supersedes_id, corrects_id, updated_at)
-                 VALUES (?1, ?2, 'rule', ?3, ?4, ?5, ?1, 'title', 'body', ?6, ?7, 1)",
+                                   body, supersedes_id, corrects_id, updated_at, valid_to)
+                 VALUES (?1, ?2, 'rule', ?3, ?4, ?5, ?1, 'title', 'body', ?6, ?7, 1, ?8)",
                 params![
                     id,
                     SCOPES[it.scope].0,
@@ -678,7 +695,8 @@ mod tests {
                     STATUS[it.status],
                     TRUST[it.trust],
                     supersedes,
-                    corrects
+                    corrects,
+                    it.valid_to
                 ],
             )
             .unwrap();
@@ -697,8 +715,16 @@ mod tests {
     type Verdicts = (BTreeMap<String, Option<String>>, BTreeMap<String, bool>);
 
     fn read_side(kernel: &OsKernel, chain: &[(ScopeId, usize)]) -> Verdicts {
-        let handle =
-            SandboxedReadHandle::open(&kernel.config().db_path, chain, 1_000, &OsEntropy).unwrap();
+        let handle = SandboxedReadHandle::open(
+            &kernel.config().db_path,
+            chain,
+            ItemTemporalFilter::Current {
+                now_ms: EpochMs(VALIDITY_NOW),
+            },
+            1_000,
+            &OsEntropy,
+        )
+        .unwrap();
         let mut events = BTreeMap::new();
         let mut stmt = handle
             .prepare_trusted(TrustedSql("SELECT id, session_id FROM scoped_events"))
@@ -727,7 +753,7 @@ mod tests {
     }
 
     fn writer_side(tx: &Transaction<'_>, chain: &[(ScopeId, usize)], ids: &[String]) -> Verdicts {
-        let mut vis = WriterVisibility::bind(tx, chain).unwrap();
+        let mut vis = WriterVisibility::bind(tx, chain, EpochMs(VALIDITY_NOW)).unwrap();
         let mut events = BTreeMap::new();
         let mut items = BTreeMap::new();
         for id in ids {

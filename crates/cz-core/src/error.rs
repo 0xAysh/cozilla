@@ -29,6 +29,10 @@ pub enum KernelError {
     #[error("trace not found: {0}")]
     TraceNotFound(String),
 
+    /// Referenced scoped Link does not exist (`M4b`).
+    #[error("link not found: {0}")]
+    LinkNotFound(String),
+
     /// Scope hierarchy cycle or max depth exceeded.
     #[error("scope cycle detected: {0}")]
     ScopeCycle(String),
@@ -83,7 +87,8 @@ impl KernelError {
             Self::ScopeNotFound(_)
             | Self::ItemNotFound(_)
             | Self::EventNotFound(_)
-            | Self::TraceNotFound(_) => "ERR_NOT_FOUND",
+            | Self::TraceNotFound(_)
+            | Self::LinkNotFound(_) => "ERR_NOT_FOUND",
             Self::ScopeCycle(_) | Self::LineageCycle(_) => "ERR_CYCLE_DETECTED",
             Self::PrivilegeViolation(_) => "ERR_PRIVILEGE_VIOLATION",
             Self::Unauthorized(_) => "ERR_UNAUTHORIZED",
@@ -104,7 +109,8 @@ impl KernelError {
             Self::ScopeNotFound(_)
             | Self::ItemNotFound(_)
             | Self::EventNotFound(_)
-            | Self::TraceNotFound(_) => 404,
+            | Self::TraceNotFound(_)
+            | Self::LinkNotFound(_) => 404,
             Self::Conflict(_) | Self::ScopeCycle(_) | Self::LineageCycle(_) => 409,
             Self::PrivilegeViolation(_) | Self::SandboxDenied(_) => 403,
             Self::Unauthorized(_) => 401,
@@ -124,7 +130,8 @@ impl KernelError {
             Self::ScopeNotFound(_)
             | Self::ItemNotFound(_)
             | Self::EventNotFound(_)
-            | Self::TraceNotFound(_) => 4,
+            | Self::TraceNotFound(_)
+            | Self::LinkNotFound(_) => 4,
             Self::Conflict(_) | Self::ScopeCycle(_) | Self::LineageCycle(_) => 5,
             Self::QueryTimeout(_) | Self::BudgetExceeded(_) => 6,
             Self::Busy(_) | Self::InvariantViolation(_) | Self::Storage(_) => 10,

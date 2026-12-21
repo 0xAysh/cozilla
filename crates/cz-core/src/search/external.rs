@@ -60,13 +60,15 @@ const EXTERNAL_ID_CHUNK: usize = 58;
 /// Revalidate external `Item` IDs through `scoped_items` with the lexical path's filters (`RT-43`, `SRC-07`).
 const EXTERNAL_ITEMS_SQL: TrustedSql = TrustedSql(
     "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
-            i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
+            i.pinned, i.tags, i.title, i.body, i.source_ids, COALESCE(i.valid_from, i.updated_at)
      FROM scoped_items i
      WHERE i.id IN (?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
        AND (?1 IS NULL OR i.kind = ?1)
        AND (?2 = 0 OR i.pinned = 0)
-       AND (?3 IS NULL OR i.updated_at >= ?3)
-       AND (?4 IS NULL OR i.updated_at <= ?4)",
+       AND (?3 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+            THEN i.updated_at >= ?3 ELSE (i.valid_to IS NULL OR i.valid_to >= ?3) END)
+       AND (?4 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+            THEN i.updated_at <= ?4 ELSE (i.valid_from IS NULL OR i.valid_from <= ?4) END)",
 );
 
 /// Revalidate external `Event` IDs through `scoped_events` with the lexical path's filters (`RT-43`, `SRC-07`).
@@ -155,19 +157,39 @@ pub(super) fn revalidate_external_candidates<'c>(
     if opts.external_candidates.is_empty() {
         return Ok(Vec::new());
     }
-    let mut by_id: BTreeMap<&str, &'c ExternalCandidate> = BTreeMap::new();
+    let by_id: BTreeMap<&str, &'c ExternalCandidate> = opts
+        .external_candidates
+        .iter()
+        .map(|cand| (cand.id.as_str(), cand))
+        .collect();
+    let ids = opts.external_candidates.iter().map(|cand| cand.id.as_str());
+    let rows = fetch_visible_rows(handle, opts, ids)?;
+    Ok(rows
+        .into_iter()
+        .filter_map(|raw| {
+            let cand = by_id.get(raw.id.as_str()).copied()?;
+            Some((raw, cand))
+        })
+        .collect())
+}
+
+/// Re-read `ids` ONLY through `scoped_items` / `scoped_events` with every lexical-path filter
+/// (`include_*`, `kind`, Pin exclusion, caller Session, `since` / `until`), chunked under the bind
+/// cap (`SRC-05`, `SRC-08a`, `RT-43`, `RT-47`). IDs that are malformed, invisible, or filtered
+/// out are simply absent from the result: callers can never observe why.
+pub(super) fn fetch_visible_rows<'i>(
+    handle: &SandboxedReadHandle,
+    opts: &RetrieveOptions<'_>,
+    ids: impl IntoIterator<Item = &'i str>,
+) -> Result<Vec<RawCandidate>, KernelError> {
     let mut event_ids: Vec<&str> = Vec::new();
     let mut item_ids: Vec<&str> = Vec::new();
-    for cand in opts.external_candidates {
-        let id = cand.id.as_str();
+    for id in ids {
         if opts.include_events && EventId::parse(id).is_ok() {
             event_ids.push(id);
         } else if opts.include_items && ItemId::parse(id).is_ok() {
             item_ids.push(id);
-        } else {
-            continue;
         }
-        by_id.insert(id, cand);
     }
 
     let mut rows: Vec<RawCandidate> = Vec::new();
@@ -209,14 +231,7 @@ pub(super) fn revalidate_external_candidates<'c>(
             }
         }
     }
-
-    Ok(rows
-        .into_iter()
-        .filter_map(|raw| {
-            let cand = by_id.get(raw.id.as_str()).copied()?;
-            Some((raw, cand))
-        })
-        .collect())
+    Ok(rows)
 }
 
 /// `[?1, ?2, ?3, ?4, ids..., NULL padding]` for one revalidation chunk (`NULL` never matches `IN`).

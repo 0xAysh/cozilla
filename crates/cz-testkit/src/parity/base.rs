@@ -910,6 +910,9 @@ pub(super) fn run(entry: &dyn CodingEntry) -> Value {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: false,
         })
         .unwrap();
     assert_eq!(over_search.hits.len(), 20, "search must surface every pin");
@@ -951,6 +954,9 @@ pub(super) fn run(entry: &dyn CodingEntry) -> Value {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: false,
         })
         .unwrap();
     tick(kernel);

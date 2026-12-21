@@ -2406,6 +2406,8 @@ fn prompt_id_acts_as_turn_id_so_delayed_stop_dedups_a_without_touching_b() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval.clone()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item
@@ -2427,6 +2429,8 @@ fn prompt_id_acts_as_turn_id_so_delayed_stop_dedups_a_without_touching_b() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item
@@ -2673,6 +2677,8 @@ fn catchup_skips_current_turn_on_same_prompt_id_retry_and_preserves_stop_attribu
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item
@@ -2987,6 +2993,8 @@ fn manual_catchup_leaves_live_inflight_turn_open_for_subsequent_stop() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap()
         .item

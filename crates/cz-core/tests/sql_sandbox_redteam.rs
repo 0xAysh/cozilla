@@ -276,6 +276,7 @@ impl<C: Clock, E: Entropy> World<C, E> {
             ctx,
             scope_chain,
             sql: sql.to_owned(),
+            as_of: None,
         })
     }
 

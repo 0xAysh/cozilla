@@ -4,11 +4,13 @@ mod change_log;
 mod config;
 mod context;
 mod ids;
+mod links;
 mod ops;
 mod reads;
 mod recall;
 mod records;
 mod trace;
+mod utility;
 
 pub use change_log::{ChangeLogEntry, ChangeOp, ChangeTargetKind, IndexableRecord};
 pub(crate) use config::MAX_ECHO_MARKERS;
@@ -20,11 +22,12 @@ pub use context::{
     ForgetMode, HumanApproval, RequestContext, ScopeChainRequest, TombstoneTarget, TrustTier,
     UnboundSessionPolicy,
 };
-pub(crate) use ids::validate_kind;
 pub use ids::{
-    AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, ResourceKey, ScopeId,
-    SessionId, Sha256Hex, TokenCount, TraceId, WorkspaceRoot,
+    AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, LinkId, ResourceKey,
+    ScopeId, SessionId, Sha256Hex, TokenCount, TraceId, WorkspaceRoot,
 };
+pub(crate) use ids::{encode_ulid, validate_kind};
+pub use links::{LinkInput, LinkRecord, ListLinksRequest, UpsertLinksRequest};
 pub use ops::{
     AnchorCacheWrite, AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, ExternalCandidate,
     FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest,
@@ -54,3 +57,4 @@ pub(crate) use trace::{
     QueryTracePayload, SaveKindClass, SaveTracePayload, SearchTraceCandidate, SearchTracePayload,
     SliceTracePayload, TraceCitationEntry,
 };
+pub use utility::ItemUtility;

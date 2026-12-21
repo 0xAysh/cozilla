@@ -11,17 +11,15 @@ use crate::doctor;
 use crate::error::KernelError;
 use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
-use crate::os_adapters::{
-    ensure_backup_target_safe, ensure_db_parent_dir, pre_migration_backup_path,
-    publish_migration_backup, remove_file_best_effort, temp_backup_path,
-};
+use crate::migrations;
+use crate::os_adapters::ensure_db_parent_dir;
 use crate::query_sql;
 use crate::recall::CommitBusyTimeout;
-use crate::sandbox::SandboxedReadHandle;
+use crate::sandbox::{ItemTemporalFilter, SandboxedReadHandle};
 use crate::sanitize::EchoStripper;
 use crate::scopes::{ensure_scope_in_tx, gc_ephemeral_scopes_in_tx};
 use crate::seams::{Clock, Entropy, WorkspaceFs};
-use crate::search::{self, RetrieveOptions, query_has_aggregation_cue, select_mmr};
+use crate::search::{self, RecallReranker, RetrieveOptions, query_has_aggregation_cue, select_mmr};
 use crate::sessions;
 use crate::slice;
 use crate::tokenizer::extract_citation_tokens;
@@ -41,72 +39,6 @@ use crate::types::{
 };
 use crate::verify_invariant;
 
-const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 4;
-
-/// One forward-only schema migration step (`STO-01`): `ddl`, then an optional data `backfill`
-/// given the transaction's `clock.now_ms()`, both inside the migration's `BEGIN IMMEDIATE`.
-struct Migration {
-    version: i64,
-    ddl: &'static str,
-    backfill: Option<fn(&rusqlite::Transaction<'_>, i64) -> rusqlite::Result<()>>,
-}
-
-/// Ordered forward-only schema migrations applied sequentially from `user_version` (`STO-01`).
-const MIGRATIONS: &[Migration] = &[
-    Migration {
-        version: 2,
-        ddl: "CREATE TABLE IF NOT EXISTS session_turns (
-           session_id      TEXT PRIMARY KEY CHECK (length(session_id) BETWEEN 1 AND 128),
-           turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
-           trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
-           cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
-           finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
-           updated_at      INTEGER NOT NULL
-         );
-         CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);",
-        backfill: None,
-    },
-    Migration {
-        version: 3,
-        ddl: "CREATE TABLE session_turns_v3 (
-           session_id      TEXT NOT NULL CHECK (length(session_id) BETWEEN 1 AND 128),
-           turn_id         TEXT NOT NULL CHECK (length(turn_id) BETWEEN 1 AND 128),
-           trace_ids_json  TEXT NOT NULL DEFAULT '[]' CHECK (json_valid(trace_ids_json)),
-           cursor_json     TEXT CHECK (cursor_json IS NULL OR json_valid(cursor_json)),
-           finalized       INTEGER NOT NULL DEFAULT 0 CHECK (finalized IN (0, 1)),
-           created_at      INTEGER NOT NULL,
-           updated_at      INTEGER NOT NULL,
-           PRIMARY KEY (session_id, turn_id)
-         );
-         INSERT INTO session_turns_v3(
-           session_id, turn_id, trace_ids_json, cursor_json, finalized, created_at, updated_at
-         )
-         SELECT session_id, turn_id, trace_ids_json, cursor_json, finalized, updated_at, updated_at
-         FROM session_turns;
-         DROP TABLE session_turns;
-         ALTER TABLE session_turns_v3 RENAME TO session_turns;
-         CREATE INDEX IF NOT EXISTS idx_session_turns_updated ON session_turns(updated_at);
-         CREATE INDEX IF NOT EXISTS idx_session_turns_session_active
-           ON session_turns(session_id, finalized, created_at DESC);",
-        backfill: None,
-    },
-    Migration {
-        version: 4,
-        ddl: "CREATE TABLE change_log (
-           seq         INTEGER PRIMARY KEY AUTOINCREMENT,
-           target_kind TEXT NOT NULL CHECK (target_kind IN ('event','item')),
-           target_id   TEXT NOT NULL,
-           scope_id    TEXT NOT NULL,
-           op          TEXT NOT NULL CHECK (op IN ('upsert','tombstone','purge','quarantine','retire')),
-           updated_at  INTEGER NOT NULL
-         );
-         CREATE INDEX idx_change_log_target ON change_log(target_id);",
-        backfill: Some(backfill_change_log_v4),
-    },
-];
-
-/// `v4` backfill: one `upsert` per existing Event, then per Item, in `rowid` order (`STO-10`).
 /// Reject a negative bound or `since > until` before any read (`SRC-07`).
 fn validate_search_window(
     since: Option<EpochMs>,
@@ -129,77 +61,11 @@ fn validate_search_window(
     Ok(())
 }
 
-fn backfill_change_log_v4(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> rusqlite::Result<()> {
-    tx.execute(
-        "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
-         SELECT 'event', id, scope_id, 'upsert', ?1 FROM events ORDER BY rowid ASC",
-        [now_ms],
-    )?;
-    tx.execute(
-        "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
-         SELECT 'item', id, scope_id, 'upsert', ?1 FROM items ORDER BY rowid ASC",
-        [now_ms],
-    )?;
-    Ok(())
-}
-
-/// Create `<db_path>.v<from_version>.bak` via `VACUUM INTO` before upgrading an existing store
-/// (`STO-01`). Runs outside any transaction because SQLite forbids `VACUUM INTO` inside one.
-fn snapshot_before_migration<E: Entropy>(
-    conn: &Connection,
-    db_path: &std::path::Path,
-    from_version: i64,
-    entropy: &E,
-) -> Result<(), KernelError> {
-    let Some(backup_path) = pre_migration_backup_path(db_path, from_version) else {
-        return Ok(());
-    };
-    if ensure_backup_target_safe(&backup_path)? {
-        return Ok(());
-    }
-
-    let mut nonce_bytes = [0u8; 8];
-    entropy.fill(&mut nonce_bytes);
-    let mut nonce_hex = String::with_capacity(16);
-    for byte in nonce_bytes {
-        use std::fmt::Write as _;
-        let _ = write!(nonce_hex, "{byte:02x}");
-    }
-    let temp_path = temp_backup_path(&backup_path, &nonce_hex);
-    let temp_str = temp_path.to_str().ok_or_else(|| {
-        KernelError::Storage(format!(
-            "migration backup path is not valid UTF-8: {}",
-            temp_path.display()
-        ))
-    })?;
-
-    if let Err(err) = conn.execute("VACUUM INTO ?1", [temp_str]) {
-        remove_file_best_effort(&temp_path);
-        return Err(KernelError::Storage(format!(
-            "failed to create pre-migration backup {}: {err}",
-            backup_path.display()
-        )));
-    }
-
-    // Confirm a concurrent opener did not finish migrating right before VACUUM INTO ran.
-    let snap_ver = Connection::open_with_flags(
-        &temp_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .and_then(|snap| snap.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
-    match snap_ver {
-        Ok(ver) if ver == from_version => publish_migration_backup(&temp_path, &backup_path),
-        Ok(_) => {
-            remove_file_best_effort(&temp_path);
-            Ok(())
-        }
-        Err(err) => {
-            remove_file_best_effort(&temp_path);
-            Err(KernelError::Storage(format!(
-                "failed to verify pre-migration backup {}: {err}",
-                backup_path.display()
-            )))
-        }
+/// Reject a negative Bi-Temporal `as_of` before any read (`STO-11`).
+pub(crate) fn validate_as_of(as_of: Option<EpochMs>) -> Result<(), KernelError> {
+    match as_of {
+        Some(ts) if ts.0 < 0 => Err(KernelError::InvalidInput("as_of must be >= 0".to_owned())),
+        _ => Ok(()),
     }
 }
 
@@ -250,40 +116,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
         // STO-01 step 4: Check user_version, snapshot existing stores before upgrading, and
         // initialize or migrate atomically inside BEGIN IMMEDIATE.
-        let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        if !(0..=CURRENT_SCHEMA_VERSION).contains(&user_version) {
-            return Err(KernelError::Storage(format!(
-                "unsupported database schema version {user_version} (supported: 0..={CURRENT_SCHEMA_VERSION})"
-            )));
-        }
-        if user_version > 0 && user_version < CURRENT_SCHEMA_VERSION {
-            snapshot_before_migration(&conn, &config.db_path, user_version, &entropy)?;
-        }
-        if user_version < CURRENT_SCHEMA_VERSION {
-            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-            let mut locked_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if !(0..=CURRENT_SCHEMA_VERSION).contains(&locked_ver) {
-                return Err(KernelError::Storage(format!(
-                    "unsupported database schema version {locked_ver} (supported: 0..={CURRENT_SCHEMA_VERSION})"
-                )));
-            }
-            if locked_ver == 0 {
-                tx.execute_batch(SCHEMA_SQL)?;
-                tx.execute_batch(&format!("PRAGMA user_version = {CURRENT_SCHEMA_VERSION};"))?;
-            } else {
-                for migration in MIGRATIONS {
-                    if locked_ver < migration.version {
-                        tx.execute_batch(migration.ddl)?;
-                        if let Some(backfill) = migration.backfill {
-                            backfill(&tx, clock.now_ms().0)?;
-                        }
-                        tx.execute_batch(&format!("PRAGMA user_version = {};", migration.version))?;
-                        locked_ver = migration.version;
-                    }
-                }
-            }
-            tx.commit()?;
-        }
+        migrations::initialize_or_migrate(&mut conn, &config.db_path, &clock, &entropy)?;
 
         Ok(Self {
             writer: Mutex::new(conn),
@@ -315,44 +148,70 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         &self.entropy
     }
 
+    /// The compiled `ING-02` echo stripper shared by every write path.
+    pub(crate) fn echo(&self) -> &EchoStripper {
+        &self.echo
+    }
+
     pub(crate) fn lock_writer(&self) -> Result<std::sync::MutexGuard<'_, Connection>, KernelError> {
         self.writer
             .lock()
             .map_err(|_| KernelError::Storage("writer mutex poisoned".to_owned()))
     }
 
-    /// Resolve a requested scope chain (validating narrowing against `binding`) and open a fresh `SandboxedReadHandle`.
+    /// Resolve a requested scope chain (validating narrowing against `binding`) and open a fresh
+    /// `SandboxedReadHandle` over current truth (`STO-11` default: closed windows hidden).
     pub(crate) fn open_read_handle(
         &self,
         scope_chain: &ScopeChainRequest,
         binding: &ScopeChainRequest,
     ) -> Result<(SandboxedReadHandle, Vec<(ScopeId, usize)>), KernelError> {
+        self.open_read_handle_at(scope_chain, binding, self.current_truth())
+    }
+
+    /// [`Self::open_read_handle`] with an explicit Bi-Temporal Item filter (`STO-11`).
+    pub(crate) fn open_read_handle_at(
+        &self,
+        scope_chain: &ScopeChainRequest,
+        binding: &ScopeChainRequest,
+        temporal: ItemTemporalFilter,
+    ) -> Result<(SandboxedReadHandle, Vec<(ScopeId, usize)>), KernelError> {
         SandboxedReadHandle::open_scoped(
             &self.config.db_path,
             scope_chain,
             binding,
+            temporal,
             self.config.busy_timeout_ms,
             &self.entropy,
         )
     }
 
-    /// [`Self::open_read_handle`] for `search` / recall retrieval: carries the TEMP `fts5vocab`
+    /// [`Self::open_read_handle_at`] for `search` / recall retrieval: carries the TEMP `fts5vocab`
     /// tables only when scope-local BM25 will read them (`SRC-06`).
     pub(crate) fn open_search_handle(
         &self,
         scope_chain: &ScopeChainRequest,
         binding: &ScopeChainRequest,
+        temporal: ItemTemporalFilter,
     ) -> Result<(SandboxedReadHandle, Vec<(ScopeId, usize)>), KernelError> {
         if !self.config.scoring_profile.use_scope_local_idf {
-            return self.open_read_handle(scope_chain, binding);
+            return self.open_read_handle_at(scope_chain, binding, temporal);
         }
         SandboxedReadHandle::open_scoped_for_search(
             &self.config.db_path,
             scope_chain,
             binding,
+            temporal,
             self.config.busy_timeout_ms,
             &self.entropy,
         )
+    }
+
+    /// The default Bi-Temporal read filter: current truth at `clock.now_ms()` (`STO-11`).
+    pub(crate) fn current_truth(&self) -> ItemTemporalFilter {
+        ItemTemporalFilter::Current {
+            now_ms: self.clock.now_ms(),
+        }
     }
 
     // ------------------------------------------------------------------------
@@ -644,17 +503,42 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     // Scoped search and slice (SRC-01..04)
     // ------------------------------------------------------------------------
 
-    /// Execute 4-slot weighted FTS5 + Origin Root dedup + lexical MMR search (`SRC-01`..`SRC-04`).
+    /// Execute 4-slot weighted FTS5 + Origin Root dedup + lexical MMR search (`SRC-01`..`SRC-04`)
+    /// with hybrid RRF, Bi-Temporal filtering, and 1-hop `Links` expansion (`SRC-05`..`SRC-08a`).
+    /// Equivalent to [`Self::search_with_reranker`] without a reranker.
     pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError> {
+        self.search_with_reranker(req, None)
+    }
+
+    /// [`Self::search`] with an optional [`RecallReranker`] (`SRC-08b`).
+    ///
+    /// The reranker sees at most `80` candidates strictly after `SandboxedReadHandle` revalidation
+    /// (FTS5, external, and 1-hop graph candidates) and Origin Root dedup, and before MMR /
+    /// `sort_by`; IDs it returns that were not offered are ignored. Without a reranker the
+    /// `SRC-05b` lexical-exact floor keeps semantic-only hits below exact-identifier FTS5 hits.
+    ///
+    /// # Errors
+    ///
+    /// Request validation errors before any read, `PrivilegeViolation` for a widening chain, the
+    /// reranker's own error, or `InvalidInput` for an out-of-range relevance it returns.
+    pub fn search_with_reranker(
+        &self,
+        req: SearchRequest,
+        reranker: Option<&dyn RecallReranker>,
+    ) -> Result<SearchResponse, KernelError> {
         let start_us = self.clock.monotonic_us();
         let limit = req.limit.clamp(1, 25);
         search::validate_external_candidates(&req.external_candidates)?;
         validate_search_window(req.since, req.until)?;
-        let (handle, resolved) = self.open_search_handle(&req.scope_chain, req.ctx.binding())?;
+        validate_as_of(req.as_of)?;
+        let temporal =
+            ItemTemporalFilter::for_request(req.as_of, req.include_historical, self.clock.now_ms());
+        let (handle, resolved) =
+            self.open_search_handle(&req.scope_chain, req.ctx.binding(), temporal)?;
 
         // Hold one WAL read snapshot across match streaming, scope-local vocab counts, top-40
         // row materialization, and external revalidation (`STO-02`, `SRC-06`, `SRC-07`).
-        let deduped = handle.read_snapshot(|| {
+        let mut deduped = handle.read_snapshot(|| {
             search::retrieve_scored_candidates(
                 &handle,
                 &RetrieveOptions {
@@ -669,10 +553,17 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                     external_candidates: &req.external_candidates,
                     since: req.since,
                     until: req.until,
+                    expand_links: req.expand_links,
+                    lexical_exact_floor: reranker.is_none(),
                 },
             )
         })?;
+        drop(handle);
         let total_candidates = deduped.len();
+        let reranked = match reranker {
+            Some(reranker) => search::apply_reranker(reranker, &req.query, &mut deduped)?,
+            None => false,
+        };
         let diversify = match req.mmr_mode {
             MmrMode::On => true,
             MmrMode::Off => false,
@@ -710,7 +601,6 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             .collect();
         let mut hits: Vec<_> = selected.into_iter().map(|c| c.hit).collect();
         let emitted_ids: Vec<String> = hits.iter().map(|h| h.id.clone()).collect();
-        drop(handle);
 
         let primary_scope = resolved
             .first()
@@ -745,6 +635,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             hits,
             total_candidates: adjusted_total,
             trace_id,
+            reranked,
         })
     }
 
@@ -922,7 +813,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         assistant_text: &str,
     ) -> Result<TurnOutcomeReceipt, KernelError> {
         let mut conn = self.lock_writer()?;
-        traces::record_turn_outcome(&mut conn, trace_id, assistant_text)
+        traces::record_turn_outcome(&mut conn, trace_id, assistant_text, self.clock.now_ms())
     }
 
     /// Backfill `traces.model_id` when a trace was recorded with `"unknown"` and the harness later
@@ -942,8 +833,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         trace_id: &TraceId,
         feedback: TraceFeedback,
     ) -> Result<FeedbackReceipt, KernelError> {
-        let conn = self.lock_writer()?;
-        traces::record_feedback(&conn, trace_id, feedback)
+        let mut conn = self.lock_writer()?;
+        traces::record_feedback(&mut conn, trace_id, feedback, self.clock.now_ms())
     }
 
     /// Show visible items, events, and tombstones changed at or after `since_ms` (`CON-06`).
@@ -964,6 +855,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             &conn,
             &self.config.db_path,
             self.config.busy_timeout_ms,
+            self.current_truth(),
             &self.entropy,
         )
     }

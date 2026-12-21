@@ -65,6 +65,9 @@ proptest! {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         });
         prop_assert!(res.is_ok(), "search must never fail with FTS5 syntax error: {:?}", res.err());
     }
@@ -124,6 +127,9 @@ fn events_cold_start_fallback_discovers_sixth_token_and_caps_at_ten() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(sixth_resp.hits.len(), 1);
@@ -188,6 +194,9 @@ fn events_cold_start_fallback_discovers_sixth_token_and_caps_at_ten() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(
@@ -236,6 +245,8 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval.clone()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -256,6 +267,8 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -277,6 +290,9 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(item_resp.hits.len(), 1);
@@ -341,6 +357,9 @@ fn src_01_high_df_vocab_drop_via_prepare_trusted_filters_ubiquitous_terms() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert_eq!(ev_resp.hits.len(), 1);
@@ -385,6 +404,8 @@ fn src_01_df_drop_is_strictly_scope_local() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -408,6 +429,8 @@ fn src_01_df_drop_is_strictly_scope_local() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     let second = kernel
@@ -427,6 +450,8 @@ fn src_01_df_drop_is_strictly_scope_local() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
     for i in 0..8 {
@@ -447,6 +472,8 @@ fn src_01_df_drop_is_strictly_scope_local() {
                 anchors: Vec::new(),
                 meta: json!({}),
                 approval: Some(approval()),
+                valid_from: None,
+                valid_to: None,
             })
             .unwrap();
     }
@@ -469,6 +496,9 @@ fn src_01_df_drop_is_strictly_scope_local() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     let hit_ids: Vec<&str> = resp.hits.iter().map(|h| h.id.as_str()).collect();

@@ -763,7 +763,7 @@ pub(crate) fn finalize_turn_in_tx(
             }
         }
         if has_assistant_text {
-            match record_turn_outcome_in_tx(tx, &tid, &req.assistant_text) {
+            match record_turn_outcome_in_tx(tx, &tid, &req.assistant_text, now_ms) {
                 Ok(receipt) => {
                     any_cited = Some(any_cited.unwrap_or(false) || receipt.cited);
                     evaluated_trace_ids.push(tid);

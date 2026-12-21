@@ -139,6 +139,8 @@ fn rt41_list_items_filters_before_limit_and_matches_zone1_pin_order() {
                 pinned,
                 cursor: None,
                 limit,
+                as_of: None,
+                include_historical: false,
             })
             .unwrap()
             .items
@@ -446,6 +448,8 @@ fn zone1_renders_pin_with_meta_at_the_depth_bound_and_save_rejects_deeper() {
             anchors: Vec::new(),
             meta,
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
     };
     let pin = save(nested(127)).unwrap().item.id;

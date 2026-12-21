@@ -319,6 +319,9 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 until,
                 sort_by: args.sort_by,
                 mmr_mode: args.mmr_mode,
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })?;
             // Prefix Missing hit titles with `[STALE · MISSING] ` only in the MCP output layer (`CON-08`).
             for hit in &mut resp.hits {
@@ -388,6 +391,8 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 anchors,
                 meta,
                 approval: None,
+                valid_from: None,
+                valid_to: None,
             })?;
             Ok(serde_json::to_value(receipt)?)
         }
@@ -423,6 +428,7 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 ctx: ctx.clone(),
                 scope_chain: parse_scope_chain(&args.scope, &args.parent_scopes)?,
                 sql: args.sql,
+                as_of: None,
             })?;
             Ok(serde_json::to_value(resp)?)
         }

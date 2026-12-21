@@ -20,16 +20,22 @@ use crate::verify_invariant;
 mod external;
 mod fts_query;
 mod fusion;
+mod graph;
 mod local_bm25;
 mod mmr;
+mod rerank;
 
 use external::revalidate_external_candidates;
 pub use external::validate_external_candidates;
 use fts_query::build_fts5_match_expr;
-use fusion::fuse_semantic;
+use fusion::{
+    apply_lexical_exact_floor, exact_identifier_tokens, fuse_semantic, is_exact_identifier_hit,
+};
 use local_bm25::{FtsTable, scope_local_candidates};
 pub use mmr::{MmrKey, select_mmr_indices};
 pub(crate) use mmr::{query_has_aggregation_cue, select_mmr};
+pub(crate) use rerank::apply_reranker;
+pub use rerank::{RecallReranker, RerankCandidate, RerankScore};
 
 const MAX_FTS_QUERY_TERMS: usize = 24;
 const FTS_CANDIDATE_LIMIT: i64 = 40;
@@ -88,10 +94,16 @@ pub(crate) struct RetrieveOptions<'a> {
     pub scoring: &'a ScoringProfile,
     /// Validated out-of-core semantic candidates (`SRC-05`); empty = lexical-only.
     pub external_candidates: &'a [ExternalCandidate],
-    /// Inclusive lower time bound (`Event.event_time` / `Item.updated_at`, `SRC-07`).
+    /// Inclusive lower time bound (`SRC-07`): `Event.event_time`; an Item's `updated_at`, or its
+    /// `[valid_from, valid_to)` window when it has one (`M4b`, `CON-06a`).
     pub since: Option<EpochMs>,
-    /// Inclusive upper time bound (`SRC-07`).
+    /// Inclusive upper time bound (`SRC-07`), same mapping as `since`.
     pub until: Option<EpochMs>,
+    /// Merge 1-hop `scoped_links` neighbors of the top seeds before Origin Root dedup (`SRC-08a`).
+    pub expand_links: bool,
+    /// Keep semantic-only candidates below exact-identifier FTS5 hits (`SRC-05b`); every caller
+    /// sets this unless a `RecallReranker` will rescore the pool.
+    pub lexical_exact_floor: bool,
 }
 
 impl RetrieveOptions<'_> {
@@ -107,7 +119,8 @@ struct LexicalRow {
     fts: bool,
 }
 
-/// Retrieve, score (`SRC-03`, `SRC-05`), and root-deduplicate (`SRC-04` step 1) candidates.
+/// Retrieve, score (`SRC-03`, `SRC-05`), optionally expand 1 hop through `scoped_links`
+/// (`SRC-08a`), and root-deduplicate (`SRC-04` step 1) candidates, best first.
 pub(crate) fn retrieve_scored_candidates(
     handle: &SandboxedReadHandle,
     opts: &RetrieveOptions<'_>,
@@ -126,14 +139,22 @@ pub(crate) fn retrieve_scored_candidates(
     let external = revalidate_external_candidates(handle, opts)?;
     let fusion = fuse_semantic(&lexical, external, opts.scoring.min_semantic_similarity);
 
+    let identifier_tokens = exact_identifier_tokens(&qt);
+    let mut exact_floor: Option<f64> = None;
     let mut raw_candidates: Vec<ScoredCandidate> =
         Vec::with_capacity(lexical.len() + fusion.semantic_only.len());
     for row in lexical {
+        let exact = opts.lexical_exact_floor && is_exact_identifier_hit(&row, &identifier_tokens);
         let semantic_norm = fusion.semantic_norm_by_id.get(&row.raw.id).copied();
-        raw_candidates.push(build_candidate(handle, row.raw, &qt, opts, semantic_norm)?);
+        let cand = build_candidate(handle, row.raw, &qt, opts, semantic_norm)?;
+        if exact {
+            exact_floor = Some(exact_floor.map_or(cand.hit.score, |f: f64| f.min(cand.hit.score)));
+        }
+        raw_candidates.push(cand);
     }
+    let mut semantic_only = Vec::with_capacity(fusion.semantic_only.len());
     for (raw, semantic_norm) in fusion.semantic_only {
-        raw_candidates.push(build_candidate(
+        semantic_only.push(build_candidate(
             handle,
             raw,
             &qt,
@@ -141,7 +162,24 @@ pub(crate) fn retrieve_scored_candidates(
             Some(semantic_norm),
         )?);
     }
+    apply_lexical_exact_floor(exact_floor, &mut semantic_only);
+    raw_candidates.extend(semantic_only);
 
+    if opts.expand_links {
+        let ranked = dedup_and_rank(raw_candidates.clone())?;
+        let neighbors = graph::expand_one_hop(handle, opts, &qt, &ranked, &raw_candidates)?;
+        if neighbors.is_empty() {
+            return Ok(ranked);
+        }
+        raw_candidates.extend(neighbors);
+    }
+    dedup_and_rank(raw_candidates)
+}
+
+/// `SRC-04` step 1 over the whole pool: `independent_roots`, Origin Root dedup, and score order.
+fn dedup_and_rank(
+    mut raw_candidates: Vec<ScoredCandidate>,
+) -> Result<Vec<ScoredCandidate>, KernelError> {
     // Always-on security invariant (ENG-04): zero tainted hits.
     for cand in &raw_candidates {
         verify_invariant!(
@@ -217,15 +255,18 @@ fn retrieve_lexical(
         } else if let Some(ref fts_match) = item_match {
             let mut stmt = handle.prepare_trusted(TrustedSql(
                 "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
-                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at,
+                        i.pinned, i.tags, i.title, i.body, i.source_ids,
+                        COALESCE(i.valid_from, i.updated_at),
                         bm25(items_fts, 0.0, 4.0, 3.0, 2.0) AS raw_bm25
                  FROM items_fts f
                  JOIN scoped_items i ON i.id = f.id
                  WHERE items_fts MATCH ?1
                    AND (?2 IS NULL OR i.kind = ?2)
                    AND (?4 = 0 OR i.pinned = 0)
-                   AND (?5 IS NULL OR i.updated_at >= ?5)
-                   AND (?6 IS NULL OR i.updated_at <= ?6)
+                   AND (?5 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+                        THEN i.updated_at >= ?5 ELSE (i.valid_to IS NULL OR i.valid_to >= ?5) END)
+                   AND (?6 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+                        THEN i.updated_at <= ?6 ELSE (i.valid_from IS NULL OR i.valid_from <= ?6) END)
                  ORDER BY raw_bm25 ASC, i.id ASC
                  LIMIT ?3",
             ))?;
@@ -253,13 +294,16 @@ fn retrieve_lexical(
         if fts_item_count < FALLBACK_FTS_THRESHOLD && !qt.code_tokens.is_empty() {
             let mut stmt = handle.prepare_trusted(TrustedSql(
                 "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
-                        i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
+                        i.pinned, i.tags, i.title, i.body, i.source_ids,
+                        COALESCE(i.valid_from, i.updated_at)
                  FROM scoped_items i
                  WHERE instr(lower(i.tags || ' ' || i.title), ?1) > 0
                    AND (?2 IS NULL OR i.kind = ?2)
                    AND (?4 = 0 OR i.pinned = 0)
-                   AND (?5 IS NULL OR i.updated_at >= ?5)
-                   AND (?6 IS NULL OR i.updated_at <= ?6)
+                   AND (?5 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+                        THEN i.updated_at >= ?5 ELSE (i.valid_to IS NULL OR i.valid_to >= ?5) END)
+                   AND (?6 IS NULL OR CASE WHEN i.valid_from IS NULL AND i.valid_to IS NULL
+                        THEN i.updated_at <= ?6 ELSE (i.valid_from IS NULL OR i.valid_from <= ?6) END)
                  ORDER BY i.scope_depth ASC, i.updated_at DESC, i.id ASC
                  LIMIT ?3",
             ))?;

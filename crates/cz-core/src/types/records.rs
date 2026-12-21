@@ -168,6 +168,12 @@ pub struct ItemRecord {
     pub meta: Value,
     /// Last update timestamp in epoch ms.
     pub updated_at: EpochMs,
+    /// Inclusive start of the Bi-Temporal validity window (`STO-11`); omitted from JSON when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<EpochMs>,
+    /// Exclusive end of the Bi-Temporal validity window (`STO-11`); omitted from JSON when unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_to: Option<EpochMs>,
 }
 
 /// Near-duplicate active item surfaced by `save_item` (`TNT-04`).

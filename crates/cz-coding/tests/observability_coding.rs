@@ -50,6 +50,8 @@ fn gate_decision_reasons_zone1_telemetry_save_traces_and_stats() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -213,6 +215,8 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -233,6 +237,8 @@ fn purge_compacts_gate_trace_clears_sole_cited_and_excludes_from_replay() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -437,6 +443,8 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -532,6 +540,9 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     let slice_resp = kernel
@@ -673,6 +684,9 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     assert!(kernel.get_turn(&orphan_sid, None).unwrap().is_some());
@@ -802,6 +816,8 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(approval()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 
@@ -835,6 +851,9 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
             mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
+            as_of: None,
+            include_historical: false,
+            expand_links: true,
         })
         .unwrap();
     let save_traces = kernel

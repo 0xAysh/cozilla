@@ -274,6 +274,8 @@ fn save_item(s: &Store, scope: &str, tags: &str, title: &str, body: &str) {
             anchors: Vec::new(),
             meta: json!({}),
             approval: Some(HumanApproval::from_explicit_human(author(), "test").unwrap()),
+            valid_from: None,
+            valid_to: None,
         })
         .unwrap();
 }
@@ -283,6 +285,7 @@ fn handle(s: &Store) -> SandboxedReadHandle {
         .open_search_handle(
             &ScopeChainRequest::single(ScopeId::parse("ws:main").unwrap()),
             s.ctx.binding(),
+            s.kernel.current_truth(),
         )
         .unwrap()
         .0
@@ -329,6 +332,8 @@ fn new_candidates(h: &SandboxedReadHandle, table: FtsTable, m: &FtsMatch) -> Vec
         external_candidates: &[],
         since: None,
         until: None,
+        expand_links: false,
+        lexical_exact_floor: true,
     };
     scope_local_candidates(h, table, m, &opts, filter_for(table))
         .unwrap()
@@ -783,6 +788,8 @@ fn read_snapshot_pins_item_timestamp_across_concurrent_wal_write() {
         external_candidates: &[],
         since: Some(crate::types::EpochMs(50)),
         until: Some(crate::types::EpochMs(150)),
+        expand_links: false,
+        lexical_exact_floor: true,
     };
 
     let (matched_id, materialized_ts) = h

@@ -293,6 +293,17 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
             now_ms,
         )?;
 
+        // 2b. Tombstone non-tombstoned links in this scope (`STO-07`, `STO-12`). Links carry no
+        // `change_log` entry: their delta cursor is `link_change_log` (`v8`, `M5b`).
+        tx.execute(
+            "INSERT OR IGNORE INTO tombstones(target_id, deleted_at, reason)
+             SELECT l.id, ?2, 'ephemeral_scope_gc'
+             FROM links l
+             LEFT JOIN tombstones t ON t.target_id = l.id
+             WHERE l.scope_id = ?1 AND t.target_id IS NULL",
+            params![scope_id.as_str(), now_ms.0],
+        )?;
+
         // 3. Delete claims and anchors (cascades to anchor_cache) bound to this scope.
         tx.execute(
             "DELETE FROM claims WHERE scope_id = ?1",
@@ -315,6 +326,7 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
             "SELECT
                (SELECT COUNT(*) FROM events WHERE scope_id = ?1)
              + (SELECT COUNT(*) FROM items WHERE scope_id = ?1)
+             + (SELECT COUNT(*) FROM links WHERE scope_id = ?1)
              + (SELECT COUNT(*) FROM session_state WHERE scope_id = ?1)",
             params![scope_id.as_str()],
             |row| row.get(0),

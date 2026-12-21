@@ -6,7 +6,7 @@ use rusqlite::{Transaction, params};
 
 use crate::Kernel;
 use crate::error::KernelError;
-use crate::sandbox::{SandboxedReadHandle, TrustedSql};
+use crate::sandbox::{ItemTemporalFilter, SandboxedReadHandle, TrustedSql};
 use crate::seams::{Clock, Entropy, WorkspaceFs};
 use crate::types::{
     ChangeLogEntry, ChangeOp, ChangeTargetKind, EpochMs, EventId, IndexableRecord, ItemId, ScopeId,
@@ -201,10 +201,12 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     }
 
     fn open_sidecar_read(&self) -> Result<SandboxedReadHandle, KernelError> {
-        // These fixed sidecar queries are Scope-agnostic. Empty TEMP views provide no scoped reads.
+        // These fixed sidecar queries are Scope-agnostic. Empty TEMP views provide no scoped reads,
+        // so the temporal filter of the (empty) Item view is immaterial.
         SandboxedReadHandle::open(
             &self.config().db_path,
             &[],
+            ItemTemporalFilter::IncludeHistorical,
             self.config().busy_timeout_ms,
             self.entropy(),
         )

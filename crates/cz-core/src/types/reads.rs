@@ -69,6 +69,10 @@ pub struct ListItemsRequest {
     pub cursor: Option<ItemCursor>,
     /// Page size (`1..=500`; `0` or `> 500` returns `ERR_INVALID_INPUT`).
     pub limit: usize,
+    /// Bi-Temporal read time (`STO-11`); `None` = current truth.
+    pub as_of: Option<EpochMs>,
+    /// With `as_of = None`, also list Items whose validity window already closed (`STO-11`).
+    pub include_historical: bool,
 }
 
 /// Exclusive keyset cursor over `(scope_depth ASC, updated_at DESC, id ASC)` for `Kernel::list_items`.

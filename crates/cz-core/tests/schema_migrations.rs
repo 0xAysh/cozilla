@@ -11,6 +11,8 @@
 //! the v1 store here is the v2 DDL minus `session_turns`, which is exactly what migration `1 → 2`
 //! adds.
 //! `fixtures/schema_v3.sql` is the fresh v3 DDL at commit `e6791f9`.
+//! `fixtures/schema_v4.sql` is byte-identical to `crates/cz-core/src/schema.sql` at commit
+//! `e2004f1`, the DDL fresh stores were initialized with while `CURRENT_SCHEMA_VERSION = 4`.
 //!
 //! When a new migration lands (e.g. `3 → 4` in `M3`), add the previous version's DDL as a
 //! fixture and extend `PRIOR_VERSIONS`; the fresh-store oracle updates itself.
@@ -30,6 +32,7 @@ use tempfile::TempDir;
 
 const SCHEMA_V2: &str = include_str!("fixtures/schema_v2.sql");
 const SCHEMA_V3: &str = include_str!("fixtures/schema_v3.sql");
+const SCHEMA_V4: &str = include_str!("fixtures/schema_v4.sql");
 
 const SCOPE: &str = "repo:migration";
 const EVENT_ID: &str = "ev_01JF0000000000000000000001";
@@ -77,7 +80,17 @@ fn schema_v1() -> &'static str {
 }
 
 /// Prior schema versions that `Kernel::open` must migrate forward.
-const PRIOR_VERSIONS: &[i64] = &[1, 2, 3];
+const PRIOR_VERSIONS: &[i64] = &[1, 2, 3, 4];
+
+/// The `items` columns every prior version stores (`v5` appends `valid_from`, `valid_to`).
+const PRIOR_ITEM_COLUMNS: &str = "id, scope_id, kind, pinned, status, trust_tier, root_id, title, \
+     body, tags, supersedes_id, corrects_id, source_ids, meta_json, updated_at";
+
+/// `change_log` rows a populated `v4` store already holds: `(seq, kind, id, op, updated_at)`.
+const V4_CHANGE_LOG: &[(i64, &str, &str, &str, i64)] = &[
+    (1, "event", EVENT_ID, "upsert", 1100),
+    (2, "item", ITEM_ID, "upsert", 1200),
+];
 
 fn prior_ddl(version: i64) -> &'static str {
     if version == 1 {
@@ -85,6 +98,9 @@ fn prior_ddl(version: i64) -> &'static str {
     }
     if version == 3 {
         return SCHEMA_V3;
+    }
+    if version == 4 {
+        return SCHEMA_V4;
     }
     assert_eq!(version, 2, "no DDL fixture for schema v{version}");
     SCHEMA_V2
@@ -132,7 +148,7 @@ fn populate_prior_store(path: &Path, version: i64) {
     )
     .unwrap();
     if version >= 2 {
-        let insert_turn = if version == 3 {
+        let insert_turn = if version >= 3 {
             "INSERT INTO session_turns(session_id, turn_id, trace_ids_json, cursor_json,
                                        finalized, updated_at, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?6)"
@@ -149,6 +165,36 @@ fn populate_prior_store(path: &Path, version: i64) {
             .unwrap();
         }
     }
+    if version >= 4 {
+        for &(seq, kind, id, op, updated_at) in V4_CHANGE_LOG {
+            conn.execute(
+                "INSERT INTO change_log(seq, target_kind, target_id, scope_id, op, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                rusqlite::params![seq, kind, id, SCOPE, op, updated_at],
+            )
+            .unwrap();
+        }
+    }
+}
+
+/// `items` rows projected onto the columns every prior version stores, sorted.
+fn prior_item_rows(path: &Path) -> Vec<String> {
+    let conn = Connection::open(path).unwrap();
+    let mut stmt = conn
+        .prepare(&format!("SELECT {PRIOR_ITEM_COLUMNS} FROM items"))
+        .unwrap();
+    let width = stmt.column_count();
+    let mut rows: Vec<String> = stmt
+        .query_map([], |r| {
+            (0..width)
+                .map(|i| r.get::<_, Value>(i))
+                .collect::<Result<Vec<_>, _>>()
+        })
+        .unwrap()
+        .map(|row| format!("{:?}", row.unwrap()))
+        .collect();
+    rows.sort();
+    rows
 }
 
 fn open_kernel(path: &Path) -> cz_testkit::kernel_fixtures::SimKernel {
@@ -258,10 +304,31 @@ fn fresh_store() -> (TempDir, std::path::PathBuf) {
 }
 
 #[test]
-fn v4_schema_is_current_and_has_an_empty_change_log_on_fresh_stores() {
+fn v5_schema_is_current_with_empty_change_log_links_and_item_utility_on_fresh_stores() {
     let (_dir, fresh) = fresh_store();
-    assert_eq!(user_version(&fresh), 4);
-    assert_eq!(table_rows(&fresh, &[]).get("change_log"), Some(&vec![]));
+    assert_eq!(user_version(&fresh), 5);
+    let rows = table_rows(&fresh, &[]);
+    for table in ["change_log", "links", "item_utility"] {
+        assert_eq!(rows.get(table), Some(&vec![]), "{table} must exist empty");
+    }
+    // Bi-Temporal Validity columns are the last two `items` columns (`CON-02` §2.2, `STO-11`).
+    let conn = Connection::open(&fresh).unwrap();
+    let columns: Vec<(String, String)> = conn
+        .prepare("SELECT name, type FROM pragma_table_info('items') ORDER BY cid")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .map(Result::unwrap)
+        .collect();
+    let tail: Vec<_> = columns.iter().rev().take(3).rev().cloned().collect();
+    assert_eq!(
+        tail,
+        [
+            ("updated_at".to_owned(), "INTEGER".to_owned()),
+            ("valid_from".to_owned(), "INTEGER".to_owned()),
+            ("valid_to".to_owned(), "INTEGER".to_owned()),
+        ]
+    );
 }
 
 #[test]
@@ -305,7 +372,8 @@ fn every_prior_version_migrates_to_the_fresh_schema() {
 
 #[test]
 fn backfill_lists_events_then_items_in_insertion_order_for_every_prior_version() {
-    for &version in PRIOR_VERSIONS {
+    // Only the `3 → 4` migration backfills; a `v4` store keeps its own log (checked below).
+    for &version in PRIOR_VERSIONS.iter().filter(|&&v| v < 4) {
         let dir = TempDir::new().unwrap();
         let path = dir.path().join(format!("order-v{version}.db"));
         create_prior_store(&path, version);
@@ -379,9 +447,12 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
         let path = dir.path().join(format!("v{version}.db"));
         create_prior_store(&path, version);
         populate_prior_store(&path, version);
-        // `session_turns` changes shape in 2 → 3; it is checked column by column below.
-        let before = table_rows(&path, &["session_turns"]);
+        // `session_turns` changes shape in 2 → 3 and `items` gains two columns in 4 → 5; both are
+        // checked column by column below, as is the `change_log` a `v4` store already holds.
+        let before = table_rows(&path, &["session_turns", "items", "change_log"]);
         assert!(before.values().any(|rows| !rows.is_empty()));
+        let items_before = prior_item_rows(&path);
+        assert_eq!(items_before.len(), 1);
 
         let kernel = open_kernel(&path);
 
@@ -392,6 +463,13 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
         );
 
         let scope_id = ScopeId::parse(SCOPE).unwrap();
+        // `3 → 4` backfills at migration time; a `v4` store's own entries pass through `4 → 5`
+        // untouched (no second backfill, original `updated_at`).
+        let (event_at, item_at) = if version >= 4 {
+            (1100, 1200)
+        } else {
+            (1_765_000_000_000, 1_765_000_000_000)
+        };
         assert_eq!(
             kernel.read_change_log(0, 500).unwrap(),
             vec![
@@ -401,7 +479,7 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
                     target_id: EVENT_ID.to_owned(),
                     scope_id: scope_id.clone(),
                     op: ChangeOp::Upsert,
-                    updated_at: EpochMs(1_765_000_000_000),
+                    updated_at: EpochMs(event_at),
                 },
                 ChangeLogEntry {
                     seq: 2,
@@ -409,16 +487,52 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
                     target_id: ITEM_ID.to_owned(),
                     scope_id,
                     op: ChangeOp::Upsert,
-                    updated_at: EpochMs(1_765_000_000_000),
+                    updated_at: EpochMs(item_at),
                 },
             ],
-            "v{version}: migration must backfill exactly one upsert per record"
+            "v{version}: change_log must hold exactly one upsert per record"
         );
-        let after = table_rows(&path, &["session_turns", "change_log"]);
+        let after = table_rows(
+            &path,
+            &[
+                "session_turns",
+                "items",
+                "change_log",
+                "links",
+                "item_utility",
+            ],
+        );
         assert_eq!(
             after, before,
             "v{version}: migration changed pre-existing rows"
         );
+        assert_eq!(
+            prior_item_rows(&path),
+            items_before,
+            "v{version}: migration changed pre-existing items columns"
+        );
+        let conn = Connection::open(&path).unwrap();
+        let (unbounded, total): (i64, i64) = conn
+            .query_row(
+                "SELECT SUM(valid_from IS NULL AND valid_to IS NULL), COUNT(*) FROM items",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            (unbounded, total),
+            (1, 1),
+            "v{version}: migrated items must carry no validity window"
+        );
+        let new_rows = table_rows(&path, &[]);
+        for table in ["links", "item_utility"] {
+            assert_eq!(
+                new_rows.get(table),
+                Some(&vec![]),
+                "v{version}: {table} must exist empty after migration"
+            );
+        }
+        drop(conn);
 
         let conn = Connection::open(&path).unwrap();
         let mut turns: Vec<MigratedTurn> = conn
@@ -483,6 +597,9 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
                 mmr_mode: cz_core::MmrMode::Auto,
                 compact: true,
                 external_candidates: Vec::new(),
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
             })
             .unwrap()
             .hits;
@@ -634,7 +751,7 @@ fn upgrading_existing_store_snapshots_prior_version_including_wal_and_preserves_
         let shape_before = schema_shape(&path);
 
         drop(open_kernel(&path));
-        assert_eq!(user_version(&path), 4);
+        assert_eq!(user_version(&path), 5);
 
         let backup = dir
             .path()

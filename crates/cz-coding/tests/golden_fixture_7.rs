@@ -727,6 +727,9 @@ fn search_request(
         mmr_mode: cz_core::MmrMode::Auto,
         compact: false,
         external_candidates,
+        as_of: None,
+        include_historical: false,
+        expand_links: true,
     }
 }
 
