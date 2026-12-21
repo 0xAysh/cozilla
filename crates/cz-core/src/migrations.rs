@@ -156,12 +156,15 @@ fn backfill_item_utility_v5(tx: &rusqlite::Transaction<'_>, _now_ms: i64) -> rus
         return Ok(());
     }
 
-    let parse_items = |raw: Option<String>| -> BTreeSet<String> {
+    let parse_raw = |raw: Option<String>| -> Vec<String> {
         raw.as_deref()
             .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
             .unwrap_or_default()
-            .into_iter()
-            .filter(|id| ItemId::parse(id.as_str()).is_ok() && live_items.contains(id))
+    };
+    let filter_live_items = |ids: &[String]| -> BTreeSet<String> {
+        ids.iter()
+            .filter(|id| ItemId::parse(id.as_str()).is_ok() && live_items.contains(id.as_str()))
+            .cloned()
             .collect()
     };
 
@@ -182,8 +185,10 @@ fn backfill_item_utility_v5(tx: &rusqlite::Transaction<'_>, _now_ms: i64) -> rus
         })?;
         for row in rows {
             let (op_kind, emitted_raw, cited_raw, feedback, created_at) = row?;
-            let emitted = parse_items(emitted_raw);
-            let cited = parse_items(cited_raw);
+            let emitted_raw_ids = parse_raw(emitted_raw);
+            let cited_raw_ids = parse_raw(cited_raw);
+            let emitted = filter_live_items(&emitted_raw_ids);
+            let cited = filter_live_items(&cited_raw_ids);
 
             if op_kind == "gate" {
                 for id in &emitted {
@@ -198,9 +203,15 @@ fn backfill_item_utility_v5(tx: &rusqlite::Transaction<'_>, _now_ms: i64) -> rus
                 a.last_useful = Some(a.last_useful.map_or(created_at, |p| p.max(created_at)));
             }
             if let Some(fb) = feedback.as_deref() {
-                let targets = if cited.is_empty() { &emitted } else { &cited };
-                for id in targets {
-                    let a = accs.entry(id.clone()).or_default();
+                // Match `traces::record_feedback` target selection BEFORE filtering to live Items,
+                // so a trace citing only an Event (or tombstoned Item) never falls back to emitted Items.
+                let raw_targets = if cited_raw_ids.is_empty() {
+                    &emitted_raw_ids
+                } else {
+                    &cited_raw_ids
+                };
+                for id in filter_live_items(raw_targets) {
+                    let a = accs.entry(id).or_default();
                     match fb {
                         "helped" => {
                             a.helped += 1;

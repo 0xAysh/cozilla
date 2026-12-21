@@ -696,14 +696,14 @@ fn run_seed(seed: u64) {
             }
         }
 
-        // VER-01: after EVERY step, sample a random ScopeChain and temporal mode (including
-        // multi-root and `as_of`) and assert 100% set, depth, and utility equality.
+        // VER-01: after EVERY step, sample a random ScopeChain and a Current/AsOf mode to assert
+        // 100% exact `(id, scope_depth)` equality for scoped_items, scoped_links, and scoped_events
+        // (plus item_utility on Current), and also sample `include_historical` alongside it.
         let sampled_chain = &chains[rng.range(chains.len())];
-        let (as_of, hist) = match rng.range(4) {
-            0 => (None, false),
-            1 => (None, true),
-            2 => (Some(as_of_samples[0]), false),
-            _ => (Some(as_of_samples[1]), false),
+        let as_of = match rng.range(3) {
+            0 => None,
+            1 => Some(as_of_samples[0]),
+            _ => Some(as_of_samples[1]),
         };
         assert_query_matches_oracle(
             &format!("seed={seed} step={step}"),
@@ -711,9 +711,20 @@ fn run_seed(seed: u64) {
             &oracle,
             sampled_chain,
             as_of,
-            hist,
+            false,
             &item_ids,
         );
+        if rng.chance(1, 3) {
+            assert_query_matches_oracle(
+                &format!("seed={seed} step={step} hist"),
+                &kernel,
+                &oracle,
+                sampled_chain,
+                None,
+                true,
+                &item_ids,
+            );
+        }
     }
 
     // Final exhaustive check across all chains and all temporal queries.

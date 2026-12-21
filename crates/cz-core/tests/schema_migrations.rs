@@ -859,6 +859,23 @@ fn v4_to_v5_backfills_item_utility_so_old_trace_updates_never_steal_new_credits(
             ],
         )
         .unwrap();
+        // Second pre-v5 trace emitted [ITEM_ID, EVENT_ID] but cited ONLY EVENT_ID with `helped`:
+        // backfill must NOT fall back to ITEM_ID for feedback credit (`TRC-02b`).
+        conn.execute(
+            "INSERT INTO traces
+               (trace_id, op_kind, scope_id, channel, model_id, zone1_hash,
+                gate_fired, latency_ms, injected_tokens, emitted_ids_json, cited, cited_ids_json,
+                candidates_json, feedback, created_at)
+             VALUES ('tr_01JF0000000000000000000098', 'search', ?1, 'cli', 'unknown', ?2, 0,
+                     1.0, 0, ?3, 1, ?4, '{}', 'helped', 1550)",
+            rusqlite::params![
+                SCOPE,
+                "0".repeat(64),
+                format!(r#"["{ITEM_ID}","{EVENT_ID}"]"#),
+                format!(r#"["{EVENT_ID}"]"#),
+            ],
+        )
+        .unwrap();
     }
 
     let kernel = open_kernel(&path);
