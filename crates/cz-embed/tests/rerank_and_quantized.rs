@@ -8,17 +8,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cz_core::{
-    AuthorId, ChannelName, EpochMs, ForgetMode, IngestRequest, KernelConfig, ScopeId,
-    TombstoneTarget,
+    AuthorId, ChannelName, EpochMs, ForgetMode, IngestRequest, KernelConfig, MmrMode, ScopeId,
+    SearchRequest, SearchSortOrder, TombstoneTarget,
 };
 use cz_embed::{
     DEFAULT_8K_OLLAMA_DIMS, DEFAULT_8K_OLLAMA_MODEL, DEFAULT_QUERY_BUDGET, DEFAULT_RERANK_MODEL,
     DEFAULT_RERANK_TIMEOUT, DEFAULT_SIMILAR_ACTIVE_LIMIT, DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
-    DegradeReason, EmbedError, Embedder, HASH_MODEL_ID, HashEmbedder, HttpReranker,
-    HttpRerankerConfig, LexicalReranker, MAX_QUERY_BUDGET, MAX_RERANK_CANDIDATES, OllamaConfig,
-    OllamaEmbedder, PassageConfig, QuantizationMode, QuantizedScanCache, QueryOutcome,
-    RECOMMENDED_8K_PROFILES, Reranker, SemanticQuery, VectorIndex, VectorReader, f16_bits_to_f32,
-    f32_to_f16_bits, split_passages,
+    DegradeReason, EmbedError, EmbedReranker, Embedder, HASH_MODEL_ID, HashEmbedder, HttpReranker,
+    HttpRerankerConfig, LexicalReranker, MAX_QUERY_BUDGET, MAX_RERANK_CANDIDATES,
+    MAX_RERANK_TIMEOUT, OllamaConfig, OllamaEmbedder, PassageConfig, QuantizationMode,
+    QuantizedScanCache, QueryOutcome, RECOMMENDED_8K_PROFILES, Reranker, SemanticQuery,
+    VectorIndex, VectorReader, f16_bits_to_f32, f32_to_f16_bits, split_passages,
 };
 use cz_testkit::kernel_fixtures::{
     approval, chain, ctx, ensure_scope, item_request, temp_sim_kernel,
@@ -782,4 +782,149 @@ fn semantic_query_budget_and_similar_active_candidates() {
     );
     assert_eq!(too_strict.degraded, Some(DegradeReason::Empty));
     assert!(too_strict.candidates.is_empty());
+
+    // Kernel-revalidated `similar_active_items` returns full SimilarItemHit metadata, respects
+    // `exclude_ids`, and drops forgotten items without leaking them.
+    let hits = sq.similar_active_items(
+        &kernel,
+        &context,
+        &chain(scope.as_str(), &[]),
+        "Retry cap\nBody for Retry cap\nauth",
+        DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
+        DEFAULT_SIMILAR_ACTIVE_LIMIT,
+        &[],
+    );
+    assert_eq!(hits.degraded, None);
+    assert_eq!(hits.items.len(), 1);
+    assert_eq!(hits.items[0].item_id, it_id);
+    assert_eq!(hits.items[0].title, "Retry cap");
+
+    let excluded = sq.similar_active_items(
+        &kernel,
+        &context,
+        &chain(scope.as_str(), &[]),
+        "Retry cap\nBody for Retry cap\nauth",
+        DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
+        DEFAULT_SIMILAR_ACTIVE_LIMIT,
+        &[&it_id],
+    );
+    assert_eq!(excluded.degraded, Some(DegradeReason::Empty));
+    assert!(excluded.items.is_empty());
+
+    // Hide the item in the Kernel WITHOUT removing its vector yet: revalidation must still drop it.
+    kernel
+        .forget(
+            TombstoneTarget::Item(it_id.clone()),
+            ForgetMode::Hide,
+            "gone",
+            approval(),
+        )
+        .unwrap();
+    let hidden = sq.similar_active_items(
+        &kernel,
+        &context,
+        &chain(scope.as_str(), &[]),
+        "Retry cap\nBody for Retry cap\nauth",
+        DEFAULT_SIMILAR_ACTIVE_THRESHOLD,
+        DEFAULT_SIMILAR_ACTIVE_LIMIT,
+        &[],
+    );
+    assert_eq!(hidden.degraded, Some(DegradeReason::Empty));
+    assert!(hidden.items.is_empty());
+}
+
+#[test]
+fn embed_reranker_bridges_kernel_search_and_fails_open_on_timeout() {
+    assert_eq!(MAX_RERANK_TIMEOUT, Duration::from_millis(500));
+    let (_dir, kernel) = temp_sim_kernel(KernelConfig::for_db);
+    let scope = ensure_scope(&kernel, "repo:rerank", None);
+    let context = ctx(None, chain(scope.as_str(), &[]));
+
+    let first = kernel
+        .save_item(item_request(
+            &context,
+            scope.as_str(),
+            "Database pool limit",
+        ))
+        .unwrap()
+        .item
+        .id;
+    let second = kernel
+        .save_item(item_request(
+            &context,
+            scope.as_str(),
+            "Database pool limit checklist for PgBouncer retry exhaustion",
+        ))
+        .unwrap()
+        .item
+        .id;
+
+    let adapter = EmbedReranker::new(Arc::new(LexicalReranker), DEFAULT_RERANK_TIMEOUT);
+    assert_eq!(adapter.model_id(), "lexical-overlap-v1");
+
+    let resp = kernel
+        .search_with_reranker(
+            SearchRequest {
+                ctx: context.clone(),
+                scope_chain: chain(scope.as_str(), &[]),
+                query: "Database pool limit checklist PgBouncer retry exhaustion".to_owned(),
+                kind: None,
+                limit: 8,
+                include_events: false,
+                include_items: true,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+                since: None,
+                until: None,
+                sort_by: SearchSortOrder::Relevance,
+                mmr_mode: MmrMode::Off,
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
+            },
+            Some(&adapter),
+        )
+        .unwrap();
+    assert!(resp.reranked);
+    assert_eq!(adapter.take_last_degraded(), None);
+    assert_eq!(resp.hits[0].id, second.as_str());
+    assert!(resp.hits.iter().any(|h| h.id == first.as_str()));
+
+    // Fail-open: a slow HTTP reranker times out, records a warning, and lets search succeed with reranked=false.
+    let (url, server) = json_server(
+        "/v1/rerank",
+        r#"{"scores":[0.9,0.1]}"#.to_owned(),
+        Duration::from_millis(250),
+    );
+    let http = HttpReranker::new(HttpRerankerConfig::new(&url, DEFAULT_RERANK_MODEL)).unwrap();
+    let slow_adapter = EmbedReranker::new(Arc::new(http), Duration::from_millis(40));
+    let degraded = kernel
+        .search_with_reranker(
+            SearchRequest {
+                ctx: context,
+                scope_chain: chain(scope.as_str(), &[]),
+                query: "Database pool limit".to_owned(),
+                kind: None,
+                limit: 8,
+                include_events: false,
+                include_items: true,
+                verify_anchors: false,
+                compact: false,
+                external_candidates: Vec::new(),
+                since: None,
+                until: None,
+                sort_by: SearchSortOrder::Relevance,
+                mmr_mode: MmrMode::Off,
+                as_of: None,
+                include_historical: false,
+                expand_links: true,
+            },
+            Some(&slow_adapter),
+        )
+        .unwrap();
+    assert!(!degraded.reranked);
+    assert!(!degraded.hits.is_empty());
+    assert!(slow_adapter.take_last_degraded().is_some());
+    server.join().unwrap();
 }

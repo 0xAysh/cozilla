@@ -11,6 +11,7 @@ mod policy;
 mod replay;
 mod resume;
 mod search_hints;
+mod similar;
 mod types;
 mod zones;
 
@@ -19,6 +20,7 @@ pub use policy::{
     apply_coding_policy, coding_echo_markers, coding_kernel_config, coding_scoring_profile,
 };
 pub use search_hints::{DateRangeHint, parse_date_range_hint};
+pub use similar::merge_similar_active;
 pub use types::{
     AnchorVerification, EventPointer, GatePolicy, GateRequest, GateResponse, ItemSummary,
     ItemVerificationResult, OverflowWarning, ReplayReport, ReplayRequest, ResumeRequest,

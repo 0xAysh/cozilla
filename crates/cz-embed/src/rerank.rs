@@ -1,10 +1,12 @@
 use std::collections::HashSet;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use cz_core::{KernelError, RecallReranker, RerankCandidate, RerankScore};
 use serde::{Deserialize, Serialize};
 use ureq::http::Uri;
 
-use crate::embedder::remaining;
+use crate::embedder::{now, remaining};
 use crate::http::{build_loopback_endpoint, post_json};
 use crate::{EmbedError, VectorFault};
 
@@ -12,6 +14,8 @@ use crate::{EmbedError, VectorFault};
 pub const MAX_RERANK_CANDIDATES: usize = 80;
 /// Default timeout for a local cross-encoder rerank request (`CON-13`).
 pub const DEFAULT_RERANK_TIMEOUT: Duration = Duration::from_millis(250);
+/// Hard upper cap for a single cross-encoder rerank request (`SRC-05b`, `CON-13`).
+pub const MAX_RERANK_TIMEOUT: Duration = Duration::from_millis(500);
 /// Default recommended local cross-encoder model (`SRC-08b`).
 pub const DEFAULT_RERANK_MODEL: &str = "bge-reranker-v2-m3";
 
@@ -257,6 +261,97 @@ impl Reranker for LexicalReranker {
             scores.push((0.75 * coverage + 0.25 * jaccard).clamp(0.0, 1.0));
         }
         Ok(scores)
+    }
+}
+
+/// Fail-open [`RecallReranker`] bridge over any [`Reranker`] with a bounded timeout (`SRC-08b`).
+///
+/// If the underlying reranker times out or returns an error, this adapter records the reason for
+/// optional stderr reporting (`take_last_degraded`) and returns an empty score list so
+/// `Kernel::search_with_reranker` falls back cleanly to lexical+RRF+1-hop order (`reranked = false`).
+pub struct EmbedReranker {
+    reranker: Arc<dyn Reranker>,
+    timeout: Duration,
+    last_degraded: Mutex<Option<String>>,
+}
+
+impl EmbedReranker {
+    /// Wrap `reranker` with a per-call timeout clamped to `1 ms..=MAX_RERANK_TIMEOUT`.
+    pub fn new(reranker: Arc<dyn Reranker>, timeout: Duration) -> Self {
+        Self {
+            reranker,
+            timeout: timeout.clamp(Duration::from_millis(1), MAX_RERANK_TIMEOUT),
+            last_degraded: Mutex::new(None),
+        }
+    }
+
+    /// Underlying cross-encoder model identifier.
+    pub fn model_id(&self) -> &str {
+        self.reranker.model_id()
+    }
+
+    /// Take and clear the most recent degradation message, if the last rerank fell back.
+    pub fn take_last_degraded(&self) -> Option<String> {
+        match self.last_degraded.lock() {
+            Ok(mut guard) => guard.take(),
+            Err(poisoned) => poisoned.into_inner().take(),
+        }
+    }
+
+    fn set_degraded(&self, reason: Option<String>) {
+        match self.last_degraded.lock() {
+            Ok(mut guard) => *guard = reason,
+            Err(poisoned) => *poisoned.into_inner() = reason,
+        }
+    }
+}
+
+impl RecallReranker for EmbedReranker {
+    fn rerank(
+        &self,
+        query: &str,
+        candidates: &[RerankCandidate],
+    ) -> Result<Vec<RerankScore>, KernelError> {
+        self.set_degraded(None);
+        if candidates.is_empty() {
+            return Ok(Vec::new());
+        }
+        let slice = &candidates[..candidates.len().min(MAX_RERANK_CANDIDATES)];
+        let docs: Vec<String> = slice
+            .iter()
+            .map(|cand| match (cand.title.is_empty(), cand.body.is_empty()) {
+                (true, _) => cand.body.clone(),
+                (_, true) => cand.title.clone(),
+                (false, false) => format!("{}\n{}", cand.title, cand.body),
+            })
+            .collect();
+        let doc_refs: Vec<&str> = docs.iter().map(String::as_str).collect();
+        let deadline = now() + self.timeout;
+        match self
+            .reranker
+            .rerank_documents(query, &doc_refs, Some(deadline))
+        {
+            Ok(scores) if scores.len() == slice.len() => Ok(slice
+                .iter()
+                .zip(scores)
+                .map(|(cand, relevance)| RerankScore {
+                    id: cand.id.clone(),
+                    relevance,
+                })
+                .collect()),
+            Ok(scores) => {
+                self.set_degraded(Some(format!(
+                    "expected {} rerank scores, got {}",
+                    slice.len(),
+                    scores.len()
+                )));
+                Ok(Vec::new())
+            }
+            Err(error) => {
+                self.set_degraded(Some(error.to_string()));
+                Ok(Vec::new())
+            }
+        }
     }
 }
 

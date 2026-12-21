@@ -1,9 +1,11 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
 use cz_core::{
-    Clock, Entropy, ExternalCandidate, Kernel, RequestContext, ScopeChainRequest, WorkspaceFs,
+    Clock, Entropy, ExternalCandidate, ItemId, Kernel, RecallCandidatesRequest, RequestContext,
+    ScopeChainRequest, SimilarItemHit, WorkspaceFs,
 };
 
 use crate::embedder::now;
@@ -107,6 +109,106 @@ impl SemanticQuery {
         }
     }
 
+    /// Find up to `limit` (capped at 16) Kernel-revalidated active similar `Item` hints (`SRC-08b`).
+    ///
+    /// Every candidate returned by the sidecar is revalidated strictly through the Kernel's
+    /// `SandboxedReadHandle` (`scoped_items` current truth) via `Kernel::retrieve_recall_candidates`
+    /// (zero trace writes, zero existence oracle) before returning `SimilarItemHit`s in descending
+    /// cosine similarity order, omitting `exclude_ids`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn similar_active_items<C: Clock, F: WorkspaceFs, E: Entropy>(
+        &self,
+        kernel: &Kernel<C, F, E>,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+        text: &str,
+        min_similarity: f64,
+        limit: usize,
+        exclude_ids: &[&ItemId],
+    ) -> SimilarItemsOutcome {
+        if limit == 0 {
+            return SimilarItemsOutcome::degraded(DegradeReason::Empty);
+        }
+        let cap = limit.min(MAX_SIMILAR_ACTIVE_LIMIT);
+        let outcome = self.similar_active_candidates(
+            kernel,
+            ctx,
+            scope_chain,
+            text,
+            min_similarity,
+            MAX_SIMILAR_ACTIVE_LIMIT,
+        );
+        if let Some(reason) = outcome.degraded {
+            return SimilarItemsOutcome::degraded(reason);
+        }
+        let excluded: HashSet<&str> = exclude_ids.iter().map(|id| id.as_str()).collect();
+        let mut probe_candidates = Vec::new();
+        for cand in &outcome.candidates {
+            if excluded.contains(cand.id.as_str()) {
+                continue;
+            }
+            // Thresholding already ran in `similar_active_candidates`; send `similarity = 1.0` so
+            // `retrieve_recall_candidates` acts purely as a fail-closed visibility revalidator.
+            probe_candidates.push(ExternalCandidate {
+                id: cand.id.clone(),
+                rank: (probe_candidates.len() + 1) as u32,
+                similarity: 1.0,
+            });
+        }
+        if probe_candidates.is_empty() {
+            return SimilarItemsOutcome::degraded(DegradeReason::Empty);
+        }
+        let recalled = match kernel.retrieve_recall_candidates(RecallCandidatesRequest {
+            ctx: ctx.clone(),
+            scope_chain: scope_chain.clone(),
+            query: String::new(),
+            kind: None,
+            limit: probe_candidates.len(),
+            include_events: false,
+            include_items: true,
+            exclude_pinned_items: false,
+            exclude_caller_session_events: false,
+            compact: true,
+            external_candidates: probe_candidates.clone(),
+        }) {
+            Ok(resp) => resp,
+            Err(error) => {
+                return SimilarItemsOutcome::degraded(DegradeReason::Error(error.to_string()));
+            }
+        };
+        let mut by_id: HashMap<String, SimilarItemHit> =
+            HashMap::with_capacity(recalled.candidates.len());
+        for cand in recalled.candidates {
+            if let Ok(item_id) = ItemId::parse(cand.hit.id.clone()) {
+                by_id.insert(
+                    cand.hit.id,
+                    SimilarItemHit {
+                        item_id,
+                        scope_id: cand.hit.scope_id,
+                        kind: cand.hit.kind,
+                        title: cand.hit.title,
+                    },
+                );
+            }
+        }
+        let mut items = Vec::with_capacity(cap);
+        for probe in probe_candidates {
+            if let Some(hit) = by_id.remove(&probe.id) {
+                items.push(hit);
+                if items.len() >= cap {
+                    break;
+                }
+            }
+        }
+        if items.is_empty() {
+            return SimilarItemsOutcome::degraded(DegradeReason::Empty);
+        }
+        SimilarItemsOutcome {
+            items,
+            degraded: None,
+        }
+    }
+
     fn query_with_k<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
         kernel: &Kernel<C, F, E>,
@@ -180,6 +282,31 @@ impl SemanticOutcome {
     fn degraded(reason: DegradeReason) -> Self {
         Self {
             candidates: Vec::new(),
+            degraded: Some(reason),
+        }
+    }
+
+    /// The degradation an operator should be told about ([`DegradeReason::is_noteworthy`]).
+    pub fn warning(&self) -> Option<&DegradeReason> {
+        self.degraded
+            .as_ref()
+            .filter(|reason| reason.is_noteworthy())
+    }
+}
+
+/// Kernel-revalidated active similar-item hints for write-time `save_item` enrichment (`SRC-08b`).
+#[derive(Debug, PartialEq)]
+pub struct SimilarItemsOutcome {
+    /// Revalidated visible active items ordered by descending vector similarity.
+    pub items: Vec<SimilarItemHit>,
+    /// Why no similar items were returned, or `None` when at least one matched.
+    pub degraded: Option<DegradeReason>,
+}
+
+impl SimilarItemsOutcome {
+    fn degraded(reason: DegradeReason) -> Self {
+        Self {
+            items: Vec::new(),
             degraded: Some(reason),
         }
     }

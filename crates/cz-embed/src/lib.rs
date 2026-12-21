@@ -8,6 +8,7 @@ mod index;
 mod ollama;
 mod passage;
 mod quantized;
+mod quantized_codec;
 mod rerank;
 mod semantic_query;
 
@@ -28,11 +29,12 @@ pub use passage::{
 };
 pub use quantized::{QuantizationMode, QuantizedScanCache, f16_bits_to_f32, f32_to_f16_bits};
 pub use rerank::{
-    DEFAULT_RERANK_MODEL, DEFAULT_RERANK_TIMEOUT, HttpReranker, HttpRerankerConfig,
-    LexicalReranker, MAX_RERANK_CANDIDATES, Reranker,
+    DEFAULT_RERANK_MODEL, DEFAULT_RERANK_TIMEOUT, EmbedReranker, HttpReranker, HttpRerankerConfig,
+    LexicalReranker, MAX_RERANK_CANDIDATES, MAX_RERANK_TIMEOUT, Reranker,
 };
 pub use semantic_query::{
     DEFAULT_SIMILAR_ACTIVE_LIMIT, DEFAULT_SIMILAR_ACTIVE_THRESHOLD, SemanticOutcome, SemanticQuery,
+    SimilarItemsOutcome,
 };
 
 use cz_core::KernelError;

@@ -6,8 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
     AnchorStatus, Clock, Entropy, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
-    RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse, SearchSortOrder,
-    WorkspaceFs,
+    RecallReranker, RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse,
+    SearchSortOrder, WorkspaceFs,
 };
 
 use super::{ItemFreshness, verify_freshness};
@@ -262,18 +262,20 @@ pub(crate) fn apply_gate_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(())
 }
 
-/// Execute `Kernel::search` and, when `req.verify_anchors` is `true`, apply capped live anchor
-/// verification to `HitSource::Item` hits in rank order (`SRC-03` item 5, `CON-06`, `CON-08`),
-/// re-sorting only when a score changed so the kernel's MMR order is otherwise preserved.
+/// Execute `Kernel::search` (or `Kernel::search_with_reranker` when `reranker` is supplied) and,
+/// when `req.verify_anchors` is `true`, apply capped live anchor verification to `HitSource::Item`
+/// hits in rank order (`SRC-03` item 5, `SRC-08b`, `CON-06`, `CON-08`), re-sorting only when a
+/// score changed so the kernel's MMR order is otherwise preserved.
 pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     req: SearchRequest,
+    reranker: Option<&dyn RecallReranker>,
 ) -> Result<SearchResponse, KernelError> {
     let verify = req.verify_anchors;
     let sort_by = req.sort_by;
     let verify_ctx = verify.then(|| (req.ctx.clone(), req.scope_chain.clone()));
 
-    let mut resp = kernel.search(req)?;
+    let mut resp = kernel.search_with_reranker(req, reranker)?;
     let Some((ctx, scope_chain)) = verify_ctx else {
         return Ok(resp);
     };

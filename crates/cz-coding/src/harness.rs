@@ -1,8 +1,8 @@
 //! `CodingHarness`: the coding vertical's deep entry module over one `Kernel` (`CON-06`, ADR-0009).
 
 use cz_core::{
-    AnchorInput, Clock, Entropy, Kernel, KernelError, RequestContext, SearchRequest,
-    SearchResponse, WorkspaceFs, validate_external_candidates,
+    AnchorInput, Clock, Entropy, Kernel, KernelError, RecallReranker, RequestContext,
+    SearchRequest, SearchResponse, WorkspaceFs, validate_external_candidates,
 };
 
 use crate::search_hints::parse_date_range_hint;
@@ -73,18 +73,31 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     ///
     /// Note: the `Search` trace persisted by `Kernel::search` records pre-anchor scores.
     ///
-    /// When the caller bounds neither `since` nor `until`, a deterministic date-range hint in the
-    /// query (`"in March 2025"`, `"last week"`, ...) fills both from `Kernel::clock()`; the query
-    /// text and any explicit bound are never touched (`SRC-07` step 3).
-    pub fn search(&self, mut req: SearchRequest) -> Result<SearchResponse, KernelError> {
+    /// When the caller bounds neither `since`, `until`, nor `as_of`, a deterministic date-range
+    /// hint in the query (`"in March 2025"`, `"last week"`, ...) fills `since`/`until` from
+    /// `Kernel::clock()`; the query text and any explicit bound are never touched (`SRC-07` step 3).
+    pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError> {
+        self.search_with_reranker(req, None)
+    }
+
+    /// [`Self::search`] with an optional caller-supplied [`RecallReranker`] (`SRC-08b`, `CON-06`).
+    ///
+    /// Runs `Kernel::search_with_reranker` (or `Kernel::search` when `reranker` is `None`), then
+    /// applies capped live per-worktree anchor verification when `req.verify_anchors` is `true`.
+    pub fn search_with_reranker(
+        &self,
+        mut req: SearchRequest,
+        reranker: Option<&dyn RecallReranker>,
+    ) -> Result<SearchResponse, KernelError> {
         if req.since.is_none()
             && req.until.is_none()
+            && req.as_of.is_none()
             && let Some(hint) = parse_date_range_hint(&req.query, self.kernel.clock().now_ms())
         {
             req.since = hint.since;
             req.until = hint.until;
         }
-        anchors::search_with_anchors(self.kernel, req)
+        anchors::search_with_anchors(self.kernel, req, reranker)
     }
 
     /// Populate save-time `fingerprint` (and `"rolling"` for `code_span`) on `AnchorInput`s lacking
