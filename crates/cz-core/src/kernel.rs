@@ -12,8 +12,8 @@ use crate::error::KernelError;
 use crate::ingest::{Deduplication, IngestPipeline, persist_envelopes};
 use crate::items;
 use crate::os_adapters::{
-    ensure_backup_target_safe, ensure_db_parent_dir, fallback_monotonic_reader,
-    pre_migration_backup_path, publish_migration_backup, remove_file_best_effort, temp_backup_path,
+    ensure_backup_target_safe, ensure_db_parent_dir, pre_migration_backup_path,
+    publish_migration_backup, remove_file_best_effort, temp_backup_path,
 };
 use crate::query_sql;
 use crate::recall::CommitBusyTimeout;
@@ -652,22 +652,26 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         validate_search_window(req.since, req.until)?;
         let (handle, resolved) = self.open_search_handle(&req.scope_chain, req.ctx.binding())?;
 
-        let deduped = search::retrieve_scored_candidates(
-            &handle,
-            &RetrieveOptions {
-                query: &req.query,
-                kind: req.kind.as_deref(),
-                include_events: req.include_events,
-                include_items: req.include_items,
-                compact: req.compact,
-                exclude_session_id: None,
-                exclude_pinned_items: false,
-                scoring: &self.config.scoring_profile,
-                external_candidates: &req.external_candidates,
-                since: req.since,
-                until: req.until,
-            },
-        )?;
+        // Hold one WAL read snapshot across match streaming, scope-local vocab counts, top-40
+        // row materialization, and external revalidation (`STO-02`, `SRC-06`, `SRC-07`).
+        let deduped = handle.read_snapshot(|| {
+            search::retrieve_scored_candidates(
+                &handle,
+                &RetrieveOptions {
+                    query: &req.query,
+                    kind: req.kind.as_deref(),
+                    include_events: req.include_events,
+                    include_items: req.include_items,
+                    compact: req.compact,
+                    exclude_session_id: None,
+                    exclude_pinned_items: false,
+                    scoring: &self.config.scoring_profile,
+                    external_candidates: &req.external_candidates,
+                    since: req.since,
+                    until: req.until,
+                },
+            )
+        })?;
         let total_candidates = deduped.len();
         let diversify = match req.mmr_mode {
             MmrMode::On => true,
@@ -797,62 +801,11 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
     /// Execute caller-supplied read-only SQL over `scoped_events` / `scoped_items` (`VS-06`).
     ///
-    /// Runs exactly one statement on a fresh `SandboxedReadHandle` armed with the `SBX-02`
-    /// default-deny authorizer and a `500 ms` progress-handler timeout driven by this Kernel's
-    /// `Clock`; returns `<= 50` rows whose JSON array is `<= 16,384` UTF-8 bytes (`truncated`
-    /// otherwise). The `TraceOpKind::Query` trace stores only `{row_count, truncated}`.
-    ///
-    /// # Errors
-    ///
-    /// `ERR_INVALID_INPUT` for empty, NUL-bearing, oversized, or malformed SQL;
-    /// `ERR_PRIVILEGE_VIOLATION` when `scope_chain` widens `ctx.binding()`; `ERR_SANDBOX_DENIED`
-    /// for any authorizer refusal, multi-statement SQL, `EXPLAIN`, or a non-read-only statement;
-    /// `ERR_QUERY_TIMEOUT` past `500 ms`. No error string ever contains the view nonce.
+    /// Runs one statement on a fresh `SandboxedReadHandle` armed with the `SBX-02` default-deny
+    /// authorizer and a `500 ms` `Clock`-driven progress handler, enforcing `<= 50` rows and
+    /// `<= 16,384` UTF-8 JSON bytes on the full response (`SBX-04`).
     pub fn query_sql(&self, req: QuerySqlRequest) -> Result<QuerySqlResponse, KernelError> {
-        let start_us = self.clock.monotonic_us();
-        query_sql::validate_sql(&req.sql)?;
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
-        let monotonic = self
-            .clock
-            .monotonic_reader()
-            .unwrap_or_else(fallback_monotonic_reader);
-        let handle = handle.arm_for_query_sql(monotonic, query_sql::QUERY_TIMEOUT_MS)?;
-        let output = query_sql::execute(&handle, &req.sql)?;
-        drop(handle);
-        let elapsed_ms = self.clock.monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
-        let row_count = output.rows.len();
-
-        let primary_scope = resolved
-            .first()
-            .map(|(s, _)| s)
-            .unwrap_or(&req.scope_chain.primary);
-        let mut conn = self.lock_writer()?;
-        let (trace_id, _) = traces::commit_read_trace(
-            &mut conn,
-            CommitReadTraceParams {
-                scope_id: primary_scope,
-                channel: req.ctx.channel(),
-                model_id: &self.config.default_model_id,
-                session_id: req.ctx.session_id(),
-                emitted_ids: Vec::new(),
-                payload: ReadTracePayload::Query {
-                    row_count,
-                    truncated: output.truncated,
-                },
-                start_us,
-            },
-            &self.clock,
-            &self.entropy,
-        )?;
-
-        Ok(QuerySqlResponse {
-            columns: output.columns,
-            rows: output.rows,
-            row_count,
-            truncated: output.truncated,
-            elapsed_ms,
-            trace_id,
-        })
+        query_sql::run_query_sql(self, req)
     }
 
     // ------------------------------------------------------------------------

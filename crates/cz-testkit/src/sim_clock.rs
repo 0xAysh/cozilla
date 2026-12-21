@@ -50,8 +50,8 @@ impl Clock for SimClock {
         self.mono_ms.load(Ordering::SeqCst)
     }
 
-    fn monotonic_reader(&self) -> Option<Arc<dyn Fn() -> u64 + Send + Sync>> {
+    fn monotonic_reader(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
         let mono_ms = Arc::clone(&self.mono_ms);
-        Some(Arc::new(move || mono_ms.load(Ordering::SeqCst)))
+        Arc::new(move || mono_ms.load(Ordering::SeqCst))
     }
 }

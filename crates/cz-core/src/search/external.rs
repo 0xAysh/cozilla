@@ -53,41 +53,45 @@ pub fn validate_external_candidates(candidates: &[ExternalCandidate]) -> Result<
     Ok(())
 }
 
-/// SQLite bind slots used for IDs in one revalidation chunk (`?3..?62`; `?1`/`?2` are filters), so
-/// every statement stays under the sandbox's `SQLITE_LIMIT_VARIABLE_NUMBER = 64` (`SBX-01`).
-const EXTERNAL_ID_CHUNK: usize = 60;
+/// SQLite bind slots used for IDs in one revalidation chunk (`?5..?62`; `?1..?4` are kind,
+/// pin/session, since, until), staying under `SQLITE_LIMIT_VARIABLE_NUMBER = 64` (`SBX-01`).
+const EXTERNAL_ID_CHUNK: usize = 58;
 
-/// Revalidate external `Item` IDs through `scoped_items` with the lexical path's filters (`RT-43`).
+/// Revalidate external `Item` IDs through `scoped_items` with the lexical path's filters (`RT-43`, `SRC-07`).
 const EXTERNAL_ITEMS_SQL: TrustedSql = TrustedSql(
     "SELECT i.id, i.scope_id, i.scope_depth, i.trust_tier, i.root_id, i.kind,
             i.pinned, i.tags, i.title, i.body, i.source_ids, i.updated_at
      FROM scoped_items i
-     WHERE i.id IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
+     WHERE i.id IN (?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
        AND (?1 IS NULL OR i.kind = ?1)
-       AND (?2 = 0 OR i.pinned = 0)",
+       AND (?2 = 0 OR i.pinned = 0)
+       AND (?3 IS NULL OR i.updated_at >= ?3)
+       AND (?4 IS NULL OR i.updated_at <= ?4)",
 );
 
-/// Revalidate external `Event` IDs through `scoped_events` with the lexical path's filters (`RT-43`).
+/// Revalidate external `Event` IDs through `scoped_events` with the lexical path's filters (`RT-43`, `SRC-07`).
 const EXTERNAL_EVENTS_SQL: TrustedSql = TrustedSql(
     "SELECT e.id, e.scope_id, e.scope_depth, e.trust_tier, e.root_id, e.kind,
             e.entities, e.title, e.body, e.event_time
      FROM scoped_events e
-     WHERE e.id IN (?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
+     WHERE e.id IN (?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24, ?25, ?26, ?27, ?28, ?29, ?30, ?31, ?32, ?33, ?34, ?35, ?36, ?37, ?38, ?39, ?40, ?41, ?42, ?43, ?44, ?45, ?46, ?47, ?48, ?49, ?50, ?51, ?52, ?53, ?54, ?55, ?56, ?57, ?58, ?59, ?60, ?61, ?62)
        AND (?1 IS NULL OR e.kind = ?1)
-       AND (?2 IS NULL OR e.session_id IS NULL OR e.session_id != ?2)",
+       AND (?2 IS NULL OR e.session_id IS NULL OR e.session_id != ?2)
+       AND (?3 IS NULL OR e.event_time >= ?3)
+       AND (?4 IS NULL OR e.event_time <= ?4)",
 );
 
-// The hand-written `IN (...)` lists above must be exactly `?3..?(2 + EXTERNAL_ID_CHUNK)`, and the
+// The hand-written `IN (...)` lists above must be exactly `?5..?(4 + EXTERNAL_ID_CHUNK)`, and the
 // filters plus one chunk must fit the sandbox's bind-parameter cap.
-const _: () = assert!(2 + EXTERNAL_ID_CHUNK <= MAX_BIND_PARAMS as usize);
+const _: () = assert!(4 + EXTERNAL_ID_CHUNK <= MAX_BIND_PARAMS as usize);
 const _: () = assert!(in_list_binds_are(
     EXTERNAL_ITEMS_SQL.0,
-    3,
+    5,
     EXTERNAL_ID_CHUNK
 ));
 const _: () = assert!(in_list_binds_are(
     EXTERNAL_EVENTS_SQL.0,
-    3,
+    5,
     EXTERNAL_ID_CHUNK
 ));
 
@@ -168,11 +172,20 @@ pub(super) fn revalidate_external_candidates<'c>(
 
     let mut rows: Vec<RawCandidate> = Vec::new();
     let kind = opts.kind.map_or(Value::Null, |k| Value::Text(k.to_owned()));
+    let (since_opt, until_opt) = opts.window_binds();
+    let since = since_opt.map_or(Value::Null, Value::Integer);
+    let until = until_opt.map_or(Value::Null, Value::Integer);
     if !item_ids.is_empty() {
         let mut stmt = handle.prepare_trusted(EXTERNAL_ITEMS_SQL)?;
         let excl_pins = Value::Integer(i64::from(opts.exclude_pinned_items));
         for chunk in item_ids.chunks(EXTERNAL_ID_CHUNK) {
-            let binds = chunk_binds(kind.clone(), excl_pins.clone(), chunk);
+            let binds = chunk_binds(
+                kind.clone(),
+                excl_pins.clone(),
+                since.clone(),
+                until.clone(),
+                chunk,
+            );
             for row in stmt.query_map(params_from_iter(binds), |r| map_item_row(r, false))? {
                 rows.push(row?);
             }
@@ -184,7 +197,13 @@ pub(super) fn revalidate_external_candidates<'c>(
             .exclude_session_id
             .map_or(Value::Null, |sid| Value::Text(sid.as_str().to_owned()));
         for chunk in event_ids.chunks(EXTERNAL_ID_CHUNK) {
-            let binds = chunk_binds(kind.clone(), excl_sid.clone(), chunk);
+            let binds = chunk_binds(
+                kind.clone(),
+                excl_sid.clone(),
+                since.clone(),
+                until.clone(),
+                chunk,
+            );
             for row in stmt.query_map(params_from_iter(binds), |r| map_event_row(r, false))? {
                 rows.push(row?);
             }
@@ -194,23 +213,26 @@ pub(super) fn revalidate_external_candidates<'c>(
     Ok(rows
         .into_iter()
         .filter_map(|raw| {
-            // The `SRC-07` window is applied in Rust: the `IN (?3..?62)` lists already use 62 of the
-            // 64 binds the sandbox allows.
-            if !opts.in_window(raw.timestamp_ms) {
-                return None;
-            }
             let cand = by_id.get(raw.id.as_str()).copied()?;
             Some((raw, cand))
         })
         .collect())
 }
 
-/// `[?1, ?2, ids..., NULL padding]` for one revalidation chunk (`NULL` never matches `IN`).
-fn chunk_binds(first: Value, second: Value, ids: &[&str]) -> Vec<Value> {
-    let mut binds = Vec::with_capacity(2 + EXTERNAL_ID_CHUNK);
+/// `[?1, ?2, ?3, ?4, ids..., NULL padding]` for one revalidation chunk (`NULL` never matches `IN`).
+fn chunk_binds(
+    first: Value,
+    second: Value,
+    since: Value,
+    until: Value,
+    ids: &[&str],
+) -> Vec<Value> {
+    let mut binds = Vec::with_capacity(4 + EXTERNAL_ID_CHUNK);
     binds.push(first);
     binds.push(second);
+    binds.push(since);
+    binds.push(until);
     binds.extend(ids.iter().map(|id| Value::Text((*id).to_owned())));
-    binds.resize(2 + EXTERNAL_ID_CHUNK, Value::Null);
+    binds.resize(4 + EXTERNAL_ID_CHUNK, Value::Null);
     binds
 }

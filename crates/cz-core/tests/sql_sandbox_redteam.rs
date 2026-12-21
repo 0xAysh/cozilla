@@ -61,9 +61,9 @@ impl Clock for TickingClock {
     fn monotonic_ms(&self) -> u64 {
         self.sim.monotonic_ms()
     }
-    fn monotonic_reader(&self) -> Option<Arc<dyn Fn() -> u64 + Send + Sync>> {
+    fn monotonic_reader(&self) -> Arc<dyn Fn() -> u64 + Send + Sync> {
         let ticks = Arc::clone(&self.ticks);
-        Some(Arc::new(move || ticks.fetch_add(1_000, Ordering::SeqCst)))
+        Arc::new(move || ticks.fetch_add(1_000, Ordering::SeqCst))
     }
 }
 
@@ -917,10 +917,11 @@ fn sql_text_and_parser_limits_are_enforced() {
     assert!(oversized.len() > 16_384);
     let msg = w.rejects(&oversized, INVALID);
     assert!(msg.contains("16384"), "{msg}");
-    // Exactly at the cap is accepted.
-    let at_cap = format!("SELECT 1 /*{}*/", "x".repeat(16_384 - 13));
+    // Exactly at the SQL text cap is accepted (with a short alias so column metadata stays under the output cap).
+    let at_cap = format!("SELECT 1 AS n /*{}*/", "x".repeat(16_384 - 18));
     assert_eq!(at_cap.len(), 16_384);
-    w.ok(&at_cap);
+    let at_cap_resp = w.ok(&at_cap);
+    assert!(serde_json::to_string(&at_cap_resp).unwrap().len() <= 16_384);
 
     let deep = format!("SELECT {}1", "1+".repeat(70));
     w.rejects(&deep, INVALID);
@@ -1052,24 +1053,43 @@ fn row_cap_is_exactly_fifty_with_truncation_flag() {
 #[test]
 fn byte_cap_truncates_wide_rows_by_utf8_json_bytes() {
     let w = world();
-    // Each row is `["xxxx…"]` = 4,004 bytes; joined: 2 + 4,004·n + (n − 1) ≤ 16,384 → n = 4.
+    // Each row is `["xxxx…"]` = 4,004 bytes; full response includes columns + metadata envelope,
+    // so 4 rows (16,019 bytes + ~180B envelope) fit cleanly under 16,384 bytes.
     let ascii = w.ok("SELECT printf('%.*c', 4000, 'x') FROM scoped_events LIMIT 7");
     assert!(ascii.truncated);
     assert_eq!(ascii.row_count, 4);
-    assert!(serde_json::to_string(&ascii.rows).unwrap().len() <= 16_384);
+    assert!(serde_json::to_string(&ascii).unwrap().len() <= 16_384);
+
+    // 4 rows of 4,085 bytes would fit `rows` alone (16,359 B) but push the FULL response past
+    // 16,384 bytes; budgeting the full envelope keeps serialized `QuerySqlResponse` <= 16,384 B.
+    let tight = w.ok("SELECT printf('%.*c', 4085, 'x') FROM scoped_events LIMIT 7");
+    assert!(tight.truncated);
+    assert_eq!(tight.row_count, 3);
+    assert!(serde_json::to_string(&tight).unwrap().len() <= 16_384);
 
     // 3,000 two-byte chars = 6,000 UTF-8 bytes per value: only 2 rows fit (3 would by chars).
     let multibyte =
         w.ok("SELECT replace(printf('%.*c', 3000, 'x'), 'x', 'é') FROM scoped_events LIMIT 7");
     assert!(multibyte.truncated);
     assert_eq!(multibyte.row_count, 2);
-    assert!(serde_json::to_string(&multibyte.rows).unwrap().len() <= 16_384);
+    assert!(serde_json::to_string(&multibyte).unwrap().len() <= 16_384);
 
-    // A single row larger than the cap yields zero rows, still flagged.
+    // A single row larger than the cap yields zero rows, still flagged, full response <= 16,384 B.
     let huge = w.ok("SELECT printf('%.*c', 20000, 'x')");
     assert!(huge.truncated);
     assert_eq!(huge.row_count, 0);
     assert!(huge.rows.is_empty());
+    assert!(serde_json::to_string(&huge).unwrap().len() <= 16_384);
+
+    // Column aliases alone exceeding 16,384 bytes fail closed with ERR_SANDBOX_DENIED.
+    let huge_alias = format!("SELECT 1 AS \"{}\"", "c".repeat(16_300));
+    w.rejects(&huge_alias, "ERR_SANDBOX_DENIED");
+
+    // SQLite datatype mismatch in caller SQL maps to ERR_INVALID_INPUT, never ERR_STORAGE (CON-12).
+    w.rejects(
+        "SELECT id FROM scoped_events LIMIT 1.5",
+        "ERR_INVALID_INPUT",
+    );
 
     // Blobs are hex-encoded, NULL/REAL map to JSON.
     let typed = w.ok("SELECT x'00ff', NULL, 1.5, 2");

@@ -645,10 +645,16 @@ fn phrase_stems_use_sqlite_porter_unicode61_and_unquote_phrases() {
         "\"\"".to_owned(),
     ];
     let stems = phrase_stems(&phrases).unwrap();
-    assert_eq!(stems[0], vec!["run".to_owned(), "test".to_owned()]);
-    assert_eq!(stems[1], vec!["cafe".to_owned()]);
-    assert_eq!(stems[2], vec!["x".to_owned(), "y".to_owned()]);
-    assert!(stems[3].is_empty());
+    assert_eq!(
+        stems[0],
+        PhraseStems::Utf8(vec!["run".to_owned(), "test".to_owned()])
+    );
+    assert_eq!(stems[1], PhraseStems::Utf8(vec!["cafe".to_owned()]));
+    assert_eq!(
+        stems[2],
+        PhraseStems::Utf8(vec!["x".to_owned(), "y".to_owned()])
+    );
+    assert_eq!(stems[3], PhraseStems::Utf8(Vec::new()));
     assert!(phrase_stems(&[]).unwrap().is_empty());
 }
 
@@ -738,4 +744,84 @@ fn multi_thousand_row_scope_is_bit_identical_with_sibling_scope_present() {
 #[test]
 fn slow_large_single_scope_12_5k_is_bit_identical() {
     large_single_scope_is_bit_identical(12_500);
+}
+
+#[test]
+fn read_snapshot_pins_item_timestamp_across_concurrent_wal_write() {
+    let s = store();
+    save_item(
+        &s,
+        "ws:main",
+        "snapshot",
+        "snapshot sentinel",
+        "consistent wal window test",
+    );
+    let db_path = s._dir.path().join("store.db");
+    let writer = Connection::open(&db_path).unwrap();
+    let item_id: String = writer
+        .query_row("SELECT id FROM items LIMIT 1", [], |r| r.get(0))
+        .unwrap();
+    writer
+        .execute(
+            "UPDATE items SET updated_at = 100 WHERE id = ?1",
+            params![&item_id],
+        )
+        .unwrap();
+
+    let h = handle(&s);
+    let m = fts_match(&h, FtsTable::Items, &["\"sentinel\""]);
+    let profile = ScoringProfile::default();
+    let opts = RetrieveOptions {
+        query: "sentinel",
+        kind: None,
+        include_events: false,
+        include_items: true,
+        compact: false,
+        exclude_session_id: None,
+        exclude_pinned_items: false,
+        scoring: &profile,
+        external_candidates: &[],
+        since: Some(crate::types::EpochMs(50)),
+        until: Some(crate::types::EpochMs(150)),
+    };
+
+    let (matched_id, materialized_ts) = h
+        .read_snapshot(|| {
+            let matched = matched_rows(
+                &h,
+                FtsTable::Items,
+                &m,
+                &opts,
+                Value::Null,
+                Value::Integer(0),
+            )?;
+            assert_eq!(matched.len(), 1);
+            // Concurrent writer moves `updated_at` outside `until = 150` mid-search.
+            writer
+                .execute(
+                    "UPDATE items SET updated_at = 500 WHERE id = ?1",
+                    params![&item_id],
+                )
+                .unwrap();
+            let mut stmt = h.prepare_trusted(FtsTable::Items.row_sql())?;
+            let raw = stmt
+                .query_row(params![&matched[0].id], |r| map_item_row(r, false))
+                .unwrap();
+            Ok((matched[0].id.clone(), raw.timestamp_ms))
+        })
+        .unwrap();
+
+    assert_eq!(matched_id, item_id);
+    assert_eq!(
+        materialized_ts, 100,
+        "read_snapshot must materialize the pre-write timestamp inside the temporal window"
+    );
+
+    // Outside the snapshot, the concurrent write is visible.
+    let mut stmt = h.prepare_trusted(FtsTable::Items.row_sql()).unwrap();
+    let post_ts = stmt
+        .query_row(params![&item_id], |r| map_item_row(r, false))
+        .unwrap()
+        .timestamp_ms;
+    assert_eq!(post_ts, 500);
 }

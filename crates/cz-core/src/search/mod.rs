@@ -99,12 +99,6 @@ impl RetrieveOptions<'_> {
     fn window_binds(&self) -> (Option<i64>, Option<i64>) {
         (self.since.map(|t| t.0), self.until.map(|t| t.0))
     }
-
-    /// Whether `timestamp_ms` lies inside the inclusive window.
-    pub(super) fn in_window(&self, timestamp_ms: i64) -> bool {
-        self.since.is_none_or(|s| timestamp_ms >= s.0)
-            && self.until.is_none_or(|u| timestamp_ms <= u.0)
-    }
 }
 
 /// One lexically retrieved row: an FTS5 hit (`fts = true`) or a substring-fallback hit.

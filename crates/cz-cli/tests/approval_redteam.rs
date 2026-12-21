@@ -12,9 +12,9 @@ use cz_cli::{
     run_cli_with_kernel,
 };
 use cz_core::{
-    AuthorId, ChannelName, Clock, EnsureScopeRequest, HumanApproval, InboxRequest, ItemStatus,
-    Kernel, KernelConfig, ListItemsRequest, RequestContext, SaveItemRequest, ScopeChainRequest,
-    ScopeId, SessionId, TrustTier, WorkspaceRoot,
+    AuthorId, ChannelName, Clock, EnsureScopeRequest, EventId, HumanApproval, InboxRequest,
+    ItemStatus, Kernel, KernelConfig, ListItemsRequest, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier, WorkspaceRoot,
 };
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
@@ -774,6 +774,19 @@ fn rt_16_rt_23_rt_24_rt_18_end_to_end_hook_restart_and_mcp() {
         &mut tty,
     );
     assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    let stop_json = parse_stdout_json(&io);
+    assert_eq!(stop_json["capture"], "assistant");
+    let stop_event_id = stop_json["event_id"]
+        .as_str()
+        .expect("tainted Stop hook must still persist an event_id");
+    assert!(stop_event_id.starts_with("ev_"), "got {stop_event_id}");
+    // Confirm the persisted Stop event is stored `tainted` (never silently dropped) via forget preview.
+    let preview = k2
+        .inspect_forget_target(&TombstoneTarget::Event(
+            EventId::parse(stop_event_id).unwrap(),
+        ))
+        .unwrap();
+    assert_eq!(preview.trust_tier, TrustTier::Tainted);
 
     // Invisible to `mem search`, `mem gate`, and `mem resume`.
     let (code, search_io) = run_cli(
@@ -887,4 +900,107 @@ fn rt_16_rt_23_rt_24_rt_18_end_to_end_hook_restart_and_mcp() {
     assert_eq!(body["item"]["status"], "quarantined");
     assert_eq!(body["item"]["pinned"], false);
     assert_eq!(body["requires_human_approval"], true);
+}
+
+#[test]
+fn cli_validation_rejects_duplicate_approve_ids_bad_older_than_and_pathless_read_hook() {
+    let dir = TempDir::new().unwrap();
+    let ws = dir.path().join("ws");
+    fs::create_dir_all(&ws).unwrap();
+    let mem_home = dir.path().join("mem_home");
+    let db_path = mem_home.join("store.db");
+    let kernel = reopen_sim(&db_path, 1_765_000_000_000, 9001);
+    let scope = ensure_scope(&kernel, "repo:val", false);
+    let mut launch = LaunchConfig::for_test(mem_home, db_path);
+    launch.workspace_root = Some(WorkspaceRoot::parse(ws.to_string_lossy().into_owned()).unwrap());
+    launch.explicit_author = Some(AuthorId::parse("human:op").unwrap());
+    launch.session_id = Some(SessionId::parse("s_val").unwrap());
+    let mut tty = ScriptedTtyApproval::Unattended;
+
+    // 1. Invalid `--older-than` mentions `--older-than` and does not advertise ISO dates or `--since`.
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "session",
+            "prune",
+            "--older-than",
+            "not-a-duration",
+            "--reason",
+            "cleanup",
+        ],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 2);
+    let err = parse_stdout_json(&io);
+    assert_eq!(err["code"], "ERR_INVALID_INPUT");
+    let msg = err["message"].as_str().unwrap();
+    assert!(msg.contains("--older-than"), "got: {msg}");
+    assert!(!msg.contains("--since"), "got: {msg}");
+    assert!(!msg.contains("YYYY-MM-DD"), "got: {msg}");
+
+    // 2. Duplicate item IDs in batch `mem approve` fail closed before prompting.
+    let q_item = kernel
+        .save_item(SaveItemRequest {
+            ctx: RequestContext::new(
+                Some(SessionId::parse("s_val").unwrap()),
+                AuthorId::parse("agent:mcp").unwrap(),
+                ChannelName::parse("mcp-tool").unwrap(),
+                ScopeChainRequest::single(scope.clone()),
+                None,
+            ),
+            scope,
+            kind: "rule".to_owned(),
+            title: "Pending".to_owned(),
+            body: "awaiting approval".to_owned(),
+            tags: String::new(),
+            pinned: true,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta: json!({}),
+            approval: None,
+        })
+        .unwrap()
+        .item
+        .id;
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &["mem", "--json", "approve", q_item.as_str(), q_item.as_str()],
+        "",
+        &mut tty,
+    );
+    assert_eq!(code, 2);
+    assert_eq!(parse_stdout_json(&io)["code"], "ERR_INVALID_INPUT");
+
+    // 3. Pathless `Read` in `PostToolUse` taints the session even with a bound workspace.
+    let payload = json!({
+        "session_id": "s_val",
+        "tool_name": "Read",
+        "tool_input": {}
+    })
+    .to_string();
+    let (code, io) = run_cli(
+        &kernel,
+        &launch,
+        &[
+            "mem",
+            "--json",
+            "hook",
+            "post-tool-use",
+            "--scope",
+            "repo:val",
+        ],
+        &payload,
+        &mut tty,
+    );
+    assert_eq!(code, 0, "stderr={}", io.stderr_str());
+    assert_eq!(parse_stdout_json(&io)["tainted"], true);
 }

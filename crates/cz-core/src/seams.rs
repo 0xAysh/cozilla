@@ -15,14 +15,12 @@ pub trait Clock: Send + Sync {
     fn monotonic_us(&self) -> u64 {
         self.monotonic_ms().saturating_mul(1000)
     }
-    /// Optional `'static` monotonic-ms reader used by SQLite progress handlers (`SBX-01`).
+    /// `'static` monotonic-ms reader used by SQLite progress handlers (`SBX-01`).
     ///
-    /// SQLite callbacks must own their state, so they cannot borrow the `Clock`. A `Clock` that
-    /// returns `Some` makes `query_sql` timeouts follow its own monotonic time (deterministic under
-    /// simulation); `None` falls back to an OS monotonic reader.
-    fn monotonic_reader(&self) -> Option<std::sync::Arc<dyn Fn() -> u64 + Send + Sync>> {
-        None
-    }
+    /// SQLite callbacks must own their state, so they cannot borrow the `Clock`. Requiring every
+    /// `Clock` adapter to supply its own reader guarantees `query_sql` timeouts follow the injected
+    /// clock without ever falling back to OS wall-clock time (`ENG-01`).
+    fn monotonic_reader(&self) -> std::sync::Arc<dyn Fn() -> u64 + Send + Sync>;
 }
 
 /// Sole source of randomness in `cz-core` (view nonces + ULID random bits).

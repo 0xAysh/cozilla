@@ -48,8 +48,8 @@ pub fn parse_date_range_hint(query: &str, now_ms: EpochMs) -> Option<DateRangeHi
             "after" => open_bound(&words, i + 1, Bound::After),
             "before" => open_bound(&words, i + 1, Bound::Before),
             "until" => open_bound(&words, i + 1, Bound::Until),
-            "today" => Match::Hit(day_window(now_ms.0, 0)),
-            "yesterday" => Match::Hit(day_window(now_ms.0, -1)),
+            "today" => day_window(now_ms.0, 0),
+            "yesterday" => day_window(now_ms.0, -1),
             "last" | "past" => relative_window(&words, i + 1, now_ms.0),
             _ => match period_at(&words, i) {
                 Period::Hit(p) => Match::Hit((Some(p.start), Some(p.end_exclusive - 1))),
@@ -168,14 +168,30 @@ fn open_bound(words: &[String], first: usize, bound: Bound) -> Match {
 }
 
 /// `today` (`offset = 0`) / `yesterday` (`-1`): the whole UTC day.
-fn day_window(now_ms: i64, offset: i64) -> (Option<i64>, Option<i64>) {
-    let start = now_ms.div_euclid(DAY_MS) * DAY_MS + offset * DAY_MS;
-    (Some(start), Some(start + DAY_MS - 1))
+fn day_window(now_ms: i64, offset: i64) -> Match {
+    let Some(base) = now_ms.div_euclid(DAY_MS).checked_mul(DAY_MS) else {
+        return Match::Invalid;
+    };
+    let Some(delta) = offset.checked_mul(DAY_MS) else {
+        return Match::Invalid;
+    };
+    let Some(start) = base.checked_add(delta) else {
+        return Match::Invalid;
+    };
+    let Some(end) = start.checked_add(DAY_MS - 1) else {
+        return Match::Invalid;
+    };
+    Match::Hit((Some(start), Some(end)))
 }
 
 /// `last|past week|month` and `last|past N days|hours`: a rolling window ending at `now_ms`.
 fn relative_window(words: &[String], first: usize, now_ms: i64) -> Match {
-    let window = |ms: i64| Match::Hit((Some((now_ms - ms).max(0)), Some(now_ms)));
+    let window = |ms: i64| -> Match {
+        let Some(since) = now_ms.checked_sub(ms) else {
+            return Match::Invalid;
+        };
+        Match::Hit((Some(since.max(0)), Some(now_ms)))
+    };
     let unit = |n: Option<&str>, i: usize| -> Option<(i64, &str)> {
         let n: i64 = digits(n?)?.parse().ok()?;
         Some((n, words.get(i)?.as_str()))
@@ -514,5 +530,35 @@ mod tests {
         assert_eq!(hint("2025-03 vs yesterday"), hint("2025-03"));
         // "from" / "to" without two dates fall through to the next hint.
         assert_eq!(hint("from the repo in March 2025"), hint("March 2025"));
+    }
+
+    #[test]
+    fn extreme_clock_values_never_overflow_or_panic() {
+        for now in [EpochMs(i64::MIN), EpochMs(i64::MIN + 1)] {
+            for q in [
+                "today",
+                "yesterday",
+                "last week",
+                "past 30 days",
+                "last 1 hour",
+            ] {
+                assert_eq!(parse_date_range_hint(q, now), None, "{q:?} at {now:?}");
+            }
+        }
+        // At `i64::MAX`, today's end-of-day overflows and fails closed, while yesterday / rolling
+        // windows before `i64::MAX` stay representable without panicking.
+        assert_eq!(parse_date_range_hint("today", EpochMs(i64::MAX)), None);
+        for q in ["yesterday", "last week", "past 30 days", "last 1 hour"] {
+            assert!(
+                matches!(
+                    parse_date_range_hint(q, EpochMs(i64::MAX)),
+                    Some(DateRangeHint {
+                        since: Some(s),
+                        until: Some(u),
+                    }) if s.0 <= u.0
+                ),
+                "{q:?} should produce a valid range before i64::MAX"
+            );
+        }
     }
 }

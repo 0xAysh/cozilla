@@ -10,7 +10,7 @@ use serde_json::{Value, json};
 use cz_coding::{CodingHarness, GateRequest};
 use cz_core::{
     ChannelName, Clock, Entropy, FinalizeTurnRequest, Kernel, KernelError, ResourceKey, SessionId,
-    WorkspaceFs, WorkspaceRoot,
+    ToolTaintPolicy, WorkspaceFs, WorkspaceRoot,
 };
 
 use crate::catchup::{CatchupReport, CatchupTrigger, catch_up_missed_turn};
@@ -296,7 +296,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .cloned()
                 .unwrap_or_else(|| json!({}));
 
-            let disk_path_unsafe = if is_file_tool(tool_name)
+            let disk_path_unsafe = if ToolTaintPolicy::is_workspace_file_tool(tool_name)
                 && let Some(root) = launch.workspace_root.as_ref()
             {
                 match tool_input
@@ -309,7 +309,7 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
                         hook_base_dir(payload, launch),
                     ),
                     Some(_) => true,
-                    None => false,
+                    None => !ToolTaintPolicy::is_pathless_search_tool(tool_name),
                 }
             } else {
                 false
@@ -568,13 +568,6 @@ pub fn run_hook_with_payload<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 }
 
-fn is_file_tool(tool_name: &str) -> bool {
-    matches!(
-        tool_name,
-        "Read" | "Edit" | "Write" | "MultiEdit" | "Glob" | "Grep" | "LS"
-    )
-}
-
 /// Resolve `path` on disk, falling back to canonicalizing the nearest existing non-symlink
 /// ancestor for non-existent write targets (`TNT-08`). Returns `None` for dangling/cyclic symlinks,
 /// `..` suffixes, or I/O errors so callers fail closed and taint the session.
@@ -643,10 +636,7 @@ fn verify_post_tool_path_on_disk(
         matches!(
             comp,
             Component::Normal(seg)
-                if matches!(
-                    seg.to_str(),
-                    Some("node_modules" | "vendor" | ".venv" | "target")
-                )
+                if seg.to_str().is_some_and(ToolTaintPolicy::is_excluded_workspace_segment)
         )
     })
 }

@@ -96,22 +96,24 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         } else {
             None
         };
-        let mut scored = retrieve_scored_candidates(
-            &handle,
-            &RetrieveOptions {
-                query: &req.query,
-                kind: req.kind.as_deref(),
-                include_events: req.include_events,
-                include_items: req.include_items,
-                compact: req.compact,
-                exclude_session_id,
-                exclude_pinned_items: req.exclude_pinned_items,
-                scoring: &self.config().scoring_profile,
-                external_candidates: &req.external_candidates,
-                since: None,
-                until: None,
-            },
-        )?;
+        let mut scored = handle.read_snapshot(|| {
+            retrieve_scored_candidates(
+                &handle,
+                &RetrieveOptions {
+                    query: &req.query,
+                    kind: req.kind.as_deref(),
+                    include_events: req.include_events,
+                    include_items: req.include_items,
+                    compact: req.compact,
+                    exclude_session_id,
+                    exclude_pinned_items: req.exclude_pinned_items,
+                    scoring: &self.config().scoring_profile,
+                    external_candidates: &req.external_candidates,
+                    since: None,
+                    until: None,
+                },
+            )
+        })?;
         drop(handle);
         scored.truncate(req.limit);
         Ok(RecallCandidatesResponse {

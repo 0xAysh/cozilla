@@ -479,3 +479,16 @@ fn slow_large_single_scope_search_latency_is_bounded() {
         "12.5K-event search must stay far below the highlight() era ({median:.1} ms)"
     );
 }
+
+#[test]
+fn clipped_32kib_multibyte_fts5_term_does_not_fail_utf8_decoding() {
+    let w = world(true);
+    // 10,923 three-byte CJK chars = 32,769 UTF-8 bytes: exceeds SQLite FTS5's 32,768-byte term
+    // clip, splitting a multibyte UTF-8 scalar inside `fts5vocab.term`.
+    let long_cjk = "漢".repeat(10_923);
+    assert_eq!(long_cjk.len(), 32_769);
+    let ev = event(&w, 100, "long cjk", &long_cjk);
+    let resp = w.kernel.search(request(&w, &long_cjk)).unwrap();
+    assert_eq!(resp.hits.len(), 1);
+    assert_eq!(resp.hits[0].id, ev);
+}

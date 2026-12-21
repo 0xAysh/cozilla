@@ -153,6 +153,28 @@ impl Default for ToolTaintPolicy {
 }
 
 impl ToolTaintPolicy {
+    /// Return `true` if `tool_name` is a workspace file/directory tool (`TNT-08`).
+    pub fn is_workspace_file_tool(tool_name: &str) -> bool {
+        matches!(
+            tool_name,
+            "Read" | "Edit" | "Write" | "MultiEdit" | "Glob" | "Grep" | "LS"
+        )
+    }
+
+    /// Return `true` if `tool_name` is a workspace directory-search tool that legitimately
+    /// defaults to the workspace root when `path`/`file_path` is omitted (`TNT-08`).
+    pub fn is_pathless_search_tool(tool_name: &str) -> bool {
+        matches!(tool_name, "Glob" | "Grep" | "LS")
+    }
+
+    /// Return `true` if a path segment names an excluded dependency/build tree (`TNT-08`).
+    /// Matched ASCII case-insensitively to stay safe on case-insensitive filesystems (APFS/NTFS).
+    pub fn is_excluded_workspace_segment(segment: &str) -> bool {
+        EXCLUDED_WORKSPACE_SEGMENTS
+            .iter()
+            .any(|excluded| segment.eq_ignore_ascii_case(excluded))
+    }
+
     /// Return `true` if the tool invocation may bring untrusted external content into the session (`TNT-08`, `RT-23`).
     pub fn should_taint(
         &self,
@@ -171,10 +193,7 @@ impl ToolTaintPolicy {
         {
             return false;
         }
-        if matches!(
-            tool_name,
-            "Read" | "Edit" | "Write" | "MultiEdit" | "Glob" | "Grep" | "LS"
-        ) {
+        if Self::is_workspace_file_tool(tool_name) {
             if !self.allowed_tools.contains(tool_name) {
                 return true;
             }
@@ -185,8 +204,9 @@ impl ToolTaintPolicy {
                 Some(Value::String(s)) => s.as_str(),
                 Some(_) => return true,
                 None => {
-                    // Directory-less Grep/Glob inside workspace is allowed only when workspace_root is known.
-                    return workspace_root.is_none();
+                    // Only directory-search tools (`Glob`/`Grep`/`LS`) may omit `path` when
+                    // `workspace_root` is bound; pathless `Read`/`Edit`/`Write`/`MultiEdit` fail closed.
+                    return !Self::is_pathless_search_tool(tool_name) || workspace_root.is_none();
                 }
             };
             return !is_safe_workspace_tool_path(path, workspace_root);
@@ -381,5 +401,5 @@ fn is_safe_workspace_tool_path(path: &str, workspace_root: Option<&WorkspaceRoot
 
     // Exclude vendored / dependency / build trees at any depth, bare or subpath (TNT-08).
     !rel.split('/')
-        .any(|seg| EXCLUDED_WORKSPACE_SEGMENTS.contains(&seg))
+        .any(ToolTaintPolicy::is_excluded_workspace_segment)
 }

@@ -9,17 +9,28 @@ use rusqlite::types::ValueRef;
 use serde_json::{Number, Value};
 
 use crate::error::KernelError;
+use crate::kernel::Kernel;
 use crate::sandbox::{QuerySqlHandle, hex_lower};
+use crate::seams::{Clock, Entropy, WorkspaceFs};
+use crate::traces::{self, CommitReadTraceParams, ReadTracePayload};
+use crate::types::{QuerySqlRequest, QuerySqlResponse};
 use crate::verify_invariant;
 
 /// Maximum caller SQL length in UTF-8 bytes (`CON-13`, `SBX-01` `SQL_LENGTH`).
 pub(crate) const MAX_QUERY_SQL_BYTES: usize = 16_384;
 /// Maximum rows returned (`SBX-04`).
 pub(crate) const MAX_QUERY_ROWS: usize = 50;
-/// Maximum serialized UTF-8 bytes of the `rows` JSON array (`SBX-04`).
+/// Maximum serialized UTF-8 bytes of the full JSON response (`SBX-04`, `CON-13`).
 pub(crate) const MAX_QUERY_BYTES: usize = 16_384;
 /// Execution timeout enforced by the progress handler (`SBX-04`).
 pub(crate) const QUERY_TIMEOUT_MS: u64 = 500;
+/// Conservative worst-case overhead of the `QuerySqlResponse` JSON envelope other than `columns`
+/// and row contents (reserving 24 bytes for `elapsed_ms` and 29 bytes for `trace_id` so the final
+/// serialized response never exceeds `MAX_QUERY_BYTES`).
+const RESPONSE_ENVELOPE_OVERHEAD: usize =
+    r#"{"columns":,"rows":[],"row_count":50,"truncated":false,"elapsed_ms":,"trace_id":""}"#.len()
+        + 24
+        + 29;
 
 /// Capped result of one sandboxed statement.
 pub(crate) struct QueryOutput {
@@ -46,21 +57,77 @@ pub(crate) fn validate_sql(sql: &str) -> Result<(), KernelError> {
     Ok(())
 }
 
+/// End-to-end orchestration of `Kernel::query_sql` (`VS-06`, `SBX-02`..`SBX-04`, `ENG-04`).
+pub(crate) fn run_query_sql<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    req: QuerySqlRequest,
+) -> Result<QuerySqlResponse, KernelError> {
+    let start_us = kernel.clock().monotonic_us();
+    validate_sql(&req.sql)?;
+    let (handle, resolved) = kernel.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+    let monotonic = kernel.clock().monotonic_reader();
+    let handle = handle.arm_for_query_sql(monotonic, QUERY_TIMEOUT_MS)?;
+    let output = execute(&handle, &req.sql)?;
+    drop(handle);
+    let elapsed_ms = kernel.clock().monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
+    let row_count = output.rows.len();
+
+    let primary_scope = resolved
+        .first()
+        .map(|(s, _)| s)
+        .unwrap_or(&req.scope_chain.primary);
+    let mut conn = kernel.lock_writer()?;
+    let (trace_id, _) = traces::commit_read_trace(
+        &mut conn,
+        CommitReadTraceParams {
+            scope_id: primary_scope,
+            channel: req.ctx.channel(),
+            model_id: &kernel.config().default_model_id,
+            session_id: req.ctx.session_id(),
+            emitted_ids: Vec::new(),
+            payload: ReadTracePayload::Query {
+                row_count,
+                truncated: output.truncated,
+            },
+            start_us,
+        },
+        kernel.clock(),
+        kernel.entropy(),
+    )?;
+
+    let response = QuerySqlResponse {
+        columns: output.columns,
+        rows: output.rows,
+        row_count,
+        truncated: output.truncated,
+        elapsed_ms,
+        trace_id,
+    };
+    let response_bytes = serde_json::to_string(&response)?.len();
+    verify_invariant!(
+        response_bytes <= MAX_QUERY_BYTES,
+        "query_sql response serializes to {response_bytes} bytes (> {MAX_QUERY_BYTES})"
+    );
+    Ok(response)
+}
+
 /// Execute one caller statement on an armed handle; every error is nonce-scrubbed (`SBX-04`).
 pub(crate) fn execute(handle: &QuerySqlHandle, sql: &str) -> Result<QueryOutput, KernelError> {
     let result = execute_unscrubbed(handle, sql);
     match result {
-        Ok(mut out) => {
-            out.columns = out.columns.iter().map(|c| handle.scrub(c)).collect();
+        Ok(out) => {
             verify_invariant!(
                 out.rows.len() <= MAX_QUERY_ROWS,
                 "query_sql returned {} rows (> {MAX_QUERY_ROWS})",
                 out.rows.len()
             );
-            let bytes = serde_json::to_string(&out.rows)?.len();
+            let cols_bytes = serde_json::to_string(&out.columns)?.len();
+            let rows_bytes = serde_json::to_string(&out.rows)?.len();
+            let full_upper_bound =
+                RESPONSE_ENVELOPE_OVERHEAD + cols_bytes + rows_bytes.saturating_sub(2);
             verify_invariant!(
-                bytes <= MAX_QUERY_BYTES,
-                "query_sql rows serialize to {bytes} bytes (> {MAX_QUERY_BYTES})"
+                full_upper_bound <= MAX_QUERY_BYTES,
+                "query_sql output bound {full_upper_bound} bytes (> {MAX_QUERY_BYTES})"
             );
             Ok(out)
         }
@@ -93,13 +160,20 @@ fn execute_unscrubbed(handle: &QuerySqlHandle, sql: &str) -> Result<QueryOutput,
         ));
     }
 
-    let columns: Vec<String> = stmt.column_names().map(str::to_owned).collect();
+    let columns: Vec<String> = stmt.column_names().map(|c| handle.scrub(c)).collect();
     let column_count = columns.len();
-    let mut rows_iter = stmt.query([]).map_err(classify)?;
+    let cols_bytes = serde_json::to_string(&columns)?.len();
+    // Account for the full serialized `QuerySqlResponse` JSON (columns, metadata, and `rows` array)
+    // so the wire payload never exceeds `MAX_QUERY_BYTES` (`SBX-04`, `CON-13`, `ENG-04`).
+    let mut bytes = RESPONSE_ENVELOPE_OVERHEAD + cols_bytes;
+    if bytes > MAX_QUERY_BYTES {
+        return Err(KernelError::SandboxDenied(format!(
+            "query column headers exceed {MAX_QUERY_BYTES}-byte JSON output cap"
+        )));
+    }
 
+    let mut rows_iter = stmt.query([]).map_err(classify)?;
     let mut rows: Vec<Vec<Value>> = Vec::new();
-    // Serialized length of `rows` as a compact JSON array: `[` + rows joined by `,` + `]`.
-    let mut bytes = 2usize;
     let mut truncated = false;
     while let Some(row) = rows_iter.next().map_err(classify)? {
         if rows.len() == MAX_QUERY_ROWS {
@@ -151,7 +225,10 @@ fn classify_sqlite(code: ErrorCode, msg: String) -> KernelError {
             "query exceeded the {QUERY_TIMEOUT_MS} ms execution timeout"
         )),
         ErrorCode::DatabaseBusy | ErrorCode::DatabaseLocked => KernelError::Busy(msg),
-        ErrorCode::Unknown | ErrorCode::TooBig | ErrorCode::ConstraintViolation => {
+        ErrorCode::Unknown
+        | ErrorCode::TooBig
+        | ErrorCode::ConstraintViolation
+        | ErrorCode::TypeMismatch => {
             if is_authorizer_message(&msg) {
                 KernelError::SandboxDenied(msg)
             } else {

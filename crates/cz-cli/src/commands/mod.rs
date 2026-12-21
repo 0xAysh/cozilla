@@ -928,6 +928,14 @@ pub(crate) fn cmd_approve<C: Clock, F: WorkspaceFs, E: Entropy>(
             "provide one or more item IDs (`it_...`) or `--session-id <id>`".to_owned(),
         ));
     }
+    let mut seen_ids = std::collections::BTreeSet::new();
+    for item_id in &args.item_ids {
+        if !seen_ids.insert(item_id.as_str()) {
+            return Err(KernelError::InvalidInput(format!(
+                "duplicate item ID in batch approval: {item_id}"
+            )));
+        }
+    }
 
     let reason = args
         .reason
@@ -935,11 +943,15 @@ pub(crate) fn cmd_approve<C: Clock, F: WorkspaceFs, E: Entropy>(
         .unwrap_or("explicit CLI item approval");
     let redacted_reason = redact_secrets(reason)?;
     let id_list: Vec<&str> = args.item_ids.iter().map(ItemId::as_str).collect();
+    let pin_note = if args.pin {
+        "pin=true (forcing L0 pin)"
+    } else {
+        "pin=false (honoring any stored requested_pinned)"
+    };
     let summary = redact_secrets(&format!(
-        "Approve {} quarantined item(s): [{}] (pin={}, reason=\"{redacted_reason}\")",
+        "Approve {} quarantined item(s): [{}] ({pin_note}, reason=\"{redacted_reason}\")",
         id_list.len(),
         id_list.join(", "),
-        args.pin
     ))?;
     // Single `/dev/tty` 4-word challenge for the entire batch (`CLI-02`).
     let approval =
@@ -998,7 +1010,12 @@ pub(crate) fn cmd_session_prune<C: Clock, F: WorkspaceFs, E: Entropy>(
     env: &mut CommandEnv<'_, '_, C, F, E>,
     args: SessionPruneArgs,
 ) -> Result<i32, KernelError> {
-    let older_than_ms = parse_since_arg(&args.older_than, env.kernel.clock().now_ms())?;
+    let older_than_ms = parse_duration_or_epoch(
+        &args.older_than,
+        env.kernel.clock().now_ms(),
+        "--older-than",
+        false,
+    )?;
     let author = env.launch.author_or_default()?;
     let redacted_reason = redact_secrets(&args.reason)?;
     let summary = redact_secrets(&format!(
@@ -1134,7 +1151,7 @@ pub(crate) fn cmd_doctor<C: Clock, F: WorkspaceFs, E: Entropy>(
 }
 
 fn parse_since_arg(raw: &str, now_ms: EpochMs) -> Result<EpochMs, KernelError> {
-    parse_duration_or_epoch(raw, now_ms, "--since")
+    parse_duration_or_epoch(raw, now_ms, "--since", false)
 }
 
 /// Which end of a day / month a bare date stands for.
@@ -1178,13 +1195,22 @@ fn parse_time_arg(
             KernelError::InvalidInput(format!("invalid {flag} date '{raw}' (not a calendar date)"))
         });
     }
-    parse_duration_or_epoch(raw, now_ms, flag)
+    parse_duration_or_epoch(raw, now_ms, flag, true)
 }
 
-fn parse_duration_or_epoch(raw: &str, now_ms: EpochMs, flag: &str) -> Result<EpochMs, KernelError> {
+fn parse_duration_or_epoch(
+    raw: &str,
+    now_ms: EpochMs,
+    flag: &str,
+    accepts_iso_date: bool,
+) -> Result<EpochMs, KernelError> {
     let s = raw.trim();
     if let Ok(ms) = s.parse::<i64>() {
-        return EpochMs::parse_non_negative(ms);
+        return EpochMs::parse_non_negative(ms).map_err(|_| {
+            KernelError::InvalidInput(format!(
+                "invalid {flag} value '{raw}' (epoch ms must be >= 0)"
+            ))
+        });
     }
     // UTF-8 safe suffix matching (never slices mid-character on multi-byte suffixes like "5µ").
     for (unit, mult) in [
@@ -1203,7 +1229,12 @@ fn parse_duration_or_epoch(raw: &str, now_ms: EpochMs, flag: &str) -> Result<Epo
             ));
         }
     }
+    let expected = if accepts_iso_date {
+        "expected epoch ms, duration like 10m, 2h, 7d, or YYYY-MM-DD"
+    } else {
+        "expected epoch ms or duration like 10m, 2h, 7d"
+    };
     Err(KernelError::InvalidInput(format!(
-        "invalid {flag} value '{raw}' (expected epoch ms, duration like 10m, 2h, 7d, or YYYY-MM-DD)"
+        "invalid {flag} value '{raw}' ({expected})"
     )))
 }

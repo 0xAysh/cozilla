@@ -1074,3 +1074,89 @@ fn tnt_07_quarantine_protects_transitive_supersession_and_skips_quarantined_sibl
     let q_err = kernel.quarantine_item(&target.id, "again").unwrap_err();
     assert_eq!(q_err.wire_code(), "ERR_NOT_FOUND");
 }
+
+#[test]
+fn tnt_08_pathless_file_tools_taint_and_excluded_dirs_match_case_insensitively() {
+    let policy = ToolTaintPolicy::default();
+    let ws = WorkspaceRoot::parse("/tmp/cozilla-ws").unwrap();
+
+    // Pathless Read/Edit/Write/MultiEdit MUST fail closed and taint even with a bound workspace.
+    for tool in ["Read", "Edit", "Write", "MultiEdit"] {
+        assert!(
+            policy.should_taint(tool, &json!({}), Some(&ws)),
+            "{tool} without path must taint"
+        );
+    }
+    // Pathless directory search tools stay allowed when workspace_root is bound, taint when None.
+    for tool in ["Glob", "Grep", "LS"] {
+        assert!(!policy.should_taint(tool, &json!({}), Some(&ws)));
+        assert!(policy.should_taint(tool, &json!({}), None));
+    }
+    // Case-insensitive excluded directory matching defends APFS/NTFS workspaces.
+    for path in [
+        "Node_Modules/pkg/index.js",
+        "apps/web/NODE_MODULES",
+        "VENDOR/lib.rs",
+        ".Venv/bin/activate",
+        "Target/debug/mem",
+    ] {
+        assert!(
+            policy.should_taint("Read", &json!({"file_path": path}), Some(&ws)),
+            "{path} must taint"
+        );
+    }
+}
+
+#[test]
+fn tnt_07_repeated_quarantine_preserves_retired_echo_status() {
+    let (_dir, kernel) = open_sim();
+    let scope = ensure_scope(&kernel, "repo:repeat_q", None, false, false);
+    let sc = ScopeChainRequest::single(scope.clone());
+    let clean = ctx_ch(Some("s_clean"), "cli", sc.clone());
+
+    let mut target_req = save_item_req(
+        clean.clone(),
+        "repo:repeat_q",
+        "fact",
+        "Original",
+        "bad assertion",
+    );
+    target_req.root_id = Some("root:repeat".to_owned());
+    let target = kernel.save_item(target_req).unwrap().item;
+
+    // Echo shares `root_id` AND also lists `target` in `relies_on`.
+    let mut echo_req = save_item_req(
+        clean,
+        "repo:repeat_q",
+        "fact",
+        "Echo copy",
+        "echo of bad assertion",
+    );
+    echo_req.relies_on = vec![target.id.clone()];
+    echo_req.root_id = Some("root:repeat".to_owned());
+    let echo = kernel.save_item(echo_req).unwrap().item;
+
+    let first = kernel.quarantine_item(&target.id, "first pass").unwrap();
+    assert_eq!(first.retired_copies, vec![echo.id.clone()]);
+    assert!(first.quarantined_dependents.is_empty());
+
+    // Repeating quarantine must NOT flip the retired echo copy into `quarantined`.
+    let second = kernel.quarantine_item(&target.id, "second pass").unwrap();
+    assert!(second.retired_copies.is_empty());
+    assert!(
+        !second.quarantined_dependents.contains(&echo.id),
+        "retired echo copy must not be quarantined on repeated cascade: {second:?}"
+    );
+    let inbox = kernel
+        .list_quarantined(InboxRequest {
+            scope_id: Some(scope),
+            limit: 20,
+            include_tainted: true,
+            approval: Some(human_approval("inspect")),
+        })
+        .unwrap();
+    assert!(
+        inbox.iter().all(|item| item.id != echo.id),
+        "retired echo copy must stay retired, not appear in quarantined inbox"
+    );
+}

@@ -206,8 +206,15 @@ pub(super) fn scope_local_candidates(
 
     let stems = phrase_stems(&fts_match.phrases)?;
     let mut magnitude = vec![0.0_f64; matched.len()];
-    for phrase_stems in &stems {
-        let (df, counts) = phrase_counts(handle, table, phrase_stems, &row_index, matched.len())?;
+    for (phrase, phrase_stems) in fts_match.phrases.iter().zip(&stems) {
+        let (df, counts) = match phrase_stems {
+            PhraseStems::Utf8(stems) => {
+                phrase_counts(handle, table, stems, &row_index, matched.len())?
+            }
+            PhraseStems::NonUtf8Fallback => {
+                highlight_fallback_counts(handle, table, phrase, &row_index, matched.len())?
+            }
+        };
         if df == 0 {
             continue;
         }
@@ -411,12 +418,72 @@ fn count_phrase_spans(per_stem: &[Vec<(i64, usize, i64)>]) -> Vec<(i64, usize, u
     out
 }
 
+/// Stems extracted from one query phrase; `NonUtf8Fallback` is hit only when SQLite's 32 KiB
+/// FTS5 term cap slices a multibyte UTF-8 scalar in half (`SRC-06`, `P3`).
+#[derive(Debug, PartialEq, Eq)]
+enum PhraseStems {
+    Utf8(Vec<String>),
+    NonUtf8Fallback,
+}
+
+/// Narrow fallback for the rare case where SQLite FTS5 clipped a >32 KiB multibyte term mid-scalar
+/// so its `fts5vocab` entry is not valid UTF-8.
+fn highlight_fallback_counts(
+    handle: &SandboxedReadHandle,
+    table: FtsTable,
+    phrase: &str,
+    row_index: &BTreeMap<i64, usize>,
+    rows: usize,
+) -> Result<(i64, Vec<[u64; MAX_COLUMNS]>), KernelError> {
+    const MARK: char = '\u{1}';
+    let sql = match table {
+        FtsTable::Items => TrustedSql(
+            "SELECT f.rowid,
+                    i.tags, highlight(items_fts, 1, char(1), ''),
+                    i.title, highlight(items_fts, 2, char(1), ''),
+                    i.body, highlight(items_fts, 3, char(1), '')
+             FROM items_fts f JOIN scoped_items i ON i.id = f.id
+             WHERE items_fts MATCH ?1",
+        ),
+        FtsTable::Events => TrustedSql(
+            "SELECT f.rowid,
+                    e.entities, highlight(events_fts, 1, char(1), ''),
+                    e.title, highlight(events_fts, 2, char(1), ''),
+                    e.body, highlight(events_fts, 3, char(1), ''),
+                    e.raw, highlight(events_fts, 4, char(1), '')
+             FROM events_fts f JOIN scoped_events e ON e.id = f.id
+             WHERE events_fts MATCH ?1",
+        ),
+    };
+    let count_marks = |s: &str| s.chars().filter(|&c| c == MARK).count() as u64;
+    let col_count = table.columns().len();
+    let mut counts = vec![[0_u64; MAX_COLUMNS]; rows];
+    let mut df = 0_i64;
+    let mut stmt = handle.prepare_trusted(sql)?;
+    let mut fetched = stmt.query(params![phrase])?;
+    while let Some(r) = fetched.next()? {
+        df += 1;
+        let doc: i64 = r.get(0)?;
+        let Some(&i) = row_index.get(&doc) else {
+            continue;
+        };
+        for (col, slot) in counts[i].iter_mut().enumerate().take(col_count) {
+            let orig: Option<String> = r.get(1 + col * 2)?;
+            let marked: Option<String> = r.get(2 + col * 2)?;
+            let orig_m = orig.as_deref().map_or(0, count_marks);
+            let marked_m = marked.as_deref().map_or(0, count_marks);
+            *slot = marked_m.saturating_sub(orig_m);
+        }
+    }
+    Ok((df, counts))
+}
+
 /// Stems of every phrase, in order, exactly as FTS5 `porter unicode61` indexes and queries them.
 ///
 /// SQLite itself does the tokenizing: each phrase is inserted into a scratch in-memory FTS5 table
 /// and its stems are read back from `fts5vocab(..., 'instance')` by offset, so no stemmer or
 /// tokenizer is re-implemented in Rust.
-fn phrase_stems(phrases: &[String]) -> Result<Vec<Vec<String>>, KernelError> {
+fn phrase_stems(phrases: &[String]) -> Result<Vec<PhraseStems>, KernelError> {
     if phrases.is_empty() {
         return Ok(Vec::new());
     }
@@ -432,13 +499,29 @@ fn phrase_stems(phrases: &[String]) -> Result<Vec<Vec<String>>, KernelError> {
             insert.execute(params![rowid, unquote_fts5_phrase(phrase)])?;
         }
     }
-    let mut stems: Vec<Vec<String>> = vec![Vec::new(); phrases.len()];
+    let mut stems: Vec<PhraseStems> = (0..phrases.len())
+        .map(|_| PhraseStems::Utf8(Vec::new()))
+        .collect();
     let mut stmt = scratch.prepare("SELECT doc, term FROM _v ORDER BY doc, \"offset\"")?;
     let mut rows = stmt.query([])?;
     while let Some(r) = rows.next()? {
         let doc: i64 = r.get(0)?;
-        if let Some(slot) = usize::try_from(doc).ok().and_then(|i| stems.get_mut(i)) {
-            slot.push(r.get(1)?);
+        let Some(slot) = usize::try_from(doc).ok().and_then(|i| stems.get_mut(i)) else {
+            continue;
+        };
+        let raw_bytes = match r.get_ref(1)? {
+            rusqlite::types::ValueRef::Text(b) | rusqlite::types::ValueRef::Blob(b) => b,
+            _ => continue,
+        };
+        match std::str::from_utf8(raw_bytes) {
+            Ok(text) => {
+                if let PhraseStems::Utf8(list) = slot {
+                    list.push(text.to_owned());
+                }
+            }
+            Err(_) => {
+                *slot = PhraseStems::NonUtf8Fallback;
+            }
         }
     }
     Ok(stems)

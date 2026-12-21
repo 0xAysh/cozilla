@@ -821,26 +821,31 @@ pub(crate) fn quarantine_item(
     };
 
     // 2. Retire same-root echo copies (`id != target.id`), excluding transitive superseding items (TNT-07 step 5).
+    // Track ALL non-tombstoned echo copies (including already-retired ones) so repeated quarantine
+    // never mutates a retired echo copy into `quarantined` during Step 3 BFS.
+    let mut all_echo_ids: Vec<String> = Vec::new();
     let copy_ids: Vec<String> = {
         let mut stmt = tx.prepare(
-            "SELECT id FROM items
+            "SELECT id, status FROM items
              WHERE root_id = ?1
                AND id != ?2
                AND NOT EXISTS (SELECT 1 FROM tombstones WHERE target_id = items.id)
-               AND status != 'retired'
              ORDER BY id ASC",
         )?;
         let rows = stmt.query_map(params![&target_root_id, item_id.as_str()], |r| {
-            r.get::<_, String>(0)
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
         })?;
-        let mut out = Vec::new();
+        let mut to_retire = Vec::new();
         for r in rows {
-            let cid = r?;
+            let (cid, status) = r?;
             if !protected_supersession.contains(&cid) {
-                out.push(cid);
+                all_echo_ids.push(cid.clone());
+                if status != "retired" {
+                    to_retire.push(cid);
+                }
             }
         }
-        out
+        to_retire
     };
 
     let mut retired_copies = Vec::new();
@@ -897,7 +902,7 @@ pub(crate) fn quarantine_item(
     // excluding transitive downstream superseding items (Supersession protection!).
     let mut affected: BTreeSet<String> = BTreeSet::new();
     affected.insert(item_id.as_str().to_owned());
-    for cid in &copy_ids {
+    for cid in &all_echo_ids {
         affected.insert(cid.clone());
     }
 
