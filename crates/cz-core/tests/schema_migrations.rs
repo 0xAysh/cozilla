@@ -477,6 +477,10 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
                 include_events: true,
                 include_items: true,
                 verify_anchors: false,
+                since: None,
+                until: None,
+                sort_by: cz_core::SearchSortOrder::Relevance,
+                mmr_mode: cz_core::MmrMode::Auto,
                 compact: true,
                 external_candidates: Vec::new(),
             })

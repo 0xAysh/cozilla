@@ -526,6 +526,10 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             include_events: true,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })
@@ -663,6 +667,10 @@ fn session_turns_lifecycle_cursor_dedup_atomic_finalize_and_prune() {
             include_events: true,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })
@@ -821,6 +829,10 @@ fn trace_op_kind_gate_reason_gate_payload_and_feedback_receipt() {
             include_events: true,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })

@@ -90,7 +90,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             )));
         }
         validate_external_candidates(&req.external_candidates)?;
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        let (handle, resolved) = self.open_search_handle(&req.scope_chain, req.ctx.binding())?;
         let exclude_session_id = if req.exclude_caller_session_events {
             req.ctx.session_id()
         } else {
@@ -108,6 +108,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 exclude_pinned_items: req.exclude_pinned_items,
                 scoring: &self.config().scoring_profile,
                 external_candidates: &req.external_candidates,
+                since: None,
+                until: None,
             },
         )?;
         drop(handle);

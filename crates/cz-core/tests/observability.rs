@@ -106,6 +106,10 @@ fn save_trace_drops_freeform_kind_hides_quarantined_id_and_purge_scrubs_search_a
             include_events: true,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })

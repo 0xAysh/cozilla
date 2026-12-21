@@ -5,6 +5,7 @@ use cz_core::{
     SearchResponse, WorkspaceFs, validate_external_candidates,
 };
 
+use crate::search_hints::parse_date_range_hint;
 use crate::types::{
     GatePolicy, GateRequest, GateResponse, ReplayReport, ReplayRequest, ResumeRequest,
     ResumeResponse, VerifyRequest, VerifyResponse, Zone1Packet, Zone1Request,
@@ -71,7 +72,18 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// `verify_anchors = false` incur zero filesystem calls.
     ///
     /// Note: the `Search` trace persisted by `Kernel::search` records pre-anchor scores.
-    pub fn search(&self, req: SearchRequest) -> Result<SearchResponse, KernelError> {
+    ///
+    /// When the caller bounds neither `since` nor `until`, a deterministic date-range hint in the
+    /// query (`"in March 2025"`, `"last week"`, ...) fills both from `Kernel::clock()`; the query
+    /// text and any explicit bound are never touched (`SRC-07` step 3).
+    pub fn search(&self, mut req: SearchRequest) -> Result<SearchResponse, KernelError> {
+        if req.since.is_none()
+            && req.until.is_none()
+            && let Some(hint) = parse_date_range_hint(&req.query, self.kernel.clock().now_ms())
+        {
+            req.since = hint.since;
+            req.until = hint.until;
+        }
         anchors::search_with_anchors(self.kernel, req)
     }
 

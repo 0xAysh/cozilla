@@ -721,6 +721,10 @@ fn search_request(
         include_events: true,
         include_items: true,
         verify_anchors,
+        since: None,
+        until: None,
+        sort_by: cz_core::SearchSortOrder::Relevance,
+        mmr_mode: cz_core::MmrMode::Auto,
         compact: false,
         external_candidates,
     }

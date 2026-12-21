@@ -1160,3 +1160,169 @@ fn mcp_memory_query_runs_sandboxed_sql_with_bound_identity() {
         );
     }
 }
+
+// ============================================================================
+// memory_search temporal / adaptive arguments (SRC-07, CON-08)
+// ============================================================================
+
+const MAR_1_MS: i64 = 1_740_787_200_000;
+const DAY_MS: i64 = 86_400_000;
+
+fn ingest_at(
+    kernel: &Kernel<SimClock, SimWorkspaceFs, SimEntropy>,
+    scope: &str,
+    event_time: i64,
+    title: &str,
+) -> String {
+    kernel
+        .ingest(vec![IngestRequest {
+            scope: ScopeId::parse(scope).unwrap(),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("cli").unwrap(),
+            event_time: EpochMs(event_time),
+            author: AuthorId::parse("alice:human").unwrap(),
+            session_id: None,
+            bound_session_id: None,
+            external_ref: None,
+            entities: String::new(),
+            title: title.to_owned(),
+            body: "rollout details".to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        }])
+        .unwrap()[0]
+        .event_id
+        .clone()
+        .unwrap()
+        .as_str()
+        .to_owned()
+}
+
+fn hit_ids(body: &Value) -> Vec<String> {
+    body["hits"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|h| h["id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[test]
+fn mcp_memory_search_schema_advertises_temporal_and_adaptive_args() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:sch", None);
+    let list = call_rpc(
+        &server,
+        json!({"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}),
+    );
+    let search = &list["result"]["tools"][0];
+    assert_eq!(search["name"], "memory_search");
+    let props = &search["inputSchema"]["properties"];
+    assert_eq!(props["since"]["type"], "integer");
+    assert_eq!(props["until"]["type"], "integer");
+    assert_eq!(
+        props["sort_by"]["enum"],
+        json!(["relevance", "chronological"])
+    );
+    assert_eq!(props["sort_by"]["default"], "relevance");
+    assert_eq!(props["mmr_mode"]["enum"], json!(["auto", "on", "off"]));
+    assert_eq!(props["mmr_mode"]["default"], "auto");
+    assert_eq!(search["inputSchema"]["additionalProperties"], json!(false));
+}
+
+#[test]
+fn mcp_memory_search_applies_window_chronological_sort_and_mmr_mode() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:time", None);
+    let late = ingest_at(
+        &kernel,
+        "repo:time",
+        MAR_1_MS + 9 * DAY_MS,
+        "deploy deploy deploy",
+    );
+    let early = ingest_at(&kernel, "repo:time", MAR_1_MS + DAY_MS, "deploy once");
+    let mid = ingest_at(
+        &kernel,
+        "repo:time",
+        MAR_1_MS + 5 * DAY_MS,
+        "deploy twice deploy",
+    );
+    let outside = ingest_at(
+        &kernel,
+        "repo:time",
+        MAR_1_MS - 40 * DAY_MS,
+        "deploy ancient",
+    );
+
+    let search = |extra: Value| {
+        let mut args = json!({"scope": "repo:time", "query": "deploy", "verify_anchors": false});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        call_tool(&server, "memory_search", args)
+    };
+
+    let plain = hit_ids(&search(json!({})));
+    assert_eq!(plain.len(), 4);
+    assert_eq!(plain[0], late, "default order is relevance");
+
+    let chrono = hit_ids(&search(json!({"sort_by": "chronological"})));
+    assert_eq!(
+        chrono,
+        vec![outside.clone(), early.clone(), mid.clone(), late.clone()]
+    );
+
+    let windowed = hit_ids(&search(json!({
+        "since": MAR_1_MS,
+        "until": MAR_1_MS + 5 * DAY_MS,
+        "sort_by": "chronological",
+        "mmr_mode": "off",
+    })));
+    assert_eq!(windowed, vec![early.clone(), mid.clone()]);
+
+    // The query's own date hint applies when the caller sends no bounds.
+    let hinted = hit_ids(&search(json!({"query": "deploy in March 2025"})));
+    assert!(!hinted.contains(&outside));
+    assert_eq!(hinted.len(), 3);
+    // Explicit bounds win over the hint.
+    let explicit = hit_ids(&search(json!({
+        "query": "deploy in March 2025",
+        "until": MAR_1_MS - DAY_MS,
+    })));
+    assert_eq!(explicit, vec![outside]);
+}
+
+#[test]
+fn mcp_memory_search_rejects_bad_temporal_args_as_invalid_input() {
+    let (_dir, kernel) = open_test_kernel();
+    let server = m2_server(&kernel, "repo:bad", None);
+    for (label, extra) in [
+        ("negative since", json!({"since": -1})),
+        ("negative until", json!({"until": -5})),
+        ("since > until", json!({"since": 10, "until": 9})),
+        ("bad sort_by", json!({"sort_by": "newest"})),
+        ("bad mmr_mode", json!({"mmr_mode": "maybe"})),
+        ("string since", json!({"since": "yesterday"})),
+        ("unknown field", json!({"order": "asc"})),
+    ] {
+        let mut args = json!({"scope": "repo:bad", "query": "deploy"});
+        for (k, v) in extra.as_object().unwrap() {
+            args[k] = v.clone();
+        }
+        let response = call_rpc(
+            &server,
+            json!({
+                "jsonrpc": "2.0", "id": 1, "method": "tools/call",
+                "params": {"name": "memory_search", "arguments": args}
+            }),
+        );
+        assert_eq!(response["result"]["isError"], json!(true), "{label}");
+        let body: Value =
+            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
+                .unwrap();
+        assert_eq!(body["code"], "ERR_INVALID_INPUT", "{label}");
+    }
+}

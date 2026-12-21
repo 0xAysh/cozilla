@@ -28,9 +28,10 @@ pub use ids::{
 pub use ops::{
     AnchorCacheWrite, AnchorInput, DiffReport, DoctorReport, EnsureScopeRequest, ExternalCandidate,
     FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest, GcReport, HitSource, InboxRequest,
-    IngestReceipt, IngestRequest, PruneReport, QuarantineReport, QuerySqlRequest, QuerySqlResponse,
-    RecordOpTraceRequest, SaveItemReceipt, SaveItemRequest, SearchHit, SearchRequest,
-    SearchResponse, SliceRequest, SliceResponse, TurnOutcomeReceipt,
+    IngestReceipt, IngestRequest, MmrMode, PruneReport, QuarantineReport, QuerySqlRequest,
+    QuerySqlResponse, RecordOpTraceRequest, SaveItemReceipt, SaveItemRequest, SearchHit,
+    SearchRequest, SearchResponse, SearchSortOrder, SliceRequest, SliceResponse,
+    TurnOutcomeReceipt,
 };
 pub use reads::{
     EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,

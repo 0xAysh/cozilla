@@ -21,7 +21,7 @@ use crate::sandbox::SandboxedReadHandle;
 use crate::sanitize::EchoStripper;
 use crate::scopes::{ensure_scope_in_tx, gc_ephemeral_scopes_in_tx};
 use crate::seams::{Clock, Entropy, WorkspaceFs};
-use crate::search::{self, RetrieveOptions, select_mmr};
+use crate::search::{self, RetrieveOptions, query_has_aggregation_cue, select_mmr};
 use crate::sessions;
 use crate::slice;
 use crate::tokenizer::extract_citation_tokens;
@@ -31,12 +31,13 @@ use crate::types::{
     AnchorCacheEntry, AnchorCacheWrite, AnchorId, AnchorRecord, AuthorId, DiffReport, DoctorReport,
     EnsureScopeRequest, EpochMs, FeedbackReceipt, FinalizeTurnReceipt, FinalizeTurnRequest,
     ForgetMode, ForgetTargetPreview, GcReport, HumanApproval, InboxRequest, IngestReceipt,
-    IngestRequest, ItemId, ItemRecord, KernelConfig, PruneReport, QuarantineReport,
+    IngestRequest, ItemId, ItemRecord, KernelConfig, MmrMode, PruneReport, QuarantineReport,
     QuerySqlRequest, QuerySqlResponse, RecordOpTraceRequest, RequestContext, ResourceKey,
     SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, SearchRequest,
-    SearchResponse, SearchTraceCandidate, SessionId, SessionState, SessionTurn, SliceRequest,
-    SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry, TraceFeedback, TraceId,
-    TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt, WorkspaceRoot,
+    SearchResponse, SearchSortOrder, SearchTraceCandidate, SessionId, SessionState, SessionTurn,
+    SliceRequest, SliceResponse, TombstoneRecord, TombstoneTarget, TraceCitationEntry,
+    TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TurnOutcomeReceipt,
+    WorkspaceRoot,
 };
 use crate::verify_invariant;
 
@@ -106,6 +107,28 @@ const MIGRATIONS: &[Migration] = &[
 ];
 
 /// `v4` backfill: one `upsert` per existing Event, then per Item, in `rowid` order (`STO-10`).
+/// Reject a negative bound or `since > until` before any read (`SRC-07`).
+fn validate_search_window(
+    since: Option<EpochMs>,
+    until: Option<EpochMs>,
+) -> Result<(), KernelError> {
+    for bound in [since, until].into_iter().flatten() {
+        if bound.0 < 0 {
+            return Err(KernelError::InvalidInput(
+                "search since/until must be >= 0".to_owned(),
+            ));
+        }
+    }
+    if let (Some(s), Some(u)) = (since, until)
+        && s > u
+    {
+        return Err(KernelError::InvalidInput(
+            "search since must be <= until".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
 fn backfill_change_log_v4(tx: &rusqlite::Transaction<'_>, now_ms: i64) -> rusqlite::Result<()> {
     tx.execute(
         "INSERT INTO change_log(target_kind, target_id, scope_id, op, updated_at)
@@ -305,6 +328,25 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         binding: &ScopeChainRequest,
     ) -> Result<(SandboxedReadHandle, Vec<(ScopeId, usize)>), KernelError> {
         SandboxedReadHandle::open_scoped(
+            &self.config.db_path,
+            scope_chain,
+            binding,
+            self.config.busy_timeout_ms,
+            &self.entropy,
+        )
+    }
+
+    /// [`Self::open_read_handle`] for `search` / recall retrieval: carries the TEMP `fts5vocab`
+    /// tables only when scope-local BM25 will read them (`SRC-06`).
+    pub(crate) fn open_search_handle(
+        &self,
+        scope_chain: &ScopeChainRequest,
+        binding: &ScopeChainRequest,
+    ) -> Result<(SandboxedReadHandle, Vec<(ScopeId, usize)>), KernelError> {
+        if !self.config.scoring_profile.use_scope_local_idf {
+            return self.open_read_handle(scope_chain, binding);
+        }
+        SandboxedReadHandle::open_scoped_for_search(
             &self.config.db_path,
             scope_chain,
             binding,
@@ -607,7 +649,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         let start_us = self.clock.monotonic_us();
         let limit = req.limit.clamp(1, 25);
         search::validate_external_candidates(&req.external_candidates)?;
-        let (handle, resolved) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        validate_search_window(req.since, req.until)?;
+        let (handle, resolved) = self.open_search_handle(&req.scope_chain, req.ctx.binding())?;
 
         let deduped = search::retrieve_scored_candidates(
             &handle,
@@ -621,10 +664,29 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 exclude_pinned_items: false,
                 scoring: &self.config.scoring_profile,
                 external_candidates: &req.external_candidates,
+                since: req.since,
+                until: req.until,
             },
         )?;
         let total_candidates = deduped.len();
-        let selected = select_mmr(&deduped, limit, self.config.scoring_profile.mmr_lambda);
+        let diversify = match req.mmr_mode {
+            MmrMode::On => true,
+            MmrMode::Off => false,
+            MmrMode::Auto => {
+                req.sort_by != SearchSortOrder::Chronological
+                    && !query_has_aggregation_cue(&req.query)
+            }
+        };
+        let mut selected = if diversify {
+            select_mmr(&deduped, limit, self.config.scoring_profile.mmr_lambda)
+        } else {
+            deduped.into_iter().take(limit).collect()
+        };
+        if req.sort_by == SearchSortOrder::Chronological {
+            selected.sort_by(|a, b| {
+                (a.hit.timestamp_ms, &a.hit.id).cmp(&(b.hit.timestamp_ms, &b.hit.id))
+            });
+        }
         let trace_candidates: Vec<SearchTraceCandidate> = selected
             .iter()
             .map(|c| SearchTraceCandidate {

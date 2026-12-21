@@ -246,6 +246,39 @@ pub struct SearchRequest {
     /// Optional out-of-core semantic candidates fused by RRF after scoped revalidation (`SRC-05`,
     /// `RT-43`; at most 64; empty = lexical-only search).
     pub external_candidates: Vec<ExternalCandidate>,
+    /// Inclusive lower time bound on `Event.event_time` / `Item.updated_at`, pushed into scoped SQL
+    /// before `LIMIT` (`SRC-07`); `None` = unbounded.
+    pub since: Option<EpochMs>,
+    /// Inclusive upper time bound on `Event.event_time` / `Item.updated_at` (`SRC-07`).
+    pub until: Option<EpochMs>,
+    /// Result ordering (`SRC-07`); `Relevance` is the default score order.
+    pub sort_by: SearchSortOrder,
+    /// Query-adaptive Jaccard diversity suppression mode (`SRC-07`).
+    pub mmr_mode: MmrMode,
+}
+
+/// Ordering of `Kernel::search` hits (`SRC-07`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchSortOrder {
+    /// `(score DESC, scope_depth ASC, id ASC)`.
+    #[default]
+    Relevance,
+    /// `(timestamp_ms ASC, id ASC)` over the selected hits.
+    Chronological,
+}
+
+/// Jaccard diversity-suppression policy for `Kernel::search` (`SRC-07`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MmrMode {
+    /// Skip diversity when `sort_by` is chronological or the query carries an aggregation cue.
+    #[default]
+    Auto,
+    /// Always diversify.
+    On,
+    /// Never diversify.
+    Off,
 }
 
 /// One whole-record nearest-neighbour hint from an out-of-core vector sidecar (`SRC-05`, `RT-43`).

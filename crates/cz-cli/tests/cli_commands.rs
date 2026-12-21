@@ -540,6 +540,10 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             include_events: false,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })
@@ -600,6 +604,10 @@ fn forget_dry_run_exit_2_yes_tty_challenge_and_purge() {
             include_events: false,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })

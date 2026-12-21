@@ -194,6 +194,11 @@ pub(super) fn revalidate_external_candidates<'c>(
     Ok(rows
         .into_iter()
         .filter_map(|raw| {
+            // The `SRC-07` window is applied in Rust: the `IN (?3..?62)` lists already use 62 of the
+            // 64 binds the sandbox allows.
+            if !opts.in_window(raw.timestamp_ms) {
+                return None;
+            }
             let cand = by_id.get(raw.id.as_str()).copied()?;
             Some((raw, cand))
         })

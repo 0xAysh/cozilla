@@ -28,8 +28,8 @@ pub use external::validate_external_candidates;
 use fts_query::build_fts5_match_expr;
 use fusion::fuse_semantic;
 use local_bm25::{FtsTable, scope_local_candidates};
-pub(crate) use mmr::select_mmr;
 pub use mmr::{MmrKey, select_mmr_indices};
+pub(crate) use mmr::{query_has_aggregation_cue, select_mmr};
 
 const MAX_FTS_QUERY_TERMS: usize = 24;
 const FTS_CANDIDATE_LIMIT: i64 = 40;
@@ -88,6 +88,23 @@ pub(crate) struct RetrieveOptions<'a> {
     pub scoring: &'a ScoringProfile,
     /// Validated out-of-core semantic candidates (`SRC-05`); empty = lexical-only.
     pub external_candidates: &'a [ExternalCandidate],
+    /// Inclusive lower time bound (`Event.event_time` / `Item.updated_at`, `SRC-07`).
+    pub since: Option<EpochMs>,
+    /// Inclusive upper time bound (`SRC-07`).
+    pub until: Option<EpochMs>,
+}
+
+impl RetrieveOptions<'_> {
+    /// `(since, until)` as SQL binds (`NULL` = unbounded); the window never narrows `N_local` / `df_local`.
+    fn window_binds(&self) -> (Option<i64>, Option<i64>) {
+        (self.since.map(|t| t.0), self.until.map(|t| t.0))
+    }
+
+    /// Whether `timestamp_ms` lies inside the inclusive window.
+    pub(super) fn in_window(&self, timestamp_ms: i64) -> bool {
+        self.since.is_none_or(|s| timestamp_ms >= s.0)
+            && self.until.is_none_or(|u| timestamp_ms <= u.0)
+    }
 }
 
 /// One lexically retrieved row: an FTS5 hit (`fts = true`) or a substring-fallback hit.
@@ -184,6 +201,7 @@ fn retrieve_lexical(
 ) -> Result<Vec<LexicalRow>, KernelError> {
     let mut lexical: Vec<LexicalRow> = Vec::new();
     let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+    let (since, until) = opts.window_binds();
 
     // 1. Items retrieval (3 slots: tags=4.0, title=3.0, body=2.0).
     // Apply Pin exclusion in SQL BEFORE LIMIT (`GAT-02`).
@@ -212,11 +230,20 @@ fn retrieve_lexical(
                  WHERE items_fts MATCH ?1
                    AND (?2 IS NULL OR i.kind = ?2)
                    AND (?4 = 0 OR i.pinned = 0)
+                   AND (?5 IS NULL OR i.updated_at >= ?5)
+                   AND (?6 IS NULL OR i.updated_at <= ?6)
                  ORDER BY raw_bm25 ASC, i.id ASC
                  LIMIT ?3",
             ))?;
             let rows = stmt.query_map(
-                params![fts_match.expr, opts.kind, FTS_CANDIDATE_LIMIT, excl_pins_i],
+                params![
+                    fts_match.expr,
+                    opts.kind,
+                    FTS_CANDIDATE_LIMIT,
+                    excl_pins_i,
+                    since,
+                    until
+                ],
                 |r| map_item_row(r, true),
             )?;
             for row in rows {
@@ -237,6 +264,8 @@ fn retrieve_lexical(
                  WHERE instr(lower(i.tags || ' ' || i.title), ?1) > 0
                    AND (?2 IS NULL OR i.kind = ?2)
                    AND (?4 = 0 OR i.pinned = 0)
+                   AND (?5 IS NULL OR i.updated_at >= ?5)
+                   AND (?6 IS NULL OR i.updated_at <= ?6)
                  ORDER BY i.scope_depth ASC, i.updated_at DESC, i.id ASC
                  LIMIT ?3",
             ))?;
@@ -246,7 +275,14 @@ fn retrieve_lexical(
                     break;
                 }
                 let rows = stmt.query_map(
-                    params![code_tok, opts.kind, FALLBACK_CANDIDATE_LIMIT, excl_pins_i],
+                    params![
+                        code_tok,
+                        opts.kind,
+                        FALLBACK_CANDIDATE_LIMIT,
+                        excl_pins_i,
+                        since,
+                        until
+                    ],
                     |r| map_item_row(r, false),
                 )?;
                 for row in rows {
@@ -288,11 +324,20 @@ fn retrieve_lexical(
                  WHERE events_fts MATCH ?1
                    AND (?2 IS NULL OR e.kind = ?2)
                    AND (?3 IS NULL OR e.session_id IS NULL OR e.session_id != ?3)
+                   AND (?5 IS NULL OR e.event_time >= ?5)
+                   AND (?6 IS NULL OR e.event_time <= ?6)
                  ORDER BY raw_bm25 ASC, e.id ASC
                  LIMIT ?4",
             ))?;
             let rows = stmt.query_map(
-                params![fts_match.expr, opts.kind, excl_sid, FTS_CANDIDATE_LIMIT],
+                params![
+                    fts_match.expr,
+                    opts.kind,
+                    excl_sid,
+                    FTS_CANDIDATE_LIMIT,
+                    since,
+                    until
+                ],
                 |r| map_event_row(r, true),
             )?;
             for row in rows {
@@ -313,6 +358,8 @@ fn retrieve_lexical(
                  WHERE instr(lower(e.entities || ' ' || e.title), ?1) > 0
                    AND (?2 IS NULL OR e.kind = ?2)
                    AND (?3 IS NULL OR e.session_id IS NULL OR e.session_id != ?3)
+                   AND (?5 IS NULL OR e.event_time >= ?5)
+                   AND (?6 IS NULL OR e.event_time <= ?6)
                  ORDER BY e.scope_depth ASC, e.event_time DESC, e.id ASC
                  LIMIT ?4",
             ))?;
@@ -322,7 +369,14 @@ fn retrieve_lexical(
                     break;
                 }
                 let rows = stmt.query_map(
-                    params![code_tok, opts.kind, excl_sid, FALLBACK_CANDIDATE_LIMIT],
+                    params![
+                        code_tok,
+                        opts.kind,
+                        excl_sid,
+                        FALLBACK_CANDIDATE_LIMIT,
+                        since,
+                        until
+                    ],
                     |r| map_event_row(r, false),
                 )?;
                 for row in rows {

@@ -59,14 +59,14 @@ pub use types::{
     FinalizeTurnReceipt, FinalizeTurnRequest, ForgetMode, ForgetTargetPreview,
     GateCandidatesPayload, GateDecisionReason, GcReport, HitSource, HumanApproval, InboxRequest,
     IngestReceipt, IngestRequest, ItemId, ItemRecord, ItemStatus, KernelConfig, KernelFeatures,
-    LamportTs, LatencySummary, OpTracePayload, PruneReport, QuarantineReport, QuerySqlRequest,
-    QuerySqlResponse, RecordOpTraceRequest, RequestContext, ResourceKey, ResumeTracePayload,
-    SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord, ScoringProfile,
-    SearchHit, SearchRequest, SearchResponse, SessionId, SessionState, SessionTurn, Sha256Hex,
-    SimilarItemHit, SliceRequest, SliceResponse, SynchronousLevel, TokenCount, TombstoneRecord,
-    TombstoneTarget, ToolTaintPolicy, TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind,
-    TraceRecord, TraceStats, TrustTier, TurnOutcomeReceipt, UnboundSessionPolicy,
-    VerifyTracePayload, WorkspaceRoot,
+    LamportTs, LatencySummary, MmrMode, OpTracePayload, PruneReport, QuarantineReport,
+    QuerySqlRequest, QuerySqlResponse, RecordOpTraceRequest, RequestContext, ResourceKey,
+    ResumeTracePayload, SaveItemReceipt, SaveItemRequest, ScopeChainRequest, ScopeId, ScopeRecord,
+    ScoringProfile, SearchHit, SearchRequest, SearchResponse, SearchSortOrder, SessionId,
+    SessionState, SessionTurn, Sha256Hex, SimilarItemHit, SliceRequest, SliceResponse,
+    SynchronousLevel, TokenCount, TombstoneRecord, TombstoneTarget, ToolTaintPolicy,
+    TraceCandidateSummary, TraceFeedback, TraceId, TraceOpKind, TraceRecord, TraceStats, TrustTier,
+    TurnOutcomeReceipt, UnboundSessionPolicy, VerifyTracePayload, WorkspaceRoot,
 };
 // Bounded scoped reads (`PV2-A`, `PRV-06`, `RT-41`).
 pub use types::{ChangeLogEntry, ChangeOp, ChangeTargetKind, IndexableRecord};

@@ -194,11 +194,53 @@ impl<'t> WriterVisibility<'t> {
     }
 }
 
+/// Nonce-named TEMP `fts5vocab(..., 'instance')` tables over `items_fts` / `events_fts` (`SRC-06`,
+/// `M4a`): per-instance `(term, doc, col, offset)` index rows without reading any content column.
+///
+/// Created only by [`SandboxedReadHandle::open_scoped_for_search`], so `query_sql`, `reads` and
+/// `slice` handles never carry them. A vocab row is unscoped: every query joins it to
+/// `scoped_items` / `scoped_events` before it contributes, so sibling-Scope rows never leak.
+pub(crate) struct SearchVocab {
+    items: String,
+    events: String,
+}
+
+/// Which FTS5 index a vocab query reads.
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum VocabTable {
+    Items,
+    Events,
+}
+
+impl SearchVocab {
+    /// Both TEMP tables, created while the connection can still write its TEMP schema.
+    fn create(conn: &Connection, nonce: &str) -> Result<Self, KernelError> {
+        let vocab = Self {
+            items: format!("_cz_fv_it_{nonce}"),
+            events: format!("_cz_fv_ev_{nonce}"),
+        };
+        conn.execute_batch(&format!(
+            "CREATE VIRTUAL TABLE temp.{} USING fts5vocab(main, items_fts, 'instance');\n\
+             CREATE VIRTUAL TABLE temp.{} USING fts5vocab(main, events_fts, 'instance');",
+            vocab.items, vocab.events
+        ))?;
+        Ok(vocab)
+    }
+
+    fn name(&self, table: VocabTable) -> &str {
+        match table {
+            VocabTable::Items => &self.items,
+            VocabTable::Events => &self.events,
+        }
+    }
+}
+
 /// Private single-use read-only connection with materialized `_ctx_scopes` and double-layer nonce views.
 pub(crate) struct SandboxedReadHandle {
     conn: Connection,
     /// 128-bit lowercase hex view nonce (`SBX-01` step 4). Never leaves this module.
     nonce: String,
+    vocab: Option<SearchVocab>,
 }
 
 /// `SQLITE_LIMIT_VARIABLE_NUMBER` on every sandboxed read connection (`SBX-01` step 3).
@@ -240,6 +282,7 @@ impl SandboxedReadHandle {
         conn: Connection,
         resolved_scopes: &[(ScopeId, usize)],
         entropy: &dyn Entropy,
+        with_search_vocab: bool,
     ) -> Result<Self, KernelError> {
         // 4. Generate 128-bit lowercase hex nonce from the Entropy seam (32 chars).
         let mut nonce_bytes = [0u8; 16];
@@ -264,11 +307,17 @@ impl SandboxedReadHandle {
 
         let views_sql = scoped_views_sql(&nonce);
         conn.execute_batch(&views_sql)?;
+        // Search-only TEMP `fts5vocab` tables (`SRC-06`); no other handle ever has them.
+        let vocab = if with_search_vocab {
+            Some(SearchVocab::create(&conn, &nonce)?)
+        } else {
+            None
+        };
 
         // 6. Lock connection read-only (blocks writes even to TEMP tables like _ctx_scopes).
         conn.execute_batch("PRAGMA query_only = ON;")?;
 
-        Ok(Self { conn, nonce })
+        Ok(Self { conn, nonce, vocab })
     }
 
     /// Open a fresh per-request read-only handle for a pre-resolved scope list (`SBX-01`).
@@ -279,7 +328,7 @@ impl SandboxedReadHandle {
         entropy: &dyn Entropy,
     ) -> Result<Self, KernelError> {
         let conn = Self::open_base(db_path, busy_timeout_ms)?;
-        Self::finalize_with_scopes(conn, resolved_scopes, entropy)
+        Self::finalize_with_scopes(conn, resolved_scopes, entropy, false)
     }
 
     /// Resolve `scope_chain` against `binding` (`CON-08`, `STO-06`) on a fresh `SBX-01` read-only
@@ -305,8 +354,45 @@ impl SandboxedReadHandle {
     ) -> Result<(Self, Vec<(ScopeId, usize)>), KernelError> {
         let conn = Self::open_base(db_path, busy_timeout_ms)?;
         let resolved = resolve_and_validate_narrowing(&conn, scope_chain, binding)?;
-        let handle = Self::finalize_with_scopes(conn, &resolved, entropy)?;
+        let handle = Self::finalize_with_scopes(conn, &resolved, entropy, false)?;
         Ok((handle, resolved))
+    }
+
+    /// [`Self::open_scoped`] plus the nonce-named TEMP `fts5vocab` tables scope-local BM25 reads
+    /// (`SRC-06`). Used only by `Kernel::search` / `Kernel::retrieve_recall_candidates`.
+    pub(crate) fn open_scoped_for_search(
+        db_path: &Path,
+        scope_chain: &ScopeChainRequest,
+        binding: &ScopeChainRequest,
+        busy_timeout_ms: u32,
+        entropy: &dyn Entropy,
+    ) -> Result<(Self, Vec<(ScopeId, usize)>), KernelError> {
+        let conn = Self::open_base(db_path, busy_timeout_ms)?;
+        let resolved = resolve_and_validate_narrowing(&conn, scope_chain, binding)?;
+        let handle = Self::finalize_with_scopes(conn, &resolved, entropy, true)?;
+        Ok((handle, resolved))
+    }
+
+    /// Prepare a compile-time-constant query over one `fts5vocab` TEMP table: every `{vocab}` in
+    /// `template` becomes that table's nonce-generated name (hex only, never caller text).
+    ///
+    /// # Errors
+    ///
+    /// `InvariantViolation` when the handle was not opened by `open_scoped_for_search`.
+    pub(crate) fn prepare_vocab(
+        &self,
+        table: VocabTable,
+        template: TrustedSql,
+    ) -> Result<rusqlite::Statement<'_>, KernelError> {
+        let vocab = self.vocab.as_ref().ok_or_else(|| {
+            KernelError::InvariantViolation(
+                "scope-local BM25 needs a handle opened with open_scoped_for_search".to_owned(),
+            )
+        })?;
+        let sql = template
+            .0
+            .replace("{vocab}", &format!("temp.{}", vocab.name(table)));
+        Ok(self.conn.prepare(&sql)?)
     }
 
     /// Run `f` inside one deferred read transaction so every statement it issues sees the same WAL
@@ -516,7 +602,15 @@ impl SandboxedReadHandle {
         monotonic: MonotonicReader,
         timeout_ms: u64,
     ) -> Result<QuerySqlHandle, KernelError> {
-        let Self { mut conn, nonce } = self;
+        let Self {
+            mut conn,
+            nonce,
+            vocab,
+        } = self;
+        crate::verify_invariant!(
+            vocab.is_none(),
+            "query_sql sandbox must never attach fts5vocab tables"
+        );
         let v_ev = format!("_cz_ev_{nonce}");
         let v_it = format!("_cz_it_{nonce}");
         conn.authorizer(Some(move |ctx: AuthContext<'_>| {
@@ -612,6 +706,7 @@ mod tests {
         let handle = SandboxedReadHandle {
             conn,
             nonce: TEST_NONCE.to_owned(),
+            vocab: None,
         };
         handle
             .arm_for_query_sql(Arc::new(|| 0), 500)

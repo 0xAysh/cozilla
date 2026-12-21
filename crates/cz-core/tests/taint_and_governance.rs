@@ -8,9 +8,10 @@ use std::collections::BTreeSet;
 use cz_core::{
     AuthorId, ChangeOp, ChangeTargetKind, ChannelName, ChannelTrustPolicy, Clock,
     EnsureScopeRequest, EpochMs, ForgetMode, HumanApproval, InboxRequest, IngestEnvelopeDefaults,
-    IngestRequest, ItemId, ItemStatus, Kernel, KernelConfig, ListItemsRequest, RequestContext,
-    SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SessionId, TombstoneTarget,
-    ToolTaintPolicy, TrustTier, WorkspaceRoot, parse_ingest_envelope_json,
+    IngestRequest, ItemId, ItemStatus, Kernel, KernelConfig, ListItemsRequest, MmrMode,
+    RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest, SearchSortOrder,
+    SessionId, TombstoneTarget, ToolTaintPolicy, TrustTier, WorkspaceRoot,
+    parse_ingest_envelope_json,
 };
 use cz_testkit::kernel_fixtures::{SimKernel, chain, temp_sim_kernel};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
@@ -554,6 +555,10 @@ fn rt_16_minja_taint_persists_across_kernel_reopen() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            since: None,
+            until: None,
+            sort_by: SearchSortOrder::Relevance,
+            mmr_mode: MmrMode::Auto,
             external_candidates: Vec::new(),
         })
         .unwrap();
@@ -731,6 +736,10 @@ fn rt_23_contagious_taint_forces_trusted_channel_events_tainted() {
             include_items: true,
             verify_anchors: false,
             compact: true,
+            since: None,
+            until: None,
+            sort_by: SearchSortOrder::Relevance,
+            mmr_mode: MmrMode::Auto,
             external_candidates: Vec::new(),
         })
         .unwrap();

@@ -96,6 +96,40 @@ where
     selected_indices
 }
 
+/// Deterministic aggregation / list / counting / ordering cues (`SRC-07` step 4), matched as whole
+/// lowercase word sequences so `"every"` never fires inside `"everything"`.
+const AGGREGATION_CUES: [&str; 14] = [
+    "list all",
+    "list every",
+    "how many",
+    "count of",
+    "count all",
+    "every",
+    "in order",
+    "chronological",
+    "chronologically",
+    "timeline",
+    "all decisions",
+    "all migrations",
+    "all events",
+    "all items",
+];
+
+/// Whether `query` asks for every matching record (a list, a count or an ordering), so Jaccard
+/// diversity suppression must not drop repeated matches (`SRC-07`, `MmrMode::Auto`).
+pub(crate) fn query_has_aggregation_cue(query: &str) -> bool {
+    let normalized = query
+        .to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ");
+    let padded = format!(" {normalized} ");
+    AGGREGATION_CUES
+        .iter()
+        .any(|cue| padded.contains(&format!(" {cue} ")))
+}
+
 /// Apply greedy lexical MMR diversification (`SRC-04` step 2).
 pub(crate) fn select_mmr(
     candidates: &[ScoredCandidate],
@@ -116,4 +150,50 @@ pub(crate) fn select_mmr(
     .into_iter()
     .map(|i| candidates[i].clone())
     .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::query_has_aggregation_cue;
+
+    #[test]
+    fn aggregation_cues_match_whole_word_phrases_case_insensitively() {
+        for q in [
+            "List all migrations",
+            "please LIST EVERY decision",
+            "how many deploys happened?",
+            "count of failed builds",
+            "count all rollbacks",
+            "every release",
+            "what happened, in order",
+            "chronological summary",
+            "describe chronologically",
+            "build timeline",
+            "all decisions about auth",
+            "all migrations",
+            "all events today",
+            "all items tagged x",
+            "List-all the things",
+        ] {
+            assert!(query_has_aggregation_cue(q), "{q}");
+        }
+    }
+
+    #[test]
+    fn non_aggregation_queries_do_not_match() {
+        for q in [
+            "",
+            "release checklist",
+            "everything about auth",
+            "everyone shipped",
+            "recount of votes",
+            "ordering service",
+            "in orders table",
+            "timelines",
+            "list the decisions",
+            "how much memory",
+        ] {
+            assert!(!query_has_aggregation_cue(q), "{q}");
+        }
+    }
 }

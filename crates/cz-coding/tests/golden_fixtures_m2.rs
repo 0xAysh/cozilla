@@ -1358,6 +1358,10 @@ fn fixture_item_search(ctx: &cz_core::RequestContext, query: &str) -> cz_core::S
         include_events: false,
         include_items: true,
         verify_anchors: true,
+        since: None,
+        until: None,
+        sort_by: cz_core::SearchSortOrder::Relevance,
+        mmr_mode: cz_core::MmrMode::Auto,
         compact: true,
         external_candidates: Vec::new(),
     }

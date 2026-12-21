@@ -20,9 +20,9 @@ use clap::{Parser, Subcommand};
 use serde_json::{Value, json};
 
 use cz_core::{
-    Clock, Entropy, EventId, ItemId, Kernel, KernelError, OsClock, OsEntropy, OsWorkspaceFs,
-    RequestContext, ScopeId, SessionId, TombstoneTarget, TraceFeedback, TraceId, TraceOpKind,
-    WorkspaceFs,
+    Clock, Entropy, EventId, ItemId, Kernel, KernelError, MmrMode, OsClock, OsEntropy,
+    OsWorkspaceFs, RequestContext, ScopeId, SearchSortOrder, SessionId, TombstoneTarget,
+    TraceFeedback, TraceId, TraceOpKind, WorkspaceFs,
 };
 
 pub use crate::auto_scope::{BindingSource, SHARED_LEARNINGS_SCOPE};
@@ -195,6 +195,20 @@ pub enum Commands {
         no_items: bool,
         #[arg(long)]
         full: bool,
+        /// Inclusive lower time bound: epoch ms, a duration ago (`10m`, `2h`, `7d`), or `YYYY-MM-DD` /
+        /// `YYYY-MM` (start of that day / month). Omitted bounds fall back to a date in the query.
+        #[arg(long)]
+        since: Option<String>,
+        /// Inclusive upper time bound: epoch ms, a duration ago, or `YYYY-MM-DD` / `YYYY-MM` (end of
+        /// that day / month).
+        #[arg(long)]
+        until: Option<String>,
+        /// Hit ordering.
+        #[arg(long, value_enum, default_value_t = SortArg::Relevance)]
+        sort: SortArg,
+        /// Jaccard diversity suppression: `auto` skips it for chronological or list/count queries.
+        #[arg(long, value_enum, default_value_t = MmrArg::Auto)]
+        mmr: MmrArg,
     },
     /// Run one sandboxed read-only SQL statement over scoped_events / scoped_items.
     Query {
@@ -342,6 +356,45 @@ pub enum Commands {
     Doctor,
     /// Run the M4a 6-tool MCP JSON-RPC 2.0 stdio server.
     Mcp,
+}
+
+/// CLI argument enum for `mem search --sort` (`SRC-07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum SortArg {
+    /// Score order (default).
+    Relevance,
+    /// `(timestamp ASC, id ASC)`.
+    Chronological,
+}
+
+impl From<SortArg> for SearchSortOrder {
+    fn from(arg: SortArg) -> Self {
+        match arg {
+            SortArg::Relevance => Self::Relevance,
+            SortArg::Chronological => Self::Chronological,
+        }
+    }
+}
+
+/// CLI argument enum for `mem search --mmr` (`SRC-07`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, clap::ValueEnum)]
+pub enum MmrArg {
+    /// Skip diversity for chronological or aggregation queries (default).
+    Auto,
+    /// Always diversify.
+    On,
+    /// Never diversify.
+    Off,
+}
+
+impl From<MmrArg> for MmrMode {
+    fn from(arg: MmrArg) -> Self {
+        match arg {
+            MmrArg::Auto => Self::Auto,
+            MmrArg::On => Self::On,
+            MmrArg::Off => Self::Off,
+        }
+    }
 }
 
 /// CLI argument enum for `mem feedback <trace_id> <helped|hurt>`.
@@ -619,6 +672,10 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
             no_events,
             no_items,
             full,
+            since,
+            until,
+            sort,
+            mmr,
         } => {
             let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
             commands::cmd_search(
@@ -631,6 +688,10 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
                     include_events: !no_events,
                     include_items: !no_items,
                     compact: !full,
+                    since,
+                    until,
+                    sort_by: sort.into(),
+                    mmr_mode: mmr.into(),
                 },
             )
         }

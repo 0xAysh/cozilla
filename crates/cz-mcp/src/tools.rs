@@ -7,9 +7,10 @@ use serde_json::{Value, json};
 
 use cz_coding::{CodingHarness, ResumeRequest, VerifyRequest};
 use cz_core::{
-    AnchorInput, Clock, Entropy, EventId, ItemId, Kernel, KernelError, MAX_ANCHORS_PER_ITEM,
-    QuerySqlRequest, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SearchRequest,
-    SliceRequest, WorkspaceFs, WorkspaceSnapshot,
+    AnchorInput, Clock, Entropy, EpochMs, EventId, ItemId, Kernel, KernelError,
+    MAX_ANCHORS_PER_ITEM, MmrMode, QuerySqlRequest, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, SearchRequest, SearchSortOrder, SliceRequest, WorkspaceFs,
+    WorkspaceSnapshot,
 };
 
 use crate::SemanticCandidates;
@@ -33,7 +34,11 @@ pub fn list_tools_json() -> Value {
                     "include_events": { "type": "boolean", "default": true },
                     "include_items": { "type": "boolean", "default": true },
                     "verify_anchors": { "type": "boolean", "default": true },
-                    "compact": { "type": "boolean", "default": true }
+                    "compact": { "type": "boolean", "default": true },
+                    "since": { "type": "integer", "minimum": 0, "description": "Inclusive lower bound (epoch ms) on Event event_time / Item updated_at." },
+                    "until": { "type": "integer", "minimum": 0, "description": "Inclusive upper bound (epoch ms) on Event event_time / Item updated_at." },
+                    "sort_by": { "type": "string", "enum": ["relevance", "chronological"], "default": "relevance" },
+                    "mmr_mode": { "type": "string", "enum": ["auto", "on", "off"], "default": "auto" }
                 }
             }
         },
@@ -161,6 +166,14 @@ struct MemorySearchArgs {
     verify_anchors: bool,
     #[serde(default = "default_true")]
     compact: bool,
+    #[serde(default)]
+    since: Option<i64>,
+    #[serde(default)]
+    until: Option<i64>,
+    #[serde(default)]
+    sort_by: SearchSortOrder,
+    #[serde(default)]
+    mmr_mode: MmrMode,
 }
 
 fn default_search_limit() -> usize {
@@ -272,6 +285,8 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
             if args.limit == 0 || args.limit > 25 {
                 return Err(KernelError::InvalidInput("limit must be 1..=25".to_owned()));
             }
+            let since = args.since.map(EpochMs::parse_non_negative).transpose()?;
+            let until = args.until.map(EpochMs::parse_non_negative).transpose()?;
             let scope_chain = parse_scope_chain(&args.scope, &args.parent_scopes)?;
             let external_candidates = semantic.map_or_else(Vec::new, |semantic| {
                 let hints = semantic.candidates(kernel, ctx, &scope_chain, &args.query);
@@ -300,6 +315,10 @@ pub(crate) fn dispatch_tool_call<C: Clock, F: WorkspaceFs, E: Entropy>(
                 verify_anchors: args.verify_anchors,
                 compact: args.compact,
                 external_candidates,
+                since,
+                until,
+                sort_by: args.sort_by,
+                mmr_mode: args.mmr_mode,
             })?;
             // Prefix Missing hit titles with `[STALE · MISSING] ` only in the MCP output layer (`CON-08`).
             for hit in &mut resp.hits {

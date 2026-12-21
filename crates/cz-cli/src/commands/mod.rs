@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
-use cz_coding::{CodingHarness, GateRequest, ResumeRequest, VerifyRequest};
+use cz_coding::{CodingHarness, GateRequest, ResumeRequest, VerifyRequest, parse_date_range_hint};
 use cz_core::{
     AnchorInput, AnchorStatus, AuthorId, ChannelName, Clock, Entropy, EpochMs, EventId, ForgetMode,
     InboxRequest, IngestEnvelopeDefaults, ItemId, Kernel, KernelError, QuerySqlRequest,
@@ -58,6 +58,10 @@ pub(crate) struct SearchArgs {
     pub include_events: bool,
     pub include_items: bool,
     pub compact: bool,
+    pub since: Option<String>,
+    pub until: Option<String>,
+    pub sort_by: cz_core::SearchSortOrder,
+    pub mmr_mode: cz_core::MmrMode,
 }
 
 /// Parsed arguments for `mem slice`.
@@ -422,6 +426,17 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
     args: SearchArgs,
 ) -> Result<i32, KernelError> {
     let (ctx, scope_chain) = read_context(env, args.binding)?;
+    let now_ms = env.kernel.clock().now_ms();
+    let since = args
+        .since
+        .as_deref()
+        .map(|raw| parse_time_arg(raw, now_ms, "--since", Edge::Start))
+        .transpose()?;
+    let until = args
+        .until
+        .as_deref()
+        .map(|raw| parse_time_arg(raw, now_ms, "--until", Edge::End))
+        .transpose()?;
     let external_candidates = env.launch.semantic_candidates(
         env.kernel,
         &ctx,
@@ -429,7 +444,8 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         &args.query,
         env.io.stderr,
     )?;
-    let resp = env.kernel.search(SearchRequest {
+    // Through the harness so a date in the query fills omitted bounds (`SRC-07` step 3).
+    let resp = CodingHarness::with_default_policy(env.kernel)?.search(SearchRequest {
         ctx,
         scope_chain,
         query: args.query,
@@ -440,6 +456,10 @@ pub(crate) fn cmd_search<C: Clock, F: WorkspaceFs, E: Entropy>(
         verify_anchors: false,
         compact: args.compact,
         external_candidates,
+        since,
+        until,
+        sort_by: args.sort_by,
+        mmr_mode: args.mmr_mode,
     })?;
 
     if env.as_json {
@@ -1114,6 +1134,54 @@ pub(crate) fn cmd_doctor<C: Clock, F: WorkspaceFs, E: Entropy>(
 }
 
 fn parse_since_arg(raw: &str, now_ms: EpochMs) -> Result<EpochMs, KernelError> {
+    parse_duration_or_epoch(raw, now_ms, "--since")
+}
+
+/// Which end of a day / month a bare date stands for.
+#[derive(Clone, Copy)]
+enum Edge {
+    /// `--since 2025-03-01` = `2025-03-01T00:00:00.000Z`.
+    Start,
+    /// `--until 2025-03-01` = `2025-03-01T23:59:59.999Z`.
+    End,
+}
+
+/// `mem search --since/--until`: epoch ms, a duration ago (`10m`, `2h`, `7d`), or an ISO
+/// `YYYY-MM-DD` / `YYYY-MM` resolved to the start (`--since`) or end (`--until`) of that period.
+fn parse_time_arg(
+    raw: &str,
+    now_ms: EpochMs,
+    flag: &str,
+    edge: Edge,
+) -> Result<EpochMs, KernelError> {
+    let s = raw.trim();
+    let b = s.as_bytes();
+    let iso_shape = |dash_at: &[usize], len: usize| {
+        b.len() == len
+            && b.iter().enumerate().all(|(i, c)| {
+                if dash_at.contains(&i) {
+                    *c == b'-'
+                } else {
+                    c.is_ascii_digit()
+                }
+            })
+    };
+    if iso_shape(&[4, 7], 10) || iso_shape(&[4], 7) {
+        let hint = parse_date_range_hint(s, now_ms).ok_or_else(|| {
+            KernelError::InvalidInput(format!("invalid {flag} date '{raw}' (not a calendar date)"))
+        })?;
+        let bound = match edge {
+            Edge::Start => hint.since,
+            Edge::End => hint.until,
+        };
+        return bound.ok_or_else(|| {
+            KernelError::InvalidInput(format!("invalid {flag} date '{raw}' (not a calendar date)"))
+        });
+    }
+    parse_duration_or_epoch(raw, now_ms, flag)
+}
+
+fn parse_duration_or_epoch(raw: &str, now_ms: EpochMs, flag: &str) -> Result<EpochMs, KernelError> {
     let s = raw.trim();
     if let Ok(ms) = s.parse::<i64>() {
         return EpochMs::parse_non_negative(ms);
@@ -1136,6 +1204,6 @@ fn parse_since_arg(raw: &str, now_ms: EpochMs) -> Result<EpochMs, KernelError> {
         }
     }
     Err(KernelError::InvalidInput(format!(
-        "invalid --since value '{raw}' (expected epoch ms or duration like 10m, 2h, 7d)"
+        "invalid {flag} value '{raw}' (expected epoch ms, duration like 10m, 2h, 7d, or YYYY-MM-DD)"
     )))
 }

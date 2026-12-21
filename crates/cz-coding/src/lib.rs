@@ -10,6 +10,7 @@ mod harness;
 mod policy;
 mod replay;
 mod resume;
+mod search_hints;
 mod types;
 mod zones;
 
@@ -17,6 +18,7 @@ pub use harness::CodingHarness;
 pub use policy::{
     apply_coding_policy, coding_echo_markers, coding_kernel_config, coding_scoring_profile,
 };
+pub use search_hints::{DateRangeHint, parse_date_range_hint};
 pub use types::{
     AnchorVerification, EventPointer, GatePolicy, GateRequest, GateResponse, ItemSummary,
     ItemVerificationResult, OverflowWarning, ReplayReport, ReplayRequest, ResumeRequest,

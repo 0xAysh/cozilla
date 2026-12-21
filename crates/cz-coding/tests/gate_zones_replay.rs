@@ -94,6 +94,10 @@ fn p4_scoring_monotonicity_cold_start_and_self_echo_exclusion() {
             include_events: true,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: true,
             external_candidates: Vec::new(),
         })
@@ -573,6 +577,10 @@ fn p7_large_rows_readable_via_search_slice_and_gate() {
             include_events: true,
             include_items: true,
             verify_anchors: false,
+            since: None,
+            until: None,
+            sort_by: cz_core::SearchSortOrder::Relevance,
+            mmr_mode: cz_core::MmrMode::Auto,
             compact: false,
             external_candidates: Vec::new(),
         })

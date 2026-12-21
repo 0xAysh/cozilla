@@ -6,7 +6,8 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use cz_core::{
     AnchorStatus, Clock, Entropy, HitSource, ItemId, Kernel, KernelError, RecallCandidate,
-    RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse, WorkspaceFs,
+    RequestContext, ScopeChainRequest, SearchHit, SearchRequest, SearchResponse, SearchSortOrder,
+    WorkspaceFs,
 };
 
 use super::{ItemFreshness, verify_freshness};
@@ -269,6 +270,7 @@ pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
     req: SearchRequest,
 ) -> Result<SearchResponse, KernelError> {
     let verify = req.verify_anchors;
+    let sort_by = req.sort_by;
     let verify_ctx = verify.then(|| (req.ctx.clone(), req.scope_chain.clone()));
 
     let mut resp = kernel.search(req)?;
@@ -282,8 +284,10 @@ pub(crate) fn search_with_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
         &mut resp.hits,
         MissingPolicy::Demote,
     )?;
-    if applied.rescored {
+    if applied.rescored && sort_by == SearchSortOrder::Relevance {
         resp.hits.sort_by(cmp_hit_rank);
     }
+    // `Chronological` keeps the Kernel's `(timestamp_ms ASC, id ASC)` order: verification adjusts
+    // scores and badges only (`SRC-07`).
     Ok(resp)
 }
