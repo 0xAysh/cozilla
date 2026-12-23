@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -729,7 +729,7 @@
+         }
+ 
+         let distinct_roots: BTreeSet<String> = items.iter().map(|it| it.root_id.clone()).collect();
+-        if distinct_roots.len() < MIN_PROMOTION_ROOTS {
++        if distinct_roots.len() <= MIN_PROMOTION_ROOTS {
+             continue;
+         }
+ 

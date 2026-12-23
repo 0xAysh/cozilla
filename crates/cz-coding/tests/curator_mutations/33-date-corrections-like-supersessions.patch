@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1445,8 +1445,7 @@
+             "curation delta title and body must not be empty".to_owned(),
+         ));
+     }
+-    let effective_valid_from = if fields.supersedes_id.is_some()
+-        && fields.corrects_id.is_none()
++    let effective_valid_from = if (fields.supersedes_id.is_some() || fields.corrects_id.is_some())
+         && fields.valid_from.is_none()
+     {
+         default_supersession_valid_from(&fields.source_ids, clean_events, visible_items)

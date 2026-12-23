@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/salience.rs b/crates/cz-coding/src/salience.rs
+--- a/crates/cz-coding/src/salience.rs
++++ b/crates/cz-coding/src/salience.rs
+@@ -204,7 +204,8 @@
+             elapsed_ms(now_ms, last_useful),
+             stability_ms(uses_count, config),
+         );
+-        boost = (config.max_mult - 1.0) * strength * recall;
++        let _ = (strength, recall);
++        boost = 0.0;
+     }
+ 
+     let mut demotion = 0.0;

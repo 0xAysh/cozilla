@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/replay.rs b/crates/cz-coding/src/replay.rs
+--- a/crates/cz-coding/src/replay.rs
++++ b/crates/cz-coding/src/replay.rs
+@@ -89,7 +89,7 @@
+             dropped_cited_trace_ids.push(tr.trace_id.clone());
+         }
+ 
+-        if (is_helped && !cand_fired) || dropped_any_cited {
++        if is_helped && !cand_fired {
+             helped_lost += 1;
+         } else if is_helped {
+             helped_retained += 1;

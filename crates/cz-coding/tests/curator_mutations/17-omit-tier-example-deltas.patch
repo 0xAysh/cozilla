@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1156,7 +1156,8 @@
+         out.push_str("For correction, corrects_id is required and supersedes_id is forbidden. Allowed kind values are fact, decision, preference, profile, playbook, anti_pattern and warning. Omit corrections without an eligible target.\n");
+     }
+     out.push_str("Example response (format only)\n```json\n");
+-    out.push_str(example);
++    let _ = example;
++    out.push_str(r#"{"deltas":[],"policy_candidate":null}"#);
+     out.push_str("\n```");
+     out
+ }

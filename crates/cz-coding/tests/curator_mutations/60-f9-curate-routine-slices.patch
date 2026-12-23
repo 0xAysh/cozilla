@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -790,7 +790,7 @@
+         signals.insert(SurpriseSignal::HurtFeedback);
+     }
+ 
+-    let should_curate = !signals.is_empty();
++    let should_curate = true;
+     let score = compute_surprise_score(events.len(), novel_explicit_entities.len(), &signals);
+     let recommended_tier = if !should_curate {
+         CurationTier::Digest

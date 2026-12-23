@@ -1,0 +1,17 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -989,12 +989,7 @@
+                  estimated_cost_micros = ?5, deltas_applied = ?6
+              WHERE id = ?7",
+             params![
+-                req.run_id
+-                    .row_id(if matches!(result, CurationSettlement::Applied(_)) {
+-                        ReceiptState::Applied
+-                    } else {
+-                        ReceiptState::Failed
+-                    }),
++                req.run_id.row_id(ReceiptState::Applied),
+                 input,
+                 cached,
+                 output,

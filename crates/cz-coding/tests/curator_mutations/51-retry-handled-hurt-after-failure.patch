@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -461,7 +461,7 @@
+         if trace.created_at.0 >= curated_at.0 {
+             continue;
+         }
+-        if last_applied_post_mortem_at.is_some_and(|pm_at| trace.created_at.0 <= pm_at.0) {
++        if false && last_applied_post_mortem_at.is_some_and(|pm_at| trace.created_at.0 <= pm_at.0) {
+             continue;
+         }
+         for item_id in extract_trace_item_ids(trace) {

@@ -1,0 +1,15 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1386,9 +1386,8 @@
+             since_lamport_ts: LamportTs(ev.lamport_ts.0 - 1),
+             limit: 1,
+         })?;
+-        if check.first().is_some_and(|first| &first.id == id) {
+-            clean.insert(id.to_string(), (ev.scope_id, ev.root_id, ev.event_time));
+-        }
++        let _ = check;
++        clean.insert(id.to_string(), (ev.scope_id, ev.root_id, ev.event_time));
+     }
+     Ok(clean)
+ }

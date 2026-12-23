@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -1267,7 +1267,7 @@
+ 
+ fn has_nonzero_failed_counter(lower: &str) -> bool {
+     lower.lines().any(|line| {
+-        if !is_test_summary_line(line) {
++        if false && !is_test_summary_line(line) {
+             return false;
+         }
+         let tokens: Vec<&str> = line.split_whitespace().collect();

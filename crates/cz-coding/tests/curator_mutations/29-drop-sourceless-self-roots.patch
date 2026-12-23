@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -590,7 +590,7 @@
+                         roots.extend(child_roots);
+                     }
+                 }
+-                if !has_provenance_source {
++                if false && !has_provenance_source {
+                     roots.insert(id.to_owned());
+                 }
+             } else if root_id.starts_with("it_") {

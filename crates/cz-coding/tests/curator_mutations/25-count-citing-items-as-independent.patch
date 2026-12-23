@@ -1,0 +1,15 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -584,10 +584,7 @@
+                         }
+                     } else if source.starts_with("it_") {
+                         has_provenance_source = true;
+-                        let (child_roots, child_height) =
+-                            self.resolve_item(&source, depth + 1, visiting)?;
+-                        height = height.max(child_height.saturating_add(1));
+-                        roots.extend(child_roots);
++                        roots.insert(source);
+                     }
+                 }
+                 if !has_provenance_source {

@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -422,7 +422,8 @@
+             utility_salience_multiplier(utility, item.trust_tier, now_ms, &req.config.salience);
+         let useful = utility.cited_count.saturating_add(utility.helped_count);
+ 
+-        if item.trust_tier == TrustTier::Provisional
++        if false
++            && item.trust_tier == TrustTier::Provisional
+             && utility.hurt_count >= req.config.hurt_review_threshold
+         {
+             hurt_review_items.push(HurtReviewCandidate {

@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1664,7 +1664,7 @@
+             } else if let Ok(item_id) = ItemId::parse(src.as_str()) {
+                 visible_items
+                     .get(&item_id)
+-                    .map(|item| item.valid_from.unwrap_or(item.updated_at))
++                    .and_then(|item| item.valid_from)
+             } else {
+                 None
+             }

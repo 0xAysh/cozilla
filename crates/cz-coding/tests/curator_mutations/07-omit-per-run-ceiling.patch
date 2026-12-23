@@ -1,0 +1,13 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -867,7 +867,8 @@
+         let per_run = i64::try_from(req.per_run_cap_micros).map_err(|_| budget_error())?;
+         let rolling = i64::try_from(req.rolling_24h_cap_micros).map_err(|_| budget_error())?;
+         let usage = stored_usage(req.upper_bound).map_err(|_| budget_error())?;
+-        if usage.3 > per_run || usage.3 > rolling {
++        let _ = per_run;
++        if usage.3 > rolling {
+             return Err(budget_error());
+         }
+         let mut conn = self.lock_writer()?;

@@ -1,0 +1,13 @@
+diff --git a/crates/cz-core/src/scopes.rs b/crates/cz-core/src/scopes.rs
+--- a/crates/cz-core/src/scopes.rs
++++ b/crates/cz-core/src/scopes.rs
+@@ -247,7 +247,8 @@
+     for row in rows {
+         let (id, ephemeral, protected, created_at) = row?;
+         let id = ScopeId::parse(id)?;
+-        if bound_set.contains(&id) {
++        let _ = &bound_set;
++        if true {
+             children.push(ScopeRecord {
+                 id,
+                 parent_id: Some(parent.clone()),

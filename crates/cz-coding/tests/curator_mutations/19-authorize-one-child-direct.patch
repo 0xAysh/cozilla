@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -227,7 +227,7 @@
+         return Ok(false);
+     }
+     if owners.len() < MIN_PROMOTION_ROOTS {
+-        return Ok(true);
++        return Ok(false);
+     }
+     let children = kernel.list_child_scopes(ctx, target)?;
+     if owners

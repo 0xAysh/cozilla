@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -705,7 +705,7 @@
+     for (lesson_key, mut items) in groups {
+         let distinct_children: BTreeSet<ScopeId> =
+             items.iter().map(|it| it.scope_id.clone()).collect();
+-        if distinct_children.len() < 2 {
++        if distinct_children.len() <= 2 {
+             continue;
+         }
+ 

@@ -1,0 +1,15 @@
+diff --git a/crates/cz-coding/src/curate/budget.rs b/crates/cz-coding/src/curate/budget.rs
+--- a/crates/cz-coding/src/curate/budget.rs
++++ b/crates/cz-coding/src/curate/budget.rs
+@@ -126,9 +126,9 @@
+         if !input.is_finite()
+             || !cached.is_finite()
+             || !output.is_finite()
+-            || input <= 0.0
++            || input < 0.0
+             || cached < 0.0
+-            || output <= 0.0
++            || output < 0.0
+             || cached > input
+         {
+             return Err(exceeded());

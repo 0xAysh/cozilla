@@ -1,0 +1,16 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -768,11 +768,7 @@
+     let mut selected = Vec::new();
+ 
+     // 1. Eligible `D11` hurt-feedback target Items come first so `PostMortem` always sees them.
+-    for target in hurt_targets {
+-        if visible_items.contains_key(&target.id) && seen.insert(target.id.clone()) {
+-            selected.push(target);
+-        }
+-    }
++    let _ = hurt_targets;
+ 
+     // 2. Lexical `similar_active` lookup: FTS5 candidate retrieval over condensed slice keywords
+     //    supplemented by exact identifier overlap across all `<= 100` Events in the batch.

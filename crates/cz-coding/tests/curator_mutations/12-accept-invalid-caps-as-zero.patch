@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/budget.rs b/crates/cz-coding/src/curate/budget.rs
+--- a/crates/cz-coding/src/curate/budget.rs
++++ b/crates/cz-coding/src/curate/budget.rs
+@@ -46,7 +46,7 @@
+ /// Operator caps round down. SQLite stores signed integers.
+ pub fn budget_micros(usd: f64) -> Result<u64, KernelError> {
+     if !usd.is_finite() || usd < 0.0 {
+-        return Err(exceeded());
++        return Ok(0);
+     }
+     let micros = usd * MILLION as f64;
+     if !(0.0..(i64::MAX as f64)).contains(&micros) {

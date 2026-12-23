@@ -1,0 +1,8 @@
+diff --git a/crates/cz-core/src/items.rs b/crates/cz-core/src/items.rs
+--- a/crates/cz-core/src/items.rs
++++ b/crates/cz-core/src/items.rs
+@@ -98,3 +98,3 @@
+     if proposal_dedup_exists(&tx, &req.scope, &dedup_key)? {
+-        return Ok(None);
++        let _ = "dedup omitted";
+     }

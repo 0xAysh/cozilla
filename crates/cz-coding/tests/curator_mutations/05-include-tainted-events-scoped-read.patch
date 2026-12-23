@@ -1,0 +1,13 @@
+diff --git a/crates/cz-core/src/sandbox.rs b/crates/cz-core/src/sandbox.rs
+--- a/crates/cz-core/src/sandbox.rs
++++ b/crates/cz-core/src/sandbox.rs
+@@ -38,8 +38,7 @@
+          FROM events e\n\
+          JOIN {t} s ON s.scope_id = e.scope_id\n\
+          LEFT JOIN tombstones t ON t.target_id = e.id\n\
+-         WHERE t.target_id IS NULL\n\
+-           AND e.trust_tier != 'tainted'"
++         WHERE t.target_id IS NULL"
+     )
+ }
+ 

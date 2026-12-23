@@ -2,87 +2,88 @@
 
 //! RT-45 through the public curation interfaces on a real SQLite WAL store.
 //!
-//! Mutation proof table (each guard mutated in isolation, run with `-- --exact`,
-//! failed on an assertion, then restored; includes both `golden_fixture_9.rs` tests):
+//! Mutation proof table (each guard mutated in isolation by the corresponding patch in
+//! `crates/cz-coding/tests/curator_mutations/`, run via `sh crates/cz-coding/tests/curator_mutations/run.sh`
+//! with `-- --exact`, verified RED in `RESULTS.md`; includes both `golden_fixture_9.rs` tests):
 //!
-//! | Test | Guard (file::function) | Mutation that turned it red |
-//! | --- | --- | --- |
-//! | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/sandbox.rs::visible_items_select` | Allow Provisional lineage to shadow Trusted Items |
-//! | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/items.rs::save_item_in_tx` | Omit Pin review |
-//! | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/items.rs::save_item_in_tx` | Omit protected Scope review |
-//! | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-core/src/curation.rs::clean_event_slice` | Admit Events from subsequently tainted Sessions |
-//! | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-core/src/sandbox.rs::visible_events_select` | Include Tainted Events in scoped reads |
-//! | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-coding/src/curate/strata.rs::verify_clean_visible_events` | Admit subsequently tainted source at application |
-//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-core/src/curation.rs::reserve_curation_run` | Omit per-run ceiling |
-//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-core/src/curation.rs::check_rolling_cap` | Omit cumulative spend check |
-//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-coding/src/curate/budget.rs::upper_bound` | Drop reasoning headroom |
-//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-coding/src/curate/budget.rs::usage` | Charge batch at full price |
-//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::upper_bound` | Wrap output-token overflow |
-//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::budget_micros` | Accept invalid caps as zero |
-//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::per_million_usd` | Allow zero model rates |
-//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::per_million_usd` | Accept nonfinite input price |
-//! | `rt45_replay_rejects_a_policy_that_loses_a_recorded_citation` | `crates/cz-coding/src/replay.rs::replay_traces` | Ignore lost citations |
-//! | `rt45_replay_rejects_a_policy_that_loses_a_recorded_citation` | `crates/cz-coding/src/curate/mod.rs::evaluate_policy_candidate` | Accept failing replay |
-//! | `rendered_examples_apply_against_each_tiers_exact_batch` | `crates/cz-coding/src/curate/strata.rs::tier_static_instructions` | Omit each tier's example deltas |
-//! | `rendered_examples_apply_against_each_tiers_exact_batch` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Omit active Item Links |
-//! | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Authorize one child |
-//! | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-coding/src/curate/mod.rs::apply_curation_deltas` | Ignore direct promotion review |
-//! | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Ignore reserved promotion review |
-//! | `rem_default_parent_requires_independent_roots_in_distinct_children` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Authorize one child |
-//! | `rem_default_parent_requires_independent_roots_in_distinct_children` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Ignore independent Origin Roots |
-//! | `rem_restatements_through_intermediate_items_share_one_origin_root` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Ignore independent Origin Roots |
-//! | `promotion_follows_superseded_source_item_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Count citing Items as independent evidence |
-//! | `promotion_follows_superseded_source_item_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Omit superseded ancestors |
-//! | `promotion_follows_approved_pin_copy_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Treat approved copy root pointer as terminal |
-//! | `promotion_follows_approved_pin_copy_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Omit superseded ancestors |
-//! | `promotion_allows_two_sourceless_self_rooted_child_lessons` | `crates/cz-core/src/curation.rs::resolve_item` | Drop sourceless self roots |
-//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::default_supersession_valid_from` | Use earliest source time |
-//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Overwrite explicit validity start |
-//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::default_supersession_valid_from` | Discard Item update time fallback |
-//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Date Corrections like Supersessions |
-//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-core/src/sandbox.rs::shadow_term` | Reverse historical Supersession cutoff |
-//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::classify_event_outcome` | Recognize narrative `failed` as output |
-//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::has_nonzero_failed_counter` | Count narrative failed rows as test counters |
-//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::first_sentence_has_assistant_correction` | Treat benign acknowledgement as correction |
-//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit fail-to-pass signal |
-//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit repeated resource signal |
-//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit explicit Correction signal |
-//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::empty_report` | Fire on an empty slice |
-//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Retry handled hurt |
-//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Admit foreign late hurt target |
-//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/strata.rs::select_overlapping_active_items` | Omit hurt targets from batch priority |
-//! | `forgotten_promotion_is_not_recreated_and_other_lessons_still_promote` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
-//! | `forgotten_pin_and_hurt_proposals_are_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
-//! | `forgotten_pin_and_hurt_proposals_are_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Ignore saved hurt-review receipts |
-//! | `approved_promotion_is_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
-//! | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-core/src/curation.rs::last_applied_post_mortem_at` | Count failed (`cf_`) PostMortems as applied |
-//! | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-core/src/curation.rs::settle_curation_run` | Always rename settled reservation to `cr_` |
-//! | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Retry handled hurt |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::clean_event_slice` | Admit Events from subsequently tainted Sessions |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::reserve_curation_run` | Omit per-run ceiling |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::check_rolling_cap` | Omit cumulative spend check |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Omit active Item Links |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/sandbox.rs::shadow_term` | Reverse historical Supersession cutoff |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/scopes.rs::list_bound_child_scopes` | Enumerate unbound children |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::advance_state` | Omit last REM time |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Curate routine slices |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit fail-to-pass signal |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit explicit Correction signal |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Drop Session-matched hurt feedback |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::prepare_session_batch_plan` | Start Digest at skipped watermark |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Omit ruled-out paths from playbook body |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Omit trigger cue tags |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_delta_links` | Omit cue Links |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_outcome_reviews_with_items` | Omit hurt review |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_outcome_reviews_with_items` | Omit useful Pin candidate |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Include unbound global target |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Omit utility boost |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Omit hurt penalty |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Disable elapsed-time decay |
-//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/harness.rs::search` | Omit L1-first packing |
-//! | `promotion_requires_independent_roots_in_distinct_bound_children` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Change `distinct_children.len() < 2` to `<= 2` |
-//! | `promotion_requires_independent_roots_in_distinct_bound_children` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Change `distinct_roots.len() < MIN_PROMOTION_ROOTS` to `<=` |
+//! | # | Test | Guard (file::function) | Mutation that turned it red |
+//! | --- | --- | --- | --- |
+//! | 01 | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/sandbox.rs::visible_items_select` | Allow Provisional lineage to shadow Trusted Items |
+//! | 02 | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/items.rs::save_item_in_tx` | Omit Pin review |
+//! | 03 | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/items.rs::save_item_in_tx` | Omit protected Scope review |
+//! | 04 | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-core/src/curation.rs::clean_event_slice` | Admit Events from subsequently tainted Sessions |
+//! | 05 | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-core/src/sandbox.rs::visible_events_select` | Include Tainted Events in scoped reads |
+//! | 06 | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-coding/src/curate/strata.rs::verify_clean_visible_events` | Admit subsequently tainted source at application |
+//! | 07 | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-core/src/curation.rs::reserve_curation_run` | Omit per-run ceiling |
+//! | 08 | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-core/src/curation.rs::check_rolling_cap` | Omit cumulative spend check |
+//! | 09 | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-coding/src/curate/budget.rs::upper_bound` | Drop reasoning headroom |
+//! | 10 | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-coding/src/curate/budget.rs::usage` | Charge batch at full price |
+//! | 11 | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::upper_bound` | Wrap output-token overflow |
+//! | 12 | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::budget_micros` | Accept invalid caps as zero |
+//! | 13 | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::per_million_usd` | Allow zero model rates |
+//! | 14 | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::per_million_usd` | Accept nonfinite input price |
+//! | 15 | `rt45_replay_rejects_a_policy_that_loses_a_recorded_citation` | `crates/cz-coding/src/replay.rs::replay_traces` | Ignore lost citations |
+//! | 16 | `rt45_replay_rejects_a_policy_that_loses_a_recorded_citation` | `crates/cz-coding/src/curate/mod.rs::evaluate_policy_candidate` | Accept failing replay |
+//! | 17 | `rendered_examples_apply_against_each_tiers_exact_batch` | `crates/cz-coding/src/curate/strata.rs::tier_static_instructions` | Omit each tier's example deltas |
+//! | 18 | `rendered_examples_apply_against_each_tiers_exact_batch` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Omit active Item Links |
+//! | 19 | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Authorize one child |
+//! | 20 | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-coding/src/curate/mod.rs::apply_curation_deltas` | Ignore direct promotion review |
+//! | 21 | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Ignore reserved promotion review |
+//! | 22 | `rem_default_parent_requires_independent_roots_in_distinct_children` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Authorize one child |
+//! | 23 | `rem_default_parent_requires_independent_roots_in_distinct_children` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Ignore independent Origin Roots |
+//! | 24 | `rem_restatements_through_intermediate_items_share_one_origin_root` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Ignore independent Origin Roots |
+//! | 25 | `promotion_follows_superseded_source_item_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Count citing Items as independent evidence |
+//! | 26 | `promotion_follows_superseded_source_item_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Omit superseded ancestors |
+//! | 27 | `promotion_follows_approved_pin_copy_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Treat approved copy root pointer as terminal |
+//! | 28 | `promotion_follows_approved_pin_copy_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Omit superseded ancestors |
+//! | 29 | `promotion_allows_two_sourceless_self_rooted_child_lessons` | `crates/cz-core/src/curation.rs::resolve_item` | Drop sourceless self roots |
+//! | 30 | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::default_supersession_valid_from` | Use earliest source time |
+//! | 31 | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Overwrite explicit validity start |
+//! | 32 | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::default_supersession_valid_from` | Discard Item update time fallback |
+//! | 33 | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Date Corrections like Supersessions |
+//! | 34 | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-core/src/sandbox.rs::shadow_term` | Reverse historical Supersession cutoff |
+//! | 35 | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::classify_event_outcome` | Recognize narrative `failed` as output |
+//! | 36 | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::has_nonzero_failed_counter` | Count narrative failed rows as test counters |
+//! | 37 | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::first_sentence_has_assistant_correction` | Treat benign acknowledgement as correction |
+//! | 38 | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit fail-to-pass signal |
+//! | 39 | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit repeated resource signal |
+//! | 40 | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit explicit Correction signal |
+//! | 41 | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::empty_report` | Fire on an empty slice |
+//! | 42 | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Retry handled hurt |
+//! | 43 | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Admit foreign late hurt target |
+//! | 44 | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/strata.rs::select_overlapping_active_items` | Omit hurt targets from batch priority |
+//! | 45 | `forgotten_promotion_is_not_recreated_and_other_lessons_still_promote` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | 46 | `forgotten_pin_and_hurt_proposals_are_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | 47 | `forgotten_pin_and_hurt_proposals_are_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Ignore saved hurt-review receipts |
+//! | 48 | `approved_promotion_is_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | 49 | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-core/src/curation.rs::last_applied_post_mortem_at` | Count failed (`cf_`) PostMortems as applied |
+//! | 50 | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-core/src/curation.rs::settle_curation_run` | Always rename settled reservation to `cr_` |
+//! | 51 | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Retry handled hurt |
+//! | 52 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::clean_event_slice` | Admit Events from subsequently tainted Sessions |
+//! | 53 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::reserve_curation_run` | Omit per-run ceiling |
+//! | 54 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::check_rolling_cap` | Omit cumulative spend check |
+//! | 55 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | 56 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Omit active Item Links |
+//! | 57 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/sandbox.rs::shadow_term` | Reverse historical Supersession cutoff |
+//! | 58 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/scopes.rs::list_bound_child_scopes` | Enumerate unbound children |
+//! | 59 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::advance_state` | Omit last REM time |
+//! | 60 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Curate routine slices |
+//! | 61 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit fail-to-pass signal |
+//! | 62 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit explicit Correction signal |
+//! | 63 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Drop Session-matched hurt feedback |
+//! | 64 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::prepare_session_batch_plan` | Start Digest at skipped watermark |
+//! | 65 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Omit ruled-out paths from playbook body |
+//! | 66 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Omit trigger cue tags |
+//! | 67 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_delta_links` | Omit cue Links |
+//! | 68 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_outcome_reviews_with_items` | Omit hurt review |
+//! | 69 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_outcome_reviews_with_items` | Omit useful Pin candidate |
+//! | 70 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Include unbound global target |
+//! | 71 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Omit utility boost |
+//! | 72 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Omit hurt penalty |
+//! | 73 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Disable elapsed-time decay |
+//! | 74 | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/harness.rs::search_with_reranker` | Omit L1-first packing |
+//! | 75 | `promotion_requires_independent_roots_in_distinct_bound_children` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Change `distinct_children.len() < 2` to `<= 2` |
+//! | 76 | `promotion_requires_independent_roots_in_distinct_bound_children` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Change `distinct_roots.len() < MIN_PROMOTION_ROOTS` to `<=` |
 
 use std::cell::Cell;
 
@@ -1601,6 +1602,9 @@ fn late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope() {
             .unwrap();
 
         // With no newer Event after last_curated_lamport_ts, nothing fires.
+        // CUR-01 lets the curator read only Events strictly after last_curated_lamport_ts,
+        // so a late hurt stays pending and fires with the next new Event; this reading was
+        // chosen in run decision D14.
         let no_new = harness
             .detect_session_surprise(SurpriseCheckRequest {
                 ctx: operator.clone(),

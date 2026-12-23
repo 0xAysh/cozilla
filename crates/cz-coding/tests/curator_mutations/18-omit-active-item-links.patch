@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -1251,7 +1251,7 @@
+                 }
+             }
+             let links = validate_links(&link_req.links, self.echo())?;
+-            if saved.item.status == ItemStatus::Active && !links.is_empty() {
++            if false && saved.item.status == ItemStatus::Active && !links.is_empty() {
+                 receipt
+                     .links
+                     .extend(self.upsert_links_in_tx(tx, &link_req, links, now_ms)?);
