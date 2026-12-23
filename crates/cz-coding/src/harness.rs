@@ -5,6 +5,11 @@ use cz_core::{
     SearchRequest, SearchResponse, WorkspaceFs, validate_external_candidates,
 };
 
+use crate::curate::{
+    self, ApplyCurationRequest, ApplyReservedCurationRequest, CurationBatch, CurationBatchRequest,
+    CurationInputSet, CurationReport, RemSynthesisRequest, ReservedCurationReport,
+    SurpriseCheckRequest, SurpriseReport,
+};
 use crate::salience::SalienceConfig;
 use crate::search_hints::parse_date_range_hint;
 use crate::types::{
@@ -168,5 +173,70 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     /// a `TraceOpKind::Resume` trace.
     pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError> {
         resume::resume(self.kernel, req)
+    }
+
+    /// Deterministically score untainted primary-Scope Events after `req.since_lamport_ts` at `$0`
+    /// (`0` LLM calls) and route to `DeepDream`, `PostMortem`, or `Digest` (`CON-06`, `CUR-04`, `D13`).
+    pub fn detect_session_surprise(
+        &self,
+        req: SurpriseCheckRequest,
+    ) -> Result<SurpriseReport, KernelError> {
+        curate::surprise::detect_session_surprise(self.kernel, req)
+    }
+
+    /// Prepare a bounded (`<= 100` untainted Events) session curation batch (`Digest`, `DeepDream`,
+    /// or `PostMortem`), combining lexical `similar_active` and up to `3` Kernel-revalidated caller
+    /// semantic hints (`sim >= 0.78`, `CON-06`, `CUR-01`..`CUR-03`).
+    pub fn prepare_curation_batch(
+        &self,
+        req: CurationBatchRequest,
+    ) -> Result<CurationBatch, KernelError> {
+        curate::prepare_curation_batch(self.kernel, req)
+    }
+
+    /// Companion to [`Self::prepare_curation_batch`] for reserved runs: advances any skipped routine
+    /// prefix watermark (`D10`) and returns the trusted [`CurationInputSet`] for settlement.
+    pub fn prepare_reserved_curation_batch(
+        &self,
+        req: CurationBatchRequest,
+    ) -> Result<(CurationBatch, CurationInputSet), KernelError> {
+        curate::prepare_reserved_curation_batch(self.kernel, req)
+    }
+
+    /// Prepare a bounded (`<= 200` active L1 `Items` including `session_digest`s) REM Synthesis
+    /// batch (`CON-06`, `CUR-02`, `CUR-05`, `D9`).
+    pub fn prepare_rem_synthesis_batch(
+        &self,
+        req: RemSynthesisRequest,
+    ) -> Result<CurationBatch, KernelError> {
+        curate::prepare_rem_synthesis_batch(self.kernel, req)
+    }
+
+    /// Companion to [`Self::prepare_rem_synthesis_batch`] capturing the trusted [`CurationInputSet`]
+    /// for reserved settlement.
+    pub fn prepare_reserved_rem_synthesis_batch(
+        &self,
+        req: RemSynthesisRequest,
+    ) -> Result<(CurationBatch, CurationInputSet), KernelError> {
+        curate::prepare_reserved_rem_synthesis_batch(self.kernel, req)
+    }
+
+    /// Validate and apply typed continual-learning deltas under `channel = "curator"`
+    /// (`TrustTier::Provisional`, `approval = None`) and evaluate any `policy_candidate` via
+    /// offline `replay_traces` (`CON-06`, `CUR-02`..`CUR-06`, `RT-45`).
+    pub fn apply_curation_deltas(
+        &self,
+        req: ApplyCurationRequest,
+    ) -> Result<CurationReport, KernelError> {
+        curate::apply_curation_deltas(self.kernel, req)
+    }
+
+    /// Companion to [`Self::apply_curation_deltas`] settling a reserved run atomically via
+    /// `Kernel::settle_curation_run` against the server-captured [`CurationInputSet`] (`D8`, `R11`).
+    pub fn apply_reserved_curation(
+        &self,
+        req: ApplyReservedCurationRequest,
+    ) -> Result<ReservedCurationReport, KernelError> {
+        curate::apply_reserved_curation(self.kernel, req)
     }
 }

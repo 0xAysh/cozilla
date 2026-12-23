@@ -5,6 +5,7 @@
 //! and the atomic `commit_zone1` / `commit_recall` commits. This crate never touches SQLite.
 
 mod anchors;
+pub mod curate;
 mod gate;
 mod harness;
 mod policy;
@@ -16,6 +17,18 @@ mod similar;
 mod types;
 mod zones;
 
+pub use curate::{
+    ApplyCurationRequest, ApplyReservedCurationRequest, CanonicalStateDelta, CanonicalStateKind,
+    CorrectionDelta, CuratedNonDigestKind, CurationBatch, CurationBatchRequest, CurationDelta,
+    CurationInputSet, CurationPrices, CurationProposal, CurationReport, DEFAULT_REM_RUN_CAP_MICROS,
+    DEFAULT_ROLLING_CAP_MICROS, DEFAULT_SESSION_RUN_CAP_MICROS, MAX_REM_DELTAS, MAX_REM_ITEMS,
+    MAX_SEMANTIC_SIMILAR_HINTS, MAX_SESSION_DELTAS, MAX_SESSION_EVENTS, MIN_SIMILAR_HINT_SCORE,
+    ProceduralDelta, ProceduralKind, ProposedLink, RemPlaybookMergeDelta, RemStateMergeDelta,
+    RemSynthesisRequest, ReservedCurationReport, SessionDigestDelta, SimilarItemHint,
+    SurpriseCheckRequest, SurpriseReport, SurpriseSignal, budget_micros, curator_context,
+    default_reasoning_effort, default_run_cap_micros, default_tier_token_headroom,
+    effective_run_cap_micros, loopback_zero_usage, parse_curation_proposal,
+};
 pub use harness::CodingHarness;
 pub use policy::{
     apply_coding_policy, coding_echo_markers, coding_kernel_config, coding_scoring_profile,
