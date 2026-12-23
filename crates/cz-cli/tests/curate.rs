@@ -132,7 +132,7 @@ impl Server {
 
     fn raw_request(&self, child: &mut Child) -> (TcpStream, String, Vec<u8>) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        let mut stream = loop {
+        let stream = loop {
             if let Ok((stream, _)) = self.listener.accept() {
                 break stream;
             }
@@ -151,30 +151,34 @@ impl Server {
             }
             std::thread::sleep(Duration::from_millis(5));
         };
-        stream.set_nonblocking(false).unwrap();
-        stream
-            .set_read_timeout(Some(Duration::from_secs(3)))
-            .unwrap();
-        let mut reader = BufReader::new(&mut stream);
-        let mut headers = String::new();
-        let mut len = 0;
-        loop {
-            let mut line = String::new();
-            assert!(reader.read_line(&mut line).unwrap() > 0);
-            if line == "\r\n" {
-                break;
-            }
-            if let Some((key, value)) = line.split_once(':')
-                && key.eq_ignore_ascii_case("content-length")
-            {
-                len = value.trim().parse().unwrap();
-            }
-            headers.push_str(&line);
-        }
-        let mut bytes = vec![0; len];
-        reader.read_exact(&mut bytes).unwrap();
-        (stream, headers, bytes)
+        read_request(stream)
     }
+}
+
+fn read_request(mut stream: TcpStream) -> (TcpStream, String, Vec<u8>) {
+    stream.set_nonblocking(false).unwrap();
+    stream
+        .set_read_timeout(Some(Duration::from_secs(3)))
+        .unwrap();
+    let mut reader = BufReader::new(&mut stream);
+    let mut headers = String::new();
+    let mut len = 0;
+    loop {
+        let mut line = String::new();
+        assert!(reader.read_line(&mut line).unwrap() > 0);
+        if line == "\r\n" {
+            break;
+        }
+        if let Some((key, value)) = line.split_once(':')
+            && key.eq_ignore_ascii_case("content-length")
+        {
+            len = value.trim().parse().unwrap();
+        }
+        headers.push_str(&line);
+    }
+    let mut bytes = vec![0; len];
+    reader.read_exact(&mut bytes).unwrap();
+    (stream, headers, bytes)
 }
 
 fn reply(mut stream: TcpStream, body: Value) {
@@ -1613,4 +1617,109 @@ fn newly_tainted_collector_cannot_write_even_with_clean_evidence() {
         (mem.spend().run_count, mem.spend().total_cost_micros),
         (1, 98)
     );
+}
+
+fn lookup_launch(mem: &Mem, server: &Server, backend: &str) -> cz_cli::LaunchConfig {
+    cz_cli::LaunchConfig::from_lookup(&Default::default(), Some(mem.home.path()), None, |key| {
+        Some(
+            match key {
+                "MEM_HOME" => mem.home.path().to_str()?,
+                "MEM_AUTHOR" => "alice:human",
+                "MEM_SCOPE" => "repo:curate",
+                "MEM_SESSION_ID" => "session:curate",
+                "MEM_CURATE_BACKEND" => backend,
+                "MEM_CURATE_URL" => &server.url,
+                "MEM_CURATE_API_KEY" => KEY,
+                "MEM_CURATE_MODEL" => "shared",
+                "MEM_CURATE_DIGEST_MODEL" => "tier-model",
+                "MEM_CURATE_DREAM_TIMEOUT_MS" => "bad",
+                "MEM_CURATE_INPUT_USD_PER_MILLION"
+                | "MEM_CURATE_CACHED_INPUT_USD_PER_MILLION"
+                | "MEM_CURATE_OUTPUT_USD_PER_MILLION" => "1",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    })
+    .unwrap()
+}
+
+fn run_lookup(mem: &Mem, launch: &cz_cli::LaunchConfig, args: &[&str]) -> (u8, Value) {
+    let cli =
+        cz_cli::Cli::try_parse_from(["mem", "--json"].into_iter().chain(args.iter().copied()))
+            .unwrap();
+    let mut io =
+        cz_cli::BufferedCliIo::with_stdin("{\"title\":\"test\",\"body\":\"routine check\"}\n");
+    let code = cz_cli::run_cli_with_kernel(
+        &mem.kernel(),
+        cli,
+        launch,
+        &mut io.as_io(),
+        &mut cz_cli::ScriptedTtyApproval::Unattended,
+    );
+    (code, serde_json::from_slice(&io.stdout).unwrap())
+}
+
+#[test]
+fn lookup_sends_tier_model_to_paid_and_zero_budget_local_providers() {
+    for backend in ["openai", "ollama"] {
+        let mem = Mem::new();
+        let server = Server::new();
+        let launch = lookup_launch(&mem, &server, backend);
+        let debug = format!("{launch:?}");
+        assert!(!debug.contains(KEY) && !debug.contains(&server.url));
+        assert_eq!(
+            run_lookup(&mem, &launch, &["ingest", "--channel", "jsonl"]).0,
+            0
+        );
+        let mut args = vec!["curate", "--mode", "digest"];
+        if backend == "ollama" {
+            args.extend(["--budget-usd", "0"]);
+        }
+        std::thread::scope(|scope| {
+            let worker = scope.spawn(|| {
+                let deadline = std::time::Instant::now() + Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    if let Ok((stream, _)) = server.listener.accept() {
+                        let (stream, _, bytes) = read_request(stream);
+                        let request: Value = serde_json::from_slice(&bytes).unwrap();
+                        assert_eq!(request["model"], "tier-model");
+                        let content = digest(&request, "Saved routine check");
+                        reply(stream, if backend == "ollama" {
+                            json!({"message":{"content":content},"done":true,"prompt_eval_count":10,"eval_count":5})
+                        } else {
+                            json!({"choices":[{"message":{"content":content}}],"usage":{"prompt_tokens":10,"completion_tokens":5}})
+                        });
+                        return true;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                false
+            });
+            let (code, output) = run_lookup(&mem, &launch, &args);
+            assert_eq!(code, 0, "{output}");
+            assert!(worker.join().unwrap(), "no provider request");
+        });
+    }
+}
+
+#[test]
+fn lookup_zero_budget_denies_paid_calls_before_network() {
+    let mem = Mem::new();
+    let server = Server::new();
+    let launch = lookup_launch(&mem, &server, "openai");
+    assert_eq!(
+        run_lookup(&mem, &launch, &["ingest", "--channel", "jsonl"]).0,
+        0
+    );
+    let mut args = vec!["curate", "--mode", "digest", "--budget-usd", "0"];
+    for batch in [false, true] {
+        if batch {
+            args.push("--batch");
+        }
+        let (code, error) = run_lookup(&mem, &launch, &args);
+        assert_eq!(code, 6, "{error}");
+        assert_eq!(error["code"], "ERR_BUDGET_EXCEEDED");
+        server.no_request();
+    }
 }

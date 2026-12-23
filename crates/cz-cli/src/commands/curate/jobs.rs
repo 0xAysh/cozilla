@@ -212,6 +212,7 @@ impl Jobs {
 
     fn poll<C: Clock, F: WorkspaceFs, E: Entropy>(
         &self,
+        launch: &crate::LaunchConfig,
         kernel: &Kernel<C, F, E>,
         ctx: &RequestContext,
         job: &Job,
@@ -220,7 +221,8 @@ impl Jobs {
         kernel.resolve_scope_chain(ctx, &job.input_set.scope_chain)?;
         // Only the current launch supplies the destination and credentials.
         // Prices, on the other hand, belong to the original submission.
-        let config = CurationConfig::from_env(job.input_set.tier, None, true, Some(job.rates))?;
+        let config =
+            CurationConfig::from_launch(launch, job.input_set.tier, None, true, Some(job.rates))?;
         if (config.provider, &config.url, &config.model)
             != (job.provider, &job.endpoint, &job.model)
         {
@@ -367,7 +369,7 @@ pub(super) fn resume<C: Clock, F: WorkspaceFs, E: Entropy>(
             #[cfg(unix)]
             drop(pending.guard.take());
         }
-        let response = match jobs.poll(env.kernel, ctx, &job, id) {
+        let response = match jobs.poll(env.launch, env.kernel, ctx, &job, id) {
             Err(KernelError::QueryTimeout(_) | KernelError::InvalidInput(_)) if expired => {
                 // The provider may no longer retain the job. Keep the file
                 // for late collection without preventing unrelated work.

@@ -61,6 +61,7 @@ pub struct LaunchBinding {
 /// Unified launch configuration parsed once at the process edge or constructed deterministically in tests.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LaunchConfig {
+    curate: CurateSettings,
     pub(crate) embedding: Option<EmbeddingConfig>,
     pub(crate) rerank: Option<RerankConfig>,
     /// Resolved `$MEM_HOME` directory.
@@ -182,7 +183,14 @@ impl LaunchConfig {
     pub fn from_env(overrides: &CliOverrides) -> Result<Self, KernelError> {
         let cwd = std::env::current_dir().ok();
         let mut cfg = Self::from_lookup(overrides, cwd.as_deref(), current_parent_pid(), |key| {
-            std::env::var(key).ok()
+            match std::env::var(key) {
+                Ok(value) => Some(value),
+                // A present non-Unicode curate override historically shadows the shared value.
+                Err(std::env::VarError::NotUnicode(_)) if key.starts_with("MEM_CURATE_") => {
+                    Some(String::new())
+                }
+                Err(_) => None,
+            }
         })?;
         cfg.mem_binary = std::env::current_exe()
             .ok()
@@ -264,6 +272,7 @@ impl LaunchConfig {
         let codex_home = non_empty(get_env("CODEX_HOME")).map(PathBuf::from);
 
         Ok(Self {
+            curate: CurateSettings::from_lookup(&get_env),
             embedding: EmbeddingConfig::from_lookup(&get_env)?,
             rerank: RerankConfig::from_lookup(&get_env)?,
             mem_home,
@@ -293,6 +302,7 @@ impl LaunchConfig {
         Self {
             embedding: None,
             rerank: None,
+            curate: CurateSettings::default(),
             mem_home,
             db_path,
             explicit_author: None,
@@ -708,8 +718,47 @@ pub(crate) fn parse_scope_slice(raw: &[String]) -> Result<Vec<ScopeId>, KernelEr
     Ok(out)
 }
 
-/// Only the explicit curate command loads a model, after Tier 0 routing. Keep provider
-/// credentials out of the shared, Debug-printable LaunchConfig (including hooks and MCP).
+/// Raw launch settings. Only explicit curation validates the selected tier.
+#[derive(Clone, Default, PartialEq, Eq)]
+struct CurateSettings {
+    values: std::collections::BTreeMap<String, String>,
+    rolling_cap: Option<String>,
+}
+
+impl std::fmt::Debug for CurateSettings {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("CurateSettings").finish_non_exhaustive()
+    }
+}
+
+impl CurateSettings {
+    fn from_lookup(get: &impl Fn(&str) -> Option<String>) -> Self {
+        let mut values = std::collections::BTreeMap::new();
+        for name in [
+            "BACKEND",
+            "MODEL",
+            "URL",
+            "API_KEY",
+            "TIMEOUT_MS",
+            "BUDGET_USD",
+            "INPUT_USD_PER_MILLION",
+            "CACHED_INPUT_USD_PER_MILLION",
+            "OUTPUT_USD_PER_MILLION",
+        ] {
+            for prefix in ["", "DIGEST_", "DREAM_", "POST_MORTEM_", "REM_"] {
+                let setting = format!("{prefix}{name}");
+                if let Some(value) = get(&format!("MEM_CURATE_{setting}")) {
+                    values.insert(setting, value);
+                }
+            }
+        }
+        Self {
+            values,
+            rolling_cap: get("MEM_CURATE_24H_BUDGET_USD"),
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum Provider {
@@ -732,9 +781,8 @@ pub(crate) struct CurationConfig {
     pub rolling_cap: u64,
 }
 
-impl CurationConfig {
-    #[allow(clippy::disallowed_methods)]
-    fn setting(tier: cz_core::CurationTier, name: &str) -> Option<String> {
+impl CurateSettings {
+    fn setting(&self, tier: cz_core::CurationTier, name: &str) -> Option<String> {
         use cz_core::CurationTier;
 
         let prefix = match tier {
@@ -743,16 +791,20 @@ impl CurationConfig {
             CurationTier::PostMortem => "POST_MORTEM",
             CurationTier::RemSynthesis => "REM",
         };
-        std::env::var_os(format!("MEM_CURATE_{prefix}_{name}"))
-            .or_else(|| std::env::var_os(format!("MEM_CURATE_{name}")))
-            .map(|v| v.into_string().unwrap_or_default())
+        self.values
+            .get(&format!("{prefix}_{name}"))
+            .or_else(|| self.values.get(name))
+            .cloned()
     }
+}
 
+impl CurationConfig {
     pub(crate) fn provider(
+        launch: &LaunchConfig,
         tier: cz_core::CurationTier,
         batch: bool,
     ) -> Result<(Provider, &'static str), KernelError> {
-        let settings = match Self::setting(tier, "BACKEND").as_deref() {
+        let settings = match launch.curate.setting(tier, "BACKEND").as_deref() {
             Some("openai") => (Provider::OpenAi, "https://api.openai.com"),
             Some("anthropic") => (Provider::Anthropic, "https://api.anthropic.com"),
             Some("gemini" | "ollama") if batch => {
@@ -775,8 +827,8 @@ impl CurationConfig {
     }
 
     /// MEM_CURATE_<tier>_<setting> overrides MEM_CURATE_<setting>. Prices are USD/1M.
-    #[allow(clippy::disallowed_methods)]
-    pub(crate) fn from_env(
+    pub(crate) fn from_launch(
+        launch: &LaunchConfig,
         tier: cz_core::CurationTier,
         budget: Option<f64>,
         batch: bool,
@@ -785,8 +837,8 @@ impl CurationConfig {
         use cz_coding::{
             CurationPrices, DEFAULT_ROLLING_CAP_MICROS, budget_micros, effective_run_cap_micros,
         };
-        let get = |name: &str| Self::setting(tier, name);
-        let (provider, default_url) = Self::provider(tier, batch)?;
+        let get = |name: &str| launch.curate.setting(tier, name);
+        let (provider, default_url) = Self::provider(launch, tier, batch)?;
         let key = get("API_KEY").filter(|s| !s.is_empty());
         let model = get("MODEL")
             .filter(|id| {
@@ -822,8 +874,11 @@ impl CurationConfig {
         let number = |s: String| s.parse::<f64>().map_err(|_| bad_price());
         let cap = |s| number(s).and_then(budget_micros);
         // One shared rolling cap, never overridden by a tier or --budget-usd.
-        let rolling_cap = std::env::var_os("MEM_CURATE_24H_BUDGET_USD")
-            .map(|s| cap(s.into_string().unwrap_or_default()))
+        let rolling_cap = launch
+            .curate
+            .rolling_cap
+            .clone()
+            .map(cap)
             .transpose()?
             .unwrap_or(DEFAULT_ROLLING_CAP_MICROS);
         let run_cap = effective_run_cap_micros(

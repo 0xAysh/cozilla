@@ -183,7 +183,7 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         return report(env, summary);
     }
     if args.batch {
-        CurationConfig::provider(tier, true)?;
+        CurationConfig::provider(env.launch, tier, true)?;
     }
     let mut include_children = args.include_children;
     if include_children
@@ -245,7 +245,7 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
     if args.batch && pending.duplicate(&chain.primary, &batch) {
         return report(env, summary);
     }
-    let config = CurationConfig::from_env(tier, args.budget_usd, args.batch, None)?;
+    let config = CurationConfig::from_launch(env.launch, tier, args.budget_usd, args.batch, None)?;
     let transport = Transport::new(&config)?;
     if !args.dry_run
         && env.launch.embedding.is_some()

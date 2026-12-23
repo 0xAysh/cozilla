@@ -22,7 +22,7 @@ use cz_core::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::types::{GatePolicy, ReplayReport, ReplayRequest};
+use crate::types::{GatePolicy, ReplayRequest};
 
 pub use self::budget::{
     CurationPrices, DEFAULT_REM_RUN_CAP_MICROS, DEFAULT_ROLLING_CAP_MICROS,
@@ -164,11 +164,7 @@ fn curator_write_context<C: Clock, F: WorkspaceFs, E: Entropy>(
 enum PolicyCheck {
     Absent,
     Suggested(GatePolicy),
-    Rejected {
-        reason: String,
-        #[allow(dead_code)]
-        replay: ReplayReport,
-    },
+    Rejected { reason: String },
 }
 
 impl PolicyCheck {
@@ -180,7 +176,7 @@ impl PolicyCheck {
         match self {
             Self::Absent => (false, None, None),
             Self::Suggested(policy) => (false, Some(policy), None),
-            Self::Rejected { reason, .. } => (true, None, Some(reason)),
+            Self::Rejected { reason } => (true, None, Some(reason)),
         }
     }
 }
@@ -216,7 +212,7 @@ fn evaluate_policy_candidate<C: Clock, F: WorkspaceFs, E: Entropy>(
         replay.token_delta_total
     );
     let _ = writeln!(std::io::stderr(), "{reason}");
-    Ok(PolicyCheck::Rejected { reason, replay })
+    Ok(PolicyCheck::Rejected { reason })
 }
 
 /// Execute `CodingHarness::prepare_curation_batch` (`CON-06`: pure read-only batch preparation).
@@ -2499,6 +2495,41 @@ mod tests {
             })
             .unwrap();
         assert_eq!(hits.hits[0].id, valid_rem.applied_items[0].as_str());
+    }
+
+    #[test]
+    fn policy_card_cap_accepts_250_and_refuses_251() {
+        let (_dir, kernel) = setup();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let gate = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("gate-sess"), chain(SCOPE, &[])),
+                scope_chain: chain(SCOPE, &[]),
+                prompt: "How should issuer rotation work?".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some("cap-test".to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        assert!(gate.trace_id.is_some());
+        let mut policy = GatePolicy {
+            max_card_tokens: 250,
+            ..GatePolicy::default()
+        };
+        assert!(matches!(
+            evaluate_policy_candidate(&kernel, Some(&policy)).unwrap(),
+            PolicyCheck::Suggested(_)
+        ));
+        policy.max_card_tokens = 251;
+        assert_eq!(
+            evaluate_policy_candidate(&kernel, Some(&policy))
+                .unwrap_err()
+                .wire_code(),
+            "ERR_INVALID_INPUT"
+        );
     }
 
     #[test]
