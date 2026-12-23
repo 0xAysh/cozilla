@@ -1,4 +1,4 @@
-//! Synchronous provider adapters. Only validated proposals and usage leave this module.
+//! Synchronous and batch provider adapters. Only validated proposals and usage leave this module.
 
 use std::io::ErrorKind;
 use std::net::IpAddr;
@@ -18,6 +18,7 @@ const MAX_REQUEST_BYTES: usize = 16 * 1024 * 1024;
 
 pub(super) struct Transport<'a> {
     config: &'a CurationConfig,
+    base: String,
     endpoint: Uri,
     auth: Option<(&'static str, HeaderValue)>,
 }
@@ -25,6 +26,12 @@ pub(super) struct Transport<'a> {
 pub(super) struct Response {
     pub usage: Option<CurationUsage>,
     pub proposal: Result<CurationProposal, KernelError>,
+}
+
+pub(super) enum BatchStatus {
+    Pending,
+    Failed,
+    Completed(Response),
 }
 
 pub(super) enum Failure {
@@ -85,12 +92,11 @@ impl<'a> Transport<'a> {
             Provider::Gemini => format!("/v1beta/models/{}:generateContent", config.model),
             Provider::Ollama => "/api/chat".into(),
         };
-        let endpoint = format!(
-            "{scheme}://{authority}{}{path}",
+        let base = format!(
+            "{scheme}://{authority}{}",
             base.path().trim_end_matches('/')
-        )
-        .parse()
-        .map_err(|_| invalid())?;
+        );
+        let endpoint = format!("{base}{path}").parse().map_err(|_| invalid())?;
         let auth = match (config.provider, config.key.as_deref()) {
             (Provider::Ollama, _) => None,
             (_, None) if loopback => None,
@@ -114,12 +120,13 @@ impl<'a> Transport<'a> {
         };
         Ok(Self {
             config,
+            base,
             endpoint,
             auth,
         })
     }
 
-    pub(super) fn request_body(&self, batch: &CurationBatch) -> Value {
+    fn request_body(&self, batch: &CurationBatch) -> Value {
         let model = &self.config.model;
         let prompt = &batch.prompt_payload;
         let effort = default_reasoning_effort(batch.tier);
@@ -165,6 +172,7 @@ impl<'a> Transport<'a> {
     pub(super) fn prepare(
         &self,
         batch: &CurationBatch,
+        discounted: bool,
     ) -> Result<(Vec<u8>, CurationUsage), KernelError> {
         let bytes = serde_json::to_vec(&self.request_body(batch))?;
         if bytes.len() > MAX_REQUEST_BYTES {
@@ -184,7 +192,7 @@ impl<'a> Transport<'a> {
                 .cache_write_prices
                 .or(self.config.prices)
                 .ok_or_else(|| KernelError::BudgetExceeded("missing provider rates".into()))?;
-            let mut bound = prices.upper_bound(input, output, reasoning, false)?;
+            let mut bound = prices.upper_bound(input, output, reasoning, discounted)?;
             if self.config.cache_write_prices.is_some() {
                 // Usage rounds cache creation separately, at most one extra micro-dollar.
                 bound.estimated_cost_micros += 1;
@@ -195,22 +203,36 @@ impl<'a> Transport<'a> {
     }
 
     pub(super) fn send(&self, bytes: Vec<u8>) -> Result<Response, Failure> {
+        self.request(self.endpoint.clone(), Some(("application/json", bytes)))
+            .map(|raw| self.normalize(&raw, false))
+    }
+
+    fn request(&self, url: Uri, post: Option<(&str, Vec<u8>)>) -> Result<Value, Failure> {
         let agent = ureq::Agent::config_builder()
             .proxy(None)
             .max_redirects(0)
             .timeout_global(Some(self.config.timeout))
             .build()
             .new_agent();
-        let mut request = agent
-            .post(self.endpoint.clone())
-            .header("content-type", "application/json");
+        let mut request = ureq::http::Request::builder().uri(url);
         if let Some((name, value)) = &self.auth {
             request = request.header(*name, value.clone());
         }
         if self.config.provider == Provider::Anthropic {
             request = request.header("anthropic-version", "2023-06-01");
         }
-        let mut response = request.send(bytes).map_err(|error| {
+        let invalid = |_| Failure::Unsent(invalid_response());
+        let result = match post {
+            Some((content_type, bytes)) => agent.run(
+                request
+                    .method("POST")
+                    .header("content-type", content_type)
+                    .body(bytes)
+                    .map_err(invalid)?,
+            ),
+            None => agent.run(request.method("GET").body(()).map_err(invalid)?),
+        };
+        let mut response = result.map_err(|error| {
             // With proxies and redirects disabled, these failures precede transmission.
             let unsent = match &error {
                 ureq::Error::BadUri(_)
@@ -237,11 +259,11 @@ impl<'a> Transport<'a> {
             .map_err(|e| Failure::PossiblyBilled(http_error(e)))?;
         let raw: Value = serde_json::from_slice(&bytes)
             .map_err(|_| Failure::PossiblyBilled(invalid_response()))?;
-        Ok(self.normalize(&raw))
+        Ok(raw)
     }
 
-    pub(super) fn normalize(&self, raw: &Value) -> Response {
-        let usage = self.usage(raw);
+    fn normalize(&self, raw: &Value, discounted: bool) -> Response {
+        let usage = self.usage(raw, discounted);
         let proposal = self
             .text(raw)
             .and_then(|text| {
@@ -304,7 +326,7 @@ impl<'a> Transport<'a> {
 
     // Missing, inconsistent or overflowing counts retain the reservation. OpenAI and
     // Anthropic include reasoning in output; Gemini reports thoughts separately.
-    fn usage(&self, raw: &Value) -> Option<CurationUsage> {
+    fn usage(&self, raw: &Value, discounted: bool) -> Option<CurationUsage> {
         let u = &raw["usage"];
         let optional = |v: &Value| if v.is_null() { Some(0) } else { v.as_u64() };
         let (input, cached, output, writes) = match self.config.provider {
@@ -350,13 +372,13 @@ impl<'a> Transport<'a> {
         let mut usage = self
             .config
             .prices?
-            .usage(input, cached, output, false)
+            .usage(input, cached, output, discounted)
             .ok()?;
         if writes > 0 {
             let creation = self
                 .config
                 .cache_write_prices?
-                .usage(writes, 0, 0, false)
+                .usage(writes, 0, 0, discounted)
                 .ok()?;
             usage.input_tokens = input.checked_add(writes)?;
             usage.estimated_cost_micros = usage
@@ -373,5 +395,152 @@ fn contains_key(value: &Value, key: &str) -> bool {
         Value::Object(fields) => fields.values().any(|item| contains_key(item, key)),
         Value::String(text) => text.contains(key),
         _ => false,
+    }
+}
+
+impl Failure {
+    fn error(self) -> KernelError {
+        match self {
+            Self::Unsent(e) | Self::PossiblyBilled(e) => e,
+        }
+    }
+}
+
+impl Transport<'_> {
+    // Never follow a provider-supplied URL or interpolate an arbitrary path into a
+    // credentialed request. The same validation applies to IDs read from disk.
+    fn id<'a>(&self, id: &'a str) -> Result<&'a str, KernelError> {
+        if id.is_empty()
+            || id.len() > 256
+            || !id
+                .bytes()
+                .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c))
+            || self.config.key.as_ref().is_some_and(|k| id.contains(k))
+        {
+            return Err(invalid_response());
+        }
+        Ok(id)
+    }
+
+    fn url(&self, path: &str) -> Result<Uri, KernelError> {
+        format!("{}{path}", self.base)
+            .parse()
+            .map_err(|_| invalid_response())
+    }
+
+    fn get(&self, path: &str) -> Result<Value, KernelError> {
+        self.request(self.url(path)?, None).map_err(Failure::error)
+    }
+
+    fn upload(&self, custom_id: &str, body: Value) -> Result<String, KernelError> {
+        let line =
+            json!({"custom_id":custom_id,"method":"POST","url":"/v1/chat/completions","body":body});
+        // One JSONL record. JSON string newlines are escaped, so a multipart
+        // delimiter at the beginning of a line cannot occur in the payload.
+        let boundary = custom_id;
+        let bytes = format!(
+            "--{boundary}\r\nContent-Disposition: form-data; name=\"purpose\"\r\n\r\nbatch\r\n\
+             --{boundary}\r\nContent-Disposition: form-data; name=\"file\"; filename=\"batch.jsonl\"\r\n\
+             Content-Type: application/jsonl\r\n\r\n{line}\n\r\n--{boundary}--\r\n"
+        );
+        let mime = format!("multipart/form-data; boundary={boundary}");
+        let file = self
+            .request(self.url("/v1/files")?, Some((&mime, bytes.into_bytes())))
+            .map_err(Failure::error)?;
+        self.id(file["id"].as_str().ok_or_else(invalid_response)?)
+            .map(str::to_owned)
+    }
+
+    pub(super) fn submit(&self, custom_id: &str, bytes: &[u8]) -> Result<String, Failure> {
+        let body =
+            serde_json::from_slice(bytes).map_err(|_| Failure::Unsent(invalid_response()))?;
+        let (path, creation) = match self.config.provider {
+            Provider::OpenAi => {
+                // Upload cannot start inference. Only creation below can incur the charge.
+                let file = self.upload(custom_id, body).map_err(Failure::Unsent)?;
+                (
+                    "/v1/batches",
+                    json!({"input_file_id":file,"endpoint":"/v1/chat/completions","completion_window":"24h"}),
+                )
+            }
+            Provider::Anthropic => (
+                "/v1/messages/batches",
+                json!({"requests":[{"custom_id":custom_id,"params":body}]}),
+            ),
+            _ => return Err(Failure::Unsent(invalid_response())),
+        };
+        let url = self.url(path).map_err(Failure::Unsent)?;
+        let created = self.request(
+            url,
+            Some(("application/json", creation.to_string().into_bytes())),
+        )?;
+        self.id(created["id"].as_str().unwrap_or_default())
+            .map(str::to_owned)
+            .map_err(Failure::PossiblyBilled)
+    }
+
+    pub(super) fn collect(
+        &self,
+        job_id: &str,
+        custom_id: &str,
+    ) -> Result<BatchStatus, KernelError> {
+        let id = self.id(job_id)?;
+        let openai = self.config.provider == Provider::OpenAi;
+        let path = if openai {
+            format!("/v1/batches/{id}")
+        } else {
+            format!("/v1/messages/batches/{id}")
+        };
+        let job = self.get(&path)?;
+        if job["id"] != id {
+            return Err(invalid_response());
+        }
+        let status = if openai {
+            &job["status"]
+        } else {
+            &job["processing_status"]
+        };
+        match status.as_str() {
+            Some("validating" | "in_progress" | "finalizing" | "cancelling" | "canceling") => {
+                return Ok(BatchStatus::Pending);
+            }
+            Some("failed" | "expired" | "cancelled" | "canceled") => {
+                return Ok(BatchStatus::Failed);
+            }
+            Some("completed") if openai => (),
+            Some("ended") if !openai => {
+                if ["errored", "canceled", "expired"]
+                    .iter()
+                    .any(|kind| job["request_counts"][*kind].as_u64().is_some_and(|n| n > 0))
+                {
+                    return Ok(BatchStatus::Failed);
+                }
+            }
+            _ => return Err(invalid_response()),
+        }
+        // Exactly one request per job. serde_json rejects a second JSONL record.
+        let record = if openai {
+            let Some(file) = job["output_file_id"].as_str() else {
+                return Ok(BatchStatus::Failed);
+            };
+            self.get(&format!("/v1/files/{}/content", self.id(file)?))?
+        } else {
+            self.get(&format!("{path}/results"))?
+        };
+        if record["custom_id"] != custom_id {
+            return Err(invalid_response());
+        }
+        let raw = if openai {
+            if !record["error"].is_null() || record["response"]["status_code"] != 200 {
+                return Ok(BatchStatus::Failed);
+            }
+            &record["response"]["body"]
+        } else {
+            if record["result"]["type"] != "succeeded" {
+                return Ok(BatchStatus::Failed);
+            }
+            &record["result"]["message"]
+        };
+        Ok(BatchStatus::Completed(self.normalize(raw, true)))
     }
 }

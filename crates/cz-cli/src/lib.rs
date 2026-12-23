@@ -524,16 +524,11 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
 
         // Curation consumes an existing store. Never bootstrap one for a preview or denial.
         if let Commands::Curate(ref args) = cli.command
-            && (args.batch || !launch.db_path.is_file())
+            && !launch.db_path.is_file()
         {
             launch.resolve_binding(args.scope.as_deref(), &[], None)?;
             return Err(KernelError::InvalidInput(
-                if args.batch {
-                    "--batch is unavailable"
-                } else {
-                    "curation requires an existing store"
-                }
-                .into(),
+                "curation requires an existing store".into(),
             ));
         }
 

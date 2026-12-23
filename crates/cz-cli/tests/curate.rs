@@ -8,6 +8,7 @@ use std::time::Duration;
 use clap::Parser;
 use cz_coding::coding_kernel_config;
 use cz_core::{AuthorId, EpochMs, Kernel, ScopeId, SessionId};
+use cz_testkit::kernel_fixtures::{chain, ctx, ensure_scope, item_request};
 use cz_testkit::{SimClock, SimEntropy, SimWorkspaceFs};
 use serde_json::{Value, json};
 use tempfile::TempDir;
@@ -125,6 +126,11 @@ impl Server {
     }
 
     fn request(&self, child: &mut Child) -> (TcpStream, String, Value) {
+        let (stream, headers, bytes) = self.raw_request(child);
+        (stream, headers, serde_json::from_slice(&bytes).unwrap())
+    }
+
+    fn raw_request(&self, child: &mut Child) -> (TcpStream, String, Vec<u8>) {
         let deadline = std::time::Instant::now() + Duration::from_secs(5);
         let mut stream = loop {
             if let Ok((stream, _)) = self.listener.accept() {
@@ -167,7 +173,7 @@ impl Server {
         }
         let mut bytes = vec![0; len];
         reader.read_exact(&mut bytes).unwrap();
-        (stream, headers, serde_json::from_slice(&bytes).unwrap())
+        (stream, headers, bytes)
     }
 }
 
@@ -313,10 +319,18 @@ fn preview_and_denials_leave_store_unchanged_with_zero_requests() {
     assert_eq!(preview["batch_size"], 1);
     assert_eq!(preview["reasoning_effort"], "medium");
     assert!(preview["upper_bound_micros"].as_u64().unwrap() > 81920);
-    assert_eq!(
-        result(cmd().arg("--batch").output().unwrap(), 2)["code"],
-        "ERR_INVALID_INPUT"
-    );
+    for backend in ["gemini", "ollama"] {
+        assert_eq!(
+            result(
+                mem.configured(&server, backend, "auto")
+                    .arg("--batch")
+                    .output()
+                    .unwrap(),
+                2
+            )["code"],
+            "ERR_INVALID_INPUT"
+        );
+    }
     for value in ["0", "-1", "NaN", "1e100"] {
         assert_eq!(
             result(cmd().args(["--budget-usd", value]).output().unwrap(), 6)["code"],
@@ -712,5 +726,891 @@ fn refused_connection_releases_unsent_reservation() {
             .unwrap()
             .run_count,
         0
+    );
+}
+
+impl Mem {
+    fn batch(&self, server: &Server, backend: &str) -> Command {
+        let mut cmd = self.configured(server, backend, "digest");
+        cmd.arg("--batch");
+        cmd
+    }
+
+    fn job(&self) -> std::path::PathBuf {
+        let jobs: Vec<_> = std::fs::read_dir(self.home.path().join("curation-jobs"))
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .collect();
+        assert_eq!(jobs.len(), 1);
+        jobs[0].clone()
+    }
+
+    fn spend(&self) -> cz_core::CurationBudgetSummary {
+        self.kernel().curation_spend_since(EpochMs(0)).unwrap()
+    }
+
+    fn state(&self) -> Option<cz_core::CurationState> {
+        self.kernel()
+            .read_curation_state(&ScopeId::parse("repo:curate").unwrap())
+            .unwrap()
+    }
+}
+
+impl Server {
+    fn get(&self, child: &mut Child, path: &str, response: Value) {
+        let (stream, headers, bytes) = self.raw_request(child);
+        assert!(headers.starts_with(&format!("GET {path} ")), "{headers}");
+        assert!(headers.contains(KEY));
+        assert!(bytes.is_empty());
+        reply(stream, response);
+    }
+
+    fn submit_anthropic(&self, mem: &Mem) -> Value {
+        let mut child = mem.batch(self, "anthropic").spawn().unwrap();
+        let (stream, headers, request) = self.request(&mut child);
+        assert!(headers.starts_with("POST /v1/messages/batches "));
+        assert!(headers.contains(&format!("x-api-key: {KEY}")));
+        assert_eq!(request["requests"].as_array().unwrap().len(), 1);
+        let pending = std::fs::read_to_string(mem.job()).unwrap();
+        assert!(!pending.contains(KEY));
+        assert!(!pending.contains("alice:human"));
+        assert!(!pending.contains("session:curate"));
+        assert!(!pending.contains("approval"));
+        assert!(!pending.contains("routine"));
+        assert!(serde_json::from_str::<Value>(&pending).unwrap()["provider_job_id"].is_null());
+        assert_eq!(mem.spend().run_count, 1);
+        reply(
+            stream,
+            json!({"id":"msgbatch_1","processing_status":"in_progress"}),
+        );
+        let submitted = result(child.wait_with_output().unwrap(), 0);
+        assert_eq!(
+            submitted["upper_bound_micros"],
+            mem.spend().total_cost_micros
+        );
+        let job = mem.job();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(job.metadata().unwrap().mode() & 0o7777, 0o600);
+            assert_eq!(
+                job.parent().unwrap().metadata().unwrap().mode() & 0o7777,
+                0o700
+            );
+        }
+        let bytes = std::fs::read_to_string(job).unwrap();
+        assert!(!bytes.contains(KEY));
+        assert_eq!(
+            serde_json::from_str::<Value>(&bytes).unwrap()["provider_job_id"],
+            "msgbatch_1"
+        );
+        request["requests"][0].clone()
+    }
+
+    fn complete_anthropic(&self, child: &mut Child, request: &Value) {
+        self.get(child, "/v1/messages/batches/msgbatch_1",
+            json!({"id":"msgbatch_1","processing_status":"ended","results_url":"https://example.invalid/ignored"}));
+        self.get(child, "/v1/messages/batches/msgbatch_1/results",
+            json!({"custom_id":request["custom_id"],"result":{"type":"succeeded","message":{
+                "content":[{"type":"text","text":digest(&request["params"], "Batch lesson")}],
+                "usage":{"input_tokens":40,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"output_tokens":8}
+            }}}));
+    }
+}
+
+#[test]
+fn pending_batch_blocks_plain_cursor_advance_then_another_session_collects() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine check");
+    let request = server.submit_anthropic(&mem);
+    let pending = mem.spend();
+    mem.ingest("more routine work");
+    let before = mem.state();
+    let plain = mem.curate().output().unwrap();
+    assert_eq!(
+        mem.state(),
+        before,
+        "routine skip moved the pending cursors"
+    );
+    assert_eq!(String::from_utf8_lossy(&plain.stderr).lines().count(), 1);
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("pending"));
+    assert_eq!(result(plain, 0)["skipped"], true);
+    let blocked = mem.configured(&server, "openai", "dream").output().unwrap();
+    assert_eq!(result(blocked, 0)["skipped"], true);
+    assert_eq!(
+        result(
+            mem.batch(&server, "anthropic")
+                .arg("--dry-run")
+                .output()
+                .unwrap(),
+            2
+        )["batch_size"],
+        2
+    );
+    server.no_request();
+    let mut poll = mem.batch(&server, "anthropic").spawn().unwrap();
+    server.get(
+        &mut poll,
+        "/v1/messages/batches/msgbatch_1",
+        json!({"id":"msgbatch_1","processing_status":"in_progress"}),
+    );
+    let out = poll.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("pending"));
+    assert_eq!(result(out, 0)["skipped"], true);
+    server.no_request();
+    assert_eq!(mem.spend(), pending);
+    assert_eq!(mem.state(), before);
+    let mut collect = mem
+        .batch(&server, "anthropic")
+        .env("MEM_SESSION_ID", "session:another")
+        .env("MEM_CURATE_OUTPUT_USD_PER_MILLION", "500")
+        .spawn()
+        .unwrap();
+    server.complete_anthropic(&mut collect, &request);
+    let done = result(collect.wait_with_output().unwrap(), 0);
+    assert_eq!(done["report"]["applied_items"].as_array().unwrap().len(), 1);
+    assert!(mem.state().unwrap().last_curated_lamport_ts.0 > 0);
+    assert_eq!(mem.spend().total_cost_micros, 98);
+    assert_eq!(mem.spend().run_count, 1);
+    server.no_request();
+}
+
+impl Server {
+    fn upload(&self, child: &mut Child, mem: &Mem) -> (TcpStream, Value) {
+        let (stream, headers, bytes) = self.raw_request(child);
+        assert!(headers.starts_with("POST /v1/files "));
+        assert!(headers.contains(&format!("Bearer {KEY}")));
+        assert!(headers.contains("multipart/form-data; boundary="));
+        let body = String::from_utf8(bytes).unwrap();
+        assert!(body.contains("name=\"purpose\"\r\n\r\nbatch"));
+        assert!(body.contains("name=\"file\""));
+        let line = body.lines().find(|l| l.starts_with('{')).unwrap();
+        let record: Value = serde_json::from_str(line).unwrap();
+        assert_eq!(record["url"], "/v1/chat/completions");
+        assert_eq!(record["method"], "POST");
+        assert_eq!(record["body"]["model"], "fixture");
+        assert!(!body.contains(KEY));
+        assert!(mem.job().is_file());
+        assert_eq!(mem.spend().run_count, 1);
+        (stream, record)
+    }
+
+    fn submit_openai(&self, mem: &Mem) -> Value {
+        let mut child = mem.batch(self, "openai").spawn().unwrap();
+        let (stream, record) = self.upload(&mut child, mem);
+        reply(stream, json!({"id":"file-in"}));
+        let (stream, headers, creation) = self.request(&mut child);
+        assert!(headers.starts_with("POST /v1/batches "));
+        assert_eq!(
+            creation,
+            json!({"input_file_id":"file-in","endpoint":"/v1/chat/completions","completion_window":"24h"})
+        );
+        reply(stream, json!({"id":"batch_1","status":"validating"}));
+        let submitted = result(child.wait_with_output().unwrap(), 0);
+        assert_eq!(submitted["batch_status"], "submitted");
+        record
+    }
+
+    fn complete_openai(&self, child: &mut Child, record: &Value, count: u64) {
+        self.get(
+            child,
+            "/v1/batches/batch_1",
+            json!({"id":"batch_1","status":"completed","output_file_id":"file-out"}),
+        );
+        self.get(child, "/v1/files/file-out/content", json!({
+            "custom_id":record["custom_id"],"response":{"status_code":200,"body":{
+                "usage":{"prompt_tokens":100,"prompt_tokens_details":{"cached_tokens":40},"completion_tokens":count},
+                "choices":[{"message":{"content":digest(&record["body"], "Collected exactly once")}}]
+            }},"error":null
+        }));
+    }
+}
+
+#[test]
+fn openai_half_price_and_replayed_file_after_commit_are_apply_once() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let preview = |mut command: Command| {
+        result(command.arg("--dry-run").output().unwrap(), 2)["upper_bound_micros"]
+            .as_u64()
+            .unwrap()
+    };
+    let normal = preview(mem.configured(&server, "openai", "digest"));
+    let half = preview(mem.batch(&server, "openai"));
+    assert_eq!(half, normal.div_ceil(2));
+    assert_eq!(
+        result(
+            mem.batch(&server, "openai")
+                .args(["--budget-usd", "0.000001"])
+                .output()
+                .unwrap(),
+            6
+        )["code"],
+        "ERR_BUDGET_EXCEEDED"
+    );
+    server.no_request();
+    let record = server.submit_openai(&mem);
+    assert_eq!(mem.spend().total_cost_micros, half);
+    let job = mem.job();
+    let backup = mem.home.path().join("before-cleanup");
+    std::fs::copy(&job, &backup).unwrap();
+    let mut poll = mem.batch(&server, "openai").spawn().unwrap();
+    server.get(
+        &mut poll,
+        "/v1/batches/batch_1",
+        json!({"id":"batch_1","status":"finalizing"}),
+    );
+    assert_eq!(result(poll.wait_with_output().unwrap(), 0)["skipped"], true);
+    server.no_request();
+    let mut collect = mem
+        .batch(&server, "openai")
+        .env_remove("MEM_CURATE_INPUT_USD_PER_MILLION")
+        .spawn()
+        .unwrap();
+    server.complete_openai(&mut collect, &record, 30);
+    let done = result(collect.wait_with_output().unwrap(), 0);
+    assert_eq!(done["report"]["applied_items"].as_array().unwrap().len(), 1);
+    assert!(!job.exists());
+    let after = mem.spend();
+    assert_eq!((after.run_count, after.total_cost_micros), (1, 220));
+    let state = mem.state().unwrap();
+    // Restore the exact file that would remain if killed after SQLite commit.
+    std::fs::copy(&backup, &job).unwrap();
+    let mut again = mem.batch(&server, "openai").spawn().unwrap();
+    server.complete_openai(&mut again, &record, 999);
+    let replay = result(again.wait_with_output().unwrap(), 0);
+    assert_eq!(replay["skipped"], true);
+    assert!(replay.get("report").is_none());
+    assert_eq!(mem.spend(), after);
+    assert_eq!(mem.state().unwrap(), state);
+    assert!(!job.exists());
+    assert_eq!(
+        result(mem.batch(&server, "openai").output().unwrap(), 0)["skipped"],
+        true
+    );
+    server.no_request();
+}
+
+#[test]
+fn ambiguous_creation_is_never_resubmitted_but_does_not_hold_the_scope() {
+    let mem = Mem::new();
+    mem.ingest("routine");
+    let server = Server::new();
+    let mut submission = mem.batch(&server, "anthropic").spawn().unwrap();
+    let (stream, _, _) = server.request(&mut submission);
+    let reservation = mem.spend();
+    reply(stream, json!({"id":KEY}));
+    assert_eq!(
+        result(submission.wait_with_output().unwrap(), 2)["code"],
+        "ERR_INVALID_INPUT"
+    );
+    let file = std::fs::read_to_string(mem.job()).unwrap();
+    assert!(!file.contains(KEY));
+    assert!(serde_json::from_str::<Value>(&file).unwrap()["provider_job_id"].is_null());
+    let retry = mem
+        .batch(&server, "anthropic")
+        .env("MEM_CURATE_TIMEOUT_MS", "150")
+        .output()
+        .unwrap();
+    assert!(String::from_utf8_lossy(&retry.stderr).contains("unresolved"));
+    assert_eq!(result(retry, 0)["skipped"], true);
+    server.no_request();
+    assert_eq!(mem.spend(), reservation);
+    assert!(mem.state().is_none());
+    assert_eq!(result(mem.curate().output().unwrap(), 0)["skipped"], true);
+    assert!(mem.state().unwrap().surprise_watermark_ts.0 > 0);
+}
+
+#[test]
+fn only_an_unsent_creation_releases_spend_and_provider_failure_keeps_cursors() {
+    let mem = Mem::new();
+    mem.ingest("routine");
+    let server = Server::new();
+    let mut upload = mem.batch(&server, "openai").spawn().unwrap();
+    let (stream, _) = server.upload(&mut upload, &mem);
+    reply(stream, json!({"error":"file rejected"}));
+    assert_eq!(
+        result(upload.wait_with_output().unwrap(), 2)["code"],
+        "ERR_INVALID_INPUT"
+    );
+    server.no_request();
+    assert_eq!(mem.spend().run_count, 0);
+    for (i, status) in ["errored", "expired", "canceled"].into_iter().enumerate() {
+        let mut submit = mem.batch(&server, "anthropic").spawn().unwrap();
+        let (stream, _, _) = server.request(&mut submit);
+        reply(stream, json!({"id":"msgbatch_1"}));
+        result(submit.wait_with_output().unwrap(), 0);
+        let reserved = mem.spend();
+        assert_eq!(reserved.run_count, i as u64 + 1);
+        let mut poll = mem.batch(&server, "anthropic").spawn().unwrap();
+        server.get(
+            &mut poll,
+            "/v1/messages/batches/msgbatch_1",
+            json!({"id":"msgbatch_1","processing_status":"ended","request_counts":{(status):1}}),
+        );
+        assert_eq!(
+            result(poll.wait_with_output().unwrap(), 2)["code"],
+            "ERR_INVALID_INPUT"
+        );
+        assert!(mem.state().is_none());
+        assert_eq!(mem.spend(), reserved);
+        server.no_request();
+    }
+}
+
+#[test]
+fn expired_local_window_allows_plain_run_and_late_result_only_charges() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let request = server.submit_anthropic(&mem);
+    std::fs::File::open(mem.job())
+        .unwrap()
+        .set_modified(std::time::UNIX_EPOCH)
+        .unwrap();
+    let plain = mem.curate().output().unwrap();
+    assert!(String::from_utf8_lossy(&plain.stderr).contains("24-hour"));
+    result(plain, 0);
+    let state = mem.state().unwrap();
+    assert!(state.surprise_watermark_ts.0 > 0);
+    let mut late = mem.batch(&server, "anthropic").spawn().unwrap();
+    server.complete_anthropic(&mut late, &request);
+    let output = late.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&output.stderr).contains("no deltas"));
+    assert_eq!(result(output, 5)["code"], "ERR_CONFLICT");
+    assert_eq!(mem.state().unwrap(), state);
+    assert_eq!(
+        (mem.spend().run_count, mem.spend().total_cost_micros),
+        (1, 98)
+    );
+    server.no_request();
+}
+
+#[test]
+fn collection_revalidates_session_taint_and_endpoint() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let request = server.submit_anthropic(&mem);
+    let foreign = Server::new();
+    assert_eq!(
+        result(mem.batch(&foreign, "anthropic").output().unwrap(), 0)["skipped"],
+        true
+    );
+    foreign.no_request();
+    server.no_request();
+    mem.kernel()
+        .mark_session_tainted(
+            &SessionId::parse("session:curate").unwrap(),
+            &ScopeId::parse("repo:curate").unwrap(),
+            &AuthorId::parse("alice:human").unwrap(),
+            "new taint",
+        )
+        .unwrap();
+    let mut collect = mem
+        .batch(&server, "anthropic")
+        .env("MEM_SESSION_ID", "session:clean")
+        .spawn()
+        .unwrap();
+    server.complete_anthropic(&mut collect, &request);
+    let out = collect.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no deltas"));
+    // The collector is authorized. The proposal now cites invalid evidence.
+    let failure = result(out, 2);
+    assert_eq!(failure["code"], "ERR_INVALID_INPUT");
+    assert!(failure["message"].as_str().unwrap().contains("tainted"));
+    assert!(mem.state().is_none());
+    assert_eq!(
+        (mem.spend().run_count, mem.spend().total_cost_micros),
+        (1, 98)
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn unsafe_corrupt_and_foreign_jobs_are_isolated() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let mem = Mem::new();
+    let other = Mem::new();
+    let server = Server::new();
+    for home in [&mem, &other] {
+        home.ingest("routine");
+    }
+    let request = server.submit_anthropic(&mem);
+    server.submit_anthropic(&other);
+    let original = mem.job();
+    let dir = original.parent().unwrap();
+    let foreign = other.job();
+    std::fs::copy(&foreign, dir.join(foreign.file_name().unwrap())).unwrap();
+    let corrupt = dir.join("corrupt.json");
+    std::fs::write(&corrupt, "{").unwrap();
+    std::fs::set_permissions(&corrupt, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let unsafe_path = dir.join("public.json");
+    std::fs::copy(&original, &unsafe_path).unwrap();
+    std::fs::set_permissions(&unsafe_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    symlink(&original, dir.join("unsafe.json")).unwrap();
+    let mut collect = mem.batch(&server, "anthropic").spawn().unwrap();
+    server.complete_anthropic(&mut collect, &request);
+    let out = collect.wait_with_output().unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&out.stderr)
+            .matches("ignored")
+            .count(),
+        4
+    );
+    assert_eq!(
+        result(out, 0)["report"]["applied_items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(!original.exists());
+    assert!(unsafe_path.exists());
+    assert_eq!(mem.spend().run_count, 1);
+    assert!(other.state().is_none());
+    server.no_request();
+}
+
+#[test]
+fn pending_reservation_ages_from_submission_and_uses_the_rolling_cap() {
+    use cz_core::{CurationTier, CurationUsage, KernelError, ReserveCurationRunRequest};
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    server.submit_anthropic(&mem);
+    let kernel = mem.kernel();
+    let submitted = mem
+        .job()
+        .metadata()
+        .unwrap()
+        .modified()
+        .unwrap()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as i64;
+    let request = ReserveCurationRunRequest {
+        ctx: ctx(Some("session:another"), chain("repo:curate", &[])),
+        scope_id: ScopeId::parse("repo:curate").unwrap(),
+        tier: CurationTier::Digest,
+        model_id: "fixture".into(),
+        reasoning_effort: None,
+        upper_bound: CurationUsage {
+            estimated_cost_micros: 1,
+            ..Default::default()
+        },
+        per_run_cap_micros: 1,
+        rolling_24h_cap_micros: 1,
+    };
+    kernel.clock().set_now_ms(submitted + 23 * 3_600_000);
+    assert!(matches!(
+        kernel.reserve_curation_run(request.clone()),
+        Err(KernelError::BudgetExceeded(_))
+    ));
+    kernel.clock().advance_ms(2 * 3_600_000);
+    let id = kernel.reserve_curation_run(request.clone()).unwrap();
+    assert!(
+        kernel
+            .release_unsent_curation_run(&request.ctx, &id)
+            .unwrap()
+    );
+    assert_eq!(mem.spend().run_count, 1);
+}
+
+fn seed_children(mem: &Mem) {
+    use cz_core::{CurationEventsRequest, EnsureScopeRequest, LamportTs, SaveItemRequest};
+    mem.ingest("routine work");
+    let kernel = mem.kernel();
+    let parent = "repo:curate";
+    let event = kernel
+        .list_curation_events(CurationEventsRequest {
+            ctx: ctx(Some("seed"), chain(parent, &[])),
+            scope_chain: chain(parent, &[]),
+            since_lamport_ts: LamportTs::ZERO,
+            limit: 1,
+        })
+        .unwrap()
+        .remove(0);
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: ScopeId::parse("learnings:global").unwrap(),
+            parent_id: None,
+            ephemeral: false,
+            protected: true,
+        })
+        .unwrap();
+    for (scope, owner) in [
+        ("ws:a", parent),
+        ("ws:b", parent),
+        ("ws:unbound", parent),
+        ("ws:grandchild", "ws:a"),
+    ] {
+        ensure_scope(&kernel, scope, Some(owner));
+        let writer = ctx(Some("seed"), chain(scope, &[]));
+        kernel
+            .save_item(SaveItemRequest {
+                root_id: Some(format!("root-{scope}")),
+                kind: "playbook".into(),
+                body: format!("retry with jitter for {scope}"),
+                source_ids: vec![event.id.to_string()],
+                ..item_request(&writer, scope, "Bounded retry")
+            })
+            .unwrap();
+    }
+}
+
+#[test]
+fn bound_children_promote_only_to_bound_targets_and_warn_once_without_children() {
+    let mem = Mem::new();
+    seed_children(&mem);
+    let server = Server::new();
+    let mut run = mem
+        .configured(&server, "ollama", "digest")
+        .arg("--include-children")
+        .spawn()
+        .unwrap();
+    let (stream, _, request) = server.request(&mut run);
+    reply(
+        stream,
+        json!({"message":{"content":digest(&request,"parent digest")}}),
+    );
+    let out = run.wait_with_output().unwrap();
+    let warning = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(warning.lines().count(), 1);
+    assert!(warning.contains("MEM_EXTRA_ROOTS"));
+    assert_eq!(
+        result(out, 0)["report"]["applied_items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    let inbox = || result(mem.command().args(["inbox", "--json"]).output().unwrap(), 0);
+    let promote = |roots: &str| {
+        result(
+            mem.curate()
+                .env("MEM_EXTRA_ROOTS", roots)
+                .arg("--include-children")
+                .output()
+                .unwrap(),
+            0,
+        )
+    };
+    let one = promote("ws:a,ws:grandchild");
+    assert!(
+        one["promotions"]["applied_items"]
+            .as_array()
+            .unwrap()
+            .is_empty()
+    );
+    let local = promote("ws:a,ws:b");
+    assert_eq!(
+        local["promotions"]["applied_items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(inbox(), json!([]));
+    let all = "ws:a,ws:b,learnings:global";
+    let shared = promote(all);
+    assert_eq!(
+        shared["promotions"]["quarantined_items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(inbox()[0]["scope_id"], "learnings:global");
+    assert_eq!(inbox()[0]["meta"]["proposal_type"], "cross_scope_promotion");
+    assert_eq!(
+        promote(all)["promotions"]["skipped_duplicates"]
+            .as_array()
+            .unwrap()
+            .len(),
+        2
+    );
+    assert_eq!(inbox().as_array().unwrap().len(), 1);
+    assert!(mem.state().unwrap().last_rem_at.is_none());
+    server.no_request();
+}
+
+#[test]
+fn rem_requires_explicit_mode_and_current_authorization_for_saved_children() {
+    let mem = Mem::new();
+    seed_children(&mem);
+    let server = Server::new();
+    let roots = "ws:a,ws:b,ws:grandchild,learnings:global";
+    let auto = mem
+        .configured(&server, "anthropic", "auto")
+        .env("MEM_EXTRA_ROOTS", roots)
+        .args(["--include-children", "--dry-run"])
+        .output()
+        .unwrap();
+    assert_ne!(result(auto, 2)["tier"], "rem_synthesis");
+    let mut submit = mem
+        .configured(&server, "anthropic", "rem")
+        .env("MEM_EXTRA_ROOTS", roots)
+        .args(["--include-children", "--batch"])
+        .spawn()
+        .unwrap();
+    let (stream, _, request) = server.request(&mut submit);
+    let params = &request["requests"][0]["params"];
+    let prompt = params["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.contains("ws:a") && prompt.contains("ws:b"));
+    assert!(!prompt.contains("ws:unbound") && !prompt.contains("ws:grandchild"));
+    assert_eq!(params["output_config"]["effort"], "high");
+    reply(stream, json!({"id":"msgbatch_1"}));
+    result(submit.wait_with_output().unwrap(), 0);
+    let before = mem.spend();
+    let denied = mem
+        .batch(&server, "anthropic")
+        .env("MEM_EXTRA_ROOTS", "ws:a")
+        .output()
+        .unwrap();
+    assert_eq!(result(denied, 3)["code"], "ERR_PRIVILEGE_VIOLATION");
+    server.no_request();
+    assert_eq!(mem.spend(), before);
+    assert!(mem.state().is_none());
+    let mut collect = mem
+        .batch(&server, "anthropic")
+        .env("MEM_EXTRA_ROOTS", roots)
+        .spawn()
+        .unwrap();
+    server.get(
+        &mut collect,
+        "/v1/messages/batches/msgbatch_1",
+        json!({"id":"msgbatch_1","processing_status":"ended"}),
+    );
+    server.get(
+        &mut collect,
+        "/v1/messages/batches/msgbatch_1/results",
+        json!({
+            "custom_id":request["requests"][0]["custom_id"],"result":{"type":"succeeded","message":{
+                "content":[{"type":"text","text":"{\"deltas\":[]}"}]
+            }}
+        }),
+    );
+    let collected = result(collect.wait_with_output().unwrap(), 0);
+    assert_eq!(collected["tier"], "rem_synthesis");
+    assert_eq!(
+        collected["promotions"]["quarantined_items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(mem.state().unwrap().last_rem_at.is_some());
+    assert_eq!(mem.spend(), before);
+}
+
+#[test]
+fn helpful_item_reaches_inbox_once_after_settlement() {
+    use cz_coding::{CodingHarness, GateRequest};
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let kernel = mem.kernel();
+    let scope = "repo:curate";
+    let writer = ctx(Some("session:helpful"), chain(scope, &[]));
+    let title = "PgBouncer transaction pooling";
+    let item = kernel
+        .save_item(item_request(&writer, scope, title))
+        .unwrap()
+        .item;
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    for _ in 0..2 {
+        let trace = harness
+            .run_gate(GateRequest {
+                ctx: writer.clone(),
+                scope_chain: chain(scope, &[]),
+                prompt: title.to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: None,
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        assert!(trace.gate_fired);
+        kernel
+            .record_turn_outcome(&trace.trace_id.unwrap(), &format!("Used {}", item.id))
+            .unwrap();
+    }
+    drop(kernel);
+    let request = server.submit_anthropic(&mem);
+    let inbox = || result(mem.command().args(["inbox", "--json"]).output().unwrap(), 0);
+    assert_eq!(inbox(), json!([]));
+    let mut collect = mem.batch(&server, "anthropic").spawn().unwrap();
+    server.complete_anthropic(&mut collect, &request);
+    let summary = result(collect.wait_with_output().unwrap(), 0);
+    assert_eq!(
+        summary["outcome_reviews"]["proposed_pins"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
+    assert_eq!(inbox()[0]["meta"]["proposal_type"], "pin_candidate");
+    result(mem.curate().output().unwrap(), 0);
+    assert_eq!(inbox().as_array().unwrap().len(), 1);
+}
+
+#[test]
+fn con_11_describes_curation_configuration_and_defaults() {
+    let spec = include_str!("../../../specs/01-CONTRACTS.md");
+    let section = spec
+        .split("### 4.5 CLI Surface & Exit Codes")
+        .nth(1)
+        .unwrap()
+        .split("\n## ")
+        .next()
+        .unwrap();
+    let paragraph = section
+        .split("\n\n")
+        .find(|p| p.contains("MEM_CURATE_BACKEND"))
+        .unwrap();
+    for setting in [
+        "BACKEND",
+        "MODEL",
+        "DIGEST_MODEL",
+        "DREAM_MODEL",
+        "POST_MORTEM_MODEL",
+        "REM_MODEL",
+        "URL",
+        "API_KEY",
+        "TIMEOUT_MS",
+        "INPUT_USD_PER_MILLION",
+        "CACHED_INPUT_USD_PER_MILLION",
+        "OUTPUT_USD_PER_MILLION",
+        "BUDGET_USD",
+        "24H_BUDGET_USD",
+    ] {
+        assert!(
+            paragraph.contains(&format!("`MEM_CURATE_{setting}`")),
+            "{setting}"
+        );
+    }
+    for default in [
+        cz_coding::DEFAULT_SESSION_RUN_CAP_MICROS,
+        cz_coding::DEFAULT_REM_RUN_CAP_MICROS,
+        cz_coding::DEFAULT_ROLLING_CAP_MICROS,
+    ] {
+        assert!(paragraph.contains(&format!("${:.2}", default as f64 / 1_000_000.)));
+    }
+    for term in [
+        "60000",
+        "https://api.openai.com",
+        "https://api.anthropic.com",
+        "https://generativelanguage.googleapis.com",
+        "http://127.0.0.1:11434",
+        "50%",
+        "--batch",
+        "MEM_EXTRA_ROOTS",
+        "direct child",
+        "continues on the parent",
+    ] {
+        assert!(paragraph.contains(term), "{term}");
+    }
+}
+
+#[test]
+fn simultaneous_collectors_share_one_receipt_and_one_digest() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let record = server.submit_openai(&mem);
+    let mut first = mem.batch(&server, "openai").spawn().unwrap();
+    let (stream, headers, _) = server.raw_request(&mut first);
+    assert!(headers.starts_with("GET /v1/batches/batch_1 "));
+    let mut second = mem.batch(&server, "openai").spawn().unwrap();
+    server.complete_openai(&mut second, &record, 30);
+    let done = result(second.wait_with_output().unwrap(), 0);
+    assert_eq!(done["report"]["applied_items"].as_array().unwrap().len(), 1);
+    reply(
+        stream,
+        json!({"id":"batch_1","status":"completed","output_file_id":"file-out"}),
+    );
+    server.get(
+        &mut first,
+        "/v1/files/file-out/content",
+        json!({
+            "custom_id":record["custom_id"],"response":{"status_code":200,"body":{
+                "usage":{"prompt_tokens":100,"completion_tokens":999},
+                "choices":[{"message":{"content":digest(&record["body"], "Duplicate")}}]
+            }}
+        }),
+    );
+    assert_eq!(
+        result(first.wait_with_output().unwrap(), 0)["skipped"],
+        true
+    );
+    assert_eq!(
+        (mem.spend().run_count, mem.spend().total_cost_micros),
+        (1, 220)
+    );
+    let scope = chain("repo:curate", &[]);
+    let items = mem
+        .kernel()
+        .list_curation_items(cz_core::CurationItemsRequest {
+            ctx: ctx(Some("session:curate"), scope.clone()),
+            scope_chain: scope,
+            limit: 10,
+        })
+        .unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0].body, "Collected exactly once");
+    server.no_request();
+}
+
+#[test]
+fn corrupt_receipt_never_recreates_the_same_paid_batch() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    server.submit_anthropic(&mem);
+    let spend = mem.spend();
+    std::fs::write(mem.job(), "{").unwrap();
+    let retry = mem
+        .batch(&server, "anthropic")
+        .env("MEM_CURATE_TIMEOUT_MS", "150")
+        .output()
+        .unwrap();
+    server.no_request();
+    assert_eq!(result(retry, 0)["skipped"], true);
+    assert_eq!(mem.spend(), spend);
+    assert!(mem.state().is_none());
+}
+
+#[test]
+fn newly_tainted_collector_cannot_write_even_with_clean_evidence() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let request = server.submit_anthropic(&mem);
+    mem.kernel()
+        .mark_session_tainted(
+            &SessionId::parse("session:collector").unwrap(),
+            &ScopeId::parse("repo:curate").unwrap(),
+            &AuthorId::parse("alice:human").unwrap(),
+            "new taint",
+        )
+        .unwrap();
+    let mut collect = mem
+        .batch(&server, "anthropic")
+        .env("MEM_SESSION_ID", "session:collector")
+        .spawn()
+        .unwrap();
+    server.complete_anthropic(&mut collect, &request);
+    let out = collect.wait_with_output().unwrap();
+    assert!(String::from_utf8_lossy(&out.stderr).contains("no deltas"));
+    assert_eq!(result(out, 3)["code"], "ERR_PRIVILEGE_VIOLATION");
+    assert!(mem.state().is_none());
+    assert_eq!(
+        (mem.spend().run_count, mem.spend().total_cost_micros),
+        (1, 98)
     );
 }

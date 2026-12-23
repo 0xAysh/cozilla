@@ -1,17 +1,18 @@
 //! Explicit, surprise-routed curation over a launch-bound Session (CUR-01..06).
 
+mod jobs;
 mod transport;
 
 use cz_coding::{
-    ApplyReservedCurationRequest, CodingHarness, CurationBatch, CurationBatchRequest,
-    CurationInputSet, MAX_REM_ITEMS, MAX_SEMANTIC_SIMILAR_HINTS, MAX_SESSION_EVENTS,
-    MIN_SIMILAR_HINT_SCORE, RemSynthesisRequest, SimilarItemHint, SurpriseCheckRequest,
-    curator_context, default_reasoning_effort,
+    ApplyReservedCurationRequest, CodingHarness, CrossScopePromotionRequest, CurationBatch,
+    CurationBatchRequest, CurationInputSet, MAX_REM_ITEMS, MAX_SEMANTIC_SIMILAR_HINTS,
+    MAX_SESSION_EVENTS, MIN_SIMILAR_HINT_SCORE, OutcomeReviewRequest, RemSynthesisRequest,
+    SimilarItemHint, SurpriseCheckRequest, curator_context, default_reasoning_effort,
 };
 use cz_core::{
-    AdvanceSurpriseWatermarkRequest, ChannelName, Clock, CurationCursors, CurationTier, Entropy,
-    KernelError, ReserveCurationRunRequest, ScopeChainRequest, SettleCurationRunRequest,
-    WorkspaceFs,
+    AdvanceSurpriseWatermarkRequest, ChannelName, Clock, CurationCursors, CurationRunId,
+    CurationSettlement, CurationTier, Entropy, Kernel, KernelError, RequestContext,
+    ReserveCurationRunRequest, ScopeChainRequest, SettleCurationRunRequest, WorkspaceFs,
 };
 use serde_json::{Value, json};
 
@@ -37,10 +38,10 @@ pub struct CurateArgs {
     pub(crate) scope: Option<String>,
     #[arg(long, value_enum, default_value = "auto")]
     mode: CurateMode,
-    /// Include bound direct children in REM synthesis.
+    /// Review bound direct children for promotion and include them in REM synthesis.
     #[arg(long)]
     include_children: bool,
-    /// Request asynchronous processing (currently unavailable).
+    /// Submit an OpenAI or Anthropic batch, or collect it on a later run.
     #[arg(long)]
     pub(crate) batch: bool,
     /// Preview the tier, batch size and cost ceiling without sending or writing.
@@ -134,9 +135,6 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
     binding: LaunchBinding,
     args: CurateArgs,
 ) -> Result<i32, KernelError> {
-    if args.batch {
-        return Err(KernelError::InvalidInput("--batch is unavailable".into()));
-    }
     let chain = ScopeChainRequest::single(binding.chain.primary.clone());
     let ctx = curator_context(&env.launch.build_request_context(
         binding.chain,
@@ -176,15 +174,42 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         "upper_bound_micros": 0,
         "reasoning_effort": default_reasoning_effort(tier),
     });
+    let pending = if args.dry_run {
+        jobs::Pending::default()
+    } else {
+        jobs::resume(env, &ctx, args.batch, args.include_children, &mut summary)?
+    };
+    if pending.stop {
+        return report(env, summary);
+    }
+    if args.batch {
+        CurationConfig::provider(tier, true)?;
+    }
+    let mut include_children = args.include_children;
+    if include_children
+        && env
+            .kernel
+            .list_child_scopes(&ctx, &chain.primary)?
+            .is_empty()
+    {
+        let _ = writeln!(
+            env.io.stderr,
+            "warning: no direct child Scopes bound through MEM_EXTRA_ROOTS; continuing on the parent"
+        );
+        include_children = false;
+    }
     if matches!(args.mode, CurateMode::Auto) && !args.force && !surprise.should_curate {
         if !args.dry_run && surprise.newest_lamport_ts > since {
             env.kernel
                 .advance_surprise_watermark(AdvanceSurpriseWatermarkRequest {
-                    ctx,
-                    scope_id: chain.primary,
+                    ctx: ctx.clone(),
+                    scope_id: chain.primary.clone(),
                     expected_cursors: cursors,
                     surprise_watermark_ts: surprise.newest_lamport_ts,
                 })?;
+        }
+        if !args.dry_run {
+            reviews(&harness, &ctx, include_children, &mut summary)?;
         }
         return report(env, summary);
     }
@@ -193,7 +218,7 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         Plan::Rem(RemSynthesisRequest {
             ctx: ctx.clone(),
             scope_chain: chain.clone(),
-            include_children: args.include_children,
+            include_children,
             max_items: MAX_REM_ITEMS,
         })
     } else {
@@ -212,9 +237,15 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         batch.events.len()
     };
     if size == 0 {
+        if !args.dry_run {
+            reviews(&harness, &ctx, include_children, &mut summary)?;
+        }
         return report(env, summary);
     }
-    let config = CurationConfig::from_env(tier, args.budget_usd)?;
+    if args.batch && pending.duplicate(&chain.primary, &batch) {
+        return report(env, summary);
+    }
+    let config = CurationConfig::from_env(tier, args.budget_usd, args.batch, None)?;
     let transport = Transport::new(&config)?;
     if !args.dry_run
         && env.launch.embedding.is_some()
@@ -231,7 +262,7 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
             batch = enriched;
         }
     }
-    let (body, bound) = transport.prepare(&batch)?;
+    let (body, bound) = transport.prepare(&batch, args.batch)?;
     summary["batch_size"] = json!(size);
     summary["upper_bound_micros"] = json!(bound.estimated_cost_micros);
     summary["skipped"] = json!(false);
@@ -250,43 +281,131 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         per_run_cap_micros: config.run_cap,
         rolling_24h_cap_micros: config.rolling_cap,
     })?;
-    let sent = plan
-        .capture(&harness, &batch)
-        .map_err(Failure::Unsent)
-        .and_then(|input| transport.send(body).map(|response| (input, response)));
-    let (error, usage) = match sent {
+    let input = match plan.capture(&harness, &batch) {
+        Ok(input) => input,
+        Err(err) => {
+            env.kernel.release_unsent_curation_run(&ctx, &run_id)?;
+            return Err(err);
+        }
+    };
+    if args.batch {
+        let submission = jobs::Jobs::open(&env.launch.mem_home, &env.launch.db_path)
+            .map_err(Failure::Unsent)
+            .and_then(|jobs| jobs.submit(&config, &transport, run_id.clone(), input, &body));
+        match submission {
+            Ok(()) => {
+                summary["batch_status"] = json!("submitted");
+                return report(env, summary);
+            }
+            Err(Failure::Unsent(err)) => {
+                env.kernel.release_unsent_curation_run(&ctx, &run_id)?;
+                return Err(err);
+            }
+            Err(Failure::PossiblyBilled(err)) => {
+                let _ = writeln!(
+                    env.io.stderr,
+                    "batch creation unresolved; reservation retained"
+                );
+                return Err(err);
+            }
+        }
+    }
+    let response = match transport.send(body) {
+        Ok(response) => Ok(response),
         Err(Failure::Unsent(error)) => {
             env.kernel.release_unsent_curation_run(&ctx, &run_id)?;
             return Err(error);
         }
-        Err(Failure::PossiblyBilled(error)) => (error, None),
-        Ok((input_set, response)) => match response.proposal {
-            Err(error) => (error, response.usage),
-            Ok(proposal) => {
-                // This call also settles validation failures. Never settle them twice.
-                let applied = harness.apply_reserved_curation(ApplyReservedCurationRequest {
-                    ctx,
-                    run_id,
-                    input_set,
-                    usage: response.usage,
-                    deltas: proposal.deltas,
-                    policy_candidate: proposal.policy_candidate,
-                })?;
-                summary["usage"] = json!(applied.usage);
-                summary["suggested_policy"] = json!(applied.suggested_policy);
-                summary["rejected_policy"] = json!(applied.report.rejected_policy);
-                summary["report"] = json!(applied.report);
-                return report(env, summary);
-            }
-        },
+        Err(Failure::PossiblyBilled(error)) => Err(error),
     };
-    env.kernel.settle_curation_run(SettleCurationRunRequest {
-        ctx,
+    if settle(
+        &harness,
+        env.kernel,
+        &ctx,
         run_id,
+        input,
+        response,
+        &mut summary,
+    )? {
+        reviews(&harness, &ctx, include_children, &mut summary)?;
+    }
+    report(env, summary)
+}
+
+// A parsed proposal goes through exactly one guarded application, including its
+// validation failures. A transport or parse failure can only settle cost.
+fn settle<C: Clock, F: WorkspaceFs, E: Entropy>(
+    harness: &CodingHarness<'_, C, F, E>,
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    run_id: CurationRunId,
+    input_set: CurationInputSet,
+    response: Result<transport::Response, KernelError>,
+    summary: &mut Value,
+) -> Result<bool, KernelError> {
+    let (usage, proposal) = match response {
+        Ok(response) => (response.usage, response.proposal),
+        Err(error) => (None, Err(error)),
+    };
+    let proposal = match proposal {
+        Ok(proposal) => proposal,
+        Err(error) => {
+            let settlement = kernel.settle_curation_run(SettleCurationRunRequest {
+                ctx: ctx.clone(),
+                run_id,
+                usage,
+                application: None,
+            })?;
+            if matches!(settlement, CurationSettlement::AlreadySettled) {
+                return Ok(false);
+            }
+            return Err(error);
+        }
+    };
+    let applied = harness.apply_reserved_curation(ApplyReservedCurationRequest {
+        ctx: ctx.clone(),
+        run_id,
+        input_set,
         usage,
-        application: None,
+        deltas: proposal.deltas,
+        policy_candidate: proposal.policy_candidate,
     })?;
-    Err(error)
+    if applied.already_settled {
+        return Ok(false);
+    }
+    summary["skipped"] = json!(false);
+    summary["usage"] = json!(applied.usage);
+    summary["suggested_policy"] = json!(applied.suggested_policy);
+    summary["rejected_policy"] = json!(applied.report.rejected_policy);
+    summary["report"] = json!(applied.report);
+    Ok(true)
+}
+
+fn reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
+    harness: &CodingHarness<'_, C, F, E>,
+    ctx: &RequestContext,
+    include_children: bool,
+    summary: &mut Value,
+) -> Result<(), KernelError> {
+    let scope_chain = ScopeChainRequest::single(ctx.binding().primary.clone());
+    let outcomes = harness.propose_outcome_reviews(OutcomeReviewRequest {
+        ctx: ctx.clone(),
+        scope_chain: scope_chain.clone(),
+        config: Default::default(),
+    })?;
+    if outcomes != Default::default() {
+        summary["outcome_reviews"] = json!(outcomes);
+    }
+    if include_children {
+        summary["promotions"] = json!(harness.propose_cross_scope_promotions(
+            CrossScopePromotionRequest {
+                ctx: ctx.clone(),
+                scope_chain,
+                include_children,
+            }
+        )?);
+    }
+    Ok(())
 }
 
 fn report<C: Clock, F: WorkspaceFs, E: Entropy>(
@@ -307,6 +426,14 @@ fn report<C: Clock, F: WorkspaceFs, E: Entropy>(
                 summary["skipped"]
             ),
         )?;
+        if let Some(status) = summary["batch_status"].as_str() {
+            write_stdout_line(env.io.stdout, &format!("batch {status}"))?;
+        }
+        for key in ["outcome_reviews", "promotions"] {
+            if let Some(value) = summary.get(key) {
+                write_stdout_line(env.io.stdout, &format!("{key}={value}"))?;
+            }
+        }
         if let Some(result) = summary.get("report") {
             write_stdout_line(
                 env.io.stdout,
