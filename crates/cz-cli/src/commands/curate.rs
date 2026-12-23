@@ -11,8 +11,8 @@ use cz_coding::{
 };
 use cz_core::{
     AdvanceSurpriseWatermarkRequest, ChannelName, Clock, CurationCursors, CurationRunId,
-    CurationSettlement, CurationTier, Entropy, Kernel, KernelError, RequestContext,
-    ReserveCurationRunRequest, ScopeChainRequest, SettleCurationRunRequest, WorkspaceFs,
+    CurationSettlement, CurationTier, Entropy, EventId, Kernel, KernelError, RequestContext,
+    ReserveCurationRunRequest, ScopeChainRequest, SessionId, SettleCurationRunRequest, WorkspaceFs,
 };
 use serde_json::{Value, json};
 
@@ -110,16 +110,18 @@ fn semantic_hints<C: Clock, F: WorkspaceFs, E: Entropy>(
             MIN_SIMILAR_HINT_SCORE,
             MAX_SEMANTIC_SIMILAR_HINTS,
         );
-        if outcome.degraded.is_some() {
-            return None;
+        match outcome.degraded {
+            None => Some(
+                outcome
+                    .candidates
+                    .iter()
+                    .filter_map(SimilarItemHint::from_external_candidate)
+                    .collect(),
+            ),
+            // No qualifying neighbour is a healthy lookup, not a degradation.
+            Some(cz_embed::DegradeReason::Empty) => Some(Vec::new()),
+            Some(_) => None,
         }
-        Some(
-            outcome
-                .candidates
-                .iter()
-                .filter_map(SimilarItemHint::from_external_candidate)
-                .collect(),
-        )
     };
     hints().unwrap_or_else(|| {
         let _ = writeln!(
@@ -136,10 +138,17 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
     args: CurateArgs,
 ) -> Result<i32, KernelError> {
     let chain = ScopeChainRequest::single(binding.chain.primary.clone());
+    let session = match env.launch.resolve_session_with_pid_fallback() {
+        Some(session) => session,
+        None => {
+            let id = EventId::generate(env.kernel.clock(), env.kernel.entropy());
+            SessionId::parse(format!("curate_{}", &id.as_str()[3..]))?
+        }
+    };
     let ctx = curator_context(&env.launch.build_request_context(
         binding.chain,
         ChannelName::parse("cli")?,
-        env.launch.resolve_session_with_pid_fallback(),
+        Some(session),
         None,
     )?)?;
     let harness = CodingHarness::with_default_policy(env.kernel)?;

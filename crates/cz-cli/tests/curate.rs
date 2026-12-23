@@ -240,10 +240,14 @@ fn help_parsing_binding_and_default_off() {
     );
     assert_eq!(
         result(
-            mem.curate().env_remove("MEM_SESSION_ID").output().unwrap(),
-            3
-        )["code"],
-        "ERR_PRIVILEGE_VIOLATION"
+            mem.curate()
+                .env_remove("MEM_SESSION_ID")
+                .arg("--dry-run")
+                .output()
+                .unwrap(),
+            2
+        )["skipped"],
+        true
     );
     assert_eq!(
         result(mem.curate().args(["--mode", "digest"]).output().unwrap(), 2)["code"],
@@ -582,7 +586,7 @@ fn key_canary_never_reaches_output_or_store() {
     );
     assert_eq!(
         kernel.curation_spend_since(EpochMs(0)).unwrap().run_count,
-        2
+        1
     );
 }
 
@@ -1722,4 +1726,285 @@ fn lookup_zero_budget_denies_paid_calls_before_network() {
         assert_eq!(error["code"], "ERR_BUDGET_EXCEEDED");
         server.no_request();
     }
+}
+
+#[test]
+fn standalone_curate_skips_previews_and_applies_digest() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine work");
+    let mut auto = mem.curate();
+    auto.env_remove("MEM_SESSION_ID");
+    let db = mem.db();
+    assert_eq!(result(auto.output().unwrap(), 0)["skipped"], true);
+    assert_ne!(mem.db(), db);
+    assert_eq!(mem.spend().run_count, 0);
+    assert_eq!(
+        result(auto.args(["--scope", "other"]).output().unwrap(), 3)["code"],
+        "ERR_PRIVILEGE_VIOLATION"
+    );
+
+    let digest_cmd = || {
+        let mut cmd = mem.configured(&server, "ollama", "digest");
+        cmd.env_remove("MEM_SESSION_ID");
+        cmd
+    };
+    let db = mem.db();
+    let preview = result(digest_cmd().arg("--dry-run").output().unwrap(), 2);
+    assert_eq!(preview["batch_size"], 1);
+    assert_eq!(mem.db(), db);
+    server.no_request();
+
+    mem.kernel()
+        .mark_session_tainted(
+            &SessionId::parse("session:tainted").unwrap(),
+            &ScopeId::parse("repo:curate").unwrap(),
+            &AuthorId::parse("alice:human").unwrap(),
+            "test taint",
+        )
+        .unwrap();
+    let mut tainted = digest_cmd()
+        .env("MEM_SESSION_ID", "session:tainted")
+        .spawn()
+        .unwrap();
+    let (stream, _, request) = server.request(&mut tainted);
+    reply(
+        stream,
+        json!({"message":{"content":digest(&request, "Rejected tainted digest")}}),
+    );
+    assert_eq!(
+        result(tainted.wait_with_output().unwrap(), 3)["code"],
+        "ERR_PRIVILEGE_VIOLATION"
+    );
+    assert_eq!(mem.state().unwrap().last_curated_lamport_ts.0, 0);
+
+    let mut child = digest_cmd().spawn().unwrap();
+    let (stream, _, request) = server.request(&mut child);
+    reply(
+        stream,
+        json!({"message":{"content":digest(&request, "Standalone digest")}}),
+    );
+    let summary = result(child.wait_with_output().unwrap(), 0);
+    assert_eq!(
+        summary["report"]["applied_items"].as_array().unwrap().len(),
+        1
+    );
+    assert!(mem.state().unwrap().last_curated_lamport_ts.0 > 0);
+}
+
+fn refuse(mut stream: TcpStream, status: u16) {
+    write!(
+        stream,
+        "HTTP/1.1 {status} Error\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{KEY}",
+        KEY.len()
+    )
+    .unwrap();
+}
+
+#[test]
+fn post_refusals_release_spend_but_ambiguous_statuses_keep_it() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    for status in [400, 401, 403, 404, 405, 413, 415, 422, 429, 408, 409, 500] {
+        let before = mem.spend();
+        let mut child = mem.configured(&server, "openai", "digest").spawn().unwrap();
+        let (stream, _, _) = server.request(&mut child);
+        let reserved = mem.spend();
+        assert!(reserved.total_cost_micros > before.total_cost_micros);
+        refuse(stream, status);
+        assert_eq!(
+            result(child.wait_with_output().unwrap(), 2)["code"],
+            "ERR_INVALID_INPUT"
+        );
+        assert_eq!(
+            mem.spend(),
+            if matches!(status, 408 | 409 | 500) {
+                reserved
+            } else {
+                before
+            },
+            "status {status}"
+        );
+        assert!(mem.state().is_none());
+        assert!(!mem.home.path().join("curation-jobs").exists());
+    }
+}
+
+#[test]
+fn standalone_batch_retries_refused_creation_and_collects_after_poll_refusal() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    let mut batch = mem.batch(&server, "anthropic");
+    batch
+        .env_remove("MEM_SESSION_ID")
+        .env("MEM_CURATE_API_KEY", "wrong-key");
+    let before = mem.spend();
+    let mut child = batch.spawn().unwrap();
+    let (stream, headers, _) = server.request(&mut child);
+    assert!(headers.starts_with("POST /v1/messages/batches "));
+    assert!(headers.contains("x-api-key: wrong-key"));
+    refuse(stream, 401);
+    let output = child.wait_with_output().unwrap();
+    assert!(!String::from_utf8_lossy(&output.stdout).contains("wrong-key"));
+    assert!(!String::from_utf8_lossy(&output.stderr).contains("wrong-key"));
+    assert_eq!(result(output, 2)["code"], "ERR_INVALID_INPUT");
+    assert_eq!(mem.spend(), before);
+    assert_eq!(
+        std::fs::read_dir(mem.home.path().join("curation-jobs"))
+            .unwrap()
+            .count(),
+        0
+    );
+
+    let mut child = batch.env("MEM_CURATE_API_KEY", KEY).spawn().unwrap();
+    let (stream, headers, request) = server.request(&mut child);
+    assert!(headers.contains(KEY));
+    reply(stream, json!({"id":"msgbatch_1"}));
+    assert_eq!(
+        result(child.wait_with_output().unwrap(), 0)["batch_status"],
+        "submitted"
+    );
+    let job = mem.job();
+    let saved = std::fs::read_to_string(&job).unwrap();
+    assert!(!saved.contains(KEY));
+    let reserved = mem.spend();
+    assert!(reserved.total_cost_micros > before.total_cost_micros);
+    let mut child = batch.spawn().unwrap();
+    let (stream, headers, _) = server.raw_request(&mut child);
+    assert!(headers.starts_with("GET /v1/messages/batches/msgbatch_1 "));
+    refuse(stream, 401);
+    assert_eq!(
+        result(child.wait_with_output().unwrap(), 2)["code"],
+        "ERR_INVALID_INPUT"
+    );
+    assert_eq!(mem.spend(), reserved);
+    assert_eq!(std::fs::read_to_string(&job).unwrap(), saved);
+    assert!(mem.state().is_none());
+
+    let mut child = batch.spawn().unwrap();
+    server.complete_anthropic(&mut child, &request["requests"][0]);
+    let summary = result(child.wait_with_output().unwrap(), 0);
+    assert_eq!(summary["batch_status"], "collected");
+    assert_eq!(
+        summary["report"]["applied_items"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(mem.spend().run_count, 1);
+    assert!(!job.exists());
+    let db = mem.db();
+    for key in [KEY, "wrong-key"] {
+        assert!(!String::from_utf8_lossy(&db).contains(key));
+    }
+}
+
+#[test]
+fn ambiguous_batch_creation_keeps_file_and_reservation() {
+    for timeout in [false, true] {
+        let mem = Mem::new();
+        let server = Server::new();
+        mem.ingest("routine");
+        let mut child = mem
+            .batch(&server, "anthropic")
+            .env("MEM_CURATE_TIMEOUT_MS", "500")
+            .spawn()
+            .unwrap();
+        let (stream, _, _) = server.request(&mut child);
+        let reserved = mem.spend();
+        let job = mem.job();
+        let saved = std::fs::read_to_string(&job).unwrap();
+        assert!(!saved.contains(KEY));
+        assert!(reserved.total_cost_micros > 0);
+        if timeout {
+            let error = result(child.wait_with_output().unwrap(), 6);
+            assert_eq!(error["code"], "ERR_QUERY_TIMEOUT");
+            drop(stream);
+        } else {
+            refuse(stream, 500);
+            assert_eq!(
+                result(child.wait_with_output().unwrap(), 2)["code"],
+                "ERR_INVALID_INPUT"
+            );
+        }
+        assert_eq!(mem.spend(), reserved);
+        assert_eq!(std::fs::read_to_string(&job).unwrap(), saved);
+        assert!(mem.state().is_none());
+    }
+}
+
+#[test]
+fn ollama_requests_full_prompt_and_refusal_keeps_cursor() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest_session(
+        "session:writer",
+        (0..20).map(|n| format!("routine {n} {}", "évidence ".repeat(120))),
+    );
+    let mut child = mem.configured(&server, "ollama", "digest").spawn().unwrap();
+    let (stream, _, request) = server.request(&mut child);
+    refuse(stream, 400);
+    assert_eq!(
+        result(child.wait_with_output().unwrap(), 2)["code"],
+        "ERR_INVALID_INPUT"
+    );
+    assert!(mem.state().is_none());
+    let scope = chain("repo:curate", &[]);
+    assert!(
+        mem.kernel()
+            .list_curation_items(cz_core::CurationItemsRequest {
+                ctx: ctx(Some("reader"), scope.clone()),
+                scope_chain: scope,
+                limit: 10,
+            })
+            .unwrap()
+            .is_empty()
+    );
+    let prompt = request["messages"][0]["content"].as_str().unwrap();
+    assert!(prompt.len() > 4096 * 3);
+    assert_eq!(request["truncate"], false);
+    assert_eq!(request["shift"], false);
+    let options = &request["options"];
+    assert_eq!(
+        options["num_ctx"],
+        options["num_predict"].as_u64().unwrap() + (prompt.len() as u64).div_ceil(3)
+    );
+}
+
+#[test]
+fn empty_semantic_lookup_emits_no_warning() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine");
+    result(
+        mem.command()
+            .args(["embed", "sync", "--json"])
+            .env("MEM_EMBED_BACKEND", "hash")
+            .output()
+            .unwrap(),
+        0,
+    );
+    let mut child = mem
+        .configured(&server, "ollama", "digest")
+        .env("MEM_EMBED_BACKEND", "hash")
+        .spawn()
+        .unwrap();
+    let (stream, _, request) = server.request(&mut child);
+    reply(
+        stream,
+        json!({"message":{"content":digest(&request, "Digest without neighbours")}}),
+    );
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.stderr.is_empty(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        result(output, 0)["report"]["applied_items"]
+            .as_array()
+            .unwrap()
+            .len(),
+        1
+    );
 }

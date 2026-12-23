@@ -43,6 +43,10 @@ fn invalid_response() -> KernelError {
     KernelError::InvalidInput("invalid or incomplete curation provider response".into())
 }
 
+fn is_definite_refusal(status: u16) -> bool {
+    matches!(status, 400 | 401 | 403 | 404 | 405 | 413 | 415 | 422 | 429)
+}
+
 fn http_error(error: ureq::Error) -> KernelError {
     if matches!(error, ureq::Error::Timeout(_))
         || matches!(&error, ureq::Error::Io(e) if matches!(e.kind(), ErrorKind::TimedOut | ErrorKind::WouldBlock))
@@ -163,8 +167,20 @@ impl<'a> Transport<'a> {
                 json!({"contents":[{"role":"user","parts":[{"text":prompt}]}],"generationConfig":generation})
             }
             Provider::Ollama => {
-                json!({"model":model,"messages":messages,"stream":false,"format":"json",
-                "think":effort.map_or(json!(false),Value::from),"options":{"num_predict":max}})
+                let num_ctx = (prompt.len() as u64).div_ceil(3).saturating_add(max);
+                json!({
+                    "model": model,
+                    "messages": messages,
+                    "stream": false,
+                    "format": "json",
+                    "think": effort.map_or(json!(false), Value::from),
+                    "truncate": false,
+                    "shift": false,
+                    "options": {
+                        "num_predict": max,
+                        "num_ctx": num_ctx
+                    }
+                })
             }
         }
     }
@@ -222,6 +238,7 @@ impl<'a> Transport<'a> {
             request = request.header("anthropic-version", "2023-06-01");
         }
         let invalid = |_| Failure::Unsent(invalid_response());
+        let is_post = post.is_some();
         let result = match post {
             Some((content_type, bytes)) => agent.run(
                 request
@@ -240,6 +257,7 @@ impl<'a> Transport<'a> {
                 | ureq::Error::ConnectionFailed
                 | ureq::Error::Timeout(ureq::Timeout::Resolve | ureq::Timeout::Connect) => true,
                 ureq::Error::Io(e) => e.kind() == ErrorKind::ConnectionRefused,
+                ureq::Error::StatusCode(code) if is_post => is_definite_refusal(*code),
                 _ => false,
             };
             if unsent {
@@ -249,7 +267,13 @@ impl<'a> Transport<'a> {
             }
         })?;
         if !response.status().is_success() {
-            return Err(Failure::PossiblyBilled(invalid_response()));
+            return Err(
+                if is_post && is_definite_refusal(response.status().as_u16()) {
+                    Failure::Unsent(invalid_response())
+                } else {
+                    Failure::PossiblyBilled(invalid_response())
+                },
+            );
         }
         let bytes = response
             .body_mut()
