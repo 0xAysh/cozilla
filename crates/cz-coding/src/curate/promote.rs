@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use cz_core::{
-    AnchorInput, AnchorRecord, Clock, Entropy, EventId, GetEventsRequest, InboxRequest, ItemId,
-    ItemRecord, ItemStatus, ItemUtility, Kernel, KernelError, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, TrustTier, WorkspaceFs,
+    AnchorInput, AnchorRecord, Clock, Entropy, InboxRequest, ItemId, ItemRecord, ItemStatus,
+    ItemUtility, Kernel, KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
+    TrustTier, WorkspaceFs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -204,12 +204,15 @@ pub(crate) fn requires_promotion_review<C: Clock, F: WorkspaceFs, E: Entropy>(
 ) -> Result<bool, KernelError> {
     let local = kernel.resolve_scope_chain(ctx, &ScopeChainRequest::single(target.clone()))?;
     let mut owners = BTreeSet::new();
+    let mut event_owners = BTreeSet::new();
     let mut roots = BTreeSet::new();
-    let mut child_items = BTreeSet::new();
+    let mut child_items = Vec::new();
+    let mut seen_items = BTreeSet::new();
     for source in sources {
         if let Some((scope, root)) = events.get(source) {
             if !local.contains(scope) {
                 owners.insert(scope);
+                event_owners.insert(scope);
                 roots.insert(root.clone());
             }
             continue;
@@ -222,7 +225,9 @@ pub(crate) fn requires_promotion_review<C: Clock, F: WorkspaceFs, E: Entropy>(
             continue;
         }
         owners.insert(&item.scope_id);
-        child_items.insert(id);
+        if seen_items.insert(id.clone()) {
+            child_items.push((id, &item.scope_id));
+        }
     }
     if owners.is_empty() {
         return Ok(false);
@@ -237,54 +242,23 @@ pub(crate) fn requires_promotion_review<C: Clock, F: WorkspaceFs, E: Entropy>(
     {
         return Ok(true);
     }
-    let mut backing = BTreeSet::new();
-    // Walk one provenance level at a time so shared ancestors are read once.
-    // An explicit Origin Root survives a copy. A self-rooted curator Item
-    // represents its cited evidence, including evidence reached through L1.
-    let mut visited = BTreeSet::new();
-    for _ in 0..=super::rem::MAX_PROVENANCE_DEPTH {
-        if child_items.is_empty() {
-            break;
-        }
-        for id in std::mem::take(&mut child_items) {
-            if !visited.insert(id.clone()) {
-                continue;
-            }
-            let item = items
-                .get(&id)
-                .ok_or_else(|| KernelError::ItemNotFound(id.to_string()))?;
-            if item.root_id != item.id.as_str() || item.source_ids.is_empty() {
-                roots.insert(item.root_id.clone());
-                continue;
-            }
-            for source in &item.source_ids {
-                if source.starts_with("ev_") {
-                    backing.insert(EventId::parse(source)?);
-                } else {
-                    child_items.insert(ItemId::parse(source)?);
-                }
-            }
-        }
+    let mut supported_owners = event_owners;
+    let item_ids: Vec<ItemId> = child_items.iter().map(|(id, _)| id.clone()).collect();
+    let mut resolved = BTreeMap::new();
+    for chunk in item_ids.chunks(MAX_UTILITY_BATCH) {
+        resolved.extend(kernel.origin_roots_for_items(ctx, scope_chain, chunk)?);
     }
-    if !child_items.is_empty() {
-        return Err(KernelError::InvalidInput(
-            "REM source_ids provenance depth exceeded 64".to_owned(),
-        ));
-    }
-    for chunk in backing.into_iter().collect::<Vec<_>>().chunks(128) {
-        let records = kernel.get_events(GetEventsRequest {
-            ctx: ctx.clone(),
-            scope_chain: scope_chain.clone(),
-            event_ids: chunk.to_vec(),
-        })?;
-        if records.len() != chunk.len() {
-            return Err(KernelError::Conflict(
-                "REM evidence changed during promotion".to_owned(),
-            ));
+    for (id, scope) in child_items {
+        let Some(item_roots) = resolved.get(&id) else {
+            continue;
+        };
+        if item_roots.is_empty() {
+            continue;
         }
-        roots.extend(records.into_iter().map(|ev| ev.root_id));
+        supported_owners.insert(scope);
+        roots.extend(item_roots.iter().cloned());
     }
-    Ok(roots.len() < MIN_PROMOTION_ROOTS)
+    Ok(supported_owners.len() < MIN_PROMOTION_ROOTS || roots.len() < MIN_PROMOTION_ROOTS)
 }
 
 fn pin_dedup_key(scope_id: &ScopeId, item_id: &ItemId) -> String {

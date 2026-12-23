@@ -4,6 +4,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use rusqlite::{
     Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
+    params_from_iter,
 };
 
 use crate::diff::{row_to_event_record, row_to_item_record, scoped_events_sql};
@@ -19,13 +20,17 @@ use crate::types::{
     AdvanceSurpriseWatermarkRequest, CurationApplication, CurationBudgetSummary,
     CurationCommitReceipt, CurationCursors, CurationEventsRequest, CurationItemsRequest,
     CurationRunId, CurationSettlement, CurationState, CurationTier, CurationUsage, EpochMs,
-    EventRecord, ItemRecord, ItemStatus, LamportTs, LinkInput, RecordCurationRunRequest,
-    RequestContext, ReserveCurationRunRequest, ScopeId, ScopeRecord, SessionId,
+    EventRecord, ItemId, ItemRecord, ItemStatus, LamportTs, LinkInput, RecordCurationRunRequest,
+    RequestContext, ReserveCurationRunRequest, ScopeChainRequest, ScopeId, ScopeRecord, SessionId,
     SettleCurationRunRequest, TrustTier, UpsertLinksRequest, encode_ulid,
 };
 
 const MAX_EVENTS: usize = 100;
 const MAX_ITEMS: usize = 200;
+const MAX_ORIGIN_ROOT_IDS: usize = 500;
+const MAX_PROVENANCE_DEPTH: usize = 64;
+/// Bind parameters per `IN (...)` batch; `SandboxedReadHandle` caps `SQLITE_LIMIT_VARIABLE_NUMBER` at 64.
+const ORIGIN_CHUNK: usize = 60;
 const ROLLING_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 fn to_i64(value: u64, field: &str) -> Result<i64, KernelError> {
@@ -417,6 +422,201 @@ macro_rules! clean_event_session {
                                          AND s.tainted = 1
          )"
     };
+}
+
+/// `?1..?60` Item IDs (NULL padded): caller-visible starting Items in `scoped_items`.
+const SQL_VISIBLE_ITEM_IDS: &str = "SELECT id FROM scoped_items WHERE id IN (
+  ?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15,?16,?17,?18,?19,?20,
+  ?21,?22,?23,?24,?25,?26,?27,?28,?29,?30,?31,?32,?33,?34,?35,?36,?37,?38,?39,?40,
+  ?41,?42,?43,?44,?45,?46,?47,?48,?49,?50,?51,?52,?53,?54,?55,?56,?57,?58,?59,?60
+)";
+
+/// Stored Item provenance including superseded and corrected ancestors, while still enforcing
+/// scope chain membership, Tombstones, Trust Tier, and `active` status (no quarantined/retired).
+const SQL_STORED_ITEM_ORIGIN: &str = "SELECT i.root_id, i.source_ids
+ FROM items i
+ JOIN _ctx_scopes s ON s.scope_id = i.scope_id
+ LEFT JOIN tombstones t ON t.target_id = i.id
+ WHERE i.id = ?1
+   AND t.target_id IS NULL
+   AND i.trust_tier != 'tainted'
+   AND i.status = 'active'";
+
+const SQL_STORED_EVENT_ORIGIN: &str = concat!(
+    "SELECT root_id FROM scoped_events WHERE id = ?1 AND ",
+    clean_event_session!()
+);
+
+struct OriginRootWalker<'a> {
+    item_stmt: Statement<'a>,
+    event_stmt: Statement<'a>,
+    /// Memoized `(resolved_roots, max_depth_below)` per Item ID.
+    item_memo: BTreeMap<String, (BTreeSet<String>, usize)>,
+    /// Memoized clean Event `root_id` per Event ID (`None` if hidden/missing/tainted).
+    event_memo: BTreeMap<String, Option<String>>,
+}
+
+impl<'a> OriginRootWalker<'a> {
+    fn new(handle: &'a SandboxedReadHandle) -> Result<Self, KernelError> {
+        Ok(Self {
+            item_stmt: handle.prepare_trusted(TrustedSql(SQL_STORED_ITEM_ORIGIN))?,
+            event_stmt: handle.prepare_trusted(TrustedSql(SQL_STORED_EVENT_ORIGIN))?,
+            item_memo: BTreeMap::new(),
+            event_memo: BTreeMap::new(),
+        })
+    }
+
+    fn resolve_event(&mut self, id: &str) -> Result<Option<String>, KernelError> {
+        if let Some(cached) = self.event_memo.get(id) {
+            return Ok(cached.clone());
+        }
+        let root: Option<String> = self
+            .event_stmt
+            .query_row([id], |row| row.get(0))
+            .optional()?;
+        self.event_memo.insert(id.to_owned(), root.clone());
+        Ok(root)
+    }
+
+    fn resolve_item(
+        &mut self,
+        id: &str,
+        depth: usize,
+        visiting: &mut BTreeSet<String>,
+    ) -> Result<(BTreeSet<String>, usize), KernelError> {
+        if depth > MAX_PROVENANCE_DEPTH {
+            return Err(KernelError::InvalidInput(
+                "origin provenance depth exceeded 64".to_owned(),
+            ));
+        }
+        if !visiting.insert(id.to_owned()) {
+            return Err(KernelError::InvalidInput(
+                "origin provenance cycle detected".to_owned(),
+            ));
+        }
+        let result = (|| {
+            if let Some((roots, height)) = self.item_memo.get(id) {
+                if depth.saturating_add(*height) > MAX_PROVENANCE_DEPTH {
+                    return Err(KernelError::InvalidInput(
+                        "origin provenance depth exceeded 64".to_owned(),
+                    ));
+                }
+                return Ok((roots.clone(), *height));
+            }
+            let row: Option<(String, String)> = self
+                .item_stmt
+                .query_row([id], |row| Ok((row.get(0)?, row.get(1)?)))
+                .optional()?;
+            let Some((root_id, raw_sources)) = row else {
+                // Missing, erased, quarantined, tainted, or outside the caller's Scope Chain.
+                self.item_memo.insert(id.to_owned(), (BTreeSet::new(), 0));
+                return Ok((BTreeSet::new(), 0));
+            };
+
+            let mut roots = BTreeSet::new();
+            let mut height = 0usize;
+            if root_id == id {
+                let sources = serde_json::from_str::<Vec<String>>(&raw_sources).unwrap_or_default();
+                let mut has_provenance_source = false;
+                for source in sources {
+                    if source.starts_with("ev_") {
+                        has_provenance_source = true;
+                        if depth + 1 > MAX_PROVENANCE_DEPTH {
+                            return Err(KernelError::InvalidInput(
+                                "origin provenance depth exceeded 64".to_owned(),
+                            ));
+                        }
+                        height = height.max(1);
+                        if let Some(ev_root) = self.resolve_event(&source)? {
+                            roots.insert(ev_root);
+                        }
+                    } else if source.starts_with("it_") {
+                        has_provenance_source = true;
+                        let (child_roots, child_height) =
+                            self.resolve_item(&source, depth + 1, visiting)?;
+                        height = height.max(child_height.saturating_add(1));
+                        roots.extend(child_roots);
+                    }
+                }
+                if !has_provenance_source {
+                    roots.insert(id.to_owned());
+                }
+            } else if root_id.starts_with("it_") {
+                let (child_roots, child_height) =
+                    self.resolve_item(&root_id, depth + 1, visiting)?;
+                height = child_height.saturating_add(1);
+                roots.extend(child_roots);
+            } else {
+                roots.insert(root_id);
+            }
+
+            self.item_memo
+                .insert(id.to_owned(), (roots.clone(), height));
+            Ok((roots, height))
+        })();
+        visiting.remove(id);
+        result
+    }
+}
+
+impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
+    /// Resolve `Origin Root` strings for the caller-visible subset of `<= 500` `item_ids` in one
+    /// WAL snapshot, following stored provenance through superseded and corrected ancestors.
+    ///
+    /// Invisible starting Items get no entry. Missing, erased, quarantined, tainted, or
+    /// out-of-chain ancestors contribute nothing and are never replaced by a citing Item's ID.
+    ///
+    /// # Errors
+    ///
+    /// `InvalidInput` for more than 500 IDs, a provenance cycle, or depth exceeding 64;
+    /// `PrivilegeViolation` when `scope_chain` does not narrow `ctx.binding()`.
+    pub fn origin_roots_for_items(
+        &self,
+        ctx: &RequestContext,
+        scope_chain: &ScopeChainRequest,
+        item_ids: &[ItemId],
+    ) -> Result<BTreeMap<ItemId, BTreeSet<String>>, KernelError> {
+        if item_ids.len() > MAX_ORIGIN_ROOT_IDS {
+            return Err(KernelError::InvalidInput(format!(
+                "origin_roots_for_items accepts at most {MAX_ORIGIN_ROOT_IDS} item ids"
+            )));
+        }
+        let (handle, _resolved) = self.open_read_handle(scope_chain, ctx.binding())?;
+        if item_ids.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let unique: Vec<&str> = item_ids
+            .iter()
+            .map(ItemId::as_str)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .collect();
+        handle.read_snapshot(|| {
+            let mut visible = BTreeSet::new();
+            {
+                let mut stmt = handle.prepare_trusted(TrustedSql(SQL_VISIBLE_ITEM_IDS))?;
+                for chunk in unique.chunks(ORIGIN_CHUNK) {
+                    let mut binds: Vec<Option<&str>> = chunk.iter().copied().map(Some).collect();
+                    binds.resize(ORIGIN_CHUNK, None);
+                    let mut rows = stmt.query(params_from_iter(binds))?;
+                    while let Some(row) = rows.next()? {
+                        visible.insert(row.get::<_, String>(0)?);
+                    }
+                }
+            }
+            if visible.is_empty() {
+                return Ok(BTreeMap::new());
+            }
+            let mut walker = OriginRootWalker::new(&handle)?;
+            let mut out = BTreeMap::new();
+            for id in visible {
+                let mut visiting = BTreeSet::new();
+                let (roots, _height) = walker.resolve_item(id.as_str(), 0, &mut visiting)?;
+                out.insert(ItemId::parse(id)?, roots);
+            }
+            Ok(out)
+        })
+    }
 }
 
 macro_rules! clean_event_slice {
@@ -988,7 +1188,7 @@ mod tests {
     use crate::types::{
         AuthorId, ChannelName, CurationLink, CurationSave, EnsureScopeRequest, ForgetMode,
         HumanApproval, IngestReceipt, IngestRequest, KernelConfig, SaveItemRequest,
-        ScopeChainRequest, TombstoneTarget,
+        TombstoneTarget,
     };
 
     type TestKernel = Kernel<OsClock, OsWorkspaceFs, OsEntropy>;
@@ -1760,5 +1960,296 @@ mod tests {
         assert_eq!(recent.total_cost_micros, 10);
         assert!(kernel.release_unsent_curation_run(&ctx, &second).unwrap());
         assert_eq!(spend(&kernel).run_count, 1);
+    }
+
+    #[test]
+    fn origin_roots_follow_superseded_ancestors_hide_ineligible_and_reject_cycles_and_depth() {
+        let (_dir, kernel, _curation_ctx) = setup();
+        let parent = "repo:origin-test";
+        let child_a = "ws:origin-a";
+        let child_b = "ws:origin-b";
+        let foreign = "ws:origin-foreign";
+        for (scope, owner) in [
+            (parent, None),
+            (child_a, Some(parent)),
+            (child_b, Some(parent)),
+            (foreign, None),
+        ] {
+            ensure_scope(&kernel, scope, owner, false);
+        }
+
+        let reader_ctx = RequestContext::new(
+            Some(SessionId::parse("reader-sess").unwrap()),
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("curator").unwrap(),
+            ScopeChainRequest {
+                primary: ScopeId::parse(parent).unwrap(),
+                extra_roots: vec![
+                    ScopeId::parse(child_a).unwrap(),
+                    ScopeId::parse(child_b).unwrap(),
+                ],
+            },
+            None,
+        );
+        let read_chain = reader_ctx.binding().clone();
+        let foreign_ctx = RequestContext::new(
+            Some(SessionId::parse("foreign-sess").unwrap()),
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("curator").unwrap(),
+            ScopeChainRequest::single(ScopeId::parse(foreign).unwrap()),
+            None,
+        );
+        let child_a_ctx = RequestContext::new(
+            Some(SessionId::parse("child-a-sess").unwrap()),
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("curator").unwrap(),
+            ScopeChainRequest::single(ScopeId::parse(child_a).unwrap()),
+            None,
+        );
+
+        // Enforce narrowing even on empty ID lists and reject > 500 IDs.
+        assert!(matches!(
+            kernel.origin_roots_for_items(&child_a_ctx, &read_chain, &[]),
+            Err(KernelError::PrivilegeViolation(_))
+        ));
+        let dummy = kernel
+            .save_item(item(&child_a_ctx, "self rooted", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let too_many = vec![dummy.clone(); MAX_ORIGIN_ROOT_IDS + 1];
+        assert!(matches!(
+            kernel.origin_roots_for_items(&reader_ctx, &read_chain, &too_many),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // 1. Superseded ancestor via source_ids AND via root_id are both followed.
+        let ev_a = kernel
+            .ingest(vec![IngestRequest {
+                scope: ScopeId::parse(child_a).unwrap(),
+                root_id: Some("ev-root-shared".to_owned()),
+                ..event_request(&child_a_ctx, "clean-ev-a")
+            }])
+            .unwrap()
+            .remove(0)
+            .event_id
+            .unwrap();
+        let a1 = kernel
+            .save_item(item(&child_a_ctx, "a1", vec![ev_a.to_string()]))
+            .unwrap()
+            .item
+            .id;
+        let a2 = kernel
+            .save_item(SaveItemRequest {
+                supersedes_id: Some(a1.clone()),
+                ..item(&child_a_ctx, "a2", vec![a1.to_string()])
+            })
+            .unwrap()
+            .item
+            .id;
+        let pin_copy = kernel
+            .save_item(SaveItemRequest {
+                supersedes_id: Some(a2.clone()),
+                root_id: Some(a1.to_string()),
+                ..item(&child_a_ctx, "pin copy", vec![a2.to_string()])
+            })
+            .unwrap()
+            .item
+            .id;
+
+        // 2. Invisible starting items (superseded a1, quarantined, foreign) are omitted.
+        let foreign_item = kernel
+            .save_item(item(&foreign_ctx, "foreign item", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let quarantined = kernel
+            .propose_item(item(&child_a_ctx, "quarantined item", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let tainted_ctx = RequestContext::new(
+            Some(SessionId::parse("tainted-sess").unwrap()),
+            AuthorId::parse("alice:human").unwrap(),
+            ChannelName::parse("curator").unwrap(),
+            ScopeChainRequest::single(ScopeId::parse(child_a).unwrap()),
+            None,
+        );
+        taint(&kernel, &child_a_ctx, "tainted-sess");
+        let tainted_item = kernel
+            .save_item(item(&tainted_ctx, "tainted item", vec![]))
+            .unwrap()
+            .item
+            .id;
+
+        // 3. Visible items whose only ancestor is out-of-chain, quarantined, or tainted
+        //    must return an empty set (never the citing item's own id).
+        let cites_foreign = kernel
+            .save_item(item(&child_a_ctx, "cites foreign", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let cites_quarantined = kernel
+            .save_item(item(&child_a_ctx, "cites quarantined", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let cites_tainted = kernel
+            .save_item(item(&child_a_ctx, "cites tainted", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let cites_erased = kernel
+            .save_item(item(&child_a_ctx, "cites erased", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let erased_target = kernel
+            .save_item(item(&child_a_ctx, "erased target", vec![]))
+            .unwrap()
+            .item
+            .id;
+        kernel
+            .forget(
+                TombstoneTarget::Item(erased_target.clone()),
+                ForgetMode::Hide,
+                "erase ancestor",
+                HumanApproval::from_explicit_human(reader_ctx.author_id().clone(), "test").unwrap(),
+            )
+            .unwrap();
+        {
+            let conn = kernel.lock_writer().unwrap();
+            for (src, dst) in [
+                (&cites_foreign, &foreign_item),
+                (&cites_quarantined, &quarantined),
+                (&cites_tainted, &tainted_item),
+                (&cites_erased, &erased_target),
+            ] {
+                conn.execute(
+                    "UPDATE items SET source_ids = ?1 WHERE id = ?2",
+                    params![json!([dst.as_str()]).to_string(), src.as_str()],
+                )
+                .unwrap();
+            }
+        }
+
+        let roots = kernel
+            .origin_roots_for_items(
+                &reader_ctx,
+                &read_chain,
+                &[
+                    dummy.clone(),
+                    pin_copy.clone(),
+                    a1.clone(),
+                    a2.clone(),
+                    foreign_item.clone(),
+                    quarantined.clone(),
+                    tainted_item.clone(),
+                    cites_foreign.clone(),
+                    cites_quarantined.clone(),
+                    cites_tainted.clone(),
+                    cites_erased.clone(),
+                ],
+            )
+            .unwrap();
+
+        assert_eq!(
+            roots.get(&dummy),
+            Some(&BTreeSet::from([dummy.to_string()]))
+        );
+        assert_eq!(
+            roots.get(&pin_copy),
+            Some(&BTreeSet::from(["ev-root-shared".to_owned()]))
+        );
+        // Superseded, foreign, quarantined, and tainted starting items are not answered.
+        for hidden in [&a1, &a2, &foreign_item, &quarantined, &tainted_item] {
+            assert!(!roots.contains_key(hidden), "hidden item {hidden} leaked");
+        }
+        // Ineligible ancestors contribute nothing and are not replaced by citing IDs.
+        for citing in [
+            &cites_foreign,
+            &cites_quarantined,
+            &cites_tainted,
+            &cites_erased,
+        ] {
+            assert_eq!(
+                roots.get(citing),
+                Some(&BTreeSet::new()),
+                "ineligible ancestor replaced by {citing}"
+            );
+        }
+
+        // 4. Cycles (via source_ids and via root_id) are rejected without looping or panicking.
+        let cyc_a = kernel
+            .save_item(item(&child_a_ctx, "cyc a", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let cyc_b = kernel
+            .save_item(item(&child_a_ctx, "cyc b", vec![]))
+            .unwrap()
+            .item
+            .id;
+        {
+            let conn = kernel.lock_writer().unwrap();
+            conn.execute(
+                "UPDATE items SET source_ids = ?1 WHERE id = ?2",
+                params![json!([cyc_b.as_str()]).to_string(), cyc_a.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE items SET source_ids = ?1 WHERE id = ?2",
+                params![json!([cyc_a.as_str()]).to_string(), cyc_b.as_str()],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            kernel.origin_roots_for_items(&reader_ctx, &read_chain, std::slice::from_ref(&cyc_a)),
+            Err(KernelError::InvalidInput(_))
+        ));
+        {
+            let conn = kernel.lock_writer().unwrap();
+            conn.execute(
+                "UPDATE items SET source_ids = '[]', root_id = ?1 WHERE id = ?2",
+                params![cyc_b.as_str(), cyc_a.as_str()],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE items SET source_ids = '[]', root_id = ?1 WHERE id = ?2",
+                params![cyc_a.as_str(), cyc_b.as_str()],
+            )
+            .unwrap();
+        }
+        assert!(matches!(
+            kernel.origin_roots_for_items(&reader_ctx, &read_chain, &[cyc_a]),
+            Err(KernelError::InvalidInput(_))
+        ));
+
+        // 5. Chain deeper than 64 is rejected without looping or panicking.
+        let mut prev = kernel
+            .save_item(item(&child_a_ctx, "chain-0", vec![]))
+            .unwrap()
+            .item
+            .id;
+        for step in 1..=65 {
+            let next = kernel
+                .save_item(item(&child_a_ctx, &format!("chain-{step}"), vec![]))
+                .unwrap()
+                .item
+                .id;
+            kernel
+                .lock_writer()
+                .unwrap()
+                .execute(
+                    "UPDATE items SET source_ids = ?1 WHERE id = ?2",
+                    params![json!([prev.as_str()]).to_string(), next.as_str()],
+                )
+                .unwrap();
+            prev = next;
+        }
+        assert!(matches!(
+            kernel.origin_roots_for_items(&reader_ctx, &read_chain, &[prev]),
+            Err(KernelError::InvalidInput(_))
+        ));
     }
 }

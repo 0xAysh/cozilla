@@ -1261,7 +1261,7 @@ fn seed_children(mem: &Mem) {
             .save_item(SaveItemRequest {
                 root_id: Some(format!("root-{scope}")),
                 kind: "playbook".into(),
-                body: format!("retry with jitter for {scope}"),
+                body: "retry with jitter".into(),
                 source_ids: vec![event.id.to_string()],
                 ..item_request(&writer, scope, "Bounded retry")
             })

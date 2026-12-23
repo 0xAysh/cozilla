@@ -5,16 +5,16 @@
 use std::cell::Cell;
 
 use cz_coding::{
-    ApplyCurationRequest, ApplyReservedCurationRequest, CodingHarness, CurationBatchRequest,
-    CurationDelta, CurationInputSet, CurationPrices, CurationReport, GatePolicy, GateRequest,
-    RemSynthesisRequest, ReplayRequest, coding_kernel_config, effective_run_cap_micros,
-    parse_curation_proposal,
+    ApplyCurationRequest, ApplyReservedCurationRequest, CodingHarness, CrossScopePromotionRequest,
+    CurationBatchRequest, CurationDelta, CurationInputSet, CurationPrices, CurationReport,
+    GatePolicy, GateRequest, OutcomeReviewConfig, OutcomeReviewRequest, RemSynthesisRequest,
+    ReplayRequest, coding_kernel_config, effective_run_cap_micros, parse_curation_proposal,
 };
 use cz_core::{
-    Clock, CurationTier, CurationUsage, EnsureScopeRequest, EpochMs, EventPage, InboxRequest,
-    IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError, ListEventsRequest,
-    ListItemsRequest, RequestContext, ReserveCurationRunRequest, ScopeId, TraceFeedback,
-    TraceOpKind, TrustTier,
+    Clock, CurationTier, CurationUsage, EnsureScopeRequest, EpochMs, EventId, EventPage,
+    InboxRequest, IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError,
+    ListEventsRequest, ListItemsRequest, RequestContext, ReserveCurationRunRequest,
+    SaveItemRequest, ScopeId, TraceFeedback, TraceOpKind, TrustTier,
 };
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx, ensure_scope, item_request, open_sim_kernel, temp_sim_kernel,
@@ -745,4 +745,254 @@ fn rem_restatements_through_intermediate_items_share_one_origin_root() {
     assert!(report.applied_items.is_empty());
     assert_eq!(report.quarantined_items.len(), 1);
     assert!(items(&kernel, &ctx(Some("reader"), chain(REPO, &[]))).is_empty());
+}
+
+fn ingest_with_root(
+    kernel: &SimKernel,
+    session: &RequestContext,
+    root_id: &str,
+    body: &str,
+) -> EventId {
+    kernel.clock().advance_ms(1);
+    kernel
+        .ingest(vec![IngestRequest {
+            scope: session.binding().primary.clone(),
+            channel: session.channel().clone(),
+            event_time: kernel.clock().now_ms(),
+            author: session.author_id().clone(),
+            session_id: session.session_id().cloned(),
+            bound_session_id: session.session_id().cloned(),
+            external_ref: None,
+            root_id: Some(root_id.to_owned()),
+            kind: "turn".to_owned(),
+            entities: String::new(),
+            title: "Promotion root evidence".to_owned(),
+            body: body.to_owned(),
+            raw: String::new(),
+            meta: json!({}),
+            auto_create_scope: false,
+            parent_scope: None,
+        }])
+        .unwrap()
+        .remove(0)
+        .event_id
+        .unwrap()
+}
+
+fn save_child_curator_lesson(
+    kernel: &SimKernel,
+    scope: &str,
+    title: &str,
+    body: &str,
+    supersedes_id: Option<cz_core::ItemId>,
+    source_ids: Vec<String>,
+) -> ItemRecord {
+    let curator = cz_coding::curator_context(&ctx(Some("sess_cur"), chain(scope, &[]))).unwrap();
+    kernel
+        .save_item(SaveItemRequest {
+            kind: "playbook".to_owned(),
+            body: body.to_owned(),
+            supersedes_id,
+            source_ids,
+            root_id: None,
+            approval: None,
+            ..item_request(&curator, scope, title)
+        })
+        .unwrap()
+        .item
+}
+
+fn promote_parent(
+    kernel: &SimKernel,
+) -> (
+    cz_coding::CrossScopePromotionReport,
+    Vec<ItemRecord>,
+    Vec<ItemRecord>,
+) {
+    let operator = ctx(Some("sess_promote"), chain(REPO, &["ws:a", "ws:b"]));
+    let report = CodingHarness::with_default_policy(kernel)
+        .unwrap()
+        .propose_cross_scope_promotions(CrossScopePromotionRequest {
+            ctx: operator,
+            scope_chain: chain(REPO, &[]),
+            include_children: true,
+        })
+        .unwrap();
+    let active = items(kernel, &ctx(Some("reader"), chain(REPO, &[])));
+    let inbox = kernel
+        .list_quarantined(InboxRequest {
+            scope_id: Some(ScopeId::parse(REPO).unwrap()),
+            limit: 10,
+            include_tainted: false,
+            approval: None,
+        })
+        .unwrap();
+    (report, active, inbox)
+}
+
+#[test]
+fn promotion_follows_superseded_source_item_origin_root() {
+    for (root_a, root_b, should_promote) in [("same", "same", false), ("root-a", "root-b", true)] {
+        let (_dir, kernel) = store();
+        ensure_scope(&kernel, "ws:a", Some(REPO));
+        ensure_scope(&kernel, "ws:b", Some(REPO));
+        let ev_a = ingest_with_root(
+            &kernel,
+            &ctx(Some("sess_a"), chain("ws:a", &[])),
+            root_a,
+            "ev a",
+        );
+        let ev_b = ingest_with_root(
+            &kernel,
+            &ctx(Some("sess_b"), chain("ws:b", &[])),
+            root_b,
+            "ev b",
+        );
+        let title = "Bound connection retries";
+        let body = "Retry idempotent requests with capped jitter.";
+        let a1 = save_child_curator_lesson(
+            &kernel,
+            "ws:a",
+            title,
+            "Initial draft.",
+            None,
+            vec![ev_a.to_string()],
+        );
+        let _a2 = save_child_curator_lesson(
+            &kernel,
+            "ws:a",
+            title,
+            body,
+            Some(a1.id.clone()),
+            vec![a1.id.to_string()],
+        );
+        let _b1 =
+            save_child_curator_lesson(&kernel, "ws:b", title, body, None, vec![ev_b.to_string()]);
+
+        let (report, active, inbox) = promote_parent(&kernel);
+        if should_promote {
+            assert_eq!(report.applied_items.len(), 1);
+            assert!(report.quarantined_items.is_empty());
+            assert_eq!(active.len(), 1);
+            assert!(inbox.is_empty());
+        } else {
+            assert!(report.applied_items.is_empty());
+            assert!(report.quarantined_items.is_empty());
+            assert!(active.is_empty());
+            assert!(inbox.is_empty());
+        }
+    }
+}
+
+#[test]
+fn promotion_follows_approved_pin_copy_origin_root() {
+    for (root_a, root_b, should_promote) in [("same", "same", false), ("root-a", "root-b", true)] {
+        let (_dir, kernel) = store();
+        ensure_scope(&kernel, "ws:a", Some(REPO));
+        ensure_scope(&kernel, "ws:b", Some(REPO));
+        let ev_a = ingest_with_root(
+            &kernel,
+            &ctx(Some("sess_a"), chain("ws:a", &[])),
+            root_a,
+            "ev a",
+        );
+        let ev_b = ingest_with_root(
+            &kernel,
+            &ctx(Some("sess_b"), chain("ws:b", &[])),
+            root_b,
+            "ev b",
+        );
+        let title = "Drain PgBouncerPool cleanly";
+        let body = "Drain active transactions before listener shutdown.";
+        let a1 =
+            save_child_curator_lesson(&kernel, "ws:a", title, body, None, vec![ev_a.to_string()]);
+        let _b1 =
+            save_child_curator_lesson(&kernel, "ws:b", title, body, None, vec![ev_b.to_string()]);
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        for _ in 0..2 {
+            let resp = harness
+                .run_gate(GateRequest {
+                    ctx: ctx(Some("sess_gate"), chain("ws:a", &[])),
+                    scope_chain: chain("ws:a", &[]),
+                    prompt: "Drain PgBouncerPool cleanly".to_owned(),
+                    open_files: Vec::new(),
+                    active_resources: Vec::new(),
+                    force_cold_refresh: false,
+                    turn_id: None,
+                    turn_cursor: None,
+                    external_candidates: Vec::new(),
+                })
+                .unwrap();
+            assert!(resp.gate_fired);
+            let trace_id = resp.trace_id.unwrap();
+            kernel
+                .record_turn_outcome(&trace_id, a1.id.as_str())
+                .unwrap();
+            kernel
+                .record_feedback(&trace_id, TraceFeedback::Helped)
+                .unwrap();
+        }
+        let review = harness
+            .propose_outcome_reviews(OutcomeReviewRequest {
+                ctx: ctx(Some("sess_rev"), chain("ws:a", &[])),
+                scope_chain: chain("ws:a", &[]),
+                config: OutcomeReviewConfig::default(),
+            })
+            .unwrap();
+        assert_eq!(review.proposed_pins.len(), 1);
+        let approved = kernel
+            .approve_item(
+                &review.proposed_pins[0],
+                false,
+                cz_testkit::kernel_fixtures::approval(),
+            )
+            .unwrap();
+        assert!(approved.pinned);
+        assert_eq!(approved.root_id, a1.id.as_str());
+
+        let (report, active, inbox) = promote_parent(&kernel);
+        if should_promote {
+            assert_eq!(report.applied_items.len(), 1);
+            assert!(report.quarantined_items.is_empty());
+            assert_eq!(active.len(), 1);
+            assert!(inbox.is_empty());
+        } else {
+            assert!(report.applied_items.is_empty());
+            assert!(report.quarantined_items.is_empty());
+            assert!(active.is_empty());
+            assert!(inbox.is_empty());
+        }
+    }
+}
+
+#[test]
+fn promotion_allows_two_sourceless_self_rooted_child_lessons() {
+    let (_dir, kernel) = store();
+    ensure_scope(&kernel, "ws:a", Some(REPO));
+    ensure_scope(&kernel, "ws:b", Some(REPO));
+    let title = "Verify migrations before deploy";
+    let body = "Run schema migration tests against the prior snapshot.";
+    for scope in ["ws:a", "ws:b"] {
+        let author = ctx(Some("sess_author"), chain(scope, &[]));
+        let saved = kernel
+            .save_item(SaveItemRequest {
+                kind: "playbook".to_owned(),
+                body: body.to_owned(),
+                source_ids: Vec::new(),
+                root_id: None,
+                approval: Some(cz_testkit::kernel_fixtures::approval()),
+                ..item_request(&author, scope, title)
+            })
+            .unwrap()
+            .item;
+        assert_eq!(saved.root_id, saved.id.as_str());
+        assert!(saved.source_ids.is_empty());
+    }
+
+    let (report, active, inbox) = promote_parent(&kernel);
+    assert_eq!(report.applied_items.len(), 1);
+    assert!(report.quarantined_items.is_empty());
+    assert_eq!(active.len(), 1);
+    assert!(inbox.is_empty());
 }
