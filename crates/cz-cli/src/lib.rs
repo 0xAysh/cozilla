@@ -26,6 +26,7 @@ use cz_core::{
 };
 
 pub use crate::auto_scope::{BindingSource, SHARED_LEARNINGS_SCOPE};
+pub use crate::commands::curate::{CurateArgs, CurateMode};
 pub use crate::commands::embed::EmbedCommands;
 pub use crate::config::{CliOverrides, LaunchBinding, LaunchConfig};
 pub use crate::hooks::{HookEvent, parse_hook_stdin, run_hook_with_payload};
@@ -357,6 +358,8 @@ pub enum Commands {
         #[arg(long)]
         since: String,
     },
+    /// Curate untainted Events or synthesize active Items with an opt-in model.
+    Curate(CurateArgs),
     /// Offline non-regression replay over logged Gate traces.
     Replay {
         #[arg(long, default_value_t = 50)]
@@ -517,6 +520,21 @@ pub fn execute_process_cli(cli: Cli, io: &mut CliIo<'_>, tty: &mut dyn TtyApprov
                 OsEntropy::new(),
             )?;
             return init::commit_and_report_init(plan, harness, print, as_json, io);
+        }
+
+        // Curation consumes an existing store. Never bootstrap one for a preview or denial.
+        if let Commands::Curate(ref args) = cli.command
+            && (args.batch || !launch.db_path.is_file())
+        {
+            launch.resolve_binding(args.scope.as_deref(), &[], None)?;
+            return Err(KernelError::InvalidInput(
+                if args.batch {
+                    "--batch is unavailable"
+                } else {
+                    "curation requires an existing store"
+                }
+                .into(),
+            ));
         }
 
         let pre_resolved_mcp = if is_mcp {
@@ -909,6 +927,10 @@ fn dispatch_cli_with_kernel<C: Clock, F: WorkspaceFs, E: Entropy>(
         } => {
             let binding = effective_launch.resolve_binding(scope.as_deref(), &extra_roots, None)?;
             commands::cmd_diff(&mut env, commands::DiffArgs { binding, since })
+        }
+        Commands::Curate(args) => {
+            let binding = effective_launch.resolve_binding(args.scope.as_deref(), &[], None)?;
+            commands::curate::cmd_curate(&mut env, binding, args)
         }
         Commands::Replay {
             last,

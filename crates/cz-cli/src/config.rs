@@ -707,3 +707,131 @@ pub(crate) fn parse_scope_slice(raw: &[String]) -> Result<Vec<ScopeId>, KernelEr
     }
     Ok(out)
 }
+
+/// Only the explicit curate command loads a model, after Tier 0 routing. Keep provider
+/// credentials out of the shared, Debug-printable LaunchConfig (including hooks and MCP).
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Provider {
+    OpenAi,
+    Anthropic,
+    Gemini,
+    Ollama,
+}
+
+pub(crate) struct CurationConfig {
+    pub provider: Provider,
+    pub model: String,
+    pub url: String,
+    pub key: Option<String>,
+    pub timeout: std::time::Duration,
+    pub prices: Option<cz_coding::CurationPrices>,
+    pub cache_write_prices: Option<cz_coding::CurationPrices>,
+    pub run_cap: u64,
+    pub rolling_cap: u64,
+}
+
+impl CurationConfig {
+    /// MEM_CURATE_<tier>_<setting> overrides MEM_CURATE_<setting>. Prices are USD/1M.
+    #[allow(clippy::disallowed_methods)]
+    pub(crate) fn from_env(
+        tier: cz_core::CurationTier,
+        budget: Option<f64>,
+    ) -> Result<Self, KernelError> {
+        use cz_coding::{
+            CurationPrices, DEFAULT_ROLLING_CAP_MICROS, budget_micros, effective_run_cap_micros,
+        };
+        use cz_core::CurationTier;
+
+        let prefix = match tier {
+            CurationTier::Digest => "DIGEST",
+            CurationTier::DeepDream => "DREAM",
+            CurationTier::PostMortem => "POST_MORTEM",
+            CurationTier::RemSynthesis => "REM",
+        };
+        let get = |name: &str| {
+            std::env::var_os(format!("MEM_CURATE_{prefix}_{name}"))
+                .or_else(|| std::env::var_os(format!("MEM_CURATE_{name}")))
+                .map(|v| v.into_string().unwrap_or_default())
+        };
+        let (provider, default_url) = match get("BACKEND").as_deref() {
+            Some("openai") => (Provider::OpenAi, "https://api.openai.com"),
+            Some("anthropic") => (Provider::Anthropic, "https://api.anthropic.com"),
+            Some("gemini") => (
+                Provider::Gemini,
+                "https://generativelanguage.googleapis.com",
+            ),
+            Some("ollama") => (Provider::Ollama, "http://127.0.0.1:11434"),
+            _ => {
+                return Err(KernelError::InvalidInput(
+                    "set MEM_CURATE_BACKEND to openai, anthropic, gemini or ollama".into(),
+                ));
+            }
+        };
+        let key = get("API_KEY").filter(|s| !s.is_empty());
+        let model = get("MODEL")
+            .filter(|id| {
+                !id.is_empty()
+                    && id.len() <= 256
+                    && id
+                        .bytes()
+                        .all(|c| c.is_ascii_alphanumeric() || b"-._:/".contains(&c))
+                    && !id.contains("..")
+                    && !key.as_ref().is_some_and(|k| id.contains(k))
+            })
+            .ok_or_else(|| KernelError::InvalidInput("set a valid MEM_CURATE_MODEL".into()))?;
+        let url = get("URL").unwrap_or_else(|| default_url.to_owned());
+        let timeout = get("TIMEOUT_MS")
+            .map(|v| {
+                v.parse::<u64>()
+                    .ok()
+                    .filter(|n| (1..=300_000).contains(n))
+                    .ok_or_else(|| {
+                        KernelError::InvalidInput(
+                            "MEM_CURATE_TIMEOUT_MS must be in 1..=300000".into(),
+                        )
+                    })
+            })
+            .transpose()?
+            .unwrap_or(60_000);
+
+        let bad_price =
+            || KernelError::BudgetExceeded("missing or invalid curation price or cap".into());
+        let number = |s: String| s.parse::<f64>().map_err(|_| bad_price());
+        let cap = |s| number(s).and_then(budget_micros);
+        // One shared rolling cap, never overridden by a tier or --budget-usd.
+        let rolling_cap = std::env::var_os("MEM_CURATE_24H_BUDGET_USD")
+            .map(|s| cap(s.into_string().unwrap_or_default()))
+            .transpose()?
+            .unwrap_or(DEFAULT_ROLLING_CAP_MICROS);
+        let run_cap = effective_run_cap_micros(
+            tier,
+            get("BUDGET_USD").map(cap).transpose()?,
+            budget,
+            rolling_cap,
+        )?;
+        let (prices, cache_write_prices) = if provider == Provider::Ollama {
+            (None, None)
+        } else {
+            let input = number(get("INPUT_USD_PER_MILLION").ok_or_else(bad_price)?)?;
+            let cached = number(get("CACHED_INPUT_USD_PER_MILLION").ok_or_else(bad_price)?)?;
+            let output = number(get("OUTPUT_USD_PER_MILLION").ok_or_else(bad_price)?)?;
+            let prices = CurationPrices::per_million_usd(input, cached, output)?;
+            // Anthropic's ephemeral (5-minute) cache writes cost 1.25x base input.
+            let writes = (provider == Provider::Anthropic)
+                .then(|| CurationPrices::per_million_usd(input * 1.25, cached, output))
+                .transpose()?;
+            (Some(prices), writes)
+        };
+        Ok(Self {
+            provider,
+            model,
+            url,
+            key,
+            timeout: std::time::Duration::from_millis(timeout),
+            prices,
+            cache_write_prices,
+            run_cap,
+            rolling_cap,
+        })
+    }
+}
