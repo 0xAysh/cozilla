@@ -5,16 +5,18 @@
 use std::cell::Cell;
 
 use cz_coding::{
-    ApplyCurationRequest, ApplyReservedCurationRequest, CodingHarness, CrossScopePromotionRequest,
-    CurationBatchRequest, CurationDelta, CurationInputSet, CurationPrices, CurationReport,
-    GatePolicy, GateRequest, OutcomeReviewConfig, OutcomeReviewRequest, RemSynthesisRequest,
-    ReplayRequest, coding_kernel_config, effective_run_cap_micros, parse_curation_proposal,
+    ApplyCurationRequest, ApplyReservedCurationRequest, CanonicalStateDelta, CanonicalStateKind,
+    CodingHarness, CrossScopePromotionRequest, CurationBatchRequest, CurationDelta,
+    CurationInputSet, CurationPrices, CurationReport, GatePolicy, GateRequest, OutcomeReviewConfig,
+    OutcomeReviewRequest, ProceduralKind, RemPlaybookMergeDelta, RemSynthesisRequest,
+    ReplayRequest, SurpriseCheckRequest, SurpriseSignal, coding_kernel_config,
+    effective_run_cap_micros, parse_curation_proposal,
 };
 use cz_core::{
     Clock, CurationTier, CurationUsage, EnsureScopeRequest, EpochMs, EventId, EventPage,
-    InboxRequest, IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError,
+    InboxRequest, IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError, LamportTs,
     ListEventsRequest, ListItemsRequest, RequestContext, ReserveCurationRunRequest,
-    SaveItemRequest, ScopeId, TraceFeedback, TraceOpKind, TrustTier,
+    SaveItemRequest, ScopeId, SettleCurationRunRequest, TraceFeedback, TraceOpKind, TrustTier,
 };
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx, ensure_scope, item_request, open_sim_kernel, temp_sim_kernel,
@@ -995,4 +997,658 @@ fn promotion_allows_two_sourceless_self_rooted_child_lessons() {
     assert!(report.quarantined_items.is_empty());
     assert_eq!(active.len(), 1);
     assert!(inbox.is_empty());
+}
+
+fn items_as_of(
+    kernel: &SimKernel,
+    reader: &RequestContext,
+    as_of: Option<EpochMs>,
+) -> Vec<ItemRecord> {
+    kernel
+        .list_items(ListItemsRequest {
+            ctx: reader.clone(),
+            scope_chain: reader.binding().clone(),
+            kind: None,
+            pinned: None,
+            cursor: None,
+            limit: 100,
+            as_of,
+            include_historical: false,
+        })
+        .unwrap()
+        .items
+}
+
+#[test]
+fn supersession_without_valid_from_defaults_to_newest_source_and_preserves_history() {
+    let (_dir, kernel) = store();
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let curator = cz_coding::curator_context(&ctx(Some("sess_sup"), chain(REPO, &[]))).unwrap();
+
+    let ev_early = ingest(&kernel, &curator, "Queue limit set to 100 earlier.");
+    let ev_early_id = ev_early.event_id.unwrap();
+    let ev_early_ts = kernel.clock().now_ms();
+
+    let old_prov = kernel
+        .save_item(SaveItemRequest {
+            kind: "fact".to_owned(),
+            title: "Queue capacity".to_owned(),
+            body: "Queue limit is 100 jobs.".to_owned(),
+            source_ids: vec![ev_early_id.to_string()],
+            valid_from: Some(EpochMs(ev_early_ts.0.saturating_sub(100))),
+            approval: None,
+            ..item_request(&curator, REPO, "Queue capacity")
+        })
+        .unwrap()
+        .item;
+
+    kernel.clock().advance_ms(500);
+    let ev_new = ingest(&kernel, &curator, "Queue limit raised to 500 jobs.");
+    let ev_new_id = ev_new.event_id.unwrap();
+    let ev_new_ts = kernel.clock().now_ms();
+    assert!(ev_new_ts.0 > ev_early_ts.0);
+
+    // valid_to at or before the defaulted valid_from must fail closed without writing anything.
+    for bad_to in [ev_new_ts, EpochMs(ev_new_ts.0 - 1)] {
+        let err = harness.apply_curation_deltas(ApplyCurationRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            deltas: vec![CurationDelta::CanonicalState(CanonicalStateDelta {
+                kind: CanonicalStateKind::Fact,
+                title: "Queue capacity rejected".to_owned(),
+                body: "Invalid window end.".to_owned(),
+                tags: String::new(),
+                source_ids: vec![ev_early_id.to_string(), ev_new_id.to_string()],
+                supersedes_id: Some(old_prov.id.clone()),
+                corrects_id: None,
+                relies_on: Vec::new(),
+                valid_from: None,
+                valid_to: Some(bad_to),
+                links: Vec::new(),
+                pinned: false,
+                target_scope: None,
+            })],
+            policy_candidate: None,
+        });
+        assert!(matches!(err, Err(KernelError::InvalidInput(_))), "{err:?}");
+    }
+    assert_eq!(items_as_of(&kernel, &curator, None), vec![old_prov.clone()]);
+
+    // Superseding without valid_from defaults to newest cited Event time and preserves as_of history.
+    let sup = harness
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            deltas: vec![CurationDelta::CanonicalState(CanonicalStateDelta {
+                kind: CanonicalStateKind::Fact,
+                title: "Queue capacity updated".to_owned(),
+                body: "Queue limit is 500 jobs.".to_owned(),
+                tags: String::new(),
+                source_ids: vec![ev_early_id.to_string(), ev_new_id.to_string()],
+                supersedes_id: Some(old_prov.id.clone()),
+                corrects_id: None,
+                relies_on: Vec::new(),
+                valid_from: None,
+                valid_to: None,
+                links: Vec::new(),
+                pinned: false,
+                target_scope: None,
+            })],
+            policy_candidate: None,
+        })
+        .unwrap();
+    let new_id = &sup.applied_items[0];
+
+    let current = items_as_of(&kernel, &curator, None);
+    assert_eq!(current.len(), 1);
+    assert_eq!(&current[0].id, new_id);
+    assert_eq!(current[0].valid_from, Some(ev_new_ts));
+
+    let at_new = items_as_of(&kernel, &curator, Some(ev_new_ts));
+    assert_eq!(at_new.len(), 1);
+    assert_eq!(&at_new[0].id, new_id);
+
+    let before_new = items_as_of(&kernel, &curator, Some(EpochMs(ev_new_ts.0 - 1)));
+    assert_eq!(before_new.len(), 1);
+    assert_eq!(before_new[0].id, old_prov.id);
+
+    // Explicit valid_from is kept as given.
+    let explicit_ts = EpochMs(ev_new_ts.0 + 1_000);
+    let exp = harness
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            deltas: vec![CurationDelta::CanonicalState(CanonicalStateDelta {
+                kind: CanonicalStateKind::Fact,
+                title: "Queue capacity explicit".to_owned(),
+                body: "Queue limit is 800 jobs.".to_owned(),
+                tags: String::new(),
+                source_ids: vec![ev_new_id.to_string()],
+                supersedes_id: Some(new_id.clone()),
+                corrects_id: None,
+                relies_on: Vec::new(),
+                valid_from: Some(explicit_ts),
+                valid_to: None,
+                links: Vec::new(),
+                pinned: false,
+                target_scope: None,
+            })],
+            policy_candidate: None,
+        })
+        .unwrap();
+    let exp_id = &exp.applied_items[0];
+    let exp_cur = items_as_of(&kernel, &curator, None);
+    assert_eq!(exp_cur.len(), 1);
+    assert_eq!(&exp_cur[0].id, exp_id);
+    assert_eq!(exp_cur[0].valid_from, Some(explicit_ts));
+
+    // REM playbook merge citing Items defaults valid_from to newest (valid_from or updated_at).
+    kernel.clock().advance_ms(200);
+    let src_with_vf = kernel
+        .save_item(SaveItemRequest {
+            kind: "playbook".to_owned(),
+            title: "Playbook A".to_owned(),
+            body: "Drain queue before reload.".to_owned(),
+            source_ids: vec![ev_early_id.to_string()],
+            valid_from: Some(EpochMs(ev_early_ts.0 + 10)),
+            approval: None,
+            ..item_request(&curator, REPO, "Playbook A")
+        })
+        .unwrap()
+        .item;
+    kernel.clock().advance_ms(300);
+    let src_no_vf = kernel
+        .save_item(SaveItemRequest {
+            kind: "playbook".to_owned(),
+            title: "Playbook B".to_owned(),
+            body: "Wait for active jobs before reload.".to_owned(),
+            source_ids: vec![ev_new_id.to_string()],
+            valid_from: None,
+            approval: None,
+            ..item_request(&curator, REPO, "Playbook B")
+        })
+        .unwrap()
+        .item;
+    let rem_default_ts = src_no_vf.updated_at;
+    assert!(rem_default_ts.0 > src_with_vf.valid_from.unwrap().0);
+
+    let rem_sup = harness
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            deltas: vec![CurationDelta::RemPlaybookMerge(RemPlaybookMergeDelta {
+                kind: ProceduralKind::Playbook,
+                title: "Merged reload playbook".to_owned(),
+                body: "Drain queue and wait for active jobs before reload.".to_owned(),
+                ruled_out_paths: Vec::new(),
+                trigger_cues: Vec::new(),
+                tags: String::new(),
+                source_ids: vec![src_with_vf.id.to_string(), src_no_vf.id.to_string()],
+                supersedes_id: Some(src_with_vf.id.clone()),
+                corrects_id: None,
+                relies_on: Vec::new(),
+                valid_from: None,
+                valid_to: None,
+                links: Vec::new(),
+                pinned: false,
+                target_scope: None,
+            })],
+            policy_candidate: None,
+        })
+        .unwrap();
+    let merged_id = &rem_sup.applied_items[0];
+    let merged_now = items_as_of(&kernel, &curator, None);
+    let merged = merged_now.iter().find(|it| &it.id == merged_id).unwrap();
+    assert_eq!(merged.valid_from, Some(rem_default_ts));
+    assert!(!merged_now.iter().any(|it| it.id == src_with_vf.id));
+
+    let merged_before = items_as_of(&kernel, &curator, Some(EpochMs(rem_default_ts.0 - 1)));
+    assert!(merged_before.iter().any(|it| it.id == src_with_vf.id));
+    assert!(!merged_before.iter().any(|it| &it.id == merged_id));
+
+    // Correction without valid_from keeps it empty and shadows at every as_of.
+    let corr = harness
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            deltas: vec![CurationDelta::CanonicalState(CanonicalStateDelta {
+                kind: CanonicalStateKind::Fact,
+                title: "Queue limit corrected".to_owned(),
+                body: "Queue limit was actually 50 jobs.".to_owned(),
+                tags: String::new(),
+                source_ids: vec![ev_new_id.to_string()],
+                supersedes_id: None,
+                corrects_id: Some(exp_id.clone()),
+                relies_on: Vec::new(),
+                valid_from: None,
+                valid_to: None,
+                links: Vec::new(),
+                pinned: false,
+                target_scope: None,
+            })],
+            policy_candidate: None,
+        })
+        .unwrap();
+    let corr_id = &corr.applied_items[0];
+    let corr_now = items_as_of(&kernel, &curator, None);
+    let corr_item = corr_now.iter().find(|it| &it.id == corr_id).unwrap();
+    assert_eq!(corr_item.valid_from, None);
+    assert!(!corr_now.iter().any(|it| &it.id == exp_id));
+
+    let corr_early = items_as_of(&kernel, &curator, Some(EpochMs(1)));
+    assert!(corr_early.iter().any(|it| &it.id == corr_id));
+    assert!(!corr_early.iter().any(|it| &it.id == exp_id));
+}
+
+fn ingest_assistant_turn(
+    kernel: &SimKernel,
+    session: &RequestContext,
+    title: &str,
+    body: &str,
+    entities: &str,
+    extra_meta: serde_json::Value,
+) {
+    kernel.clock().advance_ms(10);
+    let mut meta = json!({"capture": "assistant"});
+    if let (Some(base), Some(extra)) = (meta.as_object_mut(), extra_meta.as_object()) {
+        for (k, v) in extra {
+            base.insert(k.clone(), v.clone());
+        }
+    }
+    kernel
+        .ingest(vec![IngestRequest {
+            scope: session.binding().primary.clone(),
+            channel: session.channel().clone(),
+            event_time: kernel.clock().now_ms(),
+            author: session.author_id().clone(),
+            session_id: session.session_id().cloned(),
+            bound_session_id: session.session_id().cloned(),
+            external_ref: None,
+            root_id: None,
+            kind: "turn".to_owned(),
+            entities: entities.to_owned(),
+            title: title.to_owned(),
+            body: body.to_owned(),
+            raw: String::new(),
+            meta,
+            auto_create_scope: false,
+            parent_scope: None,
+        }])
+        .unwrap();
+}
+
+#[test]
+fn assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues() {
+    let detect = |kernel: &SimKernel| {
+        let operator = ctx(Some("sess_detect"), chain(REPO, &[]));
+        CodingHarness::with_default_policy(kernel)
+            .unwrap()
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: operator.clone(),
+                scope_chain: operator.binding().clone(),
+                since_lamport_ts: LamportTs::ZERO,
+            })
+            .unwrap()
+    };
+
+    // 1. Prose mentioning "failed" followed by "test result: ok" skips.
+    {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_prose_rec"), chain(REPO, &[]));
+        ingest_assistant_turn(
+            &kernel,
+            &sess,
+            "summary",
+            "Added a retry for failed uploads",
+            "",
+            json!({}),
+        );
+        ingest_assistant_turn(&kernel, &sess, "summary", "test result: ok", "", json!({}));
+        let rep = detect(&kernel);
+        assert!(!rep.should_curate, "{rep:?}");
+        assert!(rep.signals.is_empty(), "{rep:?}");
+    }
+
+    // 2. Three turns on one resource about failed-rows report and failed counter skip.
+    {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_prose_loop"), chain(REPO, &[]));
+        for body in [
+            "Built the failed-rows report view in src/report.rs",
+            "Exported the failed counter metric in src/report.rs",
+            "Formatted the failed-rows report summary in src/report.rs",
+        ] {
+            ingest_assistant_turn(&kernel, &sess, "summary", body, "src/report.rs", json!({}));
+        }
+        let rep = detect(&kernel);
+        assert!(!rep.should_curate, "{rep:?}");
+        assert!(rep.signals.is_empty(), "{rep:?}");
+    }
+
+    // 3. Three turns about handling topic error phrases and "3 failed rows" skip.
+    {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_topics"), chain(REPO, &[]));
+        for body in [
+            "Documented handling connection refused in the client.",
+            "Documented handling syntax error in the parser.",
+            "Documented handling 3 failed rows in the importer.",
+        ] {
+            ingest_assistant_turn(&kernel, &sess, "summary", body, "", json!({}));
+        }
+        let rep = detect(&kernel);
+        assert!(!rep.should_curate, "{rep:?}");
+        assert!(rep.signals.is_empty(), "{rep:?}");
+    }
+
+    // 4. Real output fail -> pass gives DeepDream.
+    {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_real_rec"), chain(REPO, &[]));
+        ingest_assistant_turn(
+            &kernel,
+            &sess,
+            "cargo test",
+            "test result: FAILED. 1 passed; 2 failed",
+            "",
+            json!({}),
+        );
+        ingest_assistant_turn(
+            &kernel,
+            &sess,
+            "cargo test",
+            "test result: ok",
+            "",
+            json!({}),
+        );
+        let rep = detect(&kernel);
+        assert!(rep.should_curate, "{rep:?}");
+        assert_eq!(rep.recommended_tier, CurationTier::DeepDream);
+        assert!(rep.signals.contains(&SurpriseSignal::FailToPassRecovery));
+    }
+
+    // 5. Three real failures without pass give PostMortem both with and without exit_code.
+    for meta in [json!({}), json!({"exit_code": 101})] {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_real_loop"), chain(REPO, &[]));
+        for _ in 0..3 {
+            ingest_assistant_turn(
+                &kernel,
+                &sess,
+                "cargo test",
+                "test result: FAILED. 1 passed; 2 failed",
+                "",
+                meta.clone(),
+            );
+        }
+        let rep = detect(&kernel);
+        assert!(rep.should_curate, "meta={meta}: {rep:?}");
+        assert_eq!(rep.recommended_tier, CurationTier::PostMortem);
+        assert!(rep.signals.contains(&SurpriseSignal::RepeatedResourceError));
+    }
+
+    // 6. Assistant first-sentence acknowledgement + commitment + course change gives UserCorrection;
+    //    benign agreement does not.
+    for body in [
+        "You're right, I will use the workspace defaults and not pin versions.",
+        "You\u{2019}re right, I\u{2019}ll use cargo instead.",
+    ] {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_ack_pos"), chain(REPO, &[]));
+        ingest_assistant_turn(&kernel, &sess, "summary", body, "", json!({}));
+        let rep = detect(&kernel);
+        assert!(rep.should_curate, "body={body}: {rep:?}");
+        assert_eq!(rep.recommended_tier, CurationTier::DeepDream);
+        assert!(rep.signals.contains(&SurpriseSignal::UserCorrection));
+    }
+    {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_ack_neg"), chain(REPO, &[]));
+        ingest_assistant_turn(
+            &kernel,
+            &sess,
+            "summary",
+            "You're right, the tests pass now.",
+            "",
+            json!({}),
+        );
+        let rep = detect(&kernel);
+        assert!(!rep.should_curate, "{rep:?}");
+        assert!(rep.signals.is_empty(), "{rep:?}");
+    }
+}
+
+#[test]
+fn late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope() {
+    for initial_tier in [CurationTier::Digest, CurationTier::DeepDream] {
+        let (_dir, kernel) = store();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let operator = ctx(Some("sess_late_cur"), chain(REPO, &[]));
+        let author = ctx(Some("sess_author"), chain(REPO, &[]));
+
+        let target = kernel
+            .save_item(item_request(
+                &author,
+                REPO,
+                "AmberLeaseFence setting invariant",
+            ))
+            .unwrap()
+            .item;
+
+        kernel.clock().advance_ms(10);
+        let gate = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess_work"), chain(REPO, &[])),
+                scope_chain: chain(REPO, &[]),
+                prompt: "What is the AmberLeaseFence setting invariant?".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some("turn-1".to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        assert!(gate.gate_fired);
+        let trace_id = gate.trace_id.unwrap();
+
+        let ev1 = ingest(
+            &kernel,
+            &ctx(Some("sess_work"), chain(REPO, &[])),
+            "Applied initial AmberLeaseFence change.",
+        );
+        let ev1_ts = ev1.lamport_ts.unwrap();
+
+        kernel.clock().advance_ms(100);
+        let (_, initial_inputs) = harness
+            .prepare_reserved_curation_batch(session_request(&operator, initial_tier))
+            .unwrap();
+        apply_reserved(&kernel, &operator, initial_inputs, Vec::new());
+
+        // Mark trace hurt after the Session was already curated.
+        kernel
+            .record_feedback(&trace_id, TraceFeedback::Hurt)
+            .unwrap();
+
+        // With no newer Event after last_curated_lamport_ts, nothing fires.
+        let no_new = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: operator.clone(),
+                scope_chain: operator.binding().clone(),
+                since_lamport_ts: ev1_ts,
+            })
+            .unwrap();
+        assert!(!no_new.should_curate, "{initial_tier:?}: {no_new:?}");
+        assert!(no_new.signals.is_empty());
+
+        // After one unrelated routine Event arrives, detection fires twice identically.
+        kernel.clock().advance_ms(100);
+        let ev2 = ingest(
+            &kernel,
+            &ctx(Some("sess_later"), chain(REPO, &[])),
+            "Ran formatting check on README.",
+        )
+        .event_id
+        .unwrap();
+        let rep1 = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: operator.clone(),
+                scope_chain: operator.binding().clone(),
+                since_lamport_ts: ev1_ts,
+            })
+            .unwrap();
+        let rep2 = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: operator.clone(),
+                scope_chain: operator.binding().clone(),
+                since_lamport_ts: ev1_ts,
+            })
+            .unwrap();
+        assert_eq!(rep1, rep2);
+        assert!(rep1.should_curate, "{initial_tier:?}: {rep1:?}");
+        assert_eq!(rep1.recommended_tier, CurationTier::PostMortem);
+        assert_eq!(rep1.signals, vec![SurpriseSignal::HurtFeedback]);
+
+        // PostMortem batch holds only Events after last_curated_lamport_ts and puts target first.
+        let (pm_batch, pm_inputs) = harness
+            .prepare_reserved_curation_batch(session_request(&operator, CurationTier::PostMortem))
+            .unwrap();
+        assert_eq!(
+            pm_batch
+                .events
+                .iter()
+                .map(|ev| ev.id.clone())
+                .collect::<Vec<_>>(),
+            vec![ev2]
+        );
+        assert_eq!(pm_batch.existing_items[0].id, target.id);
+        assert!(pm_batch.prompt_payload.contains(target.id.as_str()));
+
+        // A cost-only PostMortem settlement leaves the trigger active.
+        kernel.clock().advance_ms(100);
+        let curator = cz_coding::curator_context(&operator).unwrap();
+        let failed_run = kernel
+            .reserve_curation_run(ReserveCurationRunRequest {
+                ctx: curator.clone(),
+                scope_id: operator.binding().primary.clone(),
+                tier: CurationTier::PostMortem,
+                model_id: "fixture".to_owned(),
+                reasoning_effort: None,
+                upper_bound: CurationUsage::default(),
+                per_run_cap_micros: 10,
+                rolling_24h_cap_micros: 10,
+            })
+            .unwrap();
+        kernel
+            .settle_curation_run(SettleCurationRunRequest {
+                ctx: curator,
+                run_id: failed_run,
+                usage: Some(CurationUsage::default()),
+                application: None,
+            })
+            .unwrap();
+        let after_cost_only = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: operator.clone(),
+                scope_chain: operator.binding().clone(),
+                since_lamport_ts: ev1_ts,
+            })
+            .unwrap();
+        assert!(
+            after_cost_only.should_curate,
+            "{initial_tier:?}: {after_cost_only:?}"
+        );
+        assert_eq!(after_cost_only.recommended_tier, CurationTier::PostMortem);
+        assert_eq!(after_cost_only.signals, vec![SurpriseSignal::HurtFeedback]);
+
+        // Applying that PostMortem with no deltas marks the late hurt handled.
+        kernel.clock().advance_ms(100);
+        apply_reserved(&kernel, &operator, pm_inputs, Vec::new());
+
+        kernel.clock().advance_ms(100);
+        ingest(
+            &kernel,
+            &ctx(Some("sess_after_pm"), chain(REPO, &[])),
+            "Ran another routine status check.",
+        );
+        let after_applied = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: operator.clone(),
+                scope_chain: operator.binding().clone(),
+                since_lamport_ts: rep1.newest_lamport_ts,
+            })
+            .unwrap();
+        assert!(
+            !after_applied.should_curate,
+            "{initial_tier:?}: {after_applied:?}"
+        );
+        assert!(after_applied.signals.is_empty());
+    }
+
+    // A late hurt whose only target is outside the primary Scope does not fire.
+    let (_dir, kernel) = store();
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let operator = ctx(Some("sess_ext_op"), chain(REPO, &[GLOBAL]));
+    let global_author = ctx(Some("sess_global"), chain(GLOBAL, &[]));
+    kernel
+        .save_item(item_request(
+            &global_author,
+            GLOBAL,
+            "CobaltGlobalGuard setting",
+        ))
+        .unwrap();
+
+    kernel.clock().advance_ms(10);
+    let gate = harness
+        .run_gate(GateRequest {
+            ctx: ctx(Some("sess_ext_work"), chain(REPO, &[GLOBAL])),
+            scope_chain: chain(REPO, &[GLOBAL]),
+            prompt: "What is the CobaltGlobalGuard setting?".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: Some("turn-ext".to_owned()),
+            turn_cursor: None,
+            external_candidates: Vec::new(),
+        })
+        .unwrap();
+    assert!(gate.gate_fired);
+    let trace_id = gate.trace_id.unwrap();
+    let ev1_ts = ingest(
+        &kernel,
+        &ctx(Some("sess_ext_work"), chain(REPO, &[GLOBAL])),
+        "Checked global guard.",
+    )
+    .lamport_ts
+    .unwrap();
+    kernel.clock().advance_ms(100);
+    let (_, initial_inputs) = harness
+        .prepare_reserved_curation_batch(CurationBatchRequest {
+            ctx: operator.clone(),
+            scope_chain: chain(REPO, &[GLOBAL]),
+            tier: CurationTier::Digest,
+            max_events: 100,
+            similar_active_hints: Vec::new(),
+        })
+        .unwrap();
+    apply_reserved(&kernel, &operator, initial_inputs, Vec::new());
+    kernel
+        .record_feedback(&trace_id, TraceFeedback::Hurt)
+        .unwrap();
+
+    kernel.clock().advance_ms(100);
+    ingest(
+        &kernel,
+        &ctx(Some("sess_ext_later"), chain(REPO, &[GLOBAL])),
+        "Routine follow-up check.",
+    );
+    let ext_rep = harness
+        .detect_session_surprise(SurpriseCheckRequest {
+            ctx: operator,
+            scope_chain: chain(REPO, &[GLOBAL]),
+            since_lamport_ts: ev1_ts,
+        })
+        .unwrap();
+    assert!(!ext_rep.should_curate, "{ext_rep:?}");
+    assert!(ext_rep.signals.is_empty());
 }

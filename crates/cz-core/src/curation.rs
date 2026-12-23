@@ -321,6 +321,40 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         read_state(&conn, scope_id)
     }
 
+    /// Newest `created_at` among settled (non-pending) `post_mortem` rows in
+    /// `curation_budget_log` for `scope_id` with `created_at <= curation_state.last_curated_at`.
+    ///
+    /// A failed or cost-only `PostMortem` leaves `last_curated_at` behind its row, so it is not
+    /// counted and its trigger remains eligible to retry.
+    ///
+    /// # Errors
+    ///
+    /// `ScopeNotFound` for an unknown Scope; storage errors.
+    pub fn last_applied_post_mortem_at(
+        &self,
+        scope_id: &ScopeId,
+    ) -> Result<Option<EpochMs>, KernelError> {
+        let conn = self.lock_writer()?;
+        if !scope_exists(&conn, scope_id)? {
+            return Err(KernelError::ScopeNotFound(format!(
+                "scope '{scope_id}' does not exist"
+            )));
+        }
+        let ts: Option<i64> = conn.query_row(
+            "SELECT MAX(l.created_at)
+             FROM curation_budget_log l
+             JOIN curation_state s ON s.scope_id = l.scope_id
+             WHERE l.scope_id = ?1
+               AND l.tier = ?2
+               AND substr(l.id, 1, 3) <> 'cp_'
+               AND s.last_curated_at IS NOT NULL
+               AND l.created_at <= s.last_curated_at",
+            params![scope_id.as_str(), CurationTier::PostMortem.as_db_str()],
+            |r| r.get(0),
+        )?;
+        Ok(ts.map(EpochMs))
+    }
+
     /// Atomically advance the monotone cursors and append one Clock-stamped ledger row inside a
     /// single `BEGIN IMMEDIATE` (`CON-06a`, `CUR-04`).
     ///
@@ -2350,5 +2384,122 @@ mod tests {
         assert!(matches!(err, KernelError::PrivilegeViolation(_)));
         assert!(err.to_string().contains("tainted"));
         assert_eq!(spend(&kernel), before);
+    }
+
+    #[test]
+    fn last_applied_post_mortem_at_excludes_pending_other_tiers_other_scopes_and_late_rows() {
+        let (_dir, kernel, ctx) = setup();
+        let scope = ScopeId::parse(SCOPE).unwrap();
+        let other_scope = ScopeId::parse("repo:other-pm").unwrap();
+        ensure_scope(&kernel, other_scope.as_str(), None, false);
+        let missing = ScopeId::parse("repo:missing-pm").unwrap();
+
+        assert!(matches!(
+            kernel.last_applied_post_mortem_at(&missing),
+            Err(KernelError::ScopeNotFound(_))
+        ));
+        assert_eq!(kernel.last_applied_post_mortem_at(&scope).unwrap(), None);
+
+        let now = kernel.clock().now_ms().0;
+        let t_digest = EpochMs(now - 5_000);
+        let t_other_scope = EpochMs(now - 4_000);
+        let t_applied_pm = EpochMs(now - 3_000);
+        let t_curated = EpochMs(now - 2_000);
+        let t_late_pm = EpochMs(now - 1_000);
+        let t_pending_pm = EpochMs(now - 2_500);
+
+        // No curation_state row yet -> None even if ledger rows exist.
+        {
+            let conn = kernel.lock_writer().unwrap();
+            let insert_row = |id: &str, sc: &ScopeId, tier: CurationTier, ts: EpochMs| {
+                conn.execute(
+                    "INSERT INTO curation_budget_log(
+                       id, scope_id, tier, model_id, reasoning_effort, input_tokens,
+                       cached_input_tokens, output_tokens, estimated_cost_micros,
+                       deltas_applied, created_at)
+                     VALUES (?1, ?2, ?3, 'm', NULL, 1, 0, 1, 1, 0, ?4)",
+                    params![id, sc.as_str(), tier.as_db_str(), ts.0],
+                )
+                .unwrap();
+            };
+            insert_row("cr_digest", &scope, CurationTier::Digest, t_digest);
+            insert_row(
+                "cr_dream",
+                &scope,
+                CurationTier::DeepDream,
+                EpochMs(now - 2_200),
+            );
+            insert_row("cr_rem", &scope, CurationTier::RemSynthesis, t_curated);
+            insert_row(
+                "cr_other_scope",
+                &other_scope,
+                CurationTier::PostMortem,
+                t_other_scope,
+            );
+            insert_row("cp_pending", &scope, CurationTier::PostMortem, t_pending_pm);
+            insert_row("cr_late_pm", &scope, CurationTier::PostMortem, t_late_pm);
+        }
+        assert_eq!(kernel.last_applied_post_mortem_at(&scope).unwrap(), None);
+
+        // Add curation_state with last_curated_at = t_curated (other tiers, other scopes, pending,
+        // and rows strictly later than last_curated_at must still not count).
+        {
+            let conn = kernel.lock_writer().unwrap();
+            conn.execute(
+                "INSERT INTO curation_state(scope_id, last_curated_lamport_ts, last_curated_at,
+                                            last_rem_at, surprise_watermark_ts, updated_at)
+                 VALUES (?1, 1, ?2, NULL, 1, ?2)",
+                params![scope.as_str(), t_curated.0],
+            )
+            .unwrap();
+        }
+        assert_eq!(kernel.last_applied_post_mortem_at(&scope).unwrap(), None);
+
+        // Adding a settled post_mortem row at or before last_curated_at makes it visible.
+        {
+            let conn = kernel.lock_writer().unwrap();
+            conn.execute(
+                "INSERT INTO curation_budget_log(
+                   id, scope_id, tier, model_id, reasoning_effort, input_tokens,
+                   cached_input_tokens, output_tokens, estimated_cost_micros,
+                   deltas_applied, created_at)
+                 VALUES ('cr_applied_pm', ?1, ?2, 'm', NULL, 1, 0, 1, 1, 0, ?3)",
+                params![
+                    scope.as_str(),
+                    CurationTier::PostMortem.as_db_str(),
+                    t_applied_pm.0
+                ],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            kernel.last_applied_post_mortem_at(&scope).unwrap(),
+            Some(t_applied_pm)
+        );
+        // Other scope has no curation_state, so it stays None.
+        assert_eq!(
+            kernel.last_applied_post_mortem_at(&other_scope).unwrap(),
+            None
+        );
+
+        // A record_curation_run ('cb_' prefix) at exactly last_curated_at also counts as settled.
+        let t_cb = t_curated;
+        {
+            let conn = kernel.lock_writer().unwrap();
+            conn.execute(
+                "INSERT INTO curation_budget_log(
+                   id, scope_id, tier, model_id, reasoning_effort, input_tokens,
+                   cached_input_tokens, output_tokens, estimated_cost_micros,
+                   deltas_applied, created_at)
+                 VALUES ('cb_applied_pm', ?1, ?2, 'm', NULL, 1, 0, 1, 1, 0, ?3)",
+                params![scope.as_str(), CurationTier::PostMortem.as_db_str(), t_cb.0],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            kernel.last_applied_post_mortem_at(&scope).unwrap(),
+            Some(t_cb)
+        );
+        let _ = ctx;
     }
 }

@@ -680,6 +680,7 @@ pub(crate) fn prepare_session_batch_plan<C: Clock, F: WorkspaceFs, E: Entropy>(
         since_lamport_ts,
         events,
         hurt_targets,
+        late_hurt_target_ids,
         skipped_routine_watermark,
         ..
     } = select_session_slice(
@@ -716,8 +717,17 @@ pub(crate) fn prepare_session_batch_plan<C: Clock, F: WorkspaceFs, E: Entropy>(
         )?
     };
 
-    let prompt_payload =
-        render_session_prompt(req.tier, &req.scope_chain.primary, &events, &existing_items);
+    let late_targets_in_batch: Vec<ItemId> = late_hurt_target_ids
+        .into_iter()
+        .filter(|id| existing_items.iter().any(|it| &it.id == id))
+        .collect();
+    let prompt_payload = render_session_prompt(
+        req.tier,
+        &req.scope_chain.primary,
+        &events,
+        &existing_items,
+        &late_targets_in_batch,
+    );
     let event_ids = events.iter().map(|ev| ev.id.clone()).collect();
     let item_ids = existing_items.iter().map(|it| it.id.clone()).collect();
 
@@ -984,6 +994,7 @@ fn render_session_prompt(
     primary_scope: &ScopeId,
     events: &[EventRecord],
     existing_items: &[ItemRecord],
+    late_hurt_target_ids: &[ItemId],
 ) -> String {
     let mut out = tier_static_instructions(tier);
     out.push_str("\n\n## Scope\n");
@@ -1005,6 +1016,14 @@ fn render_session_prompt(
     } else {
         for item in existing_items {
             out.push_str(&format_prompt_item(item));
+        }
+    }
+
+    if tier == CurationTier::PostMortem && !late_hurt_target_ids.is_empty() {
+        out.push_str("\n## Late Hurt Feedback\n");
+        out.push_str("The following Item IDs were reported harmful after their Session was curated (new Events below may not mention them):\n");
+        for id in late_hurt_target_ids {
+            out.push_str(&format!("- {}\n", id.as_str()));
         }
     }
 
@@ -1321,8 +1340,8 @@ fn collect_referenced_event_ids(
     Ok(out)
 }
 
-/// Owning Scope and Origin Root from the same read used for provenance validation.
-pub(crate) type CleanEventOrigins = BTreeMap<String, (ScopeId, String)>;
+/// Owning Scope, Origin Root, and event time from the same read used for provenance validation.
+pub(crate) type CleanEventOrigins = BTreeMap<String, (ScopeId, String, EpochMs)>;
 
 /// Verify that every referenced `EventId` is visible in `scope_chain` AND belongs to an untainted
 /// Session (`CUR-01`, `R5`).
@@ -1368,7 +1387,7 @@ pub(crate) fn verify_clean_visible_events<C: Clock, F: WorkspaceFs, E: Entropy>(
             limit: 1,
         })?;
         if check.first().is_some_and(|first| &first.id == id) {
-            clean.insert(id.to_string(), (ev.scope_id, ev.root_id));
+            clean.insert(id.to_string(), (ev.scope_id, ev.root_id, ev.event_time));
         }
     }
     Ok(clean)
@@ -1426,7 +1445,15 @@ fn compile_one_delta<C: Clock, F: WorkspaceFs, E: Entropy>(
             "curation delta title and body must not be empty".to_owned(),
         ));
     }
-    validate_interval(fields.valid_from, fields.valid_to)?;
+    let effective_valid_from = if fields.supersedes_id.is_some()
+        && fields.corrects_id.is_none()
+        && fields.valid_from.is_none()
+    {
+        default_supersession_valid_from(&fields.source_ids, clean_events, visible_items)
+    } else {
+        fields.valid_from
+    };
+    validate_interval(effective_valid_from, fields.valid_to)?;
 
     // 3. Lineage (`supersedes_id` XOR `corrects_id`), target visibility, and batch uniqueness.
     if fields.supersedes_id.is_some() && fields.corrects_id.is_some() {
@@ -1612,11 +1639,37 @@ fn compile_one_delta<C: Clock, F: WorkspaceFs, E: Entropy>(
             anchors: Vec::new(),
             meta,
             approval: None,
-            valid_from: fields.valid_from,
+            valid_from: effective_valid_from,
             valid_to: fields.valid_to,
         },
         links,
     })
+}
+
+/// Default `valid_from` for a `Supersession` delta omitting it (`CUR-03`, `CON-03`): newest
+/// `event_time` among cited clean Events, or `valid_from` (falling back to `updated_at`) among
+/// cited visible Items. Keeps prior history readable under `as_of` without rejecting a paid run.
+fn default_supersession_valid_from(
+    source_ids: &[String],
+    clean_events: &CleanEventOrigins,
+    visible_items: &BTreeMap<ItemId, ItemRecord>,
+) -> Option<EpochMs> {
+    source_ids
+        .iter()
+        .filter_map(|src| {
+            if src.starts_with("ev_") {
+                clean_events
+                    .get(src.as_str())
+                    .map(|(_, _, event_time)| *event_time)
+            } else if let Ok(item_id) = ItemId::parse(src.as_str()) {
+                visible_items
+                    .get(&item_id)
+                    .map(|item| item.valid_from.unwrap_or(item.updated_at))
+            } else {
+                None
+            }
+        })
+        .max_by_key(|ts| ts.0)
 }
 
 fn validate_target_item(

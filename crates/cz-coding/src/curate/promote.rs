@@ -209,7 +209,7 @@ pub(crate) fn requires_promotion_review<C: Clock, F: WorkspaceFs, E: Entropy>(
     let mut child_items = Vec::new();
     let mut seen_items = BTreeSet::new();
     for source in sources {
-        if let Some((scope, root)) = events.get(source) {
+        if let Some((scope, root, _)) = events.get(source) {
             if !local.contains(scope) {
                 owners.insert(scope);
                 event_owners.insert(scope);

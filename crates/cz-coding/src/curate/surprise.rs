@@ -104,6 +104,9 @@ pub(crate) struct SelectedSessionSlice {
     pub events: Vec<EventRecord>,
     /// Visible target `ItemRecord`s matched from `Hurt` traces for this slice (`D11`).
     pub hurt_targets: Vec<ItemRecord>,
+    /// Subset of `hurt_targets` IDs originating from unhandled late `Hurt` traces created before
+    /// `last_curated_at`.
+    pub late_hurt_target_ids: Vec<ItemId>,
     /// Deterministic Tier-0 report for this slice.
     pub report: SurpriseReport,
     /// Routine prefix watermark skipped at `$0` before `since_lamport_ts`, if any (`D10`).
@@ -179,6 +182,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                 since_lamport_ts,
                 events,
                 hurt_targets: Vec::new(),
+                late_hurt_target_ids: Vec::new(),
                 report: SurpriseReport {
                     should_curate: false,
                     recommended_tier: CurationTier::Digest,
@@ -199,6 +203,19 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
             let visible_items = collect_all_visible_items(kernel, ctx, scope_chain)?;
             let known_item_tokens = build_known_item_tokens(&visible_items);
             let hurt_traces = load_primary_hurt_traces(kernel, scope_chain)?;
+            let last_applied_pm_at = if last_curated_at.is_some() {
+                kernel.last_applied_post_mortem_at(&scope_chain.primary)?
+            } else {
+                None
+            };
+            let late_hurt_targets = collect_unhandled_late_hurt_targets(
+                scope_chain,
+                &visible_items,
+                &hurt_traces,
+                last_curated_at,
+                last_applied_pm_at,
+            );
+            let mut skipped_window_had_events = false;
 
             if let Some(window) = skipped_hurt_window
                 && let Some(hurt_slice) = scan_skipped_hurt_slice(
@@ -209,7 +226,9 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                     last_curated_at,
                     &visible_items,
                     &hurt_traces,
+                    &late_hurt_targets,
                     limit,
+                    &mut skipped_window_had_events,
                 )?
             {
                 return Ok(hurt_slice);
@@ -234,6 +253,11 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                         limit,
                     })?;
                     if !fallback_events.is_empty() {
+                        let fallback_late = if skipped_hurt_window.is_some() {
+                            late_hurt_targets.as_slice()
+                        } else {
+                            &[]
+                        };
                         let eval = evaluate_slice(
                             kernel,
                             scope_chain,
@@ -241,6 +265,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                             &visible_items,
                             &known_item_tokens,
                             &hurt_traces,
+                            fallback_late,
                             HurtWindow {
                                 since_lamport_ts: curated_ts,
                                 last_curated_at,
@@ -252,6 +277,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                             since_lamport_ts: curated_ts,
                             events: fallback_events,
                             hurt_targets: eval.hurt_targets,
+                            late_hurt_target_ids: eval.late_hurt_target_ids,
                             report: eval.report,
                             skipped_routine_watermark: None,
                         });
@@ -261,6 +287,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                     since_lamport_ts,
                     events: Vec::new(),
                     hurt_targets: Vec::new(),
+                    late_hurt_target_ids: Vec::new(),
                     report: empty_report(since_lamport_ts),
                     skipped_routine_watermark: None,
                 });
@@ -272,6 +299,17 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
             let mut first_routine: Option<(LamportTs, Vec<EventRecord>, SliceEvaluation)> = None;
             let mut last_seen_ts;
             let mut last_routine_eval;
+            let mut check_late_hurt = fallback_curated_ts.is_none_or(|c| c == since_lamport_ts)
+                && if skipped_hurt_window.is_none() {
+                    state_is_at_curated(
+                        kernel,
+                        &scope_chain.primary,
+                        since_lamport_ts,
+                        last_curated_at,
+                    )?
+                } else {
+                    !skipped_window_had_events
+                };
 
             loop {
                 let page_last_ts = page.last().map_or(cursor, |e| e.lamport_ts);
@@ -292,6 +330,13 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                     .as_ref()
                     .map(|ev| ev.event_time.0.min(ev.ingested_at.0));
 
+                let slice_late_hurt = if check_late_hurt {
+                    late_hurt_targets.as_slice()
+                } else {
+                    &[]
+                };
+                check_late_hurt = false;
+
                 let eval = evaluate_slice(
                     kernel,
                     scope_chain,
@@ -299,6 +344,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                     &visible_items,
                     &known_item_tokens,
                     &hurt_traces,
+                    slice_late_hurt,
                     HurtWindow {
                         since_lamport_ts: cursor,
                         last_curated_at,
@@ -313,6 +359,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                         since_lamport_ts: cursor,
                         events: page,
                         hurt_targets: eval.hurt_targets,
+                        late_hurt_target_ids: eval.late_hurt_target_ids,
                         report: eval.report,
                         skipped_routine_watermark: skipped,
                     });
@@ -361,6 +408,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                     since_lamport_ts: first_since,
                     events: first_events,
                     hurt_targets: first_eval.hurt_targets,
+                    late_hurt_target_ids: first_eval.late_hurt_target_ids,
                     report: first_eval.report,
                     skipped_routine_watermark: None,
                 });
@@ -372,6 +420,7 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                 since_lamport_ts,
                 events: Vec::new(),
                 hurt_targets: Vec::new(),
+                late_hurt_target_ids: Vec::new(),
                 report: final_report,
                 skipped_routine_watermark: (last_seen_ts > since_lamport_ts)
                     .then_some(last_seen_ts),
@@ -380,11 +429,84 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
 }
 
+fn state_is_at_curated<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    scope_id: &cz_core::ScopeId,
+    since_lamport_ts: LamportTs,
+    last_curated_at: Option<EpochMs>,
+) -> Result<bool, KernelError> {
+    if last_curated_at.is_none() {
+        return Ok(false);
+    }
+    Ok(kernel
+        .read_curation_state(scope_id)?
+        .is_some_and(|s| s.last_curated_lamport_ts == since_lamport_ts))
+}
+
+/// Collect visible primary-Scope target `ItemRecord`s referenced by unhandled late `Hurt` traces
+/// created strictly before `last_curated_at` when no settled `PostMortem` is as late as the trace
+/// (`CUR-02`, `CUR-04`, `D11`).
+fn collect_unhandled_late_hurt_targets(
+    scope_chain: &ScopeChainRequest,
+    visible_items: &BTreeMap<ItemId, ItemRecord>,
+    hurt_traces: &[TraceRecord],
+    last_curated_at: Option<EpochMs>,
+    last_applied_post_mortem_at: Option<EpochMs>,
+) -> Vec<ItemRecord> {
+    let Some(curated_at) = last_curated_at else {
+        return Vec::new();
+    };
+    let mut target_ids = BTreeSet::new();
+    for trace in hurt_traces {
+        if trace.created_at.0 >= curated_at.0 {
+            continue;
+        }
+        if last_applied_post_mortem_at.is_some_and(|pm_at| trace.created_at.0 <= pm_at.0) {
+            continue;
+        }
+        for item_id in extract_trace_item_ids(trace) {
+            if let Some(item) = visible_items.get(&item_id)
+                && item.scope_id == scope_chain.primary
+                && item.updated_at.0 <= trace.created_at.0
+            {
+                target_ids.insert(item_id);
+            }
+        }
+    }
+    target_ids
+        .into_iter()
+        .filter_map(|id| visible_items.get(&id).cloned())
+        .collect()
+}
+
+fn prepend_late_hurt_targets(
+    late_targets: &[ItemRecord],
+    matched_targets: Vec<ItemRecord>,
+) -> (Vec<ItemRecord>, Vec<ItemId>) {
+    let mut seen = BTreeSet::new();
+    let mut targets = Vec::with_capacity(late_targets.len() + matched_targets.len());
+    let mut late_ids = Vec::with_capacity(late_targets.len());
+    for item in late_targets {
+        if seen.insert(item.id.clone()) {
+            late_ids.push(item.id.clone());
+            targets.push(item.clone());
+        }
+    }
+    for item in matched_targets {
+        if seen.insert(item.id.clone()) {
+            targets.push(item);
+        }
+    }
+    (targets, late_ids)
+}
+
 /// Scan previously skipped but still uncurated Events `(last_curated_lamport_ts, upper_lamport_ts]`
 /// strictly for `Hurt` feedback matches under `D11` rules before considering newer Events (`D10`).
 ///
-/// Feedback on already curated Events (`lamport_ts <= last_curated_lamport_ts`) is not
-/// post-mortemed (`CUR-01`) and only counts toward the `hurt >= 2` review.
+/// Already-curated Events (`lamport_ts <= last_curated_lamport_ts`) are never placed back into a
+/// batch (`CUR-01`). Unhandled late `Hurt` traces created before `last_curated_at` (with no
+/// applied `PostMortem` as late as the trace) are surfaced via the `D11` primary-Scope fallback on
+/// the first slice after `last_curated_lamport_ts`.
 #[allow(clippy::too_many_arguments)]
 fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
@@ -394,7 +516,9 @@ fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     last_curated_at: Option<EpochMs>,
     visible_items: &BTreeMap<ItemId, ItemRecord>,
     hurt_traces: &[TraceRecord],
+    late_hurt_targets: &[ItemRecord],
     limit: usize,
+    saw_events: &mut bool,
 ) -> Result<Option<SelectedSessionSlice>, KernelError> {
     if hurt_traces.is_empty() || window.upper_lamport_ts <= window.last_curated_lamport_ts {
         return Ok(None);
@@ -402,6 +526,7 @@ fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     let mut cursor = window.last_curated_lamport_ts;
     let mut prev_slice_max_ms: Option<i64> = None;
+    let mut check_late_hurt = true;
 
     loop {
         let mut page = kernel.list_curation_events(CurationEventsRequest {
@@ -414,6 +539,7 @@ fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
         if page.is_empty() {
             return Ok(None);
         }
+        *saw_events = true;
 
         let page_last_ts = page.last().map_or(cursor, |ev| ev.lamport_ts);
         let next_slice_min_ms = if page_last_ts < window.upper_lamport_ts && page.len() == limit {
@@ -431,7 +557,7 @@ fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
             None
         };
 
-        let (hurt_fired, hurt_targets) = match_hurt_feedback(
+        let (matched_fired, matched_targets) = match_hurt_feedback(
             kernel,
             scope_chain,
             &page,
@@ -444,8 +570,17 @@ fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                 next_slice_min_ms,
             },
         )?;
+        let slice_late = if check_late_hurt {
+            late_hurt_targets
+        } else {
+            &[]
+        };
+        check_late_hurt = false;
+        let hurt_fired = matched_fired || !slice_late.is_empty();
 
         if hurt_fired {
+            let (hurt_targets, late_hurt_target_ids) =
+                prepend_late_hurt_targets(slice_late, matched_targets);
             let mut signals = BTreeSet::new();
             signals.insert(SurpriseSignal::HurtFeedback);
             let score = compute_surprise_score(page.len(), 0, &signals);
@@ -453,6 +588,7 @@ fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                 since_lamport_ts: cursor,
                 events: page,
                 hurt_targets,
+                late_hurt_target_ids,
                 report: SurpriseReport {
                     should_curate: true,
                     recommended_tier: CurationTier::PostMortem,
@@ -490,6 +626,7 @@ fn empty_report(since: LamportTs) -> SurpriseReport {
 struct SliceEvaluation {
     report: SurpriseReport,
     hurt_targets: Vec<ItemRecord>,
+    late_hurt_target_ids: Vec<ItemId>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -534,6 +671,7 @@ fn routine_prefix_end_index(page: &[EventRecord]) -> usize {
     open_fail_start.unwrap_or(page.len()).max(1)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     scope_chain: &ScopeChainRequest,
@@ -541,12 +679,14 @@ fn evaluate_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
     visible_items: &BTreeMap<ItemId, ItemRecord>,
     known_item_tokens: &BTreeSet<String>,
     hurt_traces: &[TraceRecord],
+    late_hurt_targets: &[ItemRecord],
     hurt_window: HurtWindow,
 ) -> Result<SliceEvaluation, KernelError> {
     let Some(last_ev) = events.last() else {
         return Ok(SliceEvaluation {
             report: empty_report(hurt_window.since_lamport_ts),
             hurt_targets: Vec::new(),
+            late_hurt_target_ids: Vec::new(),
         });
     };
 
@@ -636,7 +776,7 @@ fn evaluate_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
         signals.insert(SurpriseSignal::NovelDecision);
     }
 
-    let (hurt_fired, hurt_targets) = match_hurt_feedback(
+    let (matched_hurt_fired, matched_hurt_targets) = match_hurt_feedback(
         kernel,
         scope_chain,
         events,
@@ -644,7 +784,9 @@ fn evaluate_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
         hurt_traces,
         hurt_window,
     )?;
-    if hurt_fired {
+    let (hurt_targets, late_hurt_target_ids) =
+        prepend_late_hurt_targets(late_hurt_targets, matched_hurt_targets);
+    if matched_hurt_fired || !late_hurt_target_ids.is_empty() {
         signals.insert(SurpriseSignal::HurtFeedback);
     }
 
@@ -669,6 +811,7 @@ fn evaluate_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
             newest_lamport_ts: last_ev.lamport_ts,
         },
         hurt_targets,
+        late_hurt_target_ids,
     })
 }
 
@@ -965,6 +1108,7 @@ fn classify_event_outcome(ev: &EventRecord) -> EventOutcome {
     }
 
     // 3. Deterministic text cues across title, body, and raw, guarding against `"0 failed"` / `"no errors"`.
+    let is_assistant_capture = ev.meta.get("capture").and_then(Value::as_str) == Some("assistant");
     let combined = format!("{}\n{}\n{}", ev.title, ev.body, ev.raw).to_ascii_lowercase();
     let scrubbed = strip_zero_failure_phrases(&combined);
 
@@ -987,41 +1131,47 @@ fn classify_event_outcome(ev: &EventRecord) -> EventOutcome {
     .iter()
     .any(|p| scrubbed.contains(p));
 
-    let has_strong_fail = [
+    const OUTPUT_FAIL_PHRASES: &[&str] = &[
         "test result: failed",
         "tests failed",
         "test failed",
-        "failing test",
         "tests are failing",
         "still failing",
         "build failed",
-        "check failed",
         "compilation failed",
         "failed to compile",
-        "compile error",
-        "command failed",
         "assertion failed",
         "assertion `left == right` failed",
         "panicked at",
         "error[e",
         "traceback (most recent call last)",
-        "fatal error",
-        "syntax error",
-        "type error",
-        "segmentation fault",
-        "deadlock",
-        "connection refused",
         "exit code 1",
         "exit code 2",
         "exited with code 1",
         "status: fail",
         "tests: fail",
-    ]
-    .iter()
-    .any(|p| scrubbed.contains(p))
+    ];
+    const NON_ASSISTANT_FAIL_PHRASES: &[&str] = &[
+        "connection refused",
+        "deadlock",
+        "syntax error",
+        "type error",
+        "segmentation fault",
+        "failing test",
+        "compile error",
+        "command failed",
+        "fatal error",
+        "check failed",
+    ];
+
+    let has_strong_fail = OUTPUT_FAIL_PHRASES.iter().any(|p| scrubbed.contains(p))
+        || has_test_line_failed(&scrubbed)
         || has_nonzero_failed_counter(&scrubbed)
-        || contains_word_token(&scrubbed, "failed")
-        || contains_word_token(&scrubbed, "error:");
+        || (!is_assistant_capture
+            && (NON_ASSISTANT_FAIL_PHRASES
+                .iter()
+                .any(|p| scrubbed.contains(p))
+                || has_error_prefix_line(&scrubbed)));
 
     if has_strong_fail && !has_strong_pass {
         EventOutcome::Fail
@@ -1087,29 +1237,51 @@ fn strip_zero_failure_phrases(lower: &str) -> String {
     s
 }
 
-fn has_nonzero_failed_counter(lower: &str) -> bool {
-    let tokens: Vec<&str> = lower.split_whitespace().collect();
+fn has_test_line_failed(lower: &str) -> bool {
+    lower
+        .lines()
+        .any(|line| line.trim_end().ends_with("... failed"))
+}
+
+fn has_error_prefix_line(lower: &str) -> bool {
+    lower
+        .lines()
+        .any(|line| line.trim_start().starts_with("error:"))
+}
+
+fn is_test_summary_line(line: &str) -> bool {
+    if line.contains("test result") {
+        return true;
+    }
+    let tokens: Vec<&str> = line.split_whitespace().collect();
     tokens.windows(2).any(|w| {
         let count = w[0].trim_matches(|c: char| !c.is_ascii_digit());
         !count.is_empty()
             && count.chars().all(|c| c.is_ascii_digit())
-            && count.chars().any(|c| c != '0')
             && matches!(
                 w[1].trim_matches(|c: char| !c.is_ascii_alphabetic()),
-                "failed" | "failures" | "errors"
+                "passed" | "pass"
             )
     })
 }
 
-fn contains_word_token(lower: &str, needle: &str) -> bool {
-    if let Some(word) = needle.strip_suffix(':') {
-        return lower.split_whitespace().any(|tok| {
-            tok.trim_start_matches(['[', '(']) == needle || tok == word.to_owned() + ":"
-        });
-    }
-    lower
-        .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
-        .any(|tok| tok == needle)
+fn has_nonzero_failed_counter(lower: &str) -> bool {
+    lower.lines().any(|line| {
+        if !is_test_summary_line(line) {
+            return false;
+        }
+        let tokens: Vec<&str> = line.split_whitespace().collect();
+        tokens.windows(2).any(|w| {
+            let count = w[0].trim_matches(|c: char| !c.is_ascii_digit());
+            !count.is_empty()
+                && count.chars().all(|c| c.is_ascii_digit())
+                && count.chars().any(|c| c != '0')
+                && matches!(
+                    w[1].trim_matches(|c: char| !c.is_ascii_alphabetic()),
+                    "failed" | "failures" | "errors"
+                )
+        })
+    })
 }
 
 fn is_verification_event(ev: &EventRecord) -> bool {
@@ -1235,6 +1407,11 @@ fn has_user_correction_cue(ev: &EventRecord) -> bool {
         if ASSISTANT_ACK_PHRASES.iter().any(|p| hay.contains(p)) {
             return true;
         }
+        if first_sentence_has_assistant_correction(&ev.body)
+            || first_sentence_has_assistant_correction(&ev.title)
+        {
+            return true;
+        }
         return hay.lines().any(|line| {
             let trimmed = line.trim().trim_start_matches(['-', '*', '>']).trim();
             trimmed
@@ -1243,6 +1420,63 @@ fn has_user_correction_cue(ev: &EventRecord) -> bool {
         });
     }
     text_has_correction_cue(&hay)
+}
+
+fn first_sentence_has_assistant_correction(text: &str) -> bool {
+    let normalized = text.replace('\u{2019}', "'").to_ascii_lowercase();
+    let trimmed = normalized.trim_start();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let sentence_end = trimmed
+        .char_indices()
+        .find(|&(idx, ch)| {
+            ch == '\n'
+                || (matches!(ch, '.' | '!' | '?')
+                    && trimmed[idx + ch.len_utf8()..]
+                        .chars()
+                        .next()
+                        .is_none_or(char::is_whitespace))
+        })
+        .map_or(trimmed.len(), |(idx, _)| idx);
+    let first = &trimmed[..sentence_end];
+
+    let starts_with_ack = ["you're right", "you are right", "you're absolutely right"]
+        .iter()
+        .any(|prefix| {
+            first.strip_prefix(prefix).is_some_and(|rest| {
+                rest.chars()
+                    .next()
+                    .is_none_or(|c| !c.is_ascii_alphanumeric())
+            })
+        });
+    if !starts_with_ack {
+        return false;
+    }
+
+    let has_commitment = ["i will", "i'll", "i should"]
+        .iter()
+        .any(|p| contains_phrase_with_leading_boundary(first, p));
+    let has_course_change = ["not ", "instead", "rather than", "stop "]
+        .iter()
+        .any(|p| contains_phrase_with_leading_boundary(first, p));
+    has_commitment && has_course_change
+}
+
+fn contains_phrase_with_leading_boundary(hay: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(rel) = hay[start..].find(needle) {
+        let pos = start + rel;
+        let left_ok = hay[..pos]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !c.is_alphanumeric());
+        if left_ok {
+            return true;
+        }
+        start = pos + needle.len();
+    }
+    false
 }
 
 fn text_has_correction_cue(hay: &str) -> bool {
