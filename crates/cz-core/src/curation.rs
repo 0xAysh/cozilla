@@ -87,7 +87,7 @@ fn advance_state(
     curated: LamportTs,
     surprise: LamportTs,
     now_ms: EpochMs,
-) -> Result<(), KernelError> {
+) -> Result<bool, KernelError> {
     let prior = read_state(tx, scope)?;
     let (prior_curated, prior_curated_at, prior_rem_at, prior_surprise) =
         prior.map_or((0, None, None, 0), |s| {
@@ -132,7 +132,7 @@ fn advance_state(
             now_ms.0
         ],
     )?;
-    Ok(())
+    Ok(curated_advanced)
 }
 
 fn verify_cursors(
@@ -160,9 +160,19 @@ fn new_ledger_key(now_ms: EpochMs, entropy: &dyn Entropy) -> String {
 
 // Disjoint namespaces in the fixed v6 ID column. Renaming a pending row records settlement
 // even when both the estimate and the actual cost are zero and no deltas applied.
+enum ReceiptState {
+    Pending,
+    Applied,
+    Failed,
+}
+
 impl CurationRunId {
-    fn row_id(&self, pending: bool) -> String {
-        let prefix = if pending { "cp" } else { "cr" };
+    fn row_id(&self, state: ReceiptState) -> String {
+        let prefix = match state {
+            ReceiptState::Pending => "cp",
+            ReceiptState::Applied => "cr",
+            ReceiptState::Failed => "cf",
+        };
         format!("{prefix}_{}", self.0)
     }
 }
@@ -251,12 +261,16 @@ fn find_reservation(
     run_id: &CurationRunId,
     ctx: &RequestContext,
 ) -> Result<Reservation, KernelError> {
-    let pending_id = run_id.row_id(true);
+    let pending_id = run_id.row_id(ReceiptState::Pending);
     let reservation = tx
         .query_row(
             "SELECT id, scope_id, tier, input_tokens, cached_input_tokens, output_tokens,
-                    estimated_cost_micros FROM curation_budget_log WHERE id IN (?1, ?2)",
-            params![pending_id, run_id.row_id(false)],
+                    estimated_cost_micros FROM curation_budget_log WHERE id IN (?1, ?2, ?3)",
+            params![
+                pending_id,
+                run_id.row_id(ReceiptState::Applied),
+                run_id.row_id(ReceiptState::Failed)
+            ],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -321,11 +335,8 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         read_state(&conn, scope_id)
     }
 
-    /// Newest `created_at` among settled (non-pending) `post_mortem` rows in
-    /// `curation_budget_log` for `scope_id` with `created_at <= curation_state.last_curated_at`.
-    ///
-    /// A failed or cost-only `PostMortem` leaves `last_curated_at` behind its row, so it is not
-    /// counted and its trigger remains eligible to retry.
+    /// Latest applied PostMortem at or before the Scope's curated watermark time.
+    /// Pending reservations and failed runs never consume a feedback trigger.
     ///
     /// # Errors
     ///
@@ -346,7 +357,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
              JOIN curation_state s ON s.scope_id = l.scope_id
              WHERE l.scope_id = ?1
                AND l.tier = ?2
-               AND substr(l.id, 1, 3) <> 'cp_'
+               AND substr(l.id, 1, 3) IN ('cb_', 'cr_')
                AND s.last_curated_at IS NOT NULL
                AND l.created_at <= s.last_curated_at",
             params![scope_id.as_str(), CurationTier::PostMortem.as_db_str()],
@@ -385,15 +396,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             )));
         }
         let now_ms = self.clock().now_ms();
-        let ledger_id = format!("cb_{}", new_ledger_key(now_ms, self.entropy()));
-        LedgerRun {
-            scope: &req.scope_id,
-            tier: req.tier,
-            model_id: &req.model_id,
-            reasoning_effort: req.reasoning_effort.as_deref(),
-        }
-        .insert(&tx, &ledger_id, usage, req.deltas_applied, now_ms)?;
-        advance_state(
+        let advanced = advance_state(
             &tx,
             &req.scope_id,
             req.tier,
@@ -401,6 +404,21 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             req.surprise_watermark_ts,
             now_ms,
         )?;
+        let prefix = if req.tier == CurationTier::PostMortem && req.deltas_applied == 0 && !advanced
+        {
+            // Keep append IDs distinct from reservations even for an identical ledger key.
+            "cf_cb"
+        } else {
+            "cb"
+        };
+        let ledger_id = format!("{prefix}_{}", new_ledger_key(now_ms, self.entropy()));
+        LedgerRun {
+            scope: &req.scope_id,
+            tier: req.tier,
+            model_id: &req.model_id,
+            reasoning_effort: req.reasoning_effort.as_deref(),
+        }
+        .insert(&tx, &ledger_id, usage, req.deltas_applied, now_ms)?;
         tx.commit()?;
         usage_summary(usage)
     }
@@ -865,10 +883,14 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         let now_ms = self.clock().now_ms();
         check_rolling_cap(&tx, now_ms, rolling - usage.3)?;
         let run_id = CurationRunId(new_ledger_key(now_ms, self.entropy()));
-        let pending_id = run_id.row_id(true);
+        let pending_id = run_id.row_id(ReceiptState::Pending);
         if tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM curation_budget_log WHERE id IN (?1, ?2))",
-            params![pending_id, run_id.row_id(false)],
+            "SELECT EXISTS(SELECT 1 FROM curation_budget_log WHERE id IN (?1, ?2, ?3))",
+            params![
+                pending_id,
+                run_id.row_id(ReceiptState::Applied),
+                run_id.row_id(ReceiptState::Failed)
+            ],
             |r| r.get::<_, bool>(0),
         )? {
             return Err(KernelError::Conflict(
@@ -899,7 +921,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         if reservation.pending {
             tx.execute(
                 "DELETE FROM curation_budget_log WHERE id = ?1",
-                [run_id.row_id(true)],
+                [run_id.row_id(ReceiptState::Pending)],
             )?;
         }
         tx.commit()?;
@@ -967,13 +989,18 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                  estimated_cost_micros = ?5, deltas_applied = ?6
              WHERE id = ?7",
             params![
-                req.run_id.row_id(false),
+                req.run_id
+                    .row_id(if matches!(result, CurationSettlement::Applied(_)) {
+                        ReceiptState::Applied
+                    } else {
+                        ReceiptState::Failed
+                    }),
                 input,
                 cached,
                 output,
                 cost,
                 deltas_applied,
-                req.run_id.row_id(true)
+                req.run_id.row_id(ReceiptState::Pending)
             ],
         )?;
         if updated != 1 {
@@ -2000,7 +2027,10 @@ mod tests {
             .unwrap()
             .execute(
                 "UPDATE curation_budget_log SET created_at = ?1 WHERE id = ?2",
-                params![now.0 - ROLLING_WINDOW_MS - 1, run_id.row_id(true)],
+                params![
+                    now.0 - ROLLING_WINDOW_MS - 1,
+                    run_id.row_id(ReceiptState::Pending)
+                ],
             )
             .unwrap();
         let second = kernel.reserve_curation_run(req).unwrap();
@@ -2384,6 +2414,73 @@ mod tests {
         assert!(matches!(err, KernelError::PrivilegeViolation(_)));
         assert!(err.to_string().contains("tainted"));
         assert_eq!(spend(&kernel), before);
+    }
+
+    #[test]
+    fn failed_post_mortems_remain_charged_and_unhandled() {
+        let (_dir, kernel, ctx) = setup();
+        let scope = &ctx.binding().primary;
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::PostMortem, 6))
+            .unwrap();
+        let settle = SettleCurationRunRequest {
+            ctx: ctx.clone(),
+            run_id: run_id.clone(),
+            usage: None,
+            application: None,
+        };
+        assert!(matches!(
+            kernel.settle_curation_run(settle.clone()).unwrap(),
+            CurationSettlement::CostOnly(_)
+        ));
+        assert!(matches!(
+            kernel.settle_curation_run(settle).unwrap(),
+            CurationSettlement::AlreadySettled
+        ));
+        assert!(!kernel.release_unsent_curation_run(&ctx, &run_id).unwrap());
+        assert_eq!(
+            (spend(&kernel).run_count, spend(&kernel).total_cost_micros),
+            (1, 6)
+        );
+        assert!(matches!(
+            kernel.reserve_curation_run(reservation(&ctx, CurationTier::Digest, 5)),
+            Err(KernelError::BudgetExceeded(_))
+        ));
+        let record = |tier, cursor| {
+            kernel
+                .record_curation_run(RecordCurationRunRequest {
+                    scope_id: scope.clone(),
+                    tier,
+                    last_curated_lamport_ts: LamportTs(cursor),
+                    surprise_watermark_ts: LamportTs(cursor),
+                    model_id: "fixture".into(),
+                    reasoning_effort: None,
+                    input_tokens: 1,
+                    cached_input_tokens: 0,
+                    output_tokens: 1,
+                    estimated_cost_micros: 1,
+                    deltas_applied: 0,
+                })
+                .unwrap()
+        };
+        record(CurationTier::Digest, 1);
+        assert_eq!(kernel.last_applied_post_mortem_at(scope).unwrap(), None);
+        record(CurationTier::PostMortem, 1);
+        record(CurationTier::Digest, 2);
+        assert_eq!(kernel.last_applied_post_mortem_at(scope).unwrap(), None);
+        record(CurationTier::PostMortem, 3);
+        assert_eq!(
+            kernel.last_applied_post_mortem_at(scope).unwrap(),
+            kernel
+                .read_curation_state(scope)
+                .unwrap()
+                .unwrap()
+                .last_curated_at
+        );
+        assert_eq!(
+            (spend(&kernel).run_count, spend(&kernel).total_cost_micros),
+            (5, 10)
+        );
     }
 
     #[test]

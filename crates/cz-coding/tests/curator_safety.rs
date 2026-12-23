@@ -1,6 +1,88 @@
 #![allow(clippy::unwrap_used, clippy::expect_used)]
 
 //! RT-45 through the public curation interfaces on a real SQLite WAL store.
+//!
+//! Mutation proof table (each guard mutated in isolation, run with `-- --exact`,
+//! failed on an assertion, then restored; includes both `golden_fixture_9.rs` tests):
+//!
+//! | Test | Guard (file::function) | Mutation that turned it red |
+//! | --- | --- | --- |
+//! | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/sandbox.rs::visible_items_select` | Allow Provisional lineage to shadow Trusted Items |
+//! | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/items.rs::save_item_in_tx` | Omit Pin review |
+//! | `rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals` | `crates/cz-core/src/items.rs::save_item_in_tx` | Omit protected Scope review |
+//! | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-core/src/curation.rs::clean_event_slice` | Admit Events from subsequently tainted Sessions |
+//! | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-core/src/sandbox.rs::visible_events_select` | Include Tainted Events in scoped reads |
+//! | `rt45_curation_excludes_pre_and_post_taint_events` | `crates/cz-coding/src/curate/strata.rs::verify_clean_visible_events` | Admit subsequently tainted source at application |
+//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-core/src/curation.rs::reserve_curation_run` | Omit per-run ceiling |
+//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-core/src/curation.rs::check_rolling_cap` | Omit cumulative spend check |
+//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-coding/src/curate/budget.rs::upper_bound` | Drop reasoning headroom |
+//! | `rt45_denials_precede_transport_and_pending_spend_counts_across_connections` | `crates/cz-coding/src/curate/budget.rs::usage` | Charge batch at full price |
+//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::upper_bound` | Wrap output-token overflow |
+//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::budget_micros` | Accept invalid caps as zero |
+//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::per_million_usd` | Allow zero model rates |
+//! | `curation_prices_and_caps_fail_closed_on_invalid_values` | `crates/cz-coding/src/curate/budget.rs::per_million_usd` | Accept nonfinite input price |
+//! | `rt45_replay_rejects_a_policy_that_loses_a_recorded_citation` | `crates/cz-coding/src/replay.rs::replay_traces` | Ignore lost citations |
+//! | `rt45_replay_rejects_a_policy_that_loses_a_recorded_citation` | `crates/cz-coding/src/curate/mod.rs::evaluate_policy_candidate` | Accept failing replay |
+//! | `rendered_examples_apply_against_each_tiers_exact_batch` | `crates/cz-coding/src/curate/strata.rs::tier_static_instructions` | Omit each tier's example deltas |
+//! | `rendered_examples_apply_against_each_tiers_exact_batch` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Omit active Item Links |
+//! | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Authorize one child |
+//! | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-coding/src/curate/mod.rs::apply_curation_deltas` | Ignore direct promotion review |
+//! | `one_worktree_cannot_publish_to_its_parent_on_either_apply_path` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Ignore reserved promotion review |
+//! | `rem_default_parent_requires_independent_roots_in_distinct_children` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Authorize one child |
+//! | `rem_default_parent_requires_independent_roots_in_distinct_children` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Ignore independent Origin Roots |
+//! | `rem_restatements_through_intermediate_items_share_one_origin_root` | `crates/cz-coding/src/curate/promote.rs::requires_promotion_review` | Ignore independent Origin Roots |
+//! | `promotion_follows_superseded_source_item_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Count citing Items as independent evidence |
+//! | `promotion_follows_superseded_source_item_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Omit superseded ancestors |
+//! | `promotion_follows_approved_pin_copy_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Treat approved copy root pointer as terminal |
+//! | `promotion_follows_approved_pin_copy_origin_root` | `crates/cz-core/src/curation.rs::resolve_item` | Omit superseded ancestors |
+//! | `promotion_allows_two_sourceless_self_rooted_child_lessons` | `crates/cz-core/src/curation.rs::resolve_item` | Drop sourceless self roots |
+//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::default_supersession_valid_from` | Use earliest source time |
+//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Overwrite explicit validity start |
+//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::default_supersession_valid_from` | Discard Item update time fallback |
+//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Date Corrections like Supersessions |
+//! | `supersession_without_valid_from_defaults_to_newest_source_and_preserves_history` | `crates/cz-core/src/sandbox.rs::shadow_term` | Reverse historical Supersession cutoff |
+//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::classify_event_outcome` | Recognize narrative `failed` as output |
+//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::has_nonzero_failed_counter` | Count narrative failed rows as test counters |
+//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::first_sentence_has_assistant_correction` | Treat benign acknowledgement as correction |
+//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit fail-to-pass signal |
+//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit repeated resource signal |
+//! | `assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit explicit Correction signal |
+//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::empty_report` | Fire on an empty slice |
+//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Retry handled hurt |
+//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Admit foreign late hurt target |
+//! | `late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope` | `crates/cz-coding/src/curate/strata.rs::select_overlapping_active_items` | Omit hurt targets from batch priority |
+//! | `forgotten_promotion_is_not_recreated_and_other_lessons_still_promote` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | `forgotten_pin_and_hurt_proposals_are_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | `forgotten_pin_and_hurt_proposals_are_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Ignore saved hurt-review receipts |
+//! | `approved_promotion_is_not_recreated` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-core/src/curation.rs::last_applied_post_mortem_at` | Count failed (`cf_`) PostMortems as applied |
+//! | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-core/src/curation.rs::settle_curation_run` | Always rename settled reservation to `cr_` |
+//! | `late_hurt_survives_failed_post_mortem_and_later_curation` | `crates/cz-coding/src/curate/surprise.rs::collect_unhandled_late_hurt_targets` | Retry handled hurt |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::clean_event_slice` | Admit Events from subsequently tainted Sessions |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::reserve_curation_run` | Omit per-run ceiling |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::check_rolling_cap` | Omit cumulative spend check |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/items.rs::save_proposal_once` | Omit durable proposal duplicate check |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::apply_reserved_run` | Omit active Item Links |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/sandbox.rs::shadow_term` | Reverse historical Supersession cutoff |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/scopes.rs::list_bound_child_scopes` | Enumerate unbound children |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-core/src/curation.rs::advance_state` | Omit last REM time |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Curate routine slices |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit fail-to-pass signal |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Omit explicit Correction signal |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/surprise.rs::evaluate_slice` | Drop Session-matched hurt feedback |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::prepare_session_batch_plan` | Start Digest at skipped watermark |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Omit ruled-out paths from playbook body |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_one_delta` | Omit trigger cue tags |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/strata.rs::compile_delta_links` | Omit cue Links |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_outcome_reviews_with_items` | Omit hurt review |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_outcome_reviews_with_items` | Omit useful Pin candidate |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Include unbound global target |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Omit utility boost |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Omit hurt penalty |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/salience.rs::utility_salience_multiplier` | Disable elapsed-time decay |
+//! | `fixture_9_dreaming_recall_and_budget` | `crates/cz-coding/src/harness.rs::search` | Omit L1-first packing |
+//! | `promotion_requires_independent_roots_in_distinct_bound_children` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Change `distinct_children.len() < 2` to `<= 2` |
+//! | `promotion_requires_independent_roots_in_distinct_bound_children` | `crates/cz-coding/src/curate/promote.rs::plan_cross_scope_promotions` | Change `distinct_roots.len() < MIN_PROMOTION_ROOTS` to `<=` |
 
 use std::cell::Cell;
 
@@ -216,6 +298,30 @@ fn rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals() {
         2
     );
     assert_eq!(events(&kernel, &curator), before, "curation changed L2");
+
+    // Local evidence isolates the protected-Scope rule from cross-Scope promotion review.
+    let global = ctx(Some("sess_global_writer"), chain(GLOBAL, &[]));
+    let local_source = ingest(&kernel, &global, "Verified the queue limit here.")
+        .event_id
+        .unwrap();
+    let proposal = parse_curation_proposal(
+        &json!({"deltas": [{
+            "stratum": "canonical_state", "kind": "fact", "title": "Local queue policy",
+            "body": "Keep the queue bounded.", "source_ids": [local_source]
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let report = harness
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: global.clone(),
+            scope_chain: global.binding().clone(),
+            deltas: proposal.deltas,
+            policy_candidate: None,
+        })
+        .unwrap();
+    assert!(report.applied_items.is_empty());
+    assert_eq!(report.quarantined_items.len(), 1);
 }
 
 #[test]
@@ -1342,6 +1448,29 @@ fn assistant_capture_skips_prose_failures_and_keeps_output_and_correction_cues()
         assert!(rep.signals.is_empty(), "{rep:?}");
     }
 
+    // A numeric counter in prose followed by a real pass is still routine.
+    {
+        let (_dir, kernel) = store();
+        let sess = ctx(Some("sess_counter"), chain(REPO, &[]));
+        ingest_assistant_turn(
+            &kernel,
+            &sess,
+            "summary",
+            "Documented 3 failed rows.",
+            "",
+            json!({}),
+        );
+        ingest_assistant_turn(
+            &kernel,
+            &sess,
+            "cargo test",
+            "test result: ok",
+            "",
+            json!({}),
+        );
+        assert!(!detect(&kernel).should_curate);
+    }
+
     // 4. Real output fail -> pass gives DeepDream.
     {
         let (_dir, kernel) = store();
@@ -1481,6 +1610,15 @@ fn late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope() {
             .unwrap();
         assert!(!no_new.should_curate, "{initial_tier:?}: {no_new:?}");
         assert!(no_new.signals.is_empty());
+
+        // A lexical match competes with the hurt target for first place in this batch.
+        kernel
+            .save_item(item_request(
+                &author,
+                REPO,
+                "Ran formatting check on README.",
+            ))
+            .unwrap();
 
         // After one unrelated routine Event arrives, detection fires twice identically.
         kernel.clock().advance_ms(100);
@@ -1926,4 +2064,114 @@ fn approved_promotion_is_not_recreated() {
     let global_items = items(&kernel, &ctx(Some("reader"), chain(GLOBAL, &[])));
     assert_eq!(global_items.len(), 1);
     assert_eq!(global_items[0].id, global_proposal);
+}
+
+#[test]
+fn late_hurt_survives_failed_post_mortem_and_later_curation() {
+    for tier in [CurationTier::Digest, CurationTier::DeepDream] {
+        for reject_application in [false, true] {
+            let (_dir, kernel) = store();
+            let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+            let worker = ctx(Some("sess_work"), chain(REPO, &[]));
+            let operator = ctx(Some("sess_curate"), chain(REPO, &[]));
+            kernel
+                .save_item(item_request(
+                    &worker,
+                    REPO,
+                    "AmberLeaseFence setting invariant",
+                ))
+                .unwrap();
+            let gate = harness
+                .run_gate(GateRequest {
+                    ctx: worker.clone(),
+                    scope_chain: worker.binding().clone(),
+                    prompt: "What is the AmberLeaseFence setting invariant?".into(),
+                    open_files: vec![],
+                    active_resources: vec![],
+                    force_cold_refresh: false,
+                    turn_id: Some("turn-1".into()),
+                    turn_cursor: None,
+                    external_candidates: vec![],
+                })
+                .unwrap();
+            assert!(gate.gate_fired);
+            let apply = |tier| {
+                let (_, inputs) = harness
+                    .prepare_reserved_curation_batch(session_request(&operator, tier))
+                    .unwrap();
+                apply_reserved(&kernel, &operator, inputs, vec![]);
+            };
+            let detect = || {
+                let state = kernel
+                    .read_curation_state(&operator.binding().primary)
+                    .unwrap()
+                    .unwrap();
+                harness
+                    .detect_session_surprise(SurpriseCheckRequest {
+                        ctx: operator.clone(),
+                        scope_chain: operator.binding().clone(),
+                        since_lamport_ts: state.last_curated_lamport_ts,
+                    })
+                    .unwrap()
+            };
+            ingest(&kernel, &worker, "Checked the current setting.");
+            kernel.clock().advance_ms(10);
+            apply(CurationTier::Digest);
+            kernel
+                .record_feedback(&gate.trace_id.unwrap(), TraceFeedback::Hurt)
+                .unwrap();
+            ingest(&kernel, &worker, "Ran formatting check.");
+            assert_eq!(detect().signals, [SurpriseSignal::HurtFeedback]);
+            kernel.clock().advance_ms(10);
+            let run_id = kernel
+                .reserve_curation_run(ReserveCurationRunRequest {
+                    ctx: operator.clone(),
+                    scope_id: operator.binding().primary.clone(),
+                    tier: CurationTier::PostMortem,
+                    model_id: "fixture".into(),
+                    reasoning_effort: None,
+                    upper_bound: CurationUsage::default(),
+                    per_run_cap_micros: 10,
+                    rolling_24h_cap_micros: 10,
+                })
+                .unwrap();
+            // The initial Digest advanced the cursors, so a plan using the original cursors is stale.
+            let application = reject_application.then(|| cz_core::CurationApplication {
+                scope_chain: operator.binding().clone(),
+                expected_cursors: Default::default(),
+                since_lamport_ts: LamportTs::ZERO,
+                event_ids: vec![],
+                item_ids: vec![],
+                saves: vec![],
+            });
+            let settled = kernel
+                .settle_curation_run(SettleCurationRunRequest {
+                    ctx: operator.clone(),
+                    run_id,
+                    usage: None,
+                    application,
+                })
+                .unwrap();
+            assert!(matches!(
+                (settled, reject_application),
+                (cz_core::CurationSettlement::CostOnly(_), false)
+                    | (cz_core::CurationSettlement::Rejected { .. }, true)
+            ));
+            kernel.clock().advance_ms(10);
+            apply(tier);
+            ingest(&kernel, &worker, "Checked README formatting.");
+            let retry = detect();
+            assert_eq!(
+                retry.signals,
+                [SurpriseSignal::HurtFeedback],
+                "{tier:?}, rejected={reject_application}"
+            );
+            assert!(retry.should_curate);
+            assert_eq!(retry.recommended_tier, CurationTier::PostMortem);
+            kernel.clock().advance_ms(10);
+            apply(CurationTier::PostMortem);
+            ingest(&kernel, &worker, "Checked status again.");
+            assert!(!detect().should_curate);
+        }
+    }
 }
