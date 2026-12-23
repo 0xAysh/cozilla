@@ -2,9 +2,9 @@
 
 This file is the **single source of truth** for the authoritative SQLite schema (`v3` base + small additive migrations `v4`–`v8`), Rust domain/interface contracts (`cz-core` and `cz-coding`), wire protocols (Ingest JSONL, MCP stdio & Streamable HTTP, `memd` HTTP/UDS, CLI), error codes (`CON-12`), and every numeric limit (`CON-13`).
 
-- **Shipped baseline (`M0`–`M4a`, `8d9e62b`)**: Schema `user_version = 4` (`crates/cz-core/src/schema.sql`), `cz-core` + `cz-coding` split (`PV2-A`), 6 MCP tools live (`memory_search`, `memory_slice`, `memory_save`, `memory_resume`, `memory_verify`, `memory_query`), `cz-embed` whole-record vector sidecar, `fts5vocab` scope-local IDF, temporal/chronological/adaptive-MMR search, Trust/Taint/Quarantine governance, and C-level authorizer-sandboxed read-only SQL (`query_sql`).
-- **Additive evolution (`M4b`–`M5b`)**: Every remaining schema addition is strictly additive (`v5` in `M4b`, `v6` in `M4c`, `v7` in `M5a`, `v8` in `M5b`) with zero destructive table rewrites.
-- **Deferred Post-v1**: OS Touch ID confirmation for `HumanApproval` and conditional external non-Rust SDK `PV2-B` (`mem rpc`, `sdk/ts`, generic `state_slots`, `RT-31..35`) do not block `M4b`–`M5b`. (`VS-06` `memory_query` shipped in `M4a`; Bi-Temporal `Items` and Scoped `Links` ship in `M4b`.)
+- **Shipped baseline (`M0`–`M4b`, `e80759a`)**: Schema `user_version = 5` (`crates/cz-core/src/schema.sql`), `cz-core` + `cz-coding` split (`PV2-A`), 6 MCP tools live (`memory_search`, `memory_slice`, `memory_save`, `memory_resume`, `memory_verify`, `memory_query`), `cz-embed` 8K/quantized vector + loopback cross-encoder reranker sidecar, `fts5vocab` scope-local IDF, temporal/chronological/adaptive-MMR search, Bi-Temporal `Items`, Scoped `Links` 1-hop graph (`scoped_links`), `item_utility`, Trust/Taint/Quarantine governance, and C-level authorizer-sandboxed read-only SQL (`query_sql`).
+- **Additive evolution (`M4c`–`M5b`)**: Every remaining schema addition is strictly additive (`v6` in `M4c`, `v7` in `M5a`, `v8` in `M5b`) with zero destructive table rewrites.
+- **Deferred Post-v1**: OS Touch ID confirmation for `HumanApproval` and conditional external non-Rust SDK `PV2-B` (`mem rpc`, `sdk/ts`, generic `state_slots`, `RT-31..35`) do not block `M4c`–`M5b`. (`VS-06` `memory_query` shipped in `M4a`; Bi-Temporal `Items` and Scoped `Links` shipped in `M4b`.)
 
 ---
 
@@ -28,7 +28,7 @@ This file is the **single source of truth** for the authoritative SQLite schema 
 
 ## 2. Authoritative SQLite Schema (`CON-02`)
 
-### 2.1 Base Schema `v3` Core Tables (Live `v4` in [`crates/cz-core/src/schema.sql`](../crates/cz-core/src/schema.sql) adds `change_log` per §2.2)
+### 2.1 Base Schema `v3` Core Tables (Live `v5` in [`crates/cz-core/src/schema.sql`](../crates/cz-core/src/schema.sql) adds `change_log`, Bi-Temporal `items` columns, `links`, and `item_utility` per §2.2)
 
 Keep connection `PRAGMA`s outside transactions (`STO-01`) and scoped read views in `TEMP` (`CON-03`).
 

@@ -9,8 +9,8 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 | **`M2`** *(Done)* | Live Per-Worktree `Anchors`, `memory_verify`, `memory_resume` (5 MCP tools) & Local Connectors | `v3` | **Daily-Usable Solo Coding MVP** |
 | **`M3`** *(Done)* | Hybrid Whole-Record Semantic Recall (`change_log`, RRF fusion, `cz-embed`) & Scope-Local IDF | `v4` | **Competitive Paraphrase Recall** (local `$0` hybrid baseline) |
 | **`M4a`** *(Done)* | Trust, Taint, Sandboxed Read-Only SQL (`VS-06` `memory_query`) & Temporal/Adaptive Search (`VS-03`) | `v4` | **ASI06 Fortress + Closed-Loop SQL & Temporal Recall** (6 MCP tools, `$0` write cost) |
-| **`M4b`** *(Next)* | Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` 1-Hop Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility` | `v5` | **Frontier Local Retrieval** (`$0` API cost multi-hop, bi-temporal & reranked recall) |
-| **`M4c`** | Continual Learning Engine: 3-Tier SOTA Reasoning Dreaming (`Digest` / `DeepDream` / `PostMortem` / `REM Synthesis`), Trigger Cues, Auto-Supersession & Salience Decay | `v6` | **Self-Improving Continual Memory** (SOTA reasoning where it compounds, realistic `$` guardrails, `$0` local override) |
+| **`M4b`** *(Done)* | Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` 1-Hop Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility` | `v5` | **Frontier Local Retrieval** (`$0` API cost multi-hop, bi-temporal & reranked recall) |
+| **`M4c`** *(Next)* | Continual Learning Engine: 3-Tier SOTA Reasoning Dreaming (`Digest` / `DeepDream` / `PostMortem` / `REM Synthesis`), Trigger Cues, Auto-Supersession & Salience Decay | `v6` | **Self-Improving Continual Memory** (SOTA reasoning where it compounds, realistic `$` guardrails, `$0` local override) |
 | **`M5a`** | Advisory `Claims` (7/7 MCP tools), 4-Layer `Watchlist`, `memd` + Streamable HTTP MCP + Warm Cache/Idle Trigger & Channel Sidecars (`VS-04`) | `v7` | **Complete Multi-Agent & Multi-Channel Product** (Claude/Codex/T3/Devin + Slack/Discord/GitHub/Obsidian) |
 | **`M5b`** | Encrypted Delta Sync (`cz-sync`) & Verification Fortress (`ReferenceOracle`, DST, Fuzz, Mutants, 6-Arm Evals) (`VS-05`) | `v8` | **Release-Ready v1.0** (multi-device, formally verified, calibrated on real traces) |
 | **`Post-v1`** | OS Touch ID Confirmation & Conditional External Non-Rust SDK (`PV2-B`) | — | Explicitly deferred; non-blocking for v1 |
@@ -188,8 +188,9 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
 
 ---
 
-## `M4b` *(Next)* — Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility`
+## `M4b` *(Done & Verified — Baseline `e80759a`)* — Deep Retrieval Foundation: Bi-Temporal `Items`, Scoped `Links` Graph, Local 8K Embedder + Cross-Encoder Reranker & `item_utility`
 
+- **Verified Baseline**: `640/640` fast workspace tests passing (`--locked`, `4` `slow_` tests skipped; incl. Codex two-axis cross-verification & re-check fixes on `e80759a`), schema `user_version = 5`, `make check-fast` & `make check-boundary` green, `Fixture 8` + `RT-47` + `oracle_m4b` green.
 - **Depends on**: `M4a`
 - **Goal**: Close the remaining `$0`-API-cost retrieval accuracy gaps (multi-hop entity bridging, historical vs. current state, long-Event truncation, RRF lexical dilution, and local reranking) and lay the exact storage foundation (`v5`: Bi-Temporal `Items`, Scoped `Links`, `item_utility`) that `M4c`'s Continual Learning Engine builds on.
 - **Required Reading**:
@@ -215,16 +216,16 @@ Execute the milestones below **strictly in order (`M1 → M2 → M3 → M4a → 
   - `cargo test -p cz-embed --locked`
   - `cargo test -p cz-coding --test golden_fixture_8 --locked`
 - **Exhaustive Completion Criteria**:
-  - [ ] Additive `v4 → v5` migration preserves populated `v1`–`v4` stores, passes `mem doctor`, and creates `items.valid_from`/`valid_to`, `links`, and `item_utility` cleanly.
-  - [ ] Bi-Temporal `as_of` queries return historical truth without breaking present-day recall, and `scoped_links` enforces `_ctx_scopes`, CoW shadowing, taint isolation, and `Tombstone`/`Purge` exclusion (`STO-11`, `STO-12`, `RT-47`).
-  - [ ] Untainted ingest populates deterministic entity `links` (`<= 16`/Event); `search` 1-hop graph expansion pulls `<= 24` linked neighbors revalidated through `SandboxedReadHandle`; `memory_query` exposes `scoped_links` under `SBX-02`.
-  - [ ] `cz-embed` supports 8K-context local embedders, optional long-Event passage indexing (folding back to `EventId` with zero L2 mutation), int8/f16 quantized scanning (avoiding the 12.5K-vector timeout cliff), a local cross-encoder `Reranker` injected through `RecallReranker` (`$0` API cost, zero ML in `cz-core`/`cz-coding`), lexical-exact RRF guard when reranker is off, and semantic `similar_active` write hints (`sim >= 0.78`).
-  - [ ] `item_utility` counters update atomically on `commit_recall`, `record_turn_outcome`, and `record_feedback` (`TRC-02b`).
-  - [ ] `Fixture 8` and `RT-47` pass green alongside `mem replay` + Fixtures 1, 2, 3, 5, 7, and `make check-boundary` confirms zero ML/network dependencies in `cz-core` or `cz-coding`.
+  - [x] Additive `v4 → v5` migration preserves populated `v1`–`v4` stores, passes `mem doctor`, and creates `items.valid_from`/`valid_to`, `links`, and `item_utility` cleanly.
+  - [x] Bi-Temporal `as_of` queries return historical truth without breaking present-day recall, and `scoped_links` enforces `_ctx_scopes`, CoW shadowing, taint isolation, and `Tombstone`/`Purge` exclusion (`STO-11`, `STO-12`, `RT-47`).
+  - [x] Untainted ingest populates deterministic entity `links` (`<= 16`/Event); `search` 1-hop graph expansion pulls `<= 24` linked neighbors revalidated through `SandboxedReadHandle`; `memory_query` exposes `scoped_links` under `SBX-02`.
+  - [x] `cz-embed` supports 8K-context local embedders, optional long-Event passage indexing (folding back to `EventId` with zero L2 mutation), int8/f16 quantized scanning (avoiding the 12.5K-vector timeout cliff), a local cross-encoder `Reranker` injected through `RecallReranker` (`$0` API cost, zero ML in `cz-core`/`cz-coding`), lexical-exact RRF guard when reranker is off, and semantic `similar_active` write hints (`sim >= 0.78`).
+  - [x] `item_utility` counters update atomically on `commit_recall`, `record_turn_outcome`, and `record_feedback` (`TRC-02b`).
+  - [x] `Fixture 8` and `RT-47` pass green alongside `mem replay` + Fixtures 1, 2, 3, 5, 7, and `make check-boundary` confirms zero ML/network dependencies in `cz-core` or `cz-coding`.
 
 ---
 
-## `M4c` — Continual Learning Engine: 3-Tier SOTA Reasoning Dreaming, REM Synthesis & Auto-Supersession → *Self-Improving Memory Checkpoint*
+## `M4c` *(Next)* — Continual Learning Engine: 3-Tier SOTA Reasoning Dreaming, REM Synthesis & Auto-Supersession → *Self-Improving Memory Checkpoint*
 
 - **Depends on**: `M4b`
 - **Goal**: Turn Cozilla into a true continual learning system by routing targeted **SOTA reasoning compute** where it compounds across hundreds of future turns (write-once, read-100×): Tier 0 (`$0`) surprise gating, Tier 1 (cheap/local) mechanical Dated Session Digests & archive compression, and Tier 2 (SOTA frontier with medium–high reasoning, prompt caching, optional 50%-off Batch API, or `$0` local Ollama) for **High-Surprise Deep Dreaming** (causal root-cause playbooks, ruled-out paths, trigger-cue dreaming), **Failure/`hurt` Post-Mortems**, and periodic **REM Cross-Session Synthesis** (contradiction surgery & playbook merging) — with realistic configurable `$` guardrails, outcome-driven salience decay, cross-Scope promotion, and progressive L1-first packing cutting reader tokens `60–75%`.

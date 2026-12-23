@@ -28,8 +28,8 @@ Follow `CONTEXT.md` vocabulary strictly and keep the Kernel deep, lean, boring, 
 
 Every task reads [CONTEXT.md](CONTEXT.md), [specs/00-INVARIANTS-AND-NON-GOALS.md](specs/00-INVARIANTS-AND-NON-GOALS.md), and [specs/01-CONTRACTS.md](specs/01-CONTRACTS.md). A milestone's **Required Reading** list adds the rest; otherwise load by topic:
 
-- **Sequential product roadmap (`M0`–`M4a` Done → `M4b`..`M5b` → Post-v1)**: [specs/09-WORK-PACKETS.md](specs/09-WORK-PACKETS.md).
-- **Database schema (`v4` live + additive `v5`–`v8`), CoW scopes, Bi-Temporal `Items`, Scoped `Links`, `change_log`, TEMP VIEWs, or sandbox/SQL authorizer**: [specs/02-STORAGE-AND-SANDBOX.md](specs/02-STORAGE-AND-SANDBOX.md) and [docs/adr/0004-double-view-sqlite-authorizer-sandbox.md](docs/adr/0004-double-view-sqlite-authorizer-sandbox.md).
+- **Sequential product roadmap (`M0`–`M4b` Done → `M4c`..`M5b` → Post-v1)**: [specs/09-WORK-PACKETS.md](specs/09-WORK-PACKETS.md).
+- **Database schema (`v5` live + additive `v6`–`v8`), CoW scopes, Bi-Temporal `Items`, Scoped `Links`, `change_log`, TEMP VIEWs, or sandbox/SQL authorizer**: [specs/02-STORAGE-AND-SANDBOX.md](specs/02-STORAGE-AND-SANDBOX.md) and [docs/adr/0004-double-view-sqlite-authorizer-sandbox.md](docs/adr/0004-double-view-sqlite-authorizer-sandbox.md).
 - **Ingest pipeline, redaction, echo-strip, tokenizer, trust/tool-taint policy, or quarantine**: [specs/03-INGEST-AND-TAINT.md](specs/03-INGEST-AND-TAINT.md).
 - **FTS5 ranking, `cz-embed` 8K/reranker hybrid recall, 1-hop `Links` graph, temporal/adaptive search, `fts5vocab` scope-local IDF, Gate, Zone 1/2 compiler, or Watchlist**: [specs/04-SEARCH-GATE-AND-ZONES.md](specs/04-SEARCH-GATE-AND-ZONES.md) and [docs/adr/0005-two-zone-kv-split-and-session-state.md](docs/adr/0005-two-zone-kv-split-and-session-state.md).
 - **`memory_resume`, per-worktree `Anchors`, advisory `Claims`, traces/`item_utility`/replay, 3-Tier SOTA Reasoning Dreaming (`M4c`), or encrypted sync**: [specs/05-RESUME-AND-SIDECARS.md](specs/05-RESUME-AND-SIDECARS.md).
