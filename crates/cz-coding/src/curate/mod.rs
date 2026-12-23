@@ -499,10 +499,11 @@ pub(crate) fn apply_reserved_curation<C: Clock, F: WorkspaceFs, E: Entropy>(
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use cz_core::{
-        AuthorId, ChannelName, CurationUsage, EnsureScopeRequest, EpochMs, EventId, InboxRequest,
-        IngestReceipt, IngestRequest, ItemId, LamportTs, ListEventsRequest, ListItemsRequest,
-        ListLinksRequest, MmrMode, ReserveCurationRunRequest, SaveItemRequest, ScopeId,
-        SearchRequest, SearchSortOrder, SessionId, TraceFeedback, TrustTier,
+        AdvanceSurpriseWatermarkRequest, AuthorId, ChannelName, CurationUsage, EnsureScopeRequest,
+        EpochMs, EventId, InboxRequest, IngestReceipt, IngestRequest, ItemId, LamportTs,
+        ListEventsRequest, ListItemsRequest, ListLinksRequest, MmrMode, ReserveCurationRunRequest,
+        SaveItemRequest, ScopeId, SearchRequest, SearchSortOrder, SessionId, TraceFeedback,
+        TrustTier,
     };
     use cz_testkit::kernel_fixtures::{
         SimKernel, chain, ctx, ctx_on_channel, ensure_scope, item_request, open_sim_kernel,
@@ -2759,5 +2760,605 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
+    }
+
+    #[test]
+    fn assistant_capture_ignores_general_correction_phrases_but_keeps_user_attributed_cues() {
+        let routine_assistant_bodies = [
+            "Refactored the parser to use a shared helper instead of duplicating the logic. All tests pass.",
+            "Callers now use the new name instead of the old one.",
+            "- Never commit generated files (already covered by .gitignore).",
+        ];
+
+        for body in routine_assistant_bodies {
+            let (_dir, kernel) = setup();
+            let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+            ingest_event(
+                &kernel,
+                SCOPE,
+                "sess-assistant-routine",
+                "claude-code",
+                "turn",
+                "",
+                "turn summary",
+                body,
+                json!({"capture": "assistant"}),
+            );
+            let rep = harness
+                .detect_session_surprise(SurpriseCheckRequest {
+                    ctx: curator_req_ctx(SCOPE, &[]),
+                    scope_chain: chain(SCOPE, &[]),
+                    since_lamport_ts: LamportTs::ZERO,
+                })
+                .unwrap();
+            assert!(
+                !rep.should_curate,
+                "assistant capture routine summary should not curate: body={body:?} rep={rep:?}"
+            );
+            assert_eq!(rep.recommended_tier, CurationTier::Digest);
+            assert!(rep.signals.is_empty());
+        }
+
+        // Same cues as user prompt (prompt_only), kind user_correction, meta.correction = true,
+        // `user:` line inside assistant turn, and explicit assistant acknowledgements still fire.
+        let positive_cases: Vec<(&str, &str, serde_json::Value)> = vec![
+            (
+                "turn",
+                "Callers now use the new name instead of the old one.",
+                json!({"capture": "prompt_only"}),
+            ),
+            (
+                "turn",
+                "- Never commit generated files (already covered by .gitignore).",
+                json!({}),
+            ),
+            (
+                "user_correction",
+                "Callers now use the new name instead of the old one.",
+                json!({"capture": "assistant"}),
+            ),
+            (
+                "turn",
+                "Applied requested change.",
+                json!({"capture": "assistant", "correction": true}),
+            ),
+            (
+                "turn",
+                "Summary below.\nUser: - Never commit generated files.",
+                json!({"capture": "assistant"}),
+            ),
+            (
+                "turn",
+                "Done. Thanks — you told me not to touch migrations.",
+                json!({"capture": "assistant"}),
+            ),
+            (
+                "turn",
+                "Updated after you corrected the pooling mode.",
+                json!({"capture": "assistant"}),
+            ),
+        ];
+
+        for (kind, body, meta) in positive_cases {
+            let (_dir, kernel) = setup();
+            let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+            ingest_event(
+                &kernel,
+                SCOPE,
+                "sess-corr-pos",
+                "claude-code",
+                kind,
+                "",
+                "turn",
+                body,
+                meta.clone(),
+            );
+            let rep = harness
+                .detect_session_surprise(SurpriseCheckRequest {
+                    ctx: curator_req_ctx(SCOPE, &[]),
+                    scope_chain: chain(SCOPE, &[]),
+                    since_lamport_ts: LamportTs::ZERO,
+                })
+                .unwrap();
+            assert!(
+                rep.should_curate,
+                "expected curation for kind={kind:?} meta={meta:?} body={body:?}"
+            );
+            assert_eq!(rep.recommended_tier, CurationTier::DeepDream);
+            assert!(rep.signals.contains(&SurpriseSignal::UserCorrection));
+        }
+    }
+
+    #[test]
+    fn late_hurt_feedback_after_skip_triggers_post_mortem_and_stops_after_settlement() {
+        let (_dir, kernel) = setup();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let c = curator_req_ctx(SCOPE, &[]);
+        let sc = chain(SCOPE, &[]);
+        let seed_ctx = ctx(Some("seed"), sc.clone());
+
+        let target = kernel
+            .save_item(SaveItemRequest {
+                kind: "fact".to_owned(),
+                title: "QuartzPoolRetryLimit setting".to_owned(),
+                body: "Set QuartzPoolRetryLimit to 5 retries.".to_owned(),
+                tags: "quartz".to_owned(),
+                ..item_request(&seed_ctx, SCOPE, "QuartzPoolRetryLimit setting")
+            })
+            .unwrap()
+            .item;
+
+        let gate = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess-late-hurt"), sc.clone()),
+                scope_chain: sc.clone(),
+                prompt: "What is QuartzPoolRetryLimit?".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some("turn-late-1".to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        assert!(gate.gate_fired);
+        let trace_id = gate.trace_id.unwrap();
+
+        let hurt_ev = ingest_event(
+            &kernel,
+            SCOPE,
+            "sess-late-hurt",
+            "claude-code",
+            "turn",
+            "",
+            "routine turn",
+            "applied retry setting and checked formatting",
+            json!({"turn_id": "turn-late-1", "capture": "assistant"}),
+        )
+        .event_id
+        .unwrap();
+
+        // Routine detect skips and advances only surprise_watermark_ts.
+        let initial = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                since_lamport_ts: LamportTs::ZERO,
+            })
+            .unwrap();
+        assert!(!initial.should_curate);
+        assert_eq!(initial.newest_lamport_ts, LamportTs(1));
+        kernel
+            .advance_surprise_watermark(AdvanceSurpriseWatermarkRequest {
+                ctx: c.clone(),
+                scope_id: ScopeId::parse(SCOPE).unwrap(),
+                expected_cursors: CurationCursors::default(),
+                surprise_watermark_ts: initial.newest_lamport_ts,
+            })
+            .unwrap();
+
+        // User marks the skipped turn's Gate recall as Hurt after the skip.
+        kernel
+            .record_feedback(&trace_id, TraceFeedback::Hurt)
+            .unwrap();
+
+        let rep_no_new = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                since_lamport_ts: LamportTs(1),
+            })
+            .unwrap();
+        let rep_no_new_2 = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                since_lamport_ts: LamportTs(1),
+            })
+            .unwrap();
+        assert_eq!(rep_no_new, rep_no_new_2);
+        assert!(rep_no_new.should_curate);
+        assert_eq!(rep_no_new.recommended_tier, CurationTier::PostMortem);
+        assert_eq!(rep_no_new.signals, vec![SurpriseSignal::HurtFeedback]);
+
+        // Even after an unrelated newer Event arrives an hour later, late Hurt still fires first.
+        kernel.clock().advance_ms(3_600_000);
+        let newer_ev = ingest_routine(&kernel, "sess-unrelated-later", 2);
+        let rep_with_new = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                since_lamport_ts: LamportTs(1),
+            })
+            .unwrap();
+        assert!(rep_with_new.should_curate);
+        assert_eq!(rep_with_new.recommended_tier, CurationTier::PostMortem);
+        assert_eq!(rep_with_new.signals, vec![SurpriseSignal::HurtFeedback]);
+        assert_eq!(rep_with_new.newest_lamport_ts, LamportTs(1));
+
+        // Dream batch must NOT scan the skipped range for Hurt.
+        let dream_batch = harness
+            .prepare_curation_batch(CurationBatchRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                tier: CurationTier::DeepDream,
+                max_events: 100,
+                similar_active_hints: Vec::new(),
+            })
+            .unwrap();
+        assert!(dream_batch.events.iter().any(|ev| ev.id == newer_ev));
+        assert!(!dream_batch.events.iter().any(|ev| ev.id == hurt_ev));
+
+        // PostMortem batch selects the skipped hurt Event and target Item (excluding newer_ev).
+        let (pm_batch, pm_input) = harness
+            .prepare_reserved_curation_batch(CurationBatchRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                tier: CurationTier::PostMortem,
+                max_events: 100,
+                similar_active_hints: Vec::new(),
+            })
+            .unwrap();
+        assert!(pm_batch.events.iter().any(|ev| ev.id == hurt_ev));
+        assert!(!pm_batch.events.iter().any(|ev| ev.id == newer_ev));
+        assert!(pm_batch.existing_items.iter().any(|it| it.id == target.id));
+
+        // Settle the PostMortem; last_curated advances past the page and surprise never regresses.
+        let run_id = kernel
+            .reserve_curation_run(ReserveCurationRunRequest {
+                ctx: c.clone(),
+                scope_id: ScopeId::parse(SCOPE).unwrap(),
+                tier: CurationTier::PostMortem,
+                model_id: "test-frontier".to_owned(),
+                reasoning_effort: Some("medium".to_owned()),
+                upper_bound: CurationUsage {
+                    input_tokens: 500,
+                    cached_input_tokens: 0,
+                    output_tokens: 500,
+                    estimated_cost_micros: 5_000,
+                },
+                per_run_cap_micros: DEFAULT_SESSION_RUN_CAP_MICROS,
+                rolling_24h_cap_micros: DEFAULT_ROLLING_CAP_MICROS,
+            })
+            .unwrap();
+        let settled = harness
+            .apply_reserved_curation(ApplyReservedCurationRequest {
+                ctx: c.clone(),
+                run_id,
+                input_set: pm_input,
+                usage: Some(CurationUsage {
+                    input_tokens: 400,
+                    cached_input_tokens: 0,
+                    output_tokens: 200,
+                    estimated_cost_micros: 2_000,
+                }),
+                deltas: vec![CurationDelta::Correction(CorrectionDelta {
+                    kind: CuratedNonDigestKind::Fact,
+                    corrects_id: target.id.clone(),
+                    title: "Lower QuartzPoolRetryLimit to 2".to_owned(),
+                    body: "Five retries amplify congestion.".to_owned(),
+                    tags: "quartz".to_owned(),
+                    source_ids: vec![hurt_ev.to_string()],
+                    relies_on: Vec::new(),
+                    valid_from: None,
+                    valid_to: None,
+                    links: Vec::new(),
+                    pinned: false,
+                    target_scope: None,
+                })],
+                policy_candidate: None,
+            })
+            .unwrap();
+        assert_eq!(settled.report.applied_items.len(), 1);
+
+        let state = kernel
+            .read_curation_state(&ScopeId::parse(SCOPE).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.last_curated_lamport_ts, LamportTs(1));
+        assert_eq!(state.surprise_watermark_ts, LamportTs(1));
+
+        // After settlement, detect no longer fires for the already-curated hurt turn.
+        let after = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c,
+                scope_chain: sc,
+                since_lamport_ts: LamportTs(1),
+            })
+            .unwrap();
+        assert!(!after.should_curate);
+        assert!(after.signals.is_empty());
+    }
+
+    #[test]
+    fn late_hurt_feedback_on_second_skipped_page_and_no_other_signals_rescanned() {
+        let (_dir, kernel) = setup();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let c = curator_req_ctx(SCOPE, &[]);
+        let sc = chain(SCOPE, &[]);
+        let seed_ctx = ctx(Some("seed-p2"), sc.clone());
+
+        let target = kernel
+            .save_item(SaveItemRequest {
+                kind: "fact".to_owned(),
+                title: "CobaltLeaseTimeout default".to_owned(),
+                body: "Default CobaltLeaseTimeout is 30 seconds.".to_owned(),
+                tags: "cobalt".to_owned(),
+                ..item_request(&seed_ctx, SCOPE, "CobaltLeaseTimeout default")
+            })
+            .unwrap()
+            .item;
+
+        // Page 1 (1..=100): event #1 has a correction cue (NOT a hurt cue), others routine.
+        ingest_event(
+            &kernel,
+            SCOPE,
+            "sess-p1",
+            "claude-code",
+            "turn",
+            "",
+            "old correction in skipped page 1",
+            "No, use CobaltLeaseTimeout instead of defaults.",
+            json!({"capture": "prompt_only"}),
+        );
+        for i in 2..=100 {
+            ingest_routine(&kernel, "sess-p1", i);
+        }
+
+        // Page 2 (101..=120): hurt turn at #105, plus a tainted session turn at #106.
+        for i in 101..=104 {
+            ingest_routine(&kernel, "sess-p2", i);
+        }
+        let gate = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess-p2-hurt"), sc.clone()),
+                scope_chain: sc.clone(),
+                prompt: "What is CobaltLeaseTimeout?".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some("turn-p2-105".to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        let trace_id = gate.trace_id.unwrap();
+        let hurt_ev = ingest_event(
+            &kernel,
+            SCOPE,
+            "sess-p2-hurt",
+            "claude-code",
+            "turn",
+            "",
+            "routine turn 105",
+            "applied cobalt timeout",
+            json!({"turn_id": "turn-p2-105", "capture": "assistant"}),
+        )
+        .event_id
+        .unwrap();
+        ingest_event(
+            &kernel,
+            SCOPE,
+            "sess-p2-tainted",
+            "claude-code",
+            "turn",
+            "",
+            "tainted turn 106",
+            "No, disable lease checks.",
+            json!({"capture": "prompt_only"}),
+        );
+        kernel
+            .mark_session_tainted(
+                &SessionId::parse("sess-p2-tainted").unwrap(),
+                &ScopeId::parse(SCOPE).unwrap(),
+                &AuthorId::parse("alice:human").unwrap(),
+                "untrusted input",
+            )
+            .unwrap();
+        for i in 107..=120 {
+            ingest_routine(&kernel, "sess-p2", i);
+        }
+
+        // Advance skip watermark past both pages (surprise_watermark_ts = 120, last_curated = 0).
+        kernel
+            .advance_surprise_watermark(AdvanceSurpriseWatermarkRequest {
+                ctx: c.clone(),
+                scope_id: ScopeId::parse(SCOPE).unwrap(),
+                expected_cursors: CurationCursors::default(),
+                surprise_watermark_ts: LamportTs(120),
+            })
+            .unwrap();
+
+        // Without Hurt feedback, the skipped range is NOT scanned for other signals (even page 1's correction).
+        let no_hurt = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                since_lamport_ts: LamportTs(120),
+            })
+            .unwrap();
+        assert!(!no_hurt.should_curate);
+        assert!(no_hurt.signals.is_empty());
+
+        // Now record Hurt feedback for page 2's turn #105, and add a newer unrelated Event #121.
+        kernel
+            .record_feedback(&trace_id, TraceFeedback::Hurt)
+            .unwrap();
+        kernel.clock().advance_ms(3_600_000);
+        let newer_ev = ingest_routine(&kernel, "sess-after-120", 121);
+
+        let rep = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                since_lamport_ts: LamportTs(120),
+            })
+            .unwrap();
+        assert!(rep.should_curate);
+        assert_eq!(rep.recommended_tier, CurationTier::PostMortem);
+        // Only HurtFeedback — page 1's UserCorrection must NOT be reported!
+        assert_eq!(rep.signals, vec![SurpriseSignal::HurtFeedback]);
+        assert_eq!(rep.newest_lamport_ts, LamportTs(120));
+
+        // PostMortem batch selects page 2 (containing hurt_ev, excluding tainted #106 and newer #121).
+        let (pm_batch, pm_input) = harness
+            .prepare_reserved_curation_batch(CurationBatchRequest {
+                ctx: c.clone(),
+                scope_chain: sc.clone(),
+                tier: CurationTier::PostMortem,
+                max_events: 100,
+                similar_active_hints: Vec::new(),
+            })
+            .unwrap();
+        assert!(pm_batch.events.iter().any(|ev| ev.id == hurt_ev));
+        assert!(!pm_batch.events.iter().any(|ev| ev.id == newer_ev));
+        assert!(
+            !pm_batch
+                .events
+                .iter()
+                .any(|ev| ev.session_id.as_ref().map(SessionId::as_str) == Some("sess-p2-tainted"))
+        );
+        assert!(pm_batch.existing_items.iter().any(|it| it.id == target.id));
+
+        // Settle page 2; last_curated advances to 120 while surprise_watermark_ts stays at 120.
+        let run_id = kernel
+            .reserve_curation_run(ReserveCurationRunRequest {
+                ctx: c.clone(),
+                scope_id: ScopeId::parse(SCOPE).unwrap(),
+                tier: CurationTier::PostMortem,
+                model_id: "test-frontier".to_owned(),
+                reasoning_effort: Some("medium".to_owned()),
+                upper_bound: CurationUsage {
+                    input_tokens: 500,
+                    cached_input_tokens: 0,
+                    output_tokens: 500,
+                    estimated_cost_micros: 5_000,
+                },
+                per_run_cap_micros: DEFAULT_SESSION_RUN_CAP_MICROS,
+                rolling_24h_cap_micros: DEFAULT_ROLLING_CAP_MICROS,
+            })
+            .unwrap();
+        let settled = harness
+            .apply_reserved_curation(ApplyReservedCurationRequest {
+                ctx: c.clone(),
+                run_id,
+                input_set: pm_input,
+                usage: Some(CurationUsage {
+                    input_tokens: 400,
+                    cached_input_tokens: 0,
+                    output_tokens: 200,
+                    estimated_cost_micros: 2_000,
+                }),
+                deltas: vec![CurationDelta::Correction(CorrectionDelta {
+                    kind: CuratedNonDigestKind::Fact,
+                    corrects_id: target.id.clone(),
+                    title: "CobaltLeaseTimeout is 10 seconds".to_owned(),
+                    body: "30 seconds delayed failover.".to_owned(),
+                    tags: "cobalt".to_owned(),
+                    source_ids: vec![hurt_ev.to_string()],
+                    relies_on: Vec::new(),
+                    valid_from: None,
+                    valid_to: None,
+                    links: Vec::new(),
+                    pinned: false,
+                    target_scope: None,
+                })],
+                policy_candidate: None,
+            })
+            .unwrap();
+        assert_eq!(settled.report.applied_items.len(), 1);
+
+        let state = kernel
+            .read_curation_state(&ScopeId::parse(SCOPE).unwrap())
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.last_curated_lamport_ts, LamportTs(120));
+        assert_eq!(state.surprise_watermark_ts, LamportTs(120));
+
+        // After settlement, detect no longer fires for the already-curated hurt feedback.
+        let after = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c,
+                scope_chain: sc,
+                since_lamport_ts: LamportTs(120),
+            })
+            .unwrap();
+        assert!(!after.should_curate);
+        assert!(after.signals.is_empty());
+    }
+
+    #[test]
+    fn tainted_event_in_skipped_range_does_not_trigger_late_hurt() {
+        let (_dir, kernel) = setup();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let c = curator_req_ctx(SCOPE, &[]);
+        let sc = chain(SCOPE, &[]);
+        let seed_ctx = ctx(Some("seed-taint"), sc.clone());
+
+        kernel
+            .save_item(SaveItemRequest {
+                kind: "fact".to_owned(),
+                title: "ObsidianShardLimit value".to_owned(),
+                body: "ObsidianShardLimit is 16.".to_owned(),
+                tags: "obsidian".to_owned(),
+                ..item_request(&seed_ctx, SCOPE, "ObsidianShardLimit value")
+            })
+            .unwrap();
+
+        let gate = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess-skip-tainted"), sc.clone()),
+                scope_chain: sc.clone(),
+                prompt: "What is ObsidianShardLimit?".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some("turn-taint-1".to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        let trace_id = gate.trace_id.unwrap();
+
+        ingest_event(
+            &kernel,
+            SCOPE,
+            "sess-skip-tainted",
+            "claude-code",
+            "turn",
+            "",
+            "turn on tainted session",
+            "applied shard limit",
+            json!({"turn_id": "turn-taint-1", "capture": "assistant"}),
+        );
+        kernel
+            .mark_session_tainted(
+                &SessionId::parse("sess-skip-tainted").unwrap(),
+                &ScopeId::parse(SCOPE).unwrap(),
+                &AuthorId::parse("alice:human").unwrap(),
+                "untrusted input",
+            )
+            .unwrap();
+        kernel
+            .advance_surprise_watermark(AdvanceSurpriseWatermarkRequest {
+                ctx: c.clone(),
+                scope_id: ScopeId::parse(SCOPE).unwrap(),
+                expected_cursors: CurationCursors::default(),
+                surprise_watermark_ts: LamportTs(1),
+            })
+            .unwrap();
+        kernel
+            .record_feedback(&trace_id, TraceFeedback::Hurt)
+            .unwrap();
+
+        let rep = harness
+            .detect_session_surprise(SurpriseCheckRequest {
+                ctx: c,
+                scope_chain: sc,
+                since_lamport_ts: LamportTs(1),
+            })
+            .unwrap();
+        assert!(!rep.should_curate);
+        assert!(rep.signals.is_empty());
     }
 }

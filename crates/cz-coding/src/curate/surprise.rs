@@ -71,6 +71,14 @@ pub struct SurpriseReport {
     pub newest_lamport_ts: LamportTs,
 }
 
+/// Skipped-but-uncurated Lamport window `(last_curated_lamport_ts, upper_lamport_ts]` checked
+/// strictly for late `Hurt` feedback (`D10`, `D11`, `CUR-04`).
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct SkippedHurtWindow {
+    pub last_curated_lamport_ts: LamportTs,
+    pub upper_lamport_ts: LamportTs,
+}
+
 /// Selection policy shared by `detect_session_surprise`, `prepare_curation_batch`, and reserved runs.
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum SliceSelectionMode {
@@ -83,6 +91,7 @@ pub(crate) enum SliceSelectionMode {
         fallback_curated_ts: Option<LamportTs>,
         last_curated_at: Option<EpochMs>,
         allow_routine_fallback: bool,
+        skipped_hurt_window: Option<SkippedHurtWindow>,
     },
 }
 
@@ -107,12 +116,23 @@ pub(crate) fn detect_session_surprise<C: Clock, F: WorkspaceFs, E: Entropy>(
     req: SurpriseCheckRequest,
 ) -> Result<SurpriseReport, KernelError> {
     kernel.resolve_scope_chain(&req.ctx, &req.scope_chain)?;
-    let last_curated_at = kernel
-        .read_curation_state(&req.scope_chain.primary)?
-        .and_then(|state| {
-            (state.last_curated_lamport_ts <= req.since_lamport_ts)
-                .then_some(state.last_curated_at)
-                .flatten()
+    let state = kernel.read_curation_state(&req.scope_chain.primary)?;
+    let last_curated_lamport_ts = state
+        .as_ref()
+        .map_or(LamportTs::ZERO, |s| s.last_curated_lamport_ts);
+    let surprise_watermark_ts = state
+        .as_ref()
+        .map_or(LamportTs::ZERO, |s| s.surprise_watermark_ts);
+    let last_curated_at = state.as_ref().and_then(|s| {
+        (s.last_curated_lamport_ts <= req.since_lamport_ts)
+            .then_some(s.last_curated_at)
+            .flatten()
+    });
+    let skipped_upper = surprise_watermark_ts.min(req.since_lamport_ts);
+    let skipped_hurt_window =
+        (skipped_upper > last_curated_lamport_ts).then_some(SkippedHurtWindow {
+            last_curated_lamport_ts,
+            upper_lamport_ts: skipped_upper,
         });
     let selected = select_session_slice(
         kernel,
@@ -123,6 +143,7 @@ pub(crate) fn detect_session_surprise<C: Clock, F: WorkspaceFs, E: Entropy>(
             fallback_curated_ts: None,
             last_curated_at,
             allow_routine_fallback: false,
+            skipped_hurt_window,
         },
         MAX_SESSION_EVENTS,
     )?;
@@ -173,10 +194,26 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
             fallback_curated_ts,
             last_curated_at,
             allow_routine_fallback,
+            skipped_hurt_window,
         } => {
             let visible_items = collect_all_visible_items(kernel, ctx, scope_chain)?;
             let known_item_tokens = build_known_item_tokens(&visible_items);
             let hurt_traces = load_primary_hurt_traces(kernel, scope_chain)?;
+
+            if let Some(window) = skipped_hurt_window
+                && let Some(hurt_slice) = scan_skipped_hurt_slice(
+                    kernel,
+                    ctx,
+                    scope_chain,
+                    window,
+                    last_curated_at,
+                    &visible_items,
+                    &hurt_traces,
+                    limit,
+                )?
+            {
+                return Ok(hurt_slice);
+            }
 
             let first_page = kernel.list_curation_events(CurationEventsRequest {
                 ctx: ctx.clone(),
@@ -340,6 +377,102 @@ pub(crate) fn select_session_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
                     .then_some(last_seen_ts),
             })
         }
+    }
+}
+
+/// Scan previously skipped but still uncurated Events `(last_curated_lamport_ts, upper_lamport_ts]`
+/// strictly for `Hurt` feedback matches under `D11` rules before considering newer Events (`D10`).
+///
+/// Feedback on already curated Events (`lamport_ts <= last_curated_lamport_ts`) is not
+/// post-mortemed (`CUR-01`) and only counts toward the `hurt >= 2` review.
+#[allow(clippy::too_many_arguments)]
+fn scan_skipped_hurt_slice<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    window: SkippedHurtWindow,
+    last_curated_at: Option<EpochMs>,
+    visible_items: &BTreeMap<ItemId, ItemRecord>,
+    hurt_traces: &[TraceRecord],
+    limit: usize,
+) -> Result<Option<SelectedSessionSlice>, KernelError> {
+    if hurt_traces.is_empty() || window.upper_lamport_ts <= window.last_curated_lamport_ts {
+        return Ok(None);
+    }
+
+    let mut cursor = window.last_curated_lamport_ts;
+    let mut prev_slice_max_ms: Option<i64> = None;
+
+    loop {
+        let mut page = kernel.list_curation_events(CurationEventsRequest {
+            ctx: ctx.clone(),
+            scope_chain: scope_chain.clone(),
+            since_lamport_ts: cursor,
+            limit,
+        })?;
+        page.retain(|ev| ev.lamport_ts <= window.upper_lamport_ts);
+        if page.is_empty() {
+            return Ok(None);
+        }
+
+        let page_last_ts = page.last().map_or(cursor, |ev| ev.lamport_ts);
+        let next_slice_min_ms = if page_last_ts < window.upper_lamport_ts && page.len() == limit {
+            kernel
+                .list_curation_events(CurationEventsRequest {
+                    ctx: ctx.clone(),
+                    scope_chain: scope_chain.clone(),
+                    since_lamport_ts: page_last_ts,
+                    limit: 1,
+                })?
+                .into_iter()
+                .find(|ev| ev.lamport_ts <= window.upper_lamport_ts)
+                .map(|ev| ev.event_time.0.min(ev.ingested_at.0))
+        } else {
+            None
+        };
+
+        let (hurt_fired, hurt_targets) = match_hurt_feedback(
+            kernel,
+            scope_chain,
+            &page,
+            visible_items,
+            hurt_traces,
+            HurtWindow {
+                since_lamport_ts: cursor,
+                last_curated_at,
+                prev_slice_max_ms,
+                next_slice_min_ms,
+            },
+        )?;
+
+        if hurt_fired {
+            let mut signals = BTreeSet::new();
+            signals.insert(SurpriseSignal::HurtFeedback);
+            let score = compute_surprise_score(page.len(), 0, &signals);
+            return Ok(Some(SelectedSessionSlice {
+                since_lamport_ts: cursor,
+                events: page,
+                hurt_targets,
+                report: SurpriseReport {
+                    should_curate: true,
+                    recommended_tier: CurationTier::PostMortem,
+                    score,
+                    signals: vec![SurpriseSignal::HurtFeedback],
+                    newest_lamport_ts: page_last_ts,
+                },
+                skipped_routine_watermark: None,
+            }));
+        }
+
+        if next_slice_min_ms.is_none() || page_last_ts <= cursor {
+            return Ok(None);
+        }
+        prev_slice_max_ms = page
+            .iter()
+            .map(|ev| ev.event_time.0.max(ev.ingested_at.0))
+            .max()
+            .or(prev_slice_max_ms);
+        cursor = page_last_ts;
     }
 }
 
@@ -1087,6 +1220,32 @@ fn has_user_correction_cue(ev: &EventRecord) -> bool {
         return true;
     }
     let hay = format!("{}\n{}", ev.title, ev.body).to_ascii_lowercase();
+    if ev.meta.get("capture").and_then(Value::as_str) == Some("assistant") {
+        // Hook and catch-up turns store assistant text under `meta.capture = "assistant"`.
+        // Ignore general phrases there so routine summaries cannot trigger paid DeepDream;
+        // accept only explicit acknowledgements of a user correction or `user:`-attributed lines.
+        const ASSISTANT_ACK_PHRASES: &[&str] = &[
+            "you corrected",
+            "you told me not to",
+            "you asked me not to",
+            "per your correction",
+            "as you corrected",
+            "thanks for the correction",
+        ];
+        if ASSISTANT_ACK_PHRASES.iter().any(|p| hay.contains(p)) {
+            return true;
+        }
+        return hay.lines().any(|line| {
+            let trimmed = line.trim().trim_start_matches(['-', '*', '>']).trim();
+            trimmed
+                .strip_prefix("user:")
+                .is_some_and(|rest| text_has_correction_cue(rest.trim()))
+        });
+    }
+    text_has_correction_cue(&hay)
+}
+
+fn text_has_correction_cue(hay: &str) -> bool {
     const PHRASES: &[&str] = &[
         "no, use ",
         "no, don't",

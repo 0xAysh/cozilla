@@ -733,7 +733,11 @@ fn latest_slice_event(
 ) -> Result<LamportTs, KernelError> {
     let cursors = application.expected_cursors;
     let start = application.since_lamport_ts;
-    if start != cursors.last_curated_lamport_ts
+    let in_skipped_window = tier == CurationTier::PostMortem
+        && start >= cursors.last_curated_lamport_ts
+        && start <= cursors.surprise_watermark_ts;
+    if !in_skipped_window
+        && start != cursors.last_curated_lamport_ts
         && (tier == CurationTier::Digest
             || start
                 != cursors

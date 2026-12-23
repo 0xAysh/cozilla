@@ -20,7 +20,8 @@ use super::rem::{
     RemProvenanceContext, build_rem_provenance_context, verify_rem_delta_provenance_and_cycles,
 };
 use super::surprise::{
-    SelectedSessionSlice, SliceSelectionMode, collect_all_visible_items, select_session_slice,
+    SelectedSessionSlice, SkippedHurtWindow, SliceSelectionMode, collect_all_visible_items,
+    select_session_slice,
 };
 use super::{
     CurationInputSet, MAX_REM_DELTAS, MAX_REM_ITEMS, MAX_SEMANTIC_SIMILAR_HINTS,
@@ -665,6 +666,12 @@ pub(crate) fn prepare_session_batch_plan<C: Clock, F: WorkspaceFs, E: Entropy>(
             fallback_curated_ts: Some(cursors.last_curated_lamport_ts),
             last_curated_at,
             allow_routine_fallback: true,
+            skipped_hurt_window: (req.tier == CurationTier::PostMortem
+                && cursors.surprise_watermark_ts > cursors.last_curated_lamport_ts)
+                .then_some(SkippedHurtWindow {
+                    last_curated_lamport_ts: cursors.last_curated_lamport_ts,
+                    upper_lamport_ts: cursors.surprise_watermark_ts,
+                }),
         },
         CurationTier::RemSynthesis => unreachable!(),
     };
