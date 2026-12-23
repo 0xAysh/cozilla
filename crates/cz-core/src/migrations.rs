@@ -358,12 +358,25 @@ fn snapshot_before_migration<E: Entropy>(
         )));
     }
 
+    // Check the final path component here: SQLITE_OPEN_NOFOLLOW also rejects linked directories.
+    match ensure_backup_target_safe(&temp_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            remove_file_best_effort(&temp_path);
+            return Err(KernelError::Storage(format!(
+                "failed to verify pre-migration backup {}: temporary file is missing",
+                backup_path.display()
+            )));
+        }
+        Err(err) => {
+            remove_file_best_effort(&temp_path);
+            return Err(err);
+        }
+    }
+
     // Confirm a concurrent opener did not finish migrating right before VACUUM INTO ran.
-    let snap_ver = Connection::open_with_flags(
-        &temp_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .and_then(|snap| snap.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
+    let snap_ver = Connection::open_with_flags(&temp_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|snap| snap.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
     match snap_ver {
         Ok(ver) if ver == from_version => publish_migration_backup(&temp_path, &backup_path),
         Ok(_) => {

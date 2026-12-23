@@ -1163,3 +1163,39 @@ fn failed_v5_to_v6_migration_rolls_back_every_new_object() {
     assert!(!schema_shape(&path).contains_key("table:curation_state"));
     assert_eq!(table_rows(&path, &[]), rows_before);
 }
+
+#[cfg(unix)]
+#[test]
+fn v5_store_upgrades_through_a_linked_directory() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    let linked = dir.path().join("linked");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &linked).unwrap();
+    let path = real.join("store.db");
+    populated_v5_store(&path);
+    let before = table_rows(&path, &[]);
+
+    drop(open_kernel(&linked.join("store.db")));
+    assert_eq!(user_version(&path), 6);
+    assert_eq!(table_rows(&path, &CURATION_TABLES), before);
+
+    let backup = real.join("store.db.v5.bak");
+    let metadata = fs::symlink_metadata(&backup).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(user_version(&backup), 5);
+    assert_eq!(table_rows(&backup, &[]), before);
+    for entry in fs::read_dir(real).unwrap() {
+        assert!(
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        );
+    }
+}
