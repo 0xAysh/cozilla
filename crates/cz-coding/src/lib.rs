@@ -19,15 +19,20 @@ mod zones;
 
 pub use curate::{
     ApplyCurationRequest, ApplyReservedCurationRequest, CanonicalStateDelta, CanonicalStateKind,
-    CorrectionDelta, CuratedNonDigestKind, CurationBatch, CurationBatchRequest, CurationDelta,
-    CurationInputSet, CurationPrices, CurationProposal, CurationReport, DEFAULT_REM_RUN_CAP_MICROS,
-    DEFAULT_ROLLING_CAP_MICROS, DEFAULT_SESSION_RUN_CAP_MICROS, MAX_REM_DELTAS, MAX_REM_ITEMS,
-    MAX_SEMANTIC_SIMILAR_HINTS, MAX_SESSION_DELTAS, MAX_SESSION_EVENTS, MIN_SIMILAR_HINT_SCORE,
-    ProceduralDelta, ProceduralKind, ProposedLink, RemPlaybookMergeDelta, RemStateMergeDelta,
-    RemSynthesisRequest, ReservedCurationReport, SessionDigestDelta, SimilarItemHint,
-    SurpriseCheckRequest, SurpriseReport, SurpriseSignal, budget_micros, curator_context,
-    default_reasoning_effort, default_run_cap_micros, default_tier_token_headroom,
-    effective_run_cap_micros, loopback_zero_usage, parse_curation_proposal,
+    CorrectionDelta, CrossScopePromotionCandidate, CrossScopePromotionReport,
+    CrossScopePromotionRequest, CuratedNonDigestKind, CurationBatch, CurationBatchRequest,
+    CurationDelta, CurationInputSet, CurationPrices, CurationProposal, CurationReport,
+    DEFAULT_HURT_REVIEW_THRESHOLD, DEFAULT_PIN_MIN_USEFUL, DEFAULT_REM_RUN_CAP_MICROS,
+    DEFAULT_ROLLING_CAP_MICROS, DEFAULT_SESSION_RUN_CAP_MICROS, HurtReviewCandidate,
+    LEARNINGS_GLOBAL_SCOPE, MAX_REM_DELTAS, MAX_REM_ITEMS, MAX_SCOPE_CHAIN_LEN,
+    MAX_SEMANTIC_SIMILAR_HINTS, MAX_SESSION_DELTAS, MAX_SESSION_EVENTS, MIN_PROMOTION_ROOTS,
+    MIN_SIMILAR_HINT_SCORE, OutcomeReviewConfig, OutcomeReviewPlan, OutcomeReviewReport,
+    OutcomeReviewRequest, PinCandidate, ProceduralDelta, ProceduralKind, ProposedLink,
+    RemPlaybookMergeDelta, RemStateMergeDelta, RemSynthesisRequest, ReservedCurationReport,
+    SessionDigestDelta, SimilarItemHint, SurpriseCheckRequest, SurpriseReport, SurpriseSignal,
+    budget_micros, curator_context, default_reasoning_effort, default_run_cap_micros,
+    default_tier_token_headroom, effective_run_cap_micros, loopback_zero_usage,
+    parse_curation_proposal,
 };
 pub use harness::CodingHarness;
 pub use policy::{

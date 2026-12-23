@@ -6,6 +6,7 @@
 //! approval tokens.
 
 pub mod budget;
+pub mod promote;
 pub mod rem;
 pub mod strata;
 pub mod surprise;
@@ -28,6 +29,12 @@ pub use self::budget::{
     DEFAULT_SESSION_RUN_CAP_MICROS, budget_micros, default_reasoning_effort,
     default_run_cap_micros, default_tier_token_headroom, effective_run_cap_micros,
     loopback_zero_usage,
+};
+pub use self::promote::{
+    CrossScopePromotionCandidate, CrossScopePromotionReport, CrossScopePromotionRequest,
+    DEFAULT_HURT_REVIEW_THRESHOLD, DEFAULT_PIN_MIN_USEFUL, HurtReviewCandidate,
+    LEARNINGS_GLOBAL_SCOPE, MAX_SCOPE_CHAIN_LEN, MIN_PROMOTION_ROOTS, OutcomeReviewConfig,
+    OutcomeReviewPlan, OutcomeReviewReport, OutcomeReviewRequest, PinCandidate,
 };
 pub use self::rem::RemSynthesisRequest;
 pub use self::strata::{
