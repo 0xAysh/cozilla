@@ -23,7 +23,12 @@ pub use context::{
     ForgetMode, HumanApproval, RequestContext, ScopeChainRequest, TombstoneTarget, TrustTier,
     UnboundSessionPolicy,
 };
-pub use curation::{CurationBudgetSummary, CurationState, CurationTier, RecordCurationRunRequest};
+pub use curation::{
+    AdvanceSurpriseWatermarkRequest, CurationApplication, CurationBudgetSummary,
+    CurationCommitReceipt, CurationCursors, CurationEventsRequest, CurationItemsRequest,
+    CurationLink, CurationRunId, CurationSave, CurationSettlement, CurationState, CurationTier,
+    CurationUsage, RecordCurationRunRequest, ReserveCurationRunRequest, SettleCurationRunRequest,
+};
 pub use ids::{
     AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, LinkId, ResourceKey,
     ScopeId, SessionId, Sha256Hex, TokenCount, TraceId, WorkspaceRoot,

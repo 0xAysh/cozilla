@@ -85,4 +85,9 @@ pub use types::{
     ListItemsRequest, ScopeStats, ScopeStatsReport,
 };
 // Continual-learning curation state and cost ledger (`M4c`, `CON-06a`, `CUR-02`..`CUR-04`).
-pub use types::{CurationBudgetSummary, CurationState, CurationTier, RecordCurationRunRequest};
+pub use types::{
+    AdvanceSurpriseWatermarkRequest, CurationApplication, CurationBudgetSummary,
+    CurationCommitReceipt, CurationCursors, CurationEventsRequest, CurationItemsRequest,
+    CurationLink, CurationRunId, CurationSave, CurationSettlement, CurationState, CurationTier,
+    CurationUsage, RecordCurationRunRequest, ReserveCurationRunRequest, SettleCurationRunRequest,
+};

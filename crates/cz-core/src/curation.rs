@@ -1,17 +1,32 @@
-//! Continual-learning watermarks and cost ledger (`CON-06a`, `CUR-02`..`CUR-04`, `M4c`).
-//!
-//! The Kernel only stores cursors and spend; it never calls an LLM. Callers read the rolling
-//! spend with `curation_spend_since` to fail closed before any paid call, then log the run here.
+//! Scoped curation reads, watermarks, and the durable cost ledger (CON-06a, CUR-01..CUR-04).
 
-use rusqlite::{Connection, OptionalExtension, Transaction, params};
+use std::collections::{BTreeMap, BTreeSet};
 
-use crate::error::KernelError;
-use crate::kernel::Kernel;
-use crate::seams::{Clock, Entropy, WorkspaceFs};
-use crate::types::{
-    CurationBudgetSummary, CurationState, CurationTier, EpochMs, LamportTs,
-    RecordCurationRunRequest, RequestContext, ScopeId, ScopeRecord, encode_ulid,
+use rusqlite::{
+    Connection, OptionalExtension, Statement, Transaction, TransactionBehavior, params,
 };
+
+use crate::diff::{row_to_event_record, row_to_item_record, scoped_events_sql};
+use crate::error::KernelError;
+use crate::items::{prepare_item, save_item_in_tx};
+use crate::kernel::Kernel;
+use crate::links::validate_links;
+use crate::sandbox::{SandboxedReadHandle, TrustedSql, WriterVisibility};
+use crate::scopes::{resolve_and_validate_narrowing, validate_scope_in_binding};
+use crate::seams::{Clock, Entropy, WorkspaceFs};
+use crate::sessions::is_session_tainted_in_tx;
+use crate::types::{
+    AdvanceSurpriseWatermarkRequest, CurationApplication, CurationBudgetSummary,
+    CurationCommitReceipt, CurationCursors, CurationEventsRequest, CurationItemsRequest,
+    CurationRunId, CurationSettlement, CurationState, CurationTier, CurationUsage, EpochMs,
+    EventRecord, ItemRecord, ItemStatus, LamportTs, LinkInput, RecordCurationRunRequest,
+    RequestContext, ReserveCurationRunRequest, ScopeId, ScopeRecord, SessionId,
+    SettleCurationRunRequest, TrustTier, UpsertLinksRequest, encode_ulid,
+};
+
+const MAX_EVENTS: usize = 100;
+const MAX_ITEMS: usize = 200;
+const ROLLING_WINDOW_MS: i64 = 24 * 60 * 60 * 1_000;
 
 fn to_i64(value: u64, field: &str) -> Result<i64, KernelError> {
     i64::try_from(value)
@@ -60,32 +75,15 @@ fn read_state(conn: &Connection, scope_id: &ScopeId) -> Result<Option<CurationSt
     .transpose()
 }
 
-/// Append one ledger row and fold its cursors into `curation_state` inside `tx`.
-fn record_run_in_tx(
+fn advance_state(
     tx: &Transaction<'_>,
-    req: &RecordCurationRunRequest,
+    scope: &ScopeId,
+    tier: CurationTier,
+    curated: LamportTs,
+    surprise: LamportTs,
     now_ms: EpochMs,
-    ledger_id: &str,
 ) -> Result<(), KernelError> {
-    if req.model_id.trim().is_empty() {
-        return Err(KernelError::InvalidInput(
-            "curation run model_id must not be empty".to_owned(),
-        ));
-    }
-    let curated = to_i64(req.last_curated_lamport_ts.0, "last_curated_lamport_ts")?;
-    let surprise = to_i64(req.surprise_watermark_ts.0, "surprise_watermark_ts")?;
-    let input = to_i64(req.input_tokens, "input_tokens")?;
-    let cached = to_i64(req.cached_input_tokens, "cached_input_tokens")?;
-    let output = to_i64(req.output_tokens, "output_tokens")?;
-    let cost = to_i64(req.estimated_cost_micros, "estimated_cost_micros")?;
-    if !scope_exists(tx, &req.scope_id)? {
-        return Err(KernelError::ScopeNotFound(format!(
-            "scope '{}' does not exist",
-            req.scope_id
-        )));
-    }
-
-    let prior = read_state(tx, &req.scope_id)?;
+    let prior = read_state(tx, scope)?;
     let (prior_curated, prior_curated_at, prior_rem_at, prior_surprise) =
         prior.map_or((0, None, None, 0), |s| {
             (
@@ -96,15 +94,15 @@ fn record_run_in_tx(
             )
         });
     // Watermarks only move forward; `last_curated_at` follows the curated cursor.
-    let new_curated = curated.max(to_i64(prior_curated, "last_curated_lamport_ts")?);
-    let curated_advanced = req.last_curated_lamport_ts.0 > prior_curated;
+    let new_curated = to_i64(curated.0.max(prior_curated), "last_curated_lamport_ts")?;
+    let curated_advanced = curated.0 > prior_curated;
     let new_curated_at = if curated_advanced {
         Some(now_ms)
     } else {
         prior_curated_at
     };
-    let new_surprise = surprise.max(to_i64(prior_surprise, "surprise_watermark_ts")?);
-    let new_rem_at = if req.tier == CurationTier::RemSynthesis {
+    let new_surprise = to_i64(surprise.0.max(prior_surprise), "surprise_watermark_ts")?;
+    let new_rem_at = if tier == CurationTier::RemSynthesis {
         Some(now_ms)
     } else {
         prior_rem_at
@@ -121,7 +119,7 @@ fn record_run_in_tx(
            surprise_watermark_ts = excluded.surprise_watermark_ts,
            updated_at = excluded.updated_at",
         params![
-            req.scope_id.as_str(),
+            scope.as_str(),
             new_curated,
             new_curated_at.map(|t| t.0),
             new_rem_at.map(|t| t.0),
@@ -129,36 +127,172 @@ fn record_run_in_tx(
             now_ms.0
         ],
     )?;
-    tx.execute(
-        "INSERT INTO curation_budget_log(
-           id, scope_id, tier, model_id, reasoning_effort, input_tokens, cached_input_tokens,
-           output_tokens, estimated_cost_micros, deltas_applied, created_at)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-        params![
-            ledger_id,
-            req.scope_id.as_str(),
-            req.tier.as_db_str(),
-            req.model_id,
-            req.reasoning_effort,
-            input,
-            cached,
-            output,
-            cost,
-            i64::from(req.deltas_applied),
-            now_ms.0
-        ],
-    )?;
     Ok(())
 }
 
-fn summarize_run(req: &RecordCurationRunRequest) -> CurationBudgetSummary {
-    CurationBudgetSummary {
-        run_count: 1,
-        total_input_tokens: req.input_tokens,
-        total_cached_input_tokens: req.cached_input_tokens,
-        total_output_tokens: req.output_tokens,
-        total_cost_micros: req.estimated_cost_micros,
+fn verify_cursors(
+    tx: &Transaction<'_>,
+    scope: &ScopeId,
+    expected: CurationCursors,
+) -> Result<(), KernelError> {
+    let current = read_state(tx, scope)?
+        .as_ref()
+        .map(CurationCursors::from)
+        .unwrap_or_default();
+    if current != expected {
+        return Err(KernelError::Conflict(
+            "curation cursors changed since planning".to_owned(),
+        ));
     }
+    Ok(())
+}
+
+fn new_ledger_key(now_ms: EpochMs, entropy: &dyn Entropy) -> String {
+    let mut payload = [0; 10];
+    entropy.fill(&mut payload);
+    encode_ulid(now_ms, payload)
+}
+
+// Disjoint namespaces in the fixed v6 ID column. Renaming a pending row records settlement
+// even when both the estimate and the actual cost are zero and no deltas applied.
+impl CurationRunId {
+    fn row_id(&self, pending: bool) -> String {
+        let prefix = if pending { "cp" } else { "cr" };
+        format!("{prefix}_{}", self.0)
+    }
+}
+
+type StoredUsage = (i64, i64, i64, i64);
+
+fn stored_usage(usage: CurationUsage) -> Result<StoredUsage, KernelError> {
+    if usage.cached_input_tokens > usage.input_tokens {
+        return Err(KernelError::InvalidInput(
+            "cached tokens exceed input tokens".to_owned(),
+        ));
+    }
+    Ok((
+        to_i64(usage.input_tokens, "input_tokens")?,
+        to_i64(usage.cached_input_tokens, "cached_input_tokens")?,
+        to_i64(usage.output_tokens, "output_tokens")?,
+        to_i64(usage.estimated_cost_micros, "estimated_cost_micros")?,
+    ))
+}
+
+fn usage_summary(
+    (input, cached, output, cost): StoredUsage,
+) -> Result<CurationBudgetSummary, KernelError> {
+    Ok(CurationBudgetSummary {
+        run_count: 1,
+        total_input_tokens: to_u64(input, "input_tokens")?,
+        total_cached_input_tokens: to_u64(cached, "cached_input_tokens")?,
+        total_output_tokens: to_u64(output, "output_tokens")?,
+        total_cost_micros: to_u64(cost, "estimated_cost_micros")?,
+    })
+}
+
+struct LedgerRun<'a> {
+    scope: &'a ScopeId,
+    tier: CurationTier,
+    model_id: &'a str,
+    reasoning_effort: Option<&'a str>,
+}
+
+impl LedgerRun<'_> {
+    fn insert(
+        &self,
+        tx: &Transaction<'_>,
+        id: &str,
+        (input, cached, output, cost): StoredUsage,
+        deltas: u32,
+        now_ms: EpochMs,
+    ) -> Result<(), KernelError> {
+        if self.model_id.trim().is_empty() {
+            return Err(KernelError::InvalidInput(
+                "curation run model_id must not be empty".to_owned(),
+            ));
+        }
+        tx.execute(
+            "INSERT INTO curation_budget_log(
+               id, scope_id, tier, model_id, reasoning_effort, input_tokens, cached_input_tokens,
+               output_tokens, estimated_cost_micros, deltas_applied, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            params![
+                id,
+                self.scope.as_str(),
+                self.tier.as_db_str(),
+                self.model_id,
+                self.reasoning_effort,
+                input,
+                cached,
+                output,
+                cost,
+                i64::from(deltas),
+                now_ms.0
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+struct Reservation {
+    pending: bool,
+    scope: ScopeId,
+    tier: CurationTier,
+    upper_bound: StoredUsage,
+}
+
+fn find_reservation(
+    tx: &Transaction<'_>,
+    run_id: &CurationRunId,
+    ctx: &RequestContext,
+) -> Result<Reservation, KernelError> {
+    let pending_id = run_id.row_id(true);
+    let reservation = tx
+        .query_row(
+            "SELECT id, scope_id, tier, input_tokens, cached_input_tokens, output_tokens,
+                    estimated_cost_micros FROM curation_budget_log WHERE id IN (?1, ?2)",
+            params![pending_id, run_id.row_id(false)],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    (r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?),
+                ))
+            },
+        )
+        .optional()?
+        .ok_or_else(|| KernelError::InvalidInput("unknown curation receipt".to_owned()))?;
+    let (id, scope, tier, upper_bound) = reservation;
+    let scope = ScopeId::parse(scope)?;
+    validate_scope_in_binding(tx, &scope, ctx.binding())?;
+    Ok(Reservation {
+        pending: id == pending_id,
+        scope,
+        tier: CurationTier::parse_db(&tier)?,
+        upper_bound,
+    })
+}
+
+fn check_rolling_cap(
+    tx: &Transaction<'_>,
+    now_ms: EpochMs,
+    mut remaining: i64,
+) -> Result<(), KernelError> {
+    let mut stmt =
+        tx.prepare("SELECT estimated_cost_micros FROM curation_budget_log WHERE created_at >= ?1")?;
+    let costs = stmt.query_map([now_ms.0.saturating_sub(ROLLING_WINDOW_MS)], |row| {
+        row.get::<_, i64>(0)
+    })?;
+    for cost in costs {
+        remaining -= cost?;
+        if remaining < 0 {
+            return Err(KernelError::BudgetExceeded(
+                "rolling curation cost cap exceeded".to_owned(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
@@ -197,15 +331,39 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         &self,
         req: RecordCurationRunRequest,
     ) -> Result<CurationBudgetSummary, KernelError> {
+        let usage = stored_usage(CurationUsage {
+            input_tokens: req.input_tokens,
+            cached_input_tokens: req.cached_input_tokens,
+            output_tokens: req.output_tokens,
+            estimated_cost_micros: req.estimated_cost_micros,
+        })?;
         let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        if !scope_exists(&tx, &req.scope_id)? {
+            return Err(KernelError::ScopeNotFound(format!(
+                "scope '{}' does not exist",
+                req.scope_id
+            )));
+        }
         let now_ms = self.clock().now_ms();
-        let mut payload = [0u8; 10];
-        self.entropy().fill(&mut payload);
-        let ledger_id = format!("cb_{}", encode_ulid(now_ms, payload));
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        record_run_in_tx(&tx, &req, now_ms, &ledger_id)?;
+        let ledger_id = format!("cb_{}", new_ledger_key(now_ms, self.entropy()));
+        LedgerRun {
+            scope: &req.scope_id,
+            tier: req.tier,
+            model_id: &req.model_id,
+            reasoning_effort: req.reasoning_effort.as_deref(),
+        }
+        .insert(&tx, &ledger_id, usage, req.deltas_applied, now_ms)?;
+        advance_state(
+            &tx,
+            &req.scope_id,
+            req.tier,
+            req.last_curated_lamport_ts,
+            req.surprise_watermark_ts,
+            now_ms,
+        )?;
         tx.commit()?;
-        Ok(summarize_run(&req))
+        usage_summary(usage)
     }
 
     /// Sum every Scope's logged runs with `created_at >= since_ms` (inclusive cutoff, `CUR-04`).
@@ -249,5 +407,1314 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     ) -> Result<Vec<ScopeRecord>, KernelError> {
         let conn = self.lock_writer()?;
         crate::scopes::list_bound_child_scopes(&conn, ctx.binding(), parent)
+    }
+}
+
+macro_rules! clean_event_session {
+    () => {
+        "NOT EXISTS (
+            SELECT 1 FROM session_state s WHERE s.session_id = scoped_events.session_id
+                                         AND s.tainted = 1
+         )"
+    };
+}
+
+macro_rules! clean_event_slice {
+    () => {
+        concat!(
+            "WHERE scope_id = ?1 AND lamport_ts > ?2 AND ",
+            clean_event_session!(),
+            " ORDER BY lamport_ts ASC LIMIT ?3"
+        )
+    };
+}
+
+const CLEAN_ITEMS: &str =
+    "SELECT id, scope_id, kind, pinned, status, trust_tier, root_id, title, body, tags,
+            supersedes_id, corrects_id, source_ids, meta_json, updated_at, valid_from, valid_to
+     FROM scoped_items WHERE pinned = 0 ORDER BY scope_depth ASC, updated_at DESC, id ASC";
+
+fn page_size(limit: usize, max: usize) -> Result<i64, KernelError> {
+    if !(1..=max).contains(&limit) {
+        return Err(KernelError::InvalidInput(format!(
+            "curation read limit must be in 1..={max}"
+        )));
+    }
+    Ok(i64::try_from(limit).unwrap_or(i64::MAX))
+}
+
+/// Validate the ancestry of L1 provenance in one scoped snapshot. Each branch must lead
+/// to a visible, untainted Event. Cache verdicts across Items and reject cycles.
+struct CleanProvenance<'a> {
+    event: Statement<'a>,
+    item: Statement<'a>,
+    clean: BTreeMap<String, bool>,
+}
+
+impl<'a> CleanProvenance<'a> {
+    fn new(handle: &'a SandboxedReadHandle) -> Result<Self, KernelError> {
+        Ok(Self {
+            event: handle.prepare_trusted(TrustedSql(concat!(
+                "SELECT 1 FROM scoped_events WHERE id = ?1 AND ",
+                clean_event_session!()
+            )))?,
+            item: handle.prepare_trusted(TrustedSql(
+                "SELECT source_ids FROM scoped_items WHERE id = ?1 AND pinned = 0",
+            ))?,
+            clean: BTreeMap::new(),
+        })
+    }
+
+    fn is_clean(&mut self, id: &str, depth: usize) -> Result<bool, KernelError> {
+        if depth > 64 {
+            return Ok(false);
+        }
+        if let Some(verdict) = self.clean.get(id) {
+            return Ok(*verdict);
+        }
+        let clean = if id.starts_with("ev_") {
+            self.event.exists([id])?
+        } else if id.starts_with("it_") {
+            let raw: Option<String> = self.item.query_row([id], |row| row.get(0)).optional()?;
+            let sources = raw
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .unwrap_or_default();
+            self.clean.insert(id.to_owned(), false);
+            let mut supported = !sources.is_empty();
+            for source in sources {
+                if !self.is_clean(&source, depth + 1)? {
+                    supported = false;
+                    break;
+                }
+            }
+            supported
+        } else {
+            false
+        };
+        self.clean.insert(id.to_owned(), clean);
+        Ok(clean)
+    }
+}
+
+impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
+    /// Read oldest clean Events strictly after the cursor in the primary Scope (CUR-01).
+    /// Session Taint is filtered before the limit, including Events written before taint.
+    pub fn list_curation_events(
+        &self,
+        req: CurationEventsRequest,
+    ) -> Result<Vec<EventRecord>, KernelError> {
+        let limit = page_size(req.limit, MAX_EVENTS)?;
+        let since = to_i64(req.since_lamport_ts.0, "since_lamport_ts")?;
+        let (handle, _) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        handle.read_snapshot(|| {
+            let mut stmt =
+                handle.prepare_trusted(TrustedSql(scoped_events_sql!(clean_event_slice!())))?;
+            let rows = stmt.query_map(
+                params![req.scope_chain.primary.as_str(), since, limit],
+                row_to_event_record,
+            )?;
+            rows.map(|row| row?).collect()
+        })
+    }
+
+    /// Read clean REM inputs through the scoped Item and Event views without emitting Traces.
+    pub fn list_curation_items(
+        &self,
+        req: CurationItemsRequest,
+    ) -> Result<Vec<ItemRecord>, KernelError> {
+        page_size(req.limit, MAX_ITEMS)?;
+        let (handle, _) = self.open_read_handle(&req.scope_chain, req.ctx.binding())?;
+        handle.read_snapshot(|| {
+            let mut provenance = CleanProvenance::new(&handle)?;
+            let mut stmt = handle.prepare_trusted(TrustedSql(CLEAN_ITEMS))?;
+            let rows = stmt.query_map([], row_to_item_record)?;
+            let mut out = Vec::new();
+            for row in rows {
+                let item = row??;
+                if provenance.is_clean(item.id.as_str(), 0)? {
+                    out.push(item);
+                    if out.len() == req.limit {
+                        break;
+                    }
+                }
+            }
+            Ok(out)
+        })
+    }
+
+    /// Advance only the surprise cursor for an unpaid skip (CUR-04).
+    /// A stale expected snapshot is a Conflict. An equal or older cursor is a no-op.
+    pub fn advance_surprise_watermark(
+        &self,
+        req: AdvanceSurpriseWatermarkRequest,
+    ) -> Result<(), KernelError> {
+        let surprise = to_i64(req.surprise_watermark_ts.0, "surprise_watermark_ts")?;
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_scope_in_binding(&tx, &req.scope_id, req.ctx.binding())?;
+        verify_cursors(&tx, &req.scope_id, req.expected_cursors)?;
+        if req.surprise_watermark_ts > req.expected_cursors.surprise_watermark_ts {
+            tx.execute(
+                "INSERT INTO curation_state(scope_id, surprise_watermark_ts, updated_at)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(scope_id) DO UPDATE SET surprise_watermark_ts = excluded.surprise_watermark_ts,
+                                                     updated_at = excluded.updated_at",
+                params![req.scope_id.as_str(), surprise, self.clock().now_ms().0],
+            )?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Admit one call under both caps and durably charge its estimate before returning (CUR-04).
+    /// The transaction releases the writer before any transport can start.
+    pub fn reserve_curation_run(
+        &self,
+        req: ReserveCurationRunRequest,
+    ) -> Result<CurationRunId, KernelError> {
+        let budget_error =
+            || KernelError::BudgetExceeded("invalid or exceeded curation cost cap".to_owned());
+        let per_run = i64::try_from(req.per_run_cap_micros).map_err(|_| budget_error())?;
+        let rolling = i64::try_from(req.rolling_24h_cap_micros).map_err(|_| budget_error())?;
+        let usage = stored_usage(req.upper_bound).map_err(|_| budget_error())?;
+        if usage.3 > per_run || usage.3 > rolling {
+            return Err(budget_error());
+        }
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        validate_scope_in_binding(&tx, &req.scope_id, req.ctx.binding())?;
+        let now_ms = self.clock().now_ms();
+        check_rolling_cap(&tx, now_ms, rolling - usage.3)?;
+        let run_id = CurationRunId(new_ledger_key(now_ms, self.entropy()));
+        let pending_id = run_id.row_id(true);
+        if tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM curation_budget_log WHERE id IN (?1, ?2))",
+            params![pending_id, run_id.row_id(false)],
+            |r| r.get::<_, bool>(0),
+        )? {
+            return Err(KernelError::Conflict(
+                "curation receipt already exists".to_owned(),
+            ));
+        }
+        LedgerRun {
+            scope: &req.scope_id,
+            tier: req.tier,
+            model_id: &req.model_id,
+            reasoning_effort: req.reasoning_effort.as_deref(),
+        }
+        .insert(&tx, &pending_id, usage, 0, now_ms)?;
+        tx.commit()?;
+        Ok(run_id)
+    }
+
+    /// Release an estimate when the caller knows that transmission never started.
+    /// Returns false for an already settled receipt. An unknown receipt is an error.
+    pub fn release_unsent_curation_run(
+        &self,
+        ctx: &RequestContext,
+        run_id: &CurationRunId,
+    ) -> Result<bool, KernelError> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reservation = find_reservation(&tx, run_id, ctx)?;
+        if reservation.pending {
+            tx.execute(
+                "DELETE FROM curation_budget_log WHERE id = ?1",
+                [run_id.row_id(true)],
+            )?;
+        }
+        tx.commit()?;
+        Ok(reservation.pending)
+    }
+
+    /// Settle an estimate, optionally applying a result in the same writer transaction.
+    ///
+    /// If application fails, the savepoint rolls back all effects while the outer transaction
+    /// settles the charge. An already settled receipt is a no-op. A storage failure settling
+    /// the charge leaves the estimate in place for recovery.
+    pub fn settle_curation_run(
+        &self,
+        req: SettleCurationRunRequest,
+    ) -> Result<CurationSettlement, KernelError> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let reservation = find_reservation(&tx, &req.run_id, &req.ctx)?;
+        if !reservation.pending {
+            return Ok(CurationSettlement::AlreadySettled);
+        }
+        let usage = req.usage.map(stored_usage).transpose();
+        let charged = match usage {
+            Ok(Some(reported)) => reported,
+            _ => reservation.upper_bound,
+        };
+        let summary = usage_summary(charged)?;
+        let mut deltas_applied = 0_u32;
+
+        let result = match (usage, req.application) {
+            (Err(error), _) => CurationSettlement::Rejected {
+                error,
+                usage: summary,
+            },
+            (Ok(_), None) => CurationSettlement::CostOnly(summary),
+            (Ok(_), Some(application)) => {
+                tx.execute_batch("SAVEPOINT curation_application")?;
+                match self.apply_reserved_run(&tx, &req.ctx, &reservation, application) {
+                    Ok(mut receipt) => {
+                        tx.execute_batch("RELEASE curation_application")?;
+                        deltas_applied = u32::try_from(receipt.items.len()).map_err(|_| {
+                            KernelError::InvariantViolation(
+                                "curation delta count overflow".to_owned(),
+                            )
+                        })?;
+                        receipt.usage = summary;
+                        CurationSettlement::Applied(receipt)
+                    }
+                    Err(error) => {
+                        tx.execute_batch(
+                            "ROLLBACK TO curation_application; RELEASE curation_application",
+                        )?;
+                        CurationSettlement::Rejected {
+                            error,
+                            usage: summary,
+                        }
+                    }
+                }
+            }
+        };
+        let (input, cached, output, cost) = charged;
+        let updated = tx.execute(
+            "UPDATE curation_budget_log
+             SET id = ?1, input_tokens = ?2, cached_input_tokens = ?3, output_tokens = ?4,
+                 estimated_cost_micros = ?5, deltas_applied = ?6
+             WHERE id = ?7",
+            params![
+                req.run_id.row_id(false),
+                input,
+                cached,
+                output,
+                cost,
+                deltas_applied,
+                req.run_id.row_id(true)
+            ],
+        )?;
+        if updated != 1 {
+            return Err(KernelError::InvariantViolation(
+                "pending curation receipt disappeared".to_owned(),
+            ));
+        }
+        tx.commit()?;
+        Ok(result)
+    }
+}
+
+fn check_clean_event(
+    tx: &Transaction<'_>,
+    visibility: &mut WriterVisibility<'_>,
+    id: &str,
+) -> Result<(), KernelError> {
+    let event = visibility
+        .event(id)?
+        .ok_or_else(|| KernelError::EventNotFound(id.to_owned()))?;
+    if let Some(session) = event.session_id
+        && is_session_tainted_in_tx(tx, &SessionId::parse_stored(session)?)?
+    {
+        return Err(KernelError::PrivilegeViolation(
+            "curation evidence Session is tainted".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+fn latest_slice_event(
+    handle: &SandboxedReadHandle,
+    tier: CurationTier,
+    application: &CurationApplication,
+) -> Result<LamportTs, KernelError> {
+    let cursors = application.expected_cursors;
+    let start = application.since_lamport_ts;
+    if start != cursors.last_curated_lamport_ts
+        && (tier == CurationTier::Digest
+            || start
+                != cursors
+                    .last_curated_lamport_ts
+                    .max(cursors.surprise_watermark_ts))
+    {
+        return Err(KernelError::InvalidInput(
+            "invalid curation slice start".to_owned(),
+        ));
+    }
+    let mut stmt = handle.prepare_trusted(TrustedSql(concat!(
+        "SELECT id, lamport_ts FROM scoped_events ",
+        clean_event_slice!()
+    )))?;
+    let mut rows = stmt.query(params![
+        application.scope_chain.primary.as_str(),
+        to_i64(start.0, "since_lamport_ts")?,
+        page_size(application.event_ids.len(), MAX_EVENTS)?,
+    ])?;
+    let mut newest = start;
+    for expected in &application.event_ids {
+        let Some(row) = rows.next()? else {
+            return Err(KernelError::Conflict(
+                "curation Event slice changed".to_owned(),
+            ));
+        };
+        let id: String = row.get(0)?;
+        if id != expected.as_str() {
+            return Err(KernelError::Conflict(
+                "curation Event slice changed".to_owned(),
+            ));
+        }
+        newest = LamportTs(to_u64(row.get(1)?, "lamport_ts")?);
+    }
+    Ok(newest)
+}
+
+impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
+    fn apply_reserved_run(
+        &self,
+        tx: &Transaction<'_>,
+        ctx: &RequestContext,
+        reservation: &Reservation,
+        application: CurationApplication,
+    ) -> Result<CurationCommitReceipt, KernelError> {
+        let scope = &reservation.scope;
+        if &application.scope_chain.primary != scope {
+            return Err(KernelError::PrivilegeViolation(
+                "curation result belongs to another Scope".to_owned(),
+            ));
+        }
+        verify_cursors(tx, scope, application.expected_cursors)?;
+        let resolved = resolve_and_validate_narrowing(tx, &application.scope_chain, ctx.binding())?;
+        let Some(session) = ctx.session_id() else {
+            return Err(KernelError::PrivilegeViolation(
+                "curation requires a bound Session".to_owned(),
+            ));
+        };
+        if ctx.channel().as_str() != "curator"
+            || self
+                .config()
+                .channel_trust
+                .classify(ctx.channel(), ctx.author_id())
+                != TrustTier::Provisional
+            || is_session_tainted_in_tx(tx, session)?
+        {
+            return Err(KernelError::PrivilegeViolation(
+                "curation requires a clean Provisional curator".to_owned(),
+            ));
+        }
+
+        let is_rem = reservation.tier == CurationTier::RemSynthesis;
+        let delta_limit = if is_rem { 24 } else { 12 };
+        if application.saves.len() > delta_limit
+            || application.event_ids.len() > MAX_EVENTS
+            || application.item_ids.len() > MAX_ITEMS
+            || (application.event_ids.is_empty() && (!is_rem || application.item_ids.is_empty()))
+        {
+            return Err(KernelError::InvalidInput(
+                "invalid curation evidence or delta count".to_owned(),
+            ));
+        }
+
+        let now_ms = self.clock().now_ms();
+        let mut visibility = WriterVisibility::bind(tx, &resolved, now_ms)?;
+        // The writer transaction prevents concurrent writes before and during these scoped reads.
+        let (handle, _) = self.open_read_handle(&application.scope_chain, ctx.binding())?;
+        let mut provenance = CleanProvenance::new(&handle)?;
+        let mut source_ids = BTreeSet::new();
+        let mut target_ids = BTreeSet::new();
+        for id in &application.event_ids {
+            check_clean_event(tx, &mut visibility, id.as_str())?;
+            if !source_ids.insert(id.as_str()) {
+                return Err(KernelError::InvalidInput(
+                    "duplicate curation Event evidence".to_owned(),
+                ));
+            }
+        }
+        for id in &application.item_ids {
+            let Some(item) = visibility.item(id.as_str())? else {
+                return Err(KernelError::ItemNotFound(id.to_string()));
+            };
+            if !target_ids.insert(id.as_str()) {
+                return Err(KernelError::InvalidInput(
+                    "duplicate curation Item evidence".to_owned(),
+                ));
+            }
+            if is_rem && !item.pinned && provenance.is_clean(id.as_str(), 0)? {
+                source_ids.insert(id.as_str());
+            } else if is_rem {
+                return Err(KernelError::InvalidInput(
+                    "REM Item lacks clean L2 evidence".to_owned(),
+                ));
+            }
+        }
+        visibility.release()?;
+
+        let cursors = application.expected_cursors;
+        let newest = if is_rem {
+            cursors.last_curated_lamport_ts
+        } else {
+            latest_slice_event(&handle, reservation.tier, &application)?
+        };
+        let surprise = if is_rem {
+            cursors.surprise_watermark_ts
+        } else {
+            cursors.surprise_watermark_ts.max(newest)
+        };
+        let scoped_ctx = RequestContext::new(
+            Some(session.clone()),
+            ctx.author_id().clone(),
+            ctx.channel().clone(),
+            application.scope_chain.clone(),
+            ctx.workspace_root().cloned(),
+        );
+
+        let env = self.save_item_context();
+        let mut replaced = BTreeSet::new();
+        let mut receipt = CurationCommitReceipt {
+            items: Vec::with_capacity(application.saves.len()),
+            links: Vec::new(),
+            usage: CurationBudgetSummary::default(),
+        };
+        for mut save in application.saves {
+            if save.item.ctx != *ctx || save.item.approval.is_some() {
+                return Err(KernelError::PrivilegeViolation(
+                    "curation cannot change write identity or use approval".to_owned(),
+                ));
+            }
+            if save.item.source_ids.is_empty()
+                || save
+                    .item
+                    .source_ids
+                    .iter()
+                    .any(|id| !source_ids.contains(id.as_str()))
+            {
+                return Err(KernelError::InvalidInput(
+                    "curation delta lacks valid input evidence".to_owned(),
+                ));
+            }
+            if let Some(target) = save
+                .item
+                .supersedes_id
+                .as_ref()
+                .or(save.item.corrects_id.as_ref())
+                && (!target_ids.contains(target.as_str()) || !replaced.insert(target.clone()))
+            {
+                return Err(KernelError::InvalidInput(
+                    "curation lineage target was absent or repeated".to_owned(),
+                ));
+            }
+            if save
+                .item
+                .relies_on
+                .iter()
+                .any(|id| !target_ids.contains(id.as_str()))
+            {
+                return Err(KernelError::InvalidInput(
+                    "curation dependency was absent from the input".to_owned(),
+                ));
+            }
+
+            save.item.ctx = scoped_ctx.clone();
+            let prepared = prepare_item(tx, &env, &save.item)?;
+            let saved = save_item_in_tx(tx, &env, &save.item, prepared, now_ms)?;
+            if receipt.items.iter().any(|earlier| {
+                earlier.item.scope_id == saved.item.scope_id
+                    && earlier.item.kind == saved.item.kind
+                    && earlier.item.title == saved.item.title
+                    && earlier.item.body == saved.item.body
+            }) {
+                return Err(KernelError::InvalidInput(
+                    "duplicate curation Item proposal".to_owned(),
+                ));
+            }
+            let mut link_keys = BTreeSet::new();
+            let link_req = UpsertLinksRequest {
+                ctx: scoped_ctx.clone(),
+                scope_id: saved.item.scope_id.clone(),
+                links: save
+                    .links
+                    .into_iter()
+                    .map(|link| LinkInput {
+                        src_id: saved.item.id.to_string(),
+                        rel: link.rel,
+                        dst_id: link.dst_id,
+                        weight: link.weight,
+                        meta: link.meta,
+                    })
+                    .collect(),
+            };
+            for link in &link_req.links {
+                let dst = link.dst_id.as_str();
+                if (!dst.starts_with("entity:")
+                    && !source_ids.contains(dst)
+                    && !target_ids.contains(dst))
+                    || !link_keys.insert((link.rel.as_str(), dst))
+                {
+                    return Err(KernelError::InvalidInput(
+                        "curation Link target was absent or repeated".to_owned(),
+                    ));
+                }
+            }
+            let links = validate_links(&link_req.links, self.echo())?;
+            if saved.item.status == ItemStatus::Active && !links.is_empty() {
+                receipt
+                    .links
+                    .extend(self.upsert_links_in_tx(tx, &link_req, links, now_ms)?);
+            }
+            receipt.items.push(saved);
+        }
+        advance_state(tx, scope, reservation.tier, newest, surprise, now_ms)?;
+        Ok(receipt)
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use super::*;
+    use crate::os_adapters::{OsClock, OsEntropy, OsWorkspaceFs};
+    use crate::types::{
+        AuthorId, ChannelName, CurationLink, CurationSave, EnsureScopeRequest, ForgetMode,
+        HumanApproval, IngestReceipt, IngestRequest, KernelConfig, SaveItemRequest,
+        ScopeChainRequest, TombstoneTarget,
+    };
+
+    type TestKernel = Kernel<OsClock, OsWorkspaceFs, OsEntropy>;
+
+    const SCOPE: &str = "repo:curation";
+
+    fn open(dir: &TempDir) -> TestKernel {
+        let config = KernelConfig::for_db(dir.path().join("store.db"));
+        Kernel::open(config, OsClock::new(), OsWorkspaceFs, OsEntropy).unwrap()
+    }
+
+    fn ensure_scope(kernel: &TestKernel, scope: &str, parent: Option<&str>, protected: bool) {
+        kernel
+            .ensure_scope(EnsureScopeRequest {
+                id: ScopeId::parse(scope).unwrap(),
+                parent_id: parent.map(|id| ScopeId::parse(id).unwrap()),
+                ephemeral: false,
+                protected,
+            })
+            .unwrap();
+    }
+
+    fn setup() -> (TempDir, TestKernel, RequestContext) {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = open(&dir);
+        ensure_scope(&kernel, SCOPE, None, false);
+        let ctx = RequestContext::new(
+            Some(SessionId::parse("curation-session").unwrap()),
+            AuthorId::parse("curation-author").unwrap(),
+            ChannelName::parse("curator").unwrap(),
+            ScopeChainRequest::single(ScopeId::parse(SCOPE).unwrap()),
+            None,
+        );
+        (dir, kernel, ctx)
+    }
+
+    fn event_request(ctx: &RequestContext, session: &str) -> IngestRequest {
+        let session = SessionId::parse(session).unwrap();
+        IngestRequest {
+            scope: ctx.binding().primary.clone(),
+            parent_scope: None,
+            auto_create_scope: false,
+            channel: ChannelName::parse("cli").unwrap(),
+            event_time: EpochMs(1),
+            author: ctx.author_id().clone(),
+            session_id: Some(session.clone()),
+            bound_session_id: Some(session),
+            external_ref: None,
+            entities: String::new(),
+            title: "session turn".to_owned(),
+            body: "observed outcome".to_owned(),
+            raw: String::new(),
+            kind: "turn".to_owned(),
+            root_id: None,
+            meta: json!({}),
+        }
+    }
+
+    fn ingest(kernel: &TestKernel, ctx: &RequestContext) -> IngestReceipt {
+        kernel
+            .ingest(vec![event_request(ctx, "evidence-session")])
+            .unwrap()
+            .remove(0)
+    }
+
+    fn taint(kernel: &TestKernel, ctx: &RequestContext, session: &str) {
+        kernel
+            .mark_session_tainted(
+                &SessionId::parse(session).unwrap(),
+                &ctx.binding().primary,
+                ctx.author_id(),
+                "test taint",
+            )
+            .unwrap();
+    }
+
+    fn reservation(
+        ctx: &RequestContext,
+        tier: CurationTier,
+        cost: u64,
+    ) -> ReserveCurationRunRequest {
+        ReserveCurationRunRequest {
+            ctx: ctx.clone(),
+            scope_id: ctx.binding().primary.clone(),
+            tier,
+            model_id: "fixture".to_owned(),
+            reasoning_effort: Some("medium".to_owned()),
+            upper_bound: CurationUsage {
+                input_tokens: 17,
+                cached_input_tokens: 0,
+                output_tokens: 32,
+                estimated_cost_micros: cost,
+            },
+            per_run_cap_micros: 10,
+            rolling_24h_cap_micros: 10,
+        }
+    }
+
+    fn item(ctx: &RequestContext, title: &str, sources: Vec<String>) -> SaveItemRequest {
+        SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: ctx.binding().primary.clone(),
+            kind: "fact".to_owned(),
+            title: title.to_owned(),
+            body: "learned from test outcomes".to_owned(),
+            tags: String::new(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: sources,
+            relies_on: vec![],
+            root_id: None,
+            anchors: vec![],
+            meta: json!({}),
+            approval: None,
+            valid_from: None,
+            valid_to: None,
+        }
+    }
+
+    fn link(entity: &str) -> CurationLink {
+        CurationLink {
+            rel: "about".to_owned(),
+            dst_id: format!("entity:{entity}"),
+            weight: 1.0,
+            meta: json!({}),
+        }
+    }
+
+    fn result(
+        ctx: &RequestContext,
+        run_id: CurationRunId,
+        input: &IngestReceipt,
+    ) -> SettleCurationRunRequest {
+        let id = input.event_id.clone().unwrap();
+        SettleCurationRunRequest {
+            ctx: ctx.clone(),
+            run_id,
+            usage: Some(CurationUsage {
+                input_tokens: 11,
+                cached_input_tokens: 2,
+                output_tokens: 7,
+                estimated_cost_micros: 4,
+            }),
+            application: Some(CurationApplication {
+                scope_chain: ctx.binding().clone(),
+                expected_cursors: CurationCursors::default(),
+                since_lamport_ts: LamportTs::ZERO,
+                event_ids: vec![id.clone()],
+                item_ids: vec![],
+                saves: vec![CurationSave {
+                    item: item(ctx, "learned behavior", vec![id.to_string()]),
+                    links: vec![link("behavior")],
+                }],
+            }),
+        }
+    }
+
+    fn spend(kernel: &TestKernel) -> CurationBudgetSummary {
+        kernel.curation_spend_since(EpochMs(0)).unwrap()
+    }
+
+    fn effects(kernel: &TestKernel) -> (i64, i64, i64, i64) {
+        kernel
+            .lock_writer()
+            .unwrap()
+            .query_row(
+                "SELECT (SELECT COUNT(*) FROM items), (SELECT COUNT(*) FROM links),
+                    (SELECT COUNT(*) FROM change_log),
+                    (SELECT COUNT(*) FROM traces WHERE op_kind = 'save')",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+            )
+            .unwrap()
+    }
+
+    fn race<T: Send>(left: impl FnOnce() -> T + Send, right: impl FnOnce() -> T + Send) -> [T; 2] {
+        let ready = Barrier::new(2);
+        thread::scope(|threads| {
+            let join = threads.spawn(|| {
+                ready.wait();
+                left()
+            });
+            ready.wait();
+            let right = right();
+            [join.join().unwrap(), right]
+        })
+    }
+
+    fn assert_cost_only_on_rejection(
+        kernel: &TestKernel,
+        request: SettleCurationRunRequest,
+        expected_error: &str,
+    ) {
+        let before = effects(kernel);
+        let state = kernel
+            .read_curation_state(&request.ctx.binding().primary)
+            .unwrap();
+        let result = kernel.settle_curation_run(request.clone()).unwrap();
+        let CurationSettlement::Rejected { error, usage } = result else {
+            unreachable!("expected rejection, got {result:?}");
+        };
+        assert_eq!(error.wire_code(), expected_error);
+        assert_eq!(usage.run_count, 1);
+        assert_eq!(usage.total_cost_micros, 4);
+        assert_eq!(spend(kernel), usage);
+        assert_eq!(effects(kernel), before);
+        assert_eq!(
+            kernel
+                .read_curation_state(&request.ctx.binding().primary)
+                .unwrap(),
+            state
+        );
+        assert!(matches!(
+            kernel.settle_curation_run(request).unwrap(),
+            CurationSettlement::AlreadySettled
+        ));
+    }
+
+    #[test]
+    fn curation_filters_tainted_sessions_before_the_oldest_event_limit() {
+        let (_dir, kernel, ctx) = setup();
+        let mut requests = vec![event_request(&ctx, "later-tainted"); 101];
+        requests.extend(vec![event_request(&ctx, "clean"); 102]);
+        let written = kernel.ingest(requests).unwrap();
+        taint(&kernel, &ctx, "later-tainted");
+
+        let before = kernel
+            .lock_writer()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM traces", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        let req = CurationEventsRequest {
+            ctx: ctx.clone(),
+            scope_chain: ctx.binding().clone(),
+            since_lamport_ts: LamportTs::ZERO,
+            limit: 100,
+        };
+        let first = kernel.list_curation_events(req.clone()).unwrap();
+        assert_eq!(first.len(), 100);
+        assert!(
+            first
+                .iter()
+                .zip(&written[101..201])
+                .all(|(ev, expected)| { Some(&ev.id) == expected.event_id.as_ref() })
+        );
+        let tail = kernel
+            .list_curation_events(CurationEventsRequest {
+                since_lamport_ts: first.last().unwrap().lamport_ts,
+                ..req
+            })
+            .unwrap();
+        assert_eq!(tail.len(), 2);
+        assert_eq!(Some(&tail[0].id), written[201].event_id.as_ref());
+        let after = kernel
+            .lock_writer()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM traces", [], |r| r.get::<_, i64>(0))
+            .unwrap();
+        assert_eq!(before, after);
+    }
+
+    #[test]
+    fn curation_skip_is_unpaid_and_stale_result_charges_without_progress() {
+        let (_dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let scope = &ctx.binding().primary;
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::Digest, 6))
+            .unwrap();
+        let skip = AdvanceSurpriseWatermarkRequest {
+            ctx: ctx.clone(),
+            scope_id: scope.clone(),
+            expected_cursors: CurationCursors::default(),
+            surprise_watermark_ts: event.lamport_ts.unwrap(),
+        };
+        kernel.advance_surprise_watermark(skip).unwrap();
+        let updated = kernel.read_curation_state(scope).unwrap().unwrap();
+        assert_eq!(updated.last_curated_lamport_ts, LamportTs::ZERO);
+        assert_eq!(updated.surprise_watermark_ts, event.lamport_ts.unwrap());
+        assert_eq!(updated.last_curated_at, None);
+        assert_eq!(updated.last_rem_at, None);
+        assert_eq!(spend(&kernel).run_count, 1);
+        assert_cost_only_on_rejection(&kernel, result(&ctx, run_id, &event), "ERR_CONFLICT");
+    }
+
+    #[test]
+    fn curation_admission_serializes_competing_wal_writers_at_the_cap() {
+        let (dir, first, ctx) = setup();
+        let second = open(&dir);
+        let req = reservation(&ctx, CurationTier::DeepDream, 6);
+        let admissions = race(
+            || first.reserve_curation_run(req.clone()),
+            || second.reserve_curation_run(req.clone()),
+        );
+        assert_eq!(admissions.iter().filter(|r| r.is_ok()).count(), 1);
+        assert_eq!(
+            admissions
+                .iter()
+                .filter(|r| matches!(r, Err(KernelError::BudgetExceeded(_))))
+                .count(),
+            1
+        );
+        assert_eq!(spend(&first).total_cost_micros, 6);
+        assert_eq!(spend(&second).run_count, 1);
+        assert!(
+            first
+                .read_curation_state(&ctx.binding().primary)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn curation_wal_collectors_share_one_receipt_even_if_acknowledgment_is_lost() {
+        let (dir, first, ctx) = setup();
+        let second = open(&dir);
+        let event = ingest(&first, &ctx);
+        let baseline = effects(&first);
+        let run_id = first
+            .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+            .unwrap();
+        let request = result(&ctx, run_id, &event);
+        let outcomes = race(
+            || first.settle_curation_run(request.clone()).unwrap(),
+            || second.settle_curation_run(request.clone()).unwrap(),
+        );
+        let [applied, replayed] = if matches!(&outcomes[0], CurationSettlement::Applied(_)) {
+            outcomes
+        } else {
+            let [a, b] = outcomes;
+            [b, a]
+        };
+        let CurationSettlement::Applied(receipt) = applied else {
+            unreachable!("expected applied result, got {applied:?}");
+        };
+        assert_eq!(receipt.items.len(), 1);
+        assert_eq!(receipt.links.len(), 1);
+        assert!(matches!(replayed, CurationSettlement::AlreadySettled));
+        drop(first);
+        drop(second);
+        let restarted = open(&dir);
+        assert!(matches!(
+            restarted.settle_curation_run(request).unwrap(),
+            CurationSettlement::AlreadySettled
+        ));
+        assert_eq!(spend(&restarted), receipt.usage);
+        assert_eq!(receipt.usage.run_count, 1);
+        assert_eq!(receipt.usage.total_cost_micros, 4);
+        assert_eq!(receipt.usage.total_cached_input_tokens, 2);
+        let state = restarted
+            .read_curation_state(&ctx.binding().primary)
+            .unwrap()
+            .unwrap();
+        assert_eq!(state.last_curated_lamport_ts, event.lamport_ts.unwrap());
+        assert_eq!(state.surprise_watermark_ts, state.last_curated_lamport_ts);
+        assert!(state.last_curated_at.is_some());
+        assert_eq!(
+            effects(&restarted),
+            (
+                baseline.0 + 1,
+                baseline.1 + 1,
+                baseline.2 + 1,
+                baseline.3 + 1
+            )
+        );
+    }
+
+    #[test]
+    fn curation_late_session_taint_charges_without_applying() {
+        for session in ["curation-session", "evidence-session"] {
+            let (dir, kernel, ctx) = setup();
+            let event = ingest(&kernel, &ctx);
+            let run_id = kernel
+                .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+                .unwrap();
+            taint(&open(&dir), &ctx, session);
+            assert_cost_only_on_rejection(
+                &kernel,
+                result(&ctx, run_id, &event),
+                "ERR_PRIVILEGE_VIOLATION",
+            );
+        }
+    }
+
+    #[test]
+    fn curation_forgotten_source_charges_without_applying() {
+        let (dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+            .unwrap();
+        open(&dir)
+            .forget(
+                TombstoneTarget::Event(event.event_id.clone().unwrap()),
+                ForgetMode::Hide,
+                "test erasure",
+                HumanApproval::from_explicit_human(ctx.author_id().clone(), "test fixture")
+                    .unwrap(),
+            )
+            .unwrap();
+        assert_cost_only_on_rejection(&kernel, result(&ctx, run_id, &event), "ERR_NOT_FOUND");
+    }
+
+    #[test]
+    fn curation_superseded_target_charges_without_applying() {
+        let (dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let target = kernel
+            .save_item(item(&ctx, "previous state", vec![]))
+            .unwrap()
+            .item
+            .id;
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+            .unwrap();
+        let mut request = result(&ctx, run_id, &event);
+        let application = request.application.as_mut().unwrap();
+        application.item_ids.push(target.clone());
+        application.saves[0].item.supersedes_id = Some(target.clone());
+        open(&dir)
+            .save_item(SaveItemRequest {
+                supersedes_id: Some(target),
+                ..item(&ctx, "state advanced elsewhere", vec![])
+            })
+            .unwrap();
+        assert_cost_only_on_rejection(&kernel, request, "ERR_NOT_FOUND");
+    }
+
+    #[test]
+    fn curation_last_link_failure_rolls_back_items_links_change_log_and_save_traces() {
+        let (_dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+            .unwrap();
+        kernel
+            .lock_writer()
+            .unwrap()
+            .execute_batch(
+                "CREATE TEMP TRIGGER fail_last_link BEFORE INSERT ON main.links
+             WHEN new.dst_id = 'entity:fail'
+             BEGIN SELECT RAISE(ABORT, 'test injected Link write failure'); END;",
+            )
+            .unwrap();
+        let mut request = result(&ctx, run_id, &event);
+        request
+            .application
+            .as_mut()
+            .unwrap()
+            .saves
+            .push(CurationSave {
+                item: item(
+                    &ctx,
+                    "second learned behavior",
+                    vec![event.event_id.unwrap().to_string()],
+                ),
+                links: vec![link("fail")],
+            });
+        assert_cost_only_on_rejection(&kernel, request, "ERR_STORAGE");
+    }
+
+    #[test]
+    fn curation_rem_requires_live_l2_evidence_and_failed_rem_leaves_schedule_untouched() {
+        let (dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let target = kernel
+            .save_item(item(
+                &ctx,
+                "grounded Item",
+                vec![event.event_id.clone().unwrap().to_string()],
+            ))
+            .unwrap()
+            .item
+            .id;
+        let read = CurationItemsRequest {
+            ctx: ctx.clone(),
+            scope_chain: ctx.binding().clone(),
+            limit: 200,
+        };
+        let items = kernel.list_curation_items(read.clone()).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].id, target);
+
+        let rem = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::RemSynthesis, 6))
+            .unwrap();
+        taint(&open(&dir), &ctx, "evidence-session");
+        assert!(kernel.list_curation_items(read).unwrap().is_empty());
+        let mut request = result(&ctx, rem, &event);
+        let application = request.application.as_mut().unwrap();
+        application.event_ids.clear();
+        application.item_ids.push(target.clone());
+        application.saves[0].item.source_ids = vec![target.to_string()];
+        assert_cost_only_on_rejection(&kernel, request, "ERR_INVALID_INPUT");
+        assert!(
+            kernel
+                .read_curation_state(&ctx.binding().primary)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn curation_crash_after_reserve_preserves_charge_and_missing_usage_uses_the_estimate() {
+        let (dir, kernel, ctx) = setup();
+        let req = reservation(&ctx, CurationTier::RemSynthesis, 10);
+        let id = kernel.reserve_curation_run(req.clone()).unwrap();
+        let opaque = serde_json::to_string(&id).unwrap();
+        drop(kernel);
+
+        let kernel = open(&dir);
+        assert!(matches!(
+            kernel.reserve_curation_run(req),
+            Err(KernelError::BudgetExceeded(_))
+        ));
+        let expected = spend(&kernel);
+        assert_eq!(expected.total_cost_micros, 10);
+        assert_eq!(expected.total_input_tokens, 17);
+        let settled = kernel
+            .settle_curation_run(SettleCurationRunRequest {
+                ctx: ctx.clone(),
+                run_id: serde_json::from_str(&opaque).unwrap(),
+                usage: None,
+                application: None,
+            })
+            .unwrap();
+        assert!(matches!(settled, CurationSettlement::CostOnly(usage) if usage == expected));
+        assert_eq!(spend(&kernel), expected);
+        assert!(!kernel.release_unsent_curation_run(&ctx, &id).unwrap());
+        assert!(
+            kernel
+                .read_curation_state(&ctx.binding().primary)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn curation_zero_cost_settlement_and_unsent_release_are_distinct_from_unknown() {
+        let (_dir, kernel, ctx) = setup();
+        let reserved = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::Digest, 10))
+            .unwrap();
+        assert!(kernel.release_unsent_curation_run(&ctx, &reserved).unwrap());
+        assert_eq!(spend(&kernel), CurationBudgetSummary::default());
+        assert!(matches!(
+            kernel.release_unsent_curation_run(&ctx, &reserved),
+            Err(KernelError::InvalidInput(_))
+        ));
+        let req = ReserveCurationRunRequest {
+            per_run_cap_micros: 0,
+            rolling_24h_cap_micros: 0,
+            ..reservation(&ctx, CurationTier::Digest, 0)
+        };
+        let run_id = kernel.reserve_curation_run(req).unwrap();
+        let request = SettleCurationRunRequest {
+            ctx: ctx.clone(),
+            run_id,
+            usage: Some(CurationUsage::default()),
+            application: None,
+        };
+        assert!(matches!(
+            kernel.settle_curation_run(request.clone()).unwrap(),
+            CurationSettlement::CostOnly(_)
+        ));
+        assert!(matches!(
+            kernel.settle_curation_run(request).unwrap(),
+            CurationSettlement::AlreadySettled
+        ));
+        assert_eq!(spend(&kernel).run_count, 1);
+        assert_eq!(spend(&kernel).total_cost_micros, 0);
+        assert!(
+            kernel
+                .read_curation_state(&ctx.binding().primary)
+                .unwrap()
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn curation_preserves_trusted_items_and_quarantines_pins_and_protected_saves() {
+        let (_dir, kernel, mut ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let trusted = kernel
+            .save_item(item(
+                &ctx.clone()
+                    .with_channel(ChannelName::parse("human").unwrap()),
+                "trusted state",
+                vec![event.event_id.clone().unwrap().to_string()],
+            ))
+            .unwrap()
+            .item
+            .id;
+        let protected = ScopeId::parse("org:protected").unwrap();
+        ensure_scope(&kernel, protected.as_str(), None, true);
+        ctx = RequestContext::new(
+            ctx.session_id().cloned(),
+            ctx.author_id().clone(),
+            ctx.channel().clone(),
+            ScopeChainRequest {
+                primary: ctx.binding().primary.clone(),
+                extra_roots: vec![protected.clone()],
+            },
+            None,
+        );
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+            .unwrap();
+        let mut request = result(&ctx, run_id, &event);
+        let plan = request.application.as_mut().unwrap();
+        plan.item_ids.push(trusted.clone());
+        plan.saves[0].item.corrects_id = Some(trusted.clone());
+        let sources = plan.saves[0].item.source_ids.clone();
+        plan.saves.push(CurationSave {
+            item: SaveItemRequest {
+                pinned: true,
+                ..item(&ctx, "proposed Pin", sources.clone())
+            },
+            links: vec![link("pin")],
+        });
+        plan.saves.push(CurationSave {
+            item: SaveItemRequest {
+                scope: protected,
+                ..item(&ctx, "protected proposal", sources)
+            },
+            links: vec![link("promotion")],
+        });
+        let settled = kernel.settle_curation_run(request).unwrap();
+        let CurationSettlement::Applied(receipt) = settled else {
+            unreachable!("expected application, got {settled:?}");
+        };
+        assert_eq!(receipt.links.len(), 1);
+        assert!(receipt.items[0].shadowing_blocked);
+        assert_eq!(receipt.items[0].item.trust_tier, TrustTier::Provisional);
+        for save in &receipt.items[1..] {
+            assert_eq!(save.item.status, ItemStatus::Quarantined);
+            assert!(!save.item.pinned);
+            assert!(save.requires_human_approval);
+        }
+        let visible = kernel
+            .list_curation_items(CurationItemsRequest {
+                scope_chain: ctx.binding().clone(),
+                ctx,
+                limit: 200,
+            })
+            .unwrap();
+        assert!(visible.iter().any(|item| item.id == trusted));
+    }
+
+    #[test]
+    fn curation_duplicate_proposals_charge_without_applying() {
+        let (_dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::DeepDream, 6))
+            .unwrap();
+        let mut request = result(&ctx, run_id, &event);
+        let saves = &mut request.application.as_mut().unwrap().saves;
+        saves.push(saves[0].clone());
+        assert_cost_only_on_rejection(&kernel, request, "ERR_INVALID_INPUT");
+    }
+
+    #[test]
+    fn curation_rem_success_sets_its_schedule_without_advancing_event_cursors() {
+        let (_dir, kernel, ctx) = setup();
+        let event = ingest(&kernel, &ctx);
+        let target = kernel
+            .save_item(item(
+                &ctx,
+                "grounded Item",
+                vec![event.event_id.clone().unwrap().to_string()],
+            ))
+            .unwrap()
+            .item
+            .id;
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::RemSynthesis, 6))
+            .unwrap();
+        let mut request = result(&ctx, run_id, &event);
+        let plan = request.application.as_mut().unwrap();
+        plan.event_ids.clear();
+        plan.item_ids.push(target.clone());
+        plan.saves[0].item.source_ids = vec![target.to_string()];
+        assert!(matches!(
+            kernel.settle_curation_run(request).unwrap(),
+            CurationSettlement::Applied(_)
+        ));
+        let state = kernel
+            .read_curation_state(&ctx.binding().primary)
+            .unwrap()
+            .unwrap();
+        assert!(state.last_rem_at.is_some());
+        assert_eq!(state.last_curated_at, None);
+        assert_eq!(state.last_curated_lamport_ts, LamportTs::ZERO);
+        assert_eq!(state.surprise_watermark_ts, LamportTs::ZERO);
+    }
+
+    #[test]
+    fn curation_reservations_age_out_from_submission_even_when_settled_late() {
+        let (_dir, kernel, ctx) = setup();
+        let req = reservation(&ctx, CurationTier::DeepDream, 10);
+        let run_id = kernel.reserve_curation_run(req.clone()).unwrap();
+        let now = kernel.clock().now_ms();
+        kernel
+            .lock_writer()
+            .unwrap()
+            .execute(
+                "UPDATE curation_budget_log SET created_at = ?1 WHERE id = ?2",
+                params![now.0 - ROLLING_WINDOW_MS - 1, run_id.row_id(true)],
+            )
+            .unwrap();
+        let second = kernel.reserve_curation_run(req).unwrap();
+        assert!(matches!(
+            kernel
+                .settle_curation_run(SettleCurationRunRequest {
+                    ctx: ctx.clone(),
+                    run_id,
+                    usage: None,
+                    application: None,
+                })
+                .unwrap(),
+            CurationSettlement::CostOnly(_)
+        ));
+        let recent = kernel
+            .curation_spend_since(EpochMs(now.0 - ROLLING_WINDOW_MS))
+            .unwrap();
+        assert_eq!(recent.run_count, 1);
+        assert_eq!(recent.total_cost_micros, 10);
+        assert!(kernel.release_unsent_curation_run(&ctx, &second).unwrap());
+        assert_eq!(spend(&kernel).run_count, 1);
     }
 }

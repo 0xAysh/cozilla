@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value};
 
-use crate::anchors::validate_anchor_inputs;
+use crate::anchors::{ValidatedAnchor, validate_anchor_inputs};
 use crate::change_log;
 use crate::diff::row_to_item_record;
 use crate::error::KernelError;
@@ -61,14 +61,41 @@ pub(crate) fn save_item(
     env: SaveItemContext<'_>,
     req: &SaveItemRequest,
 ) -> Result<SaveItemReceipt, KernelError> {
+    let prepared = prepare_item(writer, &env, req)?;
+    let now_ms = env.clock.now_ms();
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let receipt = save_item_in_tx(&tx, &env, req, prepared, now_ms)?;
+    tx.commit()?;
+    purge_expired_traces(writer, env.config.trace_retention_days, now_ms)?;
+    Ok(receipt)
+}
+
+pub(crate) struct PreparedItem<'a> {
+    title: String,
+    body: String,
+    tags: String,
+    meta: Value,
+    source_ids_json: String,
+    anchors: Vec<ValidatedAnchor<'a>>,
+    scope_depth: usize,
+    target_visible_info: Option<(TrustTier, usize)>,
+    similar_active: Vec<SimilarItemHit>,
+    dependent_item_ids: Vec<ItemId>,
+}
+
+pub(crate) fn prepare_item<'a>(
+    conn: &Connection,
+    env: &SaveItemContext<'_>,
+    req: &'a SaveItemRequest,
+) -> Result<PreparedItem<'a>, KernelError> {
     let SaveItemContext {
         db_path,
         config,
         echo,
         clock,
         entropy,
-        start_us,
-    } = env;
+        ..
+    } = *env;
     // 1. Validate kind, size caps (M2 / P7), & binding.
     crate::types::validate_kind(&req.kind)?;
     if req.title.len() > ITEM_TITLE_MAX_BYTES {
@@ -134,7 +161,7 @@ pub(crate) fn save_item(
     let validated_anchors = validate_anchor_inputs(&req.anchors)?;
 
     // Validate target scope is inside caller's Scope Binding (CON-08 / RT-25).
-    let bound_chain = validate_scope_in_binding(writer, &req.scope, req.ctx.binding())?;
+    let bound_chain = validate_scope_in_binding(conn, &req.scope, req.ctx.binding())?;
     let new_scope_depth = bound_chain
         .iter()
         .find(|(id, _)| id == &req.scope)
@@ -206,9 +233,46 @@ pub(crate) fn save_item(
     };
     drop(read_handle);
 
-    // 4. Atomic write transaction.
-    let now_ms = clock.now_ms();
-    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    Ok(PreparedItem {
+        title: clean_title,
+        body: clean_body,
+        tags: clean_tags,
+        meta: clean_meta,
+        source_ids_json,
+        anchors: validated_anchors,
+        scope_depth: new_scope_depth,
+        target_visible_info,
+        similar_active,
+        dependent_item_ids,
+    })
+}
+
+pub(crate) fn save_item_in_tx(
+    tx: &Transaction<'_>,
+    env: &SaveItemContext<'_>,
+    req: &SaveItemRequest,
+    prepared: PreparedItem<'_>,
+    now_ms: EpochMs,
+) -> Result<SaveItemReceipt, KernelError> {
+    let SaveItemContext {
+        config,
+        clock,
+        entropy,
+        start_us,
+        ..
+    } = *env;
+    let PreparedItem {
+        title: clean_title,
+        body: clean_body,
+        tags: clean_tags,
+        meta: mut clean_meta,
+        source_ids_json,
+        anchors: validated_anchors,
+        scope_depth: new_scope_depth,
+        target_visible_info,
+        similar_active,
+        dependent_item_ids,
+    } = prepared;
 
     // Verify target scope exists and read its `protected` flag.
     let scope_protected: bool = tx
@@ -221,13 +285,13 @@ pub(crate) fn save_item(
         .ok_or_else(|| KernelError::ScopeNotFound(req.scope.to_string()))?;
 
     // Verify lineage chain has no cycles (TNT-03).
-    if let Some(target_id) = lineage_target {
-        check_lineage_acyclic(&tx, target_id)?;
+    if let Some(target_id) = req.supersedes_id.as_ref().or(req.corrects_id.as_ref()) {
+        check_lineage_acyclic(tx, target_id)?;
     }
 
     // Determine session taint status.
     let session_tainted: bool = if let Some(sid) = req.ctx.session_id() {
-        is_session_tainted_in_tx(&tx, sid)?
+        is_session_tainted_in_tx(tx, sid)?
     } else {
         false
     };
@@ -351,7 +415,7 @@ pub(crate) fn save_item(
     )?;
 
     change_log::append(
-        &tx,
+        tx,
         ChangeTargetKind::Item,
         item_id.as_str(),
         req.scope.as_str(),
@@ -395,7 +459,7 @@ pub(crate) fn save_item(
     };
     let elapsed_ms = clock.monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
     insert_trace(
-        &tx,
+        tx,
         NewTrace {
             scope_id: &req.scope,
             channel: req.ctx.channel(),
@@ -411,9 +475,6 @@ pub(crate) fn save_item(
         clock,
         entropy,
     )?;
-
-    tx.commit()?;
-    purge_expired_traces(writer, config.trace_retention_days, now_ms)?;
 
     Ok(SaveItemReceipt {
         item: ItemRecord {
