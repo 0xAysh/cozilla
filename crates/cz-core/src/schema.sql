@@ -238,3 +238,29 @@ CREATE TABLE IF NOT EXISTS item_utility (
   last_shown_at  INTEGER,
   last_useful_at INTEGER
 );
+
+-- v6 (M4c): Continual-learning watermarks and the per-run curation cost ledger (CON-02 §2.2,
+-- CUR-02..CUR-04). Both tables reference `scopes(id)`, so ephemeral Scope GC keeps the Scope row.
+CREATE TABLE IF NOT EXISTS curation_state (
+  scope_id                TEXT PRIMARY KEY REFERENCES scopes(id),
+  last_curated_lamport_ts INTEGER NOT NULL DEFAULT 0 CHECK (last_curated_lamport_ts >= 0),
+  last_curated_at         INTEGER,
+  last_rem_at             INTEGER,
+  surprise_watermark_ts   INTEGER NOT NULL DEFAULT 0 CHECK (surprise_watermark_ts >= 0),
+  updated_at              INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS curation_budget_log (
+  id                    TEXT PRIMARY KEY,
+  scope_id              TEXT NOT NULL REFERENCES scopes(id),
+  tier                  TEXT NOT NULL CHECK (tier IN ('digest','deep_dream','rem_synthesis','post_mortem')),
+  model_id              TEXT NOT NULL,
+  reasoning_effort      TEXT,
+  input_tokens          INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+  cached_input_tokens   INTEGER NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0),
+  output_tokens         INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+  estimated_cost_micros INTEGER NOT NULL DEFAULT 0 CHECK (estimated_cost_micros >= 0),
+  deltas_applied        INTEGER NOT NULL DEFAULT 0 CHECK (deltas_applied >= 0),
+  created_at            INTEGER NOT NULL
+);
+CREATE INDEX IF NOT EXISTS idx_curation_budget_time ON curation_budget_log(created_at DESC);

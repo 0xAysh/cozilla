@@ -3,6 +3,7 @@
 mod change_log;
 mod config;
 mod context;
+mod curation;
 mod ids;
 mod links;
 mod ops;
@@ -22,6 +23,7 @@ pub use context::{
     ForgetMode, HumanApproval, RequestContext, ScopeChainRequest, TombstoneTarget, TrustTier,
     UnboundSessionPolicy,
 };
+pub use curation::{CurationBudgetSummary, CurationState, CurationTier, RecordCurationRunRequest};
 pub use ids::{
     AnchorId, AuthorId, ChannelName, EpochMs, EventId, ItemId, LamportTs, LinkId, ResourceKey,
     ScopeId, SessionId, Sha256Hex, TokenCount, TraceId, WorkspaceRoot,

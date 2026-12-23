@@ -220,6 +220,46 @@ pub(crate) fn validate_scope_in_binding(
     Ok(bound_chain)
 }
 
+/// Direct children of `parent` that are themselves inside `binding`'s resolved chain, ordered by
+/// Scope ID (`CON-06a`, `CUR-05`). The parent is validated first, so an unbound parent reveals
+/// nothing about its children.
+pub(crate) fn list_bound_child_scopes(
+    conn: &Connection,
+    binding: &ScopeChainRequest,
+    parent: &ScopeId,
+) -> Result<Vec<ScopeRecord>, KernelError> {
+    let bound_chain = validate_scope_in_binding(conn, parent, binding)?;
+    let bound_set: BTreeSet<&ScopeId> = bound_chain.iter().map(|(id, _)| id).collect();
+
+    let mut stmt = conn.prepare(
+        "SELECT id, ephemeral, protected, created_at FROM scopes
+         WHERE parent_id = ?1 ORDER BY id ASC",
+    )?;
+    let rows = stmt.query_map(params![parent.as_str()], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, i64>(1)?,
+            row.get::<_, i64>(2)?,
+            row.get::<_, i64>(3)?,
+        ))
+    })?;
+    let mut children = Vec::new();
+    for row in rows {
+        let (id, ephemeral, protected, created_at) = row?;
+        let id = ScopeId::parse(id)?;
+        if bound_set.contains(&id) {
+            children.push(ScopeRecord {
+                id,
+                parent_id: Some(parent.clone()),
+                ephemeral: ephemeral != 0,
+                protected: protected != 0,
+                created_at: EpochMs(created_at),
+            });
+        }
+    }
+    Ok(children)
+}
+
 /// Deterministic SHA-256 hash of a full resolved scope chain (`ZON-02`, `RT-26`).
 pub(crate) fn scope_chain_hash(resolved: &[(ScopeId, usize)]) -> Sha256Hex {
     let mut hasher = Sha256::new();
@@ -327,7 +367,9 @@ pub(crate) fn gc_ephemeral_scopes_in_tx(
                (SELECT COUNT(*) FROM events WHERE scope_id = ?1)
              + (SELECT COUNT(*) FROM items WHERE scope_id = ?1)
              + (SELECT COUNT(*) FROM links WHERE scope_id = ?1)
-             + (SELECT COUNT(*) FROM session_state WHERE scope_id = ?1)",
+             + (SELECT COUNT(*) FROM session_state WHERE scope_id = ?1)
+             + (SELECT COUNT(*) FROM curation_state WHERE scope_id = ?1)
+             + (SELECT COUNT(*) FROM curation_budget_log WHERE scope_id = ?1)",
             params![scope_id.as_str()],
             |row| row.get(0),
         )?;
