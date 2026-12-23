@@ -14,9 +14,10 @@ use cz_coding::{
 };
 use cz_core::{
     Clock, CurationTier, CurationUsage, EnsureScopeRequest, EpochMs, EventId, EventPage,
-    InboxRequest, IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError, LamportTs,
-    ListEventsRequest, ListItemsRequest, RequestContext, ReserveCurationRunRequest,
-    SaveItemRequest, ScopeId, SettleCurationRunRequest, TraceFeedback, TraceOpKind, TrustTier,
+    ForgetMode, InboxRequest, IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError,
+    LamportTs, ListEventsRequest, ListItemsRequest, RequestContext, ReserveCurationRunRequest,
+    SaveItemRequest, ScopeId, SettleCurationRunRequest, TombstoneTarget, TraceFeedback,
+    TraceOpKind, TrustTier,
 };
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx, ensure_scope, item_request, open_sim_kernel, temp_sim_kernel,
@@ -1651,4 +1652,278 @@ fn late_hurt_on_curated_session_triggers_post_mortem_once_and_respects_scope() {
         .unwrap();
     assert!(!ext_rep.should_curate, "{ext_rep:?}");
     assert!(ext_rep.signals.is_empty());
+}
+
+fn seed_child_lesson(
+    kernel: &SimKernel,
+    scope: &str,
+    title: &str,
+    body: &str,
+    root_id: &str,
+) -> ItemRecord {
+    let author = ctx(Some("sess_seed"), chain(scope, &[]));
+    kernel
+        .save_item(SaveItemRequest {
+            kind: "playbook".to_owned(),
+            body: body.to_owned(),
+            root_id: Some(root_id.to_owned()),
+            approval: Some(cz_testkit::kernel_fixtures::approval()),
+            ..item_request(&author, scope, title)
+        })
+        .unwrap()
+        .item
+}
+
+#[test]
+fn forgotten_promotion_is_not_recreated_and_other_lessons_still_promote() {
+    let (_dir, kernel) = store();
+    ensure_scope(&kernel, "ws:a", Some(REPO));
+    ensure_scope(&kernel, "ws:b", Some(REPO));
+
+    let rejected_title = "Rejected shared retry lesson";
+    let rejected_body = "Use a single fixed backoff interval.";
+    seed_child_lesson(&kernel, "ws:a", rejected_title, rejected_body, "root-r-a");
+    seed_child_lesson(&kernel, "ws:b", rejected_title, rejected_body, "root-r-b");
+
+    let (first, active, inbox) = promote_parent(&kernel);
+    assert_eq!(first.applied_items.len(), 1);
+    assert!(first.quarantined_items.is_empty());
+    assert!(first.skipped_duplicates.is_empty());
+    assert_eq!(active.len(), 1);
+    assert!(inbox.is_empty());
+    let promoted_id = first.applied_items[0].clone();
+
+    kernel
+        .forget(
+            TombstoneTarget::Item(promoted_id),
+            ForgetMode::Hide,
+            "operator rejected promotion",
+            cz_testkit::kernel_fixtures::approval(),
+        )
+        .unwrap();
+
+    for round in 1..=3 {
+        let (rep, active_after, inbox_after) = promote_parent(&kernel);
+        assert!(
+            rep.applied_items.is_empty(),
+            "round {round} recreated active promotion"
+        );
+        assert!(
+            rep.quarantined_items.is_empty(),
+            "round {round} recreated quarantined promotion"
+        );
+        assert_eq!(rep.skipped_duplicates.len(), 1);
+        assert!(active_after.is_empty(), "round {round}: {active_after:?}");
+        assert!(inbox_after.is_empty(), "round {round}: {inbox_after:?}");
+    }
+
+    // A different lesson in the same Scope still promotes once.
+    let other_title = "Accepted shared pool lesson";
+    let other_body = "Close idle pooled connections before shutdown.";
+    seed_child_lesson(&kernel, "ws:a", other_title, other_body, "root-o-a");
+    seed_child_lesson(&kernel, "ws:b", other_title, other_body, "root-o-b");
+
+    let (next, active_next, inbox_next) = promote_parent(&kernel);
+    assert_eq!(next.applied_items.len(), 1);
+    assert!(next.quarantined_items.is_empty());
+    assert_eq!(next.skipped_duplicates.len(), 1);
+    assert_eq!(active_next.len(), 1);
+    assert_eq!(active_next[0].title, other_title);
+    assert!(inbox_next.is_empty());
+
+    let (repeat, active_repeat, inbox_repeat) = promote_parent(&kernel);
+    assert!(repeat.applied_items.is_empty());
+    assert!(repeat.quarantined_items.is_empty());
+    assert_eq!(repeat.skipped_duplicates.len(), 2);
+    assert_eq!(active_repeat.len(), 1);
+    assert!(inbox_repeat.is_empty());
+}
+
+#[test]
+fn forgotten_pin_and_hurt_proposals_are_not_recreated() {
+    let (_dir, kernel) = store();
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+
+    // Seed a useful Trusted Item (eligible for pin proposal).
+    let author = ctx(Some("sess_author"), chain(REPO, &[]));
+    let useful = kernel
+        .save_item(SaveItemRequest {
+            kind: "playbook".to_owned(),
+            title: "HeliosPinToken draining rule".to_owned(),
+            body: "Drain in-flight requests before terminating workers.".to_owned(),
+            tags: "helios drain".to_owned(),
+            root_id: Some("root-pin-target".to_owned()),
+            approval: Some(cz_testkit::kernel_fixtures::approval()),
+            ..item_request(&author, REPO, "HeliosPinToken draining rule")
+        })
+        .unwrap()
+        .item;
+
+    // Seed a Provisional Item (eligible for hurt review warning).
+    let curator =
+        cz_coding::curator_context(&ctx(Some("sess_seed_cur"), chain(REPO, &[]))).unwrap();
+    let hurt_target = kernel
+        .save_item(SaveItemRequest {
+            kind: "playbook".to_owned(),
+            title: "HeliosHurtToken retry rule".to_owned(),
+            body: "Retry non-idempotent writes without delay.".to_owned(),
+            tags: "helios retry".to_owned(),
+            root_id: Some("root-hurt-target".to_owned()),
+            approval: None,
+            ..item_request(&curator, REPO, "HeliosHurtToken retry rule")
+        })
+        .unwrap()
+        .item;
+    assert_eq!(hurt_target.trust_tier, TrustTier::Provisional);
+
+    for _ in 0..2 {
+        let g = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess_gate_pin"), chain(REPO, &[])),
+                scope_chain: chain(REPO, &[]),
+                prompt: "HeliosPinToken draining rule".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: None,
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        assert!(g.gate_fired);
+        let trace_id = g.trace_id.unwrap();
+        kernel
+            .record_turn_outcome(&trace_id, useful.id.as_str())
+            .unwrap();
+        kernel
+            .record_feedback(&trace_id, TraceFeedback::Helped)
+            .unwrap();
+
+        let h = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess_gate_hurt"), chain(REPO, &[])),
+                scope_chain: chain(REPO, &[]),
+                prompt: "HeliosHurtToken retry rule".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: None,
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        assert!(h.gate_fired);
+        let trace_id = h.trace_id.unwrap();
+        kernel
+            .record_turn_outcome(&trace_id, hurt_target.id.as_str())
+            .unwrap();
+        kernel
+            .record_feedback(&trace_id, TraceFeedback::Hurt)
+            .unwrap();
+    }
+
+    let req = OutcomeReviewRequest {
+        ctx: ctx(Some("sess_review"), chain(REPO, &[])),
+        scope_chain: chain(REPO, &[]),
+        config: OutcomeReviewConfig::default(),
+    };
+    let rep1 = harness.propose_outcome_reviews(req.clone()).unwrap();
+    assert_eq!(rep1.proposed_pins.len(), 1);
+    assert_eq!(rep1.proposed_hurt_reviews.len(), 1);
+    assert!(rep1.skipped_duplicates.is_empty());
+
+    // Forget both inbox proposals with Hide.
+    for id in [&rep1.proposed_pins[0], &rep1.proposed_hurt_reviews[0]] {
+        kernel
+            .forget(
+                TombstoneTarget::Item(id.clone()),
+                ForgetMode::Hide,
+                "operator rejected inbox proposal",
+                cz_testkit::kernel_fixtures::approval(),
+            )
+            .unwrap();
+    }
+
+    for round in 1..=3 {
+        let rep = harness.propose_outcome_reviews(req.clone()).unwrap();
+        assert!(rep.proposed_pins.is_empty(), "round {round}: {rep:?}");
+        assert!(
+            rep.proposed_hurt_reviews.is_empty(),
+            "round {round}: {rep:?}"
+        );
+        assert_eq!(rep.skipped_duplicates, vec![useful.id.clone()]);
+        let inbox = kernel
+            .list_quarantined(InboxRequest {
+                scope_id: Some(ScopeId::parse(REPO).unwrap()),
+                include_tainted: false,
+                limit: 20,
+                approval: None,
+            })
+            .unwrap();
+        assert!(inbox.is_empty(), "round {round}: {inbox:?}");
+    }
+}
+
+#[test]
+fn approved_promotion_is_not_recreated() {
+    let (_dir, kernel) = store();
+    ensure_scope(&kernel, "ws:a", Some(REPO));
+    ensure_scope(&kernel, "ws:b", Some(REPO));
+
+    seed_child_lesson(
+        &kernel,
+        "ws:a",
+        "Global lease timeout rule",
+        "Renew lease before half the TTL expires.",
+        "root-g-a",
+    );
+    seed_child_lesson(
+        &kernel,
+        "ws:b",
+        "Global lease timeout rule",
+        "Renew lease before half the TTL expires.",
+        "root-g-b",
+    );
+
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let req = CrossScopePromotionRequest {
+        ctx: ctx(
+            Some("sess_prom_app"),
+            chain(REPO, &["ws:a", "ws:b", GLOBAL]),
+        ),
+        scope_chain: chain(REPO, &[]),
+        include_children: true,
+    };
+    let first = harness.propose_cross_scope_promotions(req.clone()).unwrap();
+    assert_eq!(first.applied_items.len(), 1);
+    assert_eq!(first.quarantined_items.len(), 1);
+    let global_proposal = first.quarantined_items[0].clone();
+
+    let approved = kernel
+        .approve_item(
+            &global_proposal,
+            false,
+            cz_testkit::kernel_fixtures::approval(),
+        )
+        .unwrap();
+    assert_eq!(approved.status, ItemStatus::Active);
+    assert_eq!(approved.scope_id.as_str(), GLOBAL);
+
+    let second = harness.propose_cross_scope_promotions(req).unwrap();
+    assert!(second.applied_items.is_empty());
+    assert!(second.quarantined_items.is_empty());
+    assert_eq!(second.skipped_duplicates.len(), 2);
+
+    let global_inbox = kernel
+        .list_quarantined(InboxRequest {
+            scope_id: Some(ScopeId::parse(GLOBAL).unwrap()),
+            include_tainted: false,
+            limit: 10,
+            approval: None,
+        })
+        .unwrap();
+    assert!(global_inbox.is_empty());
+    let global_items = items(&kernel, &ctx(Some("reader"), chain(GLOBAL, &[])));
+    assert_eq!(global_items.len(), 1);
+    assert_eq!(global_items[0].id, global_proposal);
 }

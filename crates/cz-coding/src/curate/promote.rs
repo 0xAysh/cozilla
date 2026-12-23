@@ -6,12 +6,11 @@
 
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
 
 use cz_core::{
-    AnchorInput, AnchorRecord, Clock, Entropy, InboxRequest, ItemId, ItemRecord, ItemStatus,
-    ItemUtility, Kernel, KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    TrustTier, WorkspaceFs,
+    AnchorInput, AnchorRecord, Clock, Entropy, ItemId, ItemRecord, ItemStatus, ItemUtility, Kernel,
+    KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, TrustTier,
+    WorkspaceFs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -34,15 +33,10 @@ pub const MAX_SCOPE_CHAIN_LEN: usize = 32;
 
 const MAX_UTILITY_BATCH: usize = 500;
 const MAX_ANCHORS_BATCH: usize = 500;
-const INBOX_DEDUP_LIMIT: usize = 5_000;
 const PROPOSAL_TYPE_PIN: &str = "pin_candidate";
 const PROPOSAL_TYPE_HURT: &str = "hurt_review";
 const PROPOSAL_TYPE_PROMOTE: &str = "cross_scope_promotion";
 const PIN_PROPOSAL_KIND: &str = "pin_proposal";
-
-/// Serializes in-process check-then-save proposal writes so concurrent threads cannot insert
-/// duplicate `(target_scope, dedup_key)` rows (`CUR-05`, `R15`, `R16`).
-static PROPOSAL_WRITE_GUARD: Mutex<()> = Mutex::new(());
 
 /// Parameters controlling outcome-utility review planning (`CUR-05`, `R15`).
 #[derive(Clone, Debug, PartialEq)]
@@ -372,43 +366,6 @@ fn build_pin_copy_meta(
     meta
 }
 
-fn existing_dedup_keys<C: Clock, F: WorkspaceFs, E: Entropy>(
-    kernel: &Kernel<C, F, E>,
-    ctx: &RequestContext,
-    scope_id: &ScopeId,
-) -> Result<BTreeSet<String>, KernelError> {
-    let mut keys = BTreeSet::new();
-
-    // 1. Check quarantined items in `mem inbox` for `scope_id`.
-    let quarantined = kernel.list_quarantined(InboxRequest {
-        scope_id: Some(scope_id.clone()),
-        include_tainted: false,
-        limit: INBOX_DEDUP_LIMIT,
-        approval: None,
-    })?;
-    for item in quarantined {
-        if let Some(key) = item.meta.get("dedup_key").and_then(Value::as_str) {
-            keys.insert(key.to_owned());
-        }
-    }
-
-    // 2. Check active visible items owned by `scope_id` (already-approved proposals).
-    let narrowed = ScopeChainRequest {
-        primary: scope_id.clone(),
-        extra_roots: Vec::new(),
-    };
-    let active = collect_all_visible_items(kernel, ctx, &narrowed)?;
-    for item in active.into_values() {
-        if item.scope_id == *scope_id
-            && let Some(key) = item.meta.get("dedup_key").and_then(Value::as_str)
-        {
-            keys.insert(key.to_owned());
-        }
-    }
-
-    Ok(keys)
-}
-
 fn fetch_utilities<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     ctx: &RequestContext,
@@ -563,35 +520,11 @@ pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
         fetch_anchors(kernel, &req.ctx, &req.scope_chain, &pin_ids)?
     };
 
-    let _guard = PROPOSAL_WRITE_GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut seen_by_scope: BTreeMap<ScopeId, BTreeSet<String>> = BTreeMap::new();
     for cand in plan.pin_candidates {
         let Some(target) = visible_items.get(&cand.item_id) else {
             continue;
         };
         let dedup_key = pin_dedup_key(&cand.scope_id, &cand.item_id);
-        let keys = match seen_by_scope.get_mut(&cand.scope_id) {
-            Some(existing) => existing,
-            None => {
-                let loaded = existing_dedup_keys(kernel, &curator_ctx, &cand.scope_id)?;
-                seen_by_scope.entry(cand.scope_id.clone()).or_insert(loaded)
-            }
-        };
-        if keys.contains(&dedup_key) {
-            report.skipped_duplicates.push(cand.item_id);
-            continue;
-        }
-
-        // Re-read immediately before saving to narrow concurrent check-then-insert windows.
-        let fresh_keys = existing_dedup_keys(kernel, &curator_ctx, &cand.scope_id)?;
-        if fresh_keys.contains(&dedup_key) {
-            keys.extend(fresh_keys);
-            report.skipped_duplicates.push(cand.item_id);
-            continue;
-        }
-
         let useful = cand
             .utility
             .cited_count
@@ -601,29 +534,37 @@ pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
             .map(|records| copy_anchors(records))
             .unwrap_or_default();
         let meta = build_pin_copy_meta(&target.meta, &cand, &dedup_key, useful);
-        let receipt = kernel.save_item(SaveItemRequest {
-            ctx: curator_ctx.clone(),
-            scope: cand.scope_id.clone(),
-            kind: target.kind.clone(),
-            title: target.title.clone(),
-            body: target.body.clone(),
-            tags: target.tags.clone(),
-            pinned: true,
-            supersedes_id: Some(cand.item_id.clone()),
-            corrects_id: None,
-            source_ids: vec![cand.item_id.to_string()],
-            relies_on: extract_relies_on(&target.meta),
-            root_id: Some(target.root_id.clone()),
-            anchors,
-            meta,
-            approval: None,
-            valid_from: target.valid_from,
-            valid_to: target.valid_to,
-        })?;
-        // Curator on Provisional trust with `pinned = true` MUST always enter Quarantine (`R7`).
-        debug_assert_eq!(receipt.item.status, ItemStatus::Quarantined);
-        keys.insert(dedup_key);
-        report.proposed_pins.push(receipt.item.id);
+        match kernel.save_proposal_once(
+            SaveItemRequest {
+                ctx: curator_ctx.clone(),
+                scope: cand.scope_id.clone(),
+                kind: target.kind.clone(),
+                title: target.title.clone(),
+                body: target.body.clone(),
+                tags: target.tags.clone(),
+                pinned: true,
+                supersedes_id: Some(cand.item_id.clone()),
+                corrects_id: None,
+                source_ids: vec![cand.item_id.to_string()],
+                relies_on: extract_relies_on(&target.meta),
+                root_id: Some(target.root_id.clone()),
+                anchors,
+                meta,
+                approval: None,
+                valid_from: target.valid_from,
+                valid_to: target.valid_to,
+            },
+            false,
+        )? {
+            Some(receipt) => {
+                // Curator on Provisional trust with `pinned = true` MUST always enter Quarantine (`R7`).
+                debug_assert_eq!(receipt.item.status, ItemStatus::Quarantined);
+                report.proposed_pins.push(receipt.item.id);
+            }
+            None => {
+                report.skipped_duplicates.push(cand.item_id);
+            }
+        }
     }
 
     for cand in plan.hurt_review_items {
@@ -631,23 +572,6 @@ pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
             continue;
         };
         let dedup_key = hurt_dedup_key(&cand.scope_id, &cand.item_id);
-        let keys = match seen_by_scope.get_mut(&cand.scope_id) {
-            Some(existing) => existing,
-            None => {
-                let loaded = existing_dedup_keys(kernel, &curator_ctx, &cand.scope_id)?;
-                seen_by_scope.entry(cand.scope_id.clone()).or_insert(loaded)
-            }
-        };
-        if keys.contains(&dedup_key) {
-            continue;
-        }
-
-        let fresh_keys = existing_dedup_keys(kernel, &curator_ctx, &cand.scope_id)?;
-        if fresh_keys.contains(&dedup_key) {
-            keys.extend(fresh_keys);
-            continue;
-        }
-
         let quoted_body = if target.body.trim().is_empty() {
             "(empty)".to_owned()
         } else {
@@ -672,41 +596,44 @@ pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
             quoted_body,
             cand.item_id.as_str(),
         );
-        let receipt = kernel.propose_item(SaveItemRequest {
-            ctx: curator_ctx.clone(),
-            scope: cand.scope_id.clone(),
-            kind: "warning".to_owned(),
-            title: format!(
-                "Reported harmful ({}x): {}",
-                cand.utility.hurt_count, target.title
-            ),
-            body,
-            tags: "hurt_review warning".to_owned(),
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: Some(cand.item_id.clone()),
-            source_ids: vec![cand.item_id.to_string()],
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({
-                "proposal_type": PROPOSAL_TYPE_HURT,
-                "dedup_key": dedup_key,
-                "target_item_id": cand.item_id.as_str(),
-                "cited_count": cand.utility.cited_count,
-                "helped_count": cand.utility.helped_count,
-                "shown_count": cand.utility.shown_count,
-                "hurt_count": cand.utility.hurt_count,
-                "salience_multiplier": cand.salience_multiplier,
-            }),
-            approval: None,
-            valid_from: None,
-            valid_to: None,
-        })?;
-        debug_assert_eq!(receipt.item.status, ItemStatus::Quarantined);
-        debug_assert!(!receipt.item.pinned);
-        keys.insert(dedup_key);
-        report.proposed_hurt_reviews.push(receipt.item.id);
+        if let Some(receipt) = kernel.save_proposal_once(
+            SaveItemRequest {
+                ctx: curator_ctx.clone(),
+                scope: cand.scope_id.clone(),
+                kind: "warning".to_owned(),
+                title: format!(
+                    "Reported harmful ({}x): {}",
+                    cand.utility.hurt_count, target.title
+                ),
+                body,
+                tags: "hurt_review warning".to_owned(),
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: Some(cand.item_id.clone()),
+                source_ids: vec![cand.item_id.to_string()],
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({
+                    "proposal_type": PROPOSAL_TYPE_HURT,
+                    "dedup_key": dedup_key,
+                    "target_item_id": cand.item_id.as_str(),
+                    "cited_count": cand.utility.cited_count,
+                    "helped_count": cand.utility.helped_count,
+                    "shown_count": cand.utility.shown_count,
+                    "hurt_count": cand.utility.hurt_count,
+                    "salience_multiplier": cand.salience_multiplier,
+                }),
+                approval: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            true,
+        )? {
+            debug_assert_eq!(receipt.item.status, ItemStatus::Quarantined);
+            debug_assert!(!receipt.item.pinned);
+            report.proposed_hurt_reviews.push(receipt.item.id);
+        }
     }
 
     Ok(report)
@@ -871,69 +798,50 @@ pub(crate) fn propose_cross_scope_promotions<C: Clock, F: WorkspaceFs, E: Entrop
         return Ok(report);
     }
 
-    let _guard = PROPOSAL_WRITE_GUARD
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    let mut seen_by_scope: BTreeMap<ScopeId, BTreeSet<String>> = BTreeMap::new();
     for cand in candidates {
         let dedup_key = promotion_dedup_key(&cand.target_scope, &cand.lesson_key);
-        let keys = match seen_by_scope.get_mut(&cand.target_scope) {
-            Some(existing) => existing,
-            None => {
-                let loaded = existing_dedup_keys(kernel, &curator_ctx, &cand.target_scope)?;
-                seen_by_scope
-                    .entry(cand.target_scope.clone())
-                    .or_insert(loaded)
-            }
-        };
-        if keys.contains(&dedup_key) {
-            report.skipped_duplicates.push(dedup_key);
-            continue;
-        }
-
-        // Re-read immediately before saving to narrow concurrent check-then-insert windows.
-        let fresh_keys = existing_dedup_keys(kernel, &curator_ctx, &cand.target_scope)?;
-        if fresh_keys.contains(&dedup_key) {
-            keys.extend(fresh_keys);
-            report.skipped_duplicates.push(dedup_key);
-            continue;
-        }
-
         let source_ids: Vec<String> = cand.source_item_ids.iter().map(ItemId::to_string).collect();
         let child_scope_strs: Vec<&str> = cand.child_scopes.iter().map(ScopeId::as_str).collect();
 
-        let receipt = kernel.save_item(SaveItemRequest {
-            ctx: curator_ctx.clone(),
-            scope: cand.target_scope.clone(),
-            kind: cand.kind,
-            title: cand.title,
-            body: cand.body,
-            tags: cand.tags,
-            pinned: false,
-            supersedes_id: None,
-            corrects_id: None,
-            source_ids: source_ids.clone(),
-            relies_on: Vec::new(),
-            root_id: None,
-            anchors: Vec::new(),
-            meta: json!({
-                "proposal_type": PROPOSAL_TYPE_PROMOTE,
-                "dedup_key": dedup_key,
-                "lesson_key": cand.lesson_key,
-                "child_scopes": child_scope_strs,
-                "origin_roots": cand.origin_roots,
-                "source_item_ids": source_ids,
-            }),
-            approval: None,
-            valid_from: None,
-            valid_to: None,
-        })?;
-
-        keys.insert(dedup_key);
-        if receipt.item.status == ItemStatus::Active {
-            report.applied_items.push(receipt.item.id);
-        } else {
-            report.quarantined_items.push(receipt.item.id);
+        match kernel.save_proposal_once(
+            SaveItemRequest {
+                ctx: curator_ctx.clone(),
+                scope: cand.target_scope.clone(),
+                kind: cand.kind,
+                title: cand.title,
+                body: cand.body,
+                tags: cand.tags,
+                pinned: false,
+                supersedes_id: None,
+                corrects_id: None,
+                source_ids: source_ids.clone(),
+                relies_on: Vec::new(),
+                root_id: None,
+                anchors: Vec::new(),
+                meta: json!({
+                    "proposal_type": PROPOSAL_TYPE_PROMOTE,
+                    "dedup_key": dedup_key,
+                    "lesson_key": cand.lesson_key,
+                    "child_scopes": child_scope_strs,
+                    "origin_roots": cand.origin_roots,
+                    "source_item_ids": source_ids,
+                }),
+                approval: None,
+                valid_from: None,
+                valid_to: None,
+            },
+            false,
+        )? {
+            Some(receipt) => {
+                if receipt.item.status == ItemStatus::Active {
+                    report.applied_items.push(receipt.item.id);
+                } else {
+                    report.quarantined_items.push(receipt.item.id);
+                }
+            }
+            None => {
+                report.skipped_duplicates.push(dedup_key);
+            }
         }
     }
 
@@ -945,8 +853,8 @@ pub(crate) fn propose_cross_scope_promotions<C: Clock, F: WorkspaceFs, E: Entrop
 mod tests {
     use cz_core::{
         AnchorInput, AuthorId, ChannelName, EnsureScopeRequest, EpochMs, EventId, ForgetMode,
-        HitSource, IngestRequest, MmrMode, SearchRequest, SearchSortOrder, SessionId, SliceRequest,
-        TraceFeedback,
+        HitSource, InboxRequest, IngestRequest, MmrMode, SearchRequest, SearchSortOrder, SessionId,
+        SliceRequest, TraceFeedback,
     };
     use cz_testkit::kernel_fixtures::{
         SimKernel, chain, ctx, ctx_on_channel, ensure_scope, item_request, temp_sim_kernel,

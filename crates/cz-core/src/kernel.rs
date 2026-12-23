@@ -432,6 +432,21 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         items::save_item(&mut conn, env, &req, true)
     }
 
+    /// Save a proposal once per `(scope, meta.dedup_key)` inside the writer transaction.
+    ///
+    /// Returns `Ok(None)` without writing anything (including no trace) if any non-tainted row in
+    /// the target Scope already carries the same `meta.dedup_key`, regardless of status (active,
+    /// quarantined, retired, superseded, or tombstoned).
+    pub fn save_proposal_once(
+        &self,
+        req: SaveItemRequest,
+        review_only: bool,
+    ) -> Result<Option<SaveItemReceipt>, KernelError> {
+        let env = self.save_item_context();
+        let mut conn = self.lock_writer()?;
+        items::save_proposal_once(&mut conn, env, &req, review_only)
+    }
+
     pub(crate) fn save_item_context(&self) -> items::SaveItemContext<'_> {
         items::SaveItemContext {
             db_path: &self.config.db_path,
