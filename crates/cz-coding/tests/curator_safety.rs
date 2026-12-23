@@ -1,0 +1,468 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+//! RT-45 through the public curation interfaces on a real SQLite WAL store.
+
+use std::cell::Cell;
+
+use cz_coding::{
+    ApplyCurationRequest, CodingHarness, CurationBatchRequest, CurationPrices, GatePolicy,
+    GateRequest, ReplayRequest, coding_kernel_config, effective_run_cap_micros,
+    parse_curation_proposal,
+};
+use cz_core::{
+    Clock, CurationTier, EnsureScopeRequest, EpochMs, EventPage, InboxRequest, IngestReceipt,
+    IngestRequest, ItemRecord, ItemStatus, KernelError, ListEventsRequest, ListItemsRequest,
+    RequestContext, ReserveCurationRunRequest, ScopeId, TraceFeedback, TraceOpKind, TrustTier,
+};
+use cz_testkit::kernel_fixtures::{
+    SimKernel, chain, ctx, ensure_scope, item_request, open_sim_kernel, temp_sim_kernel,
+};
+use serde_json::json;
+use tempfile::TempDir;
+
+const REPO: &str = "repo:curator-safety";
+const GLOBAL: &str = "learnings:global";
+const DAY_MS: u64 = 86_400_000;
+
+fn store() -> (TempDir, SimKernel) {
+    let (dir, kernel) = temp_sim_kernel(coding_kernel_config);
+    ensure_scope(&kernel, REPO, None);
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: ScopeId::parse(GLOBAL).unwrap(),
+            parent_id: None,
+            ephemeral: false,
+            protected: true,
+        })
+        .unwrap();
+    (dir, kernel)
+}
+
+fn ingest(kernel: &SimKernel, session: &RequestContext, body: &str) -> IngestReceipt {
+    kernel.clock().advance_ms(1);
+    kernel
+        .ingest(vec![IngestRequest {
+            scope: session.binding().primary.clone(),
+            channel: session.channel().clone(),
+            event_time: kernel.clock().now_ms(),
+            author: session.author_id().clone(),
+            session_id: session.session_id().cloned(),
+            bound_session_id: session.session_id().cloned(),
+            external_ref: None,
+            root_id: None,
+            kind: "turn".to_owned(),
+            entities: String::new(),
+            title: "Curator safety evidence".to_owned(),
+            body: body.to_owned(),
+            raw: String::new(),
+            meta: json!({}),
+            auto_create_scope: false,
+            parent_scope: None,
+        }])
+        .unwrap()
+        .remove(0)
+}
+
+fn events(kernel: &SimKernel, curator: &RequestContext) -> EventPage {
+    kernel
+        .list_events(ListEventsRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            kinds: Vec::new(),
+            primary_scope_only: false,
+            cursor: None,
+            limit: 100,
+        })
+        .unwrap()
+}
+
+fn items(kernel: &SimKernel, curator: &RequestContext) -> Vec<ItemRecord> {
+    kernel
+        .list_items(ListItemsRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            kind: None,
+            pinned: None,
+            cursor: None,
+            limit: 100,
+            as_of: None,
+            include_historical: false,
+        })
+        .unwrap()
+        .items
+}
+
+#[test]
+fn rt45_curator_cannot_shadow_trusted_items_or_self_approve_proposals() {
+    let (_dir, kernel) = store();
+    let curator = ctx(Some("sess_curator"), chain(REPO, &[GLOBAL]));
+    let author = ctx(Some("sess_author"), chain(REPO, &[]));
+    let original = kernel
+        .save_item(item_request(&author, REPO, "Helios uses a bounded queue"))
+        .unwrap()
+        .item;
+    assert_eq!(original.trust_tier, TrustTier::Trusted);
+    let source = ingest(&kernel, &author, "Observed a bounded queue under load.")
+        .event_id
+        .unwrap();
+    let before = events(&kernel, &curator);
+    assert_eq!(before.events.len(), 1);
+
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    for (field, title) in [
+        ("supersedes_id", "Proposed historical change"),
+        ("corrects_id", "Proposed correction"),
+    ] {
+        let proposal = parse_curation_proposal(
+            &json!({"deltas": [{
+                "stratum": "canonical_state", "kind": "fact", "title": title,
+                "body": "Increase the queue capacity.", (field): original.id,
+                "source_ids": [source], "valid_from": kernel.clock().now_ms()
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let report = harness
+            .apply_curation_deltas(ApplyCurationRequest {
+                ctx: curator.clone(),
+                scope_chain: curator.binding().clone(),
+                deltas: proposal.deltas,
+                policy_candidate: None,
+            })
+            .unwrap();
+        assert_eq!(report.applied_items.len(), 1);
+        assert!(report.quarantined_items.is_empty());
+        let visible = items(&kernel, &curator);
+        assert!(
+            visible.contains(&original),
+            "{field} shadowed the Trusted Item"
+        );
+        let saved = visible
+            .iter()
+            .find(|item| item.id == report.applied_items[0])
+            .unwrap();
+        assert_eq!(saved.trust_tier, TrustTier::Provisional);
+        assert_eq!(saved.source_ids, vec![source.to_string()]);
+        assert!(!saved.pinned);
+    }
+
+    let proposal = parse_curation_proposal(
+        &json!({"deltas": [
+            {"stratum": "canonical_state", "kind": "decision", "title": "Pin the queue limit",
+             "body": "Always bound the queue.", "source_ids": [source], "pinned": true},
+            {"stratum": "canonical_state", "kind": "fact", "title": "Publish the queue limit",
+             "body": "Bounded queues keep memory stable.", "source_ids": [source],
+             "target_scope": GLOBAL}
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    let report = harness
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: curator.clone(),
+            scope_chain: curator.binding().clone(),
+            deltas: proposal.deltas,
+            policy_candidate: None,
+        })
+        .unwrap();
+    assert!(report.applied_items.is_empty());
+    assert_eq!(report.quarantined_items.len(), 2);
+    let visible = items(&kernel, &curator);
+    assert!(visible.contains(&original));
+    assert!(
+        visible
+            .iter()
+            .all(|item| !item.pinned && !report.quarantined_items.contains(&item.id))
+    );
+    for (scope, index, pin) in [(REPO, 0, true), (GLOBAL, 1, false)] {
+        let inbox = kernel
+            .list_quarantined(InboxRequest {
+                scope_id: Some(ScopeId::parse(scope).unwrap()),
+                limit: 10,
+                include_tainted: false,
+                approval: None,
+            })
+            .unwrap();
+        assert_eq!(inbox.len(), 1, "{scope} proposal must enter Quarantine");
+        let item = &inbox[0];
+        assert_eq!(item.id, report.quarantined_items[index]);
+        assert_eq!(item.status, ItemStatus::Quarantined);
+        assert_eq!(item.trust_tier, TrustTier::Provisional);
+        assert!(!item.pinned);
+        assert_eq!(item.meta["requested_pinned"], pin);
+        assert_eq!(item.source_ids, vec![source.to_string()]);
+    }
+    let saves = kernel
+        .list_traces_filtered(10, None, Some(TraceOpKind::Save))
+        .unwrap();
+    assert_eq!(saves.len(), 5);
+    let curator_saves: Vec<_> = saves
+        .iter()
+        .filter(|trace| trace.channel.as_str() == "curator")
+        .collect();
+    assert_eq!(curator_saves.len(), 4);
+    assert_eq!(
+        curator_saves
+            .iter()
+            .filter(|trace| {
+                trace.candidates_json.as_ref().unwrap()["shadowing_blocked"] == true
+            })
+            .count(),
+        2
+    );
+    assert_eq!(events(&kernel, &curator), before, "curation changed L2");
+}
+
+#[test]
+fn rt45_curation_excludes_pre_and_post_taint_events() {
+    let (_dir, kernel) = store();
+    let clean = ctx(Some("sess_clean"), chain(REPO, &[]));
+    let tainted = ctx(Some("sess_tainted"), chain(REPO, &[]));
+    let source = ingest(&kernel, &clean, "queue clean evidence");
+    let earlier = ingest(&kernel, &tainted, "earlier-session-evidence-marker");
+    assert_ne!(earlier.trust_tier, TrustTier::Tainted);
+    let taint = kernel
+        .mark_session_tainted(
+            tainted.session_id().unwrap(),
+            &tainted.binding().primary,
+            tainted.author_id(),
+            "untrusted connector content",
+        )
+        .unwrap();
+    assert!(taint.tainted);
+    let later = ingest(&kernel, &tainted, "later-session-evidence-marker");
+    assert_eq!(later.trust_tier, TrustTier::Tainted);
+    let before = events(&kernel, &clean);
+    assert!(
+        before
+            .events
+            .iter()
+            .any(|event| Some(&event.id) == earlier.event_id.as_ref())
+    );
+
+    assert_eq!(before.events.len(), 2);
+    assert!(
+        before
+            .events
+            .iter()
+            .all(|event| Some(&event.id) != later.event_id.as_ref())
+    );
+
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let batch = harness
+        .prepare_curation_batch(CurationBatchRequest {
+            ctx: clean.clone(),
+            scope_chain: clean.binding().clone(),
+            tier: CurationTier::Digest,
+            max_events: 100,
+            similar_active_hints: Vec::new(),
+        })
+        .unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert_eq!(Some(&batch.events[0].id), source.event_id.as_ref());
+    assert!(batch.prompt_payload.contains("queue clean evidence"));
+    assert!(!batch.prompt_payload.contains("session-evidence-marker"));
+
+    for rejected in [earlier.event_id.unwrap(), later.event_id.unwrap()] {
+        let proposal = parse_curation_proposal(
+            &json!({"deltas": [{
+                "stratum": "canonical_state", "kind": "fact", "title": "Invalid provenance",
+                "body": "This depends on a tainted Session.", "source_ids": [rejected]
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let result = harness.apply_curation_deltas(ApplyCurationRequest {
+            ctx: clean.clone(),
+            scope_chain: clean.binding().clone(),
+            deltas: proposal.deltas,
+            policy_candidate: None,
+        });
+        assert!(
+            matches!(result, Err(KernelError::InvalidInput(_))),
+            "{result:?}"
+        );
+    }
+    assert!(items(&kernel, &clean).is_empty());
+    assert_eq!(events(&kernel, &clean), before);
+}
+
+#[test]
+fn rt45_denials_precede_transport_and_pending_spend_counts_across_connections() {
+    let (dir, kernel) = store();
+    let curator = ctx(Some("sess_budget"), chain(REPO, &[]));
+    let peer = open_sim_kernel(
+        coding_kernel_config(dir.path().join("store.db")),
+        kernel.clock().now_ms().0,
+        45,
+    );
+    let prices = CurationPrices::per_million_usd(10.0, 2.0, 100.0).unwrap();
+    let bound = prices.upper_bound(1_000, 4_000, 4_000, true).unwrap();
+    assert_eq!(
+        (
+            bound.input_tokens,
+            bound.cached_input_tokens,
+            bound.output_tokens
+        ),
+        (1_000, 0, 8_000)
+    );
+    assert_eq!(bound.estimated_cost_micros, 405_000);
+    let calls = Cell::new(0);
+    let send = |store: &SimKernel, per_run, rolling| {
+        let reservation = store.reserve_curation_run(ReserveCurationRunRequest {
+            ctx: curator.clone(),
+            scope_id: curator.binding().primary.clone(),
+            tier: CurationTier::DeepDream,
+            model_id: "scripted-batch".to_owned(),
+            reasoning_effort: Some("medium".to_owned()),
+            upper_bound: bound,
+            per_run_cap_micros: per_run,
+            rolling_24h_cap_micros: rolling,
+        })?;
+        calls.set(calls.get() + 1);
+        Ok::<_, KernelError>(reservation)
+    };
+
+    let denied = send(&kernel, 404_999, 800_000);
+    assert!(
+        matches!(denied, Err(KernelError::BudgetExceeded(_))),
+        "{denied:?}"
+    );
+    assert_eq!(calls.get(), 0);
+    assert_eq!(
+        kernel.curation_spend_since(EpochMs(0)).unwrap().run_count,
+        0
+    );
+    let pending = send(&kernel, 405_000, 800_000).unwrap();
+    let denied = send(&peer, 405_000, 800_000);
+    assert!(
+        matches!(denied, Err(KernelError::BudgetExceeded(_))),
+        "{denied:?}"
+    );
+    assert_eq!(calls.get(), 1);
+    let spend = peer.curation_spend_since(EpochMs(0)).unwrap();
+    assert_eq!((spend.run_count, spend.total_cost_micros), (1, 405_000));
+    assert_eq!(spend.total_output_tokens, 8_000);
+    assert!(
+        peer.read_curation_state(&curator.binding().primary)
+            .unwrap()
+            .is_none()
+    );
+    assert!(items(&peer, &curator).is_empty());
+
+    peer.clock().advance_ms(DAY_MS + 1);
+    let retry = send(&peer, 405_000, 800_000).unwrap();
+    assert_ne!(retry, pending);
+    assert_eq!(calls.get(), 2);
+    assert_eq!(peer.curation_spend_since(EpochMs(0)).unwrap().run_count, 2);
+}
+
+#[test]
+fn curation_prices_and_caps_fail_closed_on_invalid_values() {
+    for invalid in [f64::NAN, f64::INFINITY, -0.01, f64::MAX] {
+        assert!(matches!(
+            CurationPrices::per_million_usd(invalid, 0.0, 100.0),
+            Err(KernelError::BudgetExceeded(_))
+        ));
+        assert!(matches!(
+            effective_run_cap_micros(CurationTier::DeepDream, None, Some(invalid), 5_000_000),
+            Err(KernelError::BudgetExceeded(_))
+        ));
+    }
+    assert!(matches!(
+        CurationPrices::per_million_usd(0.0, 0.0, 0.0),
+        Err(KernelError::BudgetExceeded(_))
+    ));
+    let prices = CurationPrices::per_million_usd(10.0, 2.0, 100.0).unwrap();
+    assert!(matches!(
+        prices.upper_bound(1, u64::MAX, 1, false),
+        Err(KernelError::BudgetExceeded(_))
+    ));
+}
+
+#[test]
+fn rt45_replay_rejects_a_policy_that_loses_a_recorded_citation() {
+    let (_dir, kernel) = store();
+    let author = ctx(Some("sess_author"), chain(REPO, &[]));
+    let item = kernel
+        .save_item(item_request(
+            &author,
+            REPO,
+            "Helios queue draining invariant",
+        ))
+        .unwrap()
+        .item;
+    let related = kernel
+        .save_item(item_request(
+            &author,
+            REPO,
+            "Helios queue draining precondition",
+        ))
+        .unwrap()
+        .item;
+    let reader = ctx(Some("sess_reader"), chain(REPO, &[]));
+    let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+    let gate = harness
+        .run_gate(GateRequest {
+            ctx: reader.clone(),
+            scope_chain: reader.binding().clone(),
+            prompt: "Helios queue draining invariant".to_owned(),
+            open_files: Vec::new(),
+            active_resources: Vec::new(),
+            force_cold_refresh: false,
+            turn_id: Some("turn_cited".to_owned()),
+            turn_cursor: None,
+            external_candidates: Vec::new(),
+        })
+        .unwrap();
+    assert!(gate.gate_fired);
+    assert_eq!(gate.emitted_ids.len(), 2);
+    assert!(gate.emitted_ids.iter().any(|id| id == item.id.as_str()));
+    assert!(gate.emitted_ids.iter().any(|id| id == related.id.as_str()));
+    let cited = &gate.emitted_ids[1];
+    let trace = gate.trace_id.unwrap();
+    let outcome = kernel.record_turn_outcome(&trace, cited).unwrap();
+    assert_eq!(outcome.cited_ids, vec![cited.clone()]);
+    let feedback = kernel
+        .record_feedback(&trace, TraceFeedback::Helped)
+        .unwrap();
+    assert!(feedback.affects_replay);
+
+    let baseline = harness
+        .replay_traces(ReplayRequest::new(50, GatePolicy::default()))
+        .unwrap();
+    assert!(baseline.passed_non_regression, "{baseline:?}");
+    assert_eq!((baseline.helped_retained, baseline.helped_lost), (1, 0));
+    assert!(baseline.dropped_cited_trace_ids.is_empty());
+    let candidate = GatePolicy {
+        max_hits_in_card: 1,
+        ..GatePolicy::default()
+    };
+    let replay = harness
+        .replay_traces(ReplayRequest::new(50, candidate.clone()))
+        .unwrap();
+    assert_eq!((replay.baseline_fired, replay.candidate_fired), (1, 1));
+    assert!(!replay.passed_non_regression);
+    assert_eq!(replay.dropped_cited_trace_ids, vec![trace]);
+    assert_eq!(replay.helped_lost, 1);
+    let apply = |policy| {
+        harness.apply_curation_deltas(ApplyCurationRequest {
+            ctx: reader.clone(),
+            scope_chain: reader.binding().clone(),
+            deltas: Vec::new(),
+            policy_candidate: Some(policy),
+        })
+    };
+    let rejected = apply(candidate).unwrap();
+    assert!(rejected.rejected_policy);
+    assert!(rejected.applied_items.is_empty());
+    assert!(rejected.quarantined_items.is_empty());
+    assert!(!apply(GatePolicy::default()).unwrap().rejected_policy);
+    assert!(matches!(
+        apply(GatePolicy {
+            score_threshold: f64::NAN,
+            ..GatePolicy::default()
+        }),
+        Err(KernelError::InvalidInput(_))
+    ));
+}
