@@ -767,6 +767,43 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         Ok(())
     }
 
+    /// Refuse curation when the bound Session is missing, not a Provisional curator, or tainted.
+    pub fn ensure_clean_curator(&self, ctx: &RequestContext) -> Result<(), KernelError> {
+        let mut conn = self.lock_writer()?;
+        let tx = conn.transaction()?;
+        self.ensure_clean_curator_in_tx(&tx, ctx)?;
+        Ok(())
+    }
+
+    fn ensure_clean_curator_in_tx<'a>(
+        &self,
+        tx: &Transaction<'_>,
+        ctx: &'a RequestContext,
+    ) -> Result<&'a SessionId, KernelError> {
+        let Some(session) = ctx.session_id() else {
+            return Err(KernelError::PrivilegeViolation(
+                "curation requires a bound Session".to_owned(),
+            ));
+        };
+        if ctx.channel().as_str() != "curator"
+            || self
+                .config()
+                .channel_trust
+                .classify(ctx.channel(), ctx.author_id())
+                != TrustTier::Provisional
+        {
+            return Err(KernelError::PrivilegeViolation(
+                "curation requires a clean Provisional curator".to_owned(),
+            ));
+        }
+        if is_session_tainted_in_tx(tx, session)? {
+            return Err(KernelError::PrivilegeViolation(
+                "bound Session is tainted; run mem curate from a clean Session".to_owned(),
+            ));
+        }
+        Ok(session)
+    }
+
     /// Admit one call under both caps and durably charge its estimate before returning (CUR-04).
     /// The transaction releases the writer before any transport can start.
     pub fn reserve_curation_run(
@@ -784,6 +821,13 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         let mut conn = self.lock_writer()?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         validate_scope_in_binding(&tx, &req.scope_id, req.ctx.binding())?;
+        if let Some(session) = req.ctx.session_id()
+            && is_session_tainted_in_tx(&tx, session)?
+        {
+            return Err(KernelError::PrivilegeViolation(
+                "bound Session is tainted; run mem curate from a clean Session".to_owned(),
+            ));
+        }
         let now_ms = self.clock().now_ms();
         check_rolling_cap(&tx, now_ms, rolling - usage.3)?;
         let run_id = CurationRunId(new_ledger_key(now_ms, self.entropy()));
@@ -991,23 +1035,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         }
         verify_cursors(tx, scope, application.expected_cursors)?;
         let resolved = resolve_and_validate_narrowing(tx, &application.scope_chain, ctx.binding())?;
-        let Some(session) = ctx.session_id() else {
-            return Err(KernelError::PrivilegeViolation(
-                "curation requires a bound Session".to_owned(),
-            ));
-        };
-        if ctx.channel().as_str() != "curator"
-            || self
-                .config()
-                .channel_trust
-                .classify(ctx.channel(), ctx.author_id())
-                != TrustTier::Provisional
-            || is_session_tainted_in_tx(tx, session)?
-        {
-            return Err(KernelError::PrivilegeViolation(
-                "curation requires a clean Provisional curator".to_owned(),
-            ));
-        }
+        let session = self.ensure_clean_curator_in_tx(tx, ctx)?;
 
         let is_rem = reservation.tier == CurationTier::RemSynthesis;
         let delta_limit = if is_rem { 24 } else { 12 };
@@ -2251,5 +2279,76 @@ mod tests {
             kernel.origin_roots_for_items(&reader_ctx, &read_chain, &[prev]),
             Err(KernelError::InvalidInput(_))
         ));
+    }
+
+    #[test]
+    fn tainted_session_is_refused_at_check_reserve_and_post_reserve_apply() {
+        let (_dir, kernel, ctx) = setup();
+        let evidence = ingest(&kernel, &ctx);
+
+        // Clean curator passes check; reserving under another channel with a clean Session works.
+        kernel.ensure_clean_curator(&ctx).unwrap();
+        let other_channel_ctx = RequestContext::new(
+            ctx.session_id().cloned(),
+            ctx.author_id().clone(),
+            ChannelName::parse("cli").unwrap(),
+            ctx.binding().clone(),
+            None,
+        );
+        assert!(matches!(
+            kernel.ensure_clean_curator(&other_channel_ctx),
+            Err(KernelError::PrivilegeViolation(_))
+        ));
+        let other_run = kernel
+            .reserve_curation_run(reservation(&other_channel_ctx, CurationTier::Digest, 1))
+            .unwrap();
+        assert!(
+            kernel
+                .release_unsent_curation_run(&other_channel_ctx, &other_run)
+                .unwrap()
+        );
+        assert_eq!(spend(&kernel).run_count, 0);
+
+        // Reserve from a clean Session, then taint it before apply: apply must refuse with no writes.
+        let run_id = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::Digest, 5))
+            .unwrap();
+        taint(&kernel, &ctx, ctx.session_id().unwrap().as_str());
+
+        let err = kernel.ensure_clean_curator(&ctx).unwrap_err();
+        assert!(matches!(err, KernelError::PrivilegeViolation(_)));
+        assert!(err.to_string().contains("tainted"));
+        assert!(err.to_string().contains("clean Session"));
+
+        let before_effects = effects(&kernel);
+        let settled = kernel
+            .settle_curation_run(result(&ctx, run_id, &evidence))
+            .unwrap();
+        assert!(
+            matches!(
+                settled,
+                CurationSettlement::Rejected {
+                    error: KernelError::PrivilegeViolation(ref msg),
+                    ref usage,
+                } if msg.contains("tainted") && usage.total_cost_micros == 4
+            ),
+            "expected rejected settlement with taint violation, got {settled:?}"
+        );
+        assert_eq!(effects(&kernel), before_effects);
+        assert!(
+            kernel
+                .read_curation_state(&ctx.binding().primary)
+                .unwrap()
+                .is_none()
+        );
+
+        // Reserving with an already tainted Session refuses before inserting a ledger row.
+        let before = spend(&kernel);
+        let err = kernel
+            .reserve_curation_run(reservation(&ctx, CurationTier::Digest, 5))
+            .unwrap_err();
+        assert!(matches!(err, KernelError::PrivilegeViolation(_)));
+        assert!(err.to_string().contains("tainted"));
+        assert_eq!(spend(&kernel), before);
     }
 }

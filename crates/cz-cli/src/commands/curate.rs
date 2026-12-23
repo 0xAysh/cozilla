@@ -151,6 +151,9 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         Some(session),
         None,
     )?)?;
+    if !args.dry_run {
+        env.kernel.ensure_clean_curator(&ctx)?;
+    }
     let harness = CodingHarness::with_default_policy(env.kernel)?;
     let cursors = env
         .kernel

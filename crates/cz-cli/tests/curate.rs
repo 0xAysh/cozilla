@@ -1599,6 +1599,13 @@ fn newly_tainted_collector_cannot_write_even_with_clean_evidence() {
     let server = Server::new();
     mem.ingest("routine");
     let request = server.submit_anthropic(&mem);
+    let mut collect = mem
+        .batch(&server, "anthropic")
+        .env("MEM_SESSION_ID", "session:collector")
+        .spawn()
+        .unwrap();
+    let (stream, headers, _) = server.raw_request(&mut collect);
+    assert!(headers.starts_with("GET /v1/messages/batches/msgbatch_1 "));
     mem.kernel()
         .mark_session_tainted(
             &SessionId::parse("session:collector").unwrap(),
@@ -1607,12 +1614,18 @@ fn newly_tainted_collector_cannot_write_even_with_clean_evidence() {
             "new taint",
         )
         .unwrap();
-    let mut collect = mem
-        .batch(&server, "anthropic")
-        .env("MEM_SESSION_ID", "session:collector")
-        .spawn()
-        .unwrap();
-    server.complete_anthropic(&mut collect, &request);
+    reply(
+        stream,
+        json!({"id":"msgbatch_1","processing_status":"ended","results_url":"https://example.invalid/ignored"}),
+    );
+    server.get(
+        &mut collect,
+        "/v1/messages/batches/msgbatch_1/results",
+        json!({"custom_id":request["custom_id"],"result":{"type":"succeeded","message":{
+            "content":[{"type":"text","text":digest(&request["params"], "Batch lesson")}],
+            "usage":{"input_tokens":40,"cache_read_input_tokens":20,"cache_creation_input_tokens":10,"output_tokens":8}
+        }}}),
+    );
     let out = collect.wait_with_output().unwrap();
     assert!(String::from_utf8_lossy(&out.stderr).contains("no deltas"));
     assert_eq!(result(out, 3)["code"], "ERR_PRIVILEGE_VIOLATION");
@@ -1763,19 +1776,12 @@ fn standalone_curate_skips_previews_and_applies_digest() {
             "test taint",
         )
         .unwrap();
-    let mut tainted = digest_cmd()
+    let tainted = digest_cmd()
         .env("MEM_SESSION_ID", "session:tainted")
-        .spawn()
+        .output()
         .unwrap();
-    let (stream, _, request) = server.request(&mut tainted);
-    reply(
-        stream,
-        json!({"message":{"content":digest(&request, "Rejected tainted digest")}}),
-    );
-    assert_eq!(
-        result(tainted.wait_with_output().unwrap(), 3)["code"],
-        "ERR_PRIVILEGE_VIOLATION"
-    );
+    assert_eq!(result(tainted, 3)["code"], "ERR_PRIVILEGE_VIOLATION");
+    server.no_request();
     assert_eq!(mem.state().unwrap().last_curated_lamport_ts.0, 0);
 
     let mut child = digest_cmd().spawn().unwrap();
@@ -2007,4 +2013,92 @@ fn empty_semantic_lookup_emits_no_warning() {
             .len(),
         1
     );
+}
+
+#[test]
+fn tainted_session_is_refused_before_spending_or_collecting_batch() {
+    let mem = Mem::new();
+    let server = Server::new();
+    mem.ingest("routine work");
+    mem.kernel()
+        .mark_session_tainted(
+            &SessionId::parse("session:tainted").unwrap(),
+            &ScopeId::parse("repo:curate").unwrap(),
+            &AuthorId::parse("alice:human").unwrap(),
+            "web tool used",
+        )
+        .unwrap();
+
+    // --dry-run remains allowed from a tainted Session without network calls or writes.
+    let before_spend = mem.spend();
+    let before_state = mem.state();
+    let preview = result(
+        mem.configured(&server, "openai", "digest")
+            .env("MEM_SESSION_ID", "session:tainted")
+            .arg("--dry-run")
+            .output()
+            .unwrap(),
+        2,
+    );
+    assert_eq!(preview["batch_size"], 1);
+    server.no_request();
+    assert_eq!(mem.spend(), before_spend);
+    assert_eq!(mem.state(), before_state);
+
+    // digest, dream, and auto refuse before any provider request, ledger row, or cursor move;
+    // repeating a mode yields the same refusal with no side effects.
+    for mode in ["digest", "dream", "auto", "digest"] {
+        let output = mem
+            .configured(&server, "openai", mode)
+            .env("MEM_SESSION_ID", "session:tainted")
+            .output()
+            .unwrap();
+        let err = result(output, 3);
+        assert_eq!(err["code"], "ERR_PRIVILEGE_VIOLATION", "mode {mode}");
+        let msg = err["message"].as_str().unwrap();
+        assert!(msg.contains("tainted"), "mode {mode}: {msg}");
+        assert!(msg.contains("clean Session"), "mode {mode}: {msg}");
+        server.no_request();
+        assert_eq!(mem.spend(), before_spend, "mode {mode}");
+        assert_eq!(mem.state(), before_state, "mode {mode}");
+    }
+
+    // With a pending batch job, --batch from the tainted Session sends no request and leaves
+    // the job file and its reservation untouched; a clean Session then collects and applies once.
+    let request = server.submit_anthropic(&mem);
+    let job = mem.job();
+    let saved_job = std::fs::read_to_string(&job).unwrap();
+    let reserved = mem.spend();
+    let before_state = mem.state();
+
+    let blocked = mem
+        .batch(&server, "anthropic")
+        .env("MEM_SESSION_ID", "session:tainted")
+        .output()
+        .unwrap();
+    let err = result(blocked, 3);
+    assert_eq!(err["code"], "ERR_PRIVILEGE_VIOLATION");
+    let msg = err["message"].as_str().unwrap();
+    assert!(msg.contains("tainted"), "{msg}");
+    assert!(msg.contains("clean Session"), "{msg}");
+    server.no_request();
+    assert_eq!(mem.spend(), reserved);
+    assert_eq!(mem.state(), before_state);
+    assert_eq!(std::fs::read_to_string(&job).unwrap(), saved_job);
+
+    let mut collect = mem
+        .batch(&server, "anthropic")
+        .env("MEM_SESSION_ID", "session:clean-collector")
+        .spawn()
+        .unwrap();
+    server.complete_anthropic(&mut collect, &request);
+    let summary = result(collect.wait_with_output().unwrap(), 0);
+    assert_eq!(summary["batch_status"], "collected");
+    assert_eq!(
+        summary["report"]["applied_items"].as_array().unwrap().len(),
+        1
+    );
+    assert_eq!(mem.spend().run_count, 1);
+    assert!(!job.exists());
+    assert!(mem.state().unwrap().last_curated_lamport_ts.0 > 0);
 }
