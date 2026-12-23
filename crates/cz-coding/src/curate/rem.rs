@@ -9,10 +9,13 @@ use cz_core::{
 };
 use serde_json::Value;
 
-use super::strata::{CurationBatch, format_prompt_item, verify_clean_visible_events};
+use super::strata::{
+    CleanEventOrigins, CurationBatch, format_prompt_item, tier_static_instructions,
+    verify_clean_visible_events,
+};
 use super::{CurationInputSet, MAX_REM_ITEMS};
 
-const MAX_PROVENANCE_DEPTH: usize = 64;
+pub(super) const MAX_PROVENANCE_DEPTH: usize = 64;
 
 /// Request for `CodingHarness::prepare_rem_synthesis_batch` (`CON-06a`, `CUR-02`, `CUR-05`, `D9`).
 #[derive(Clone, Debug)]
@@ -108,16 +111,8 @@ fn render_rem_prompt(
     include_children: bool,
     items: &[ItemRecord],
 ) -> String {
-    let mut out = String::new();
-    out.push_str(
-        "# Cozilla Continual Learning — Tier 2 REM Cross-Session Synthesis\n\
-         Respond with strict JSON `{\"deltas\": [...], \"policy_candidate\": null}`.\n\
-         Rules:\n\
-         1. Emit at most 24 deltas using `rem_state_merge` or `rem_playbook_merge`.\n\
-         2. Perform contradiction surgery (`corrects_id` / `supersedes_id`), merge overlapping narrow playbooks into crisp invariants, and propose cross-Scope promotions (`target_scope`) only when >= 2 independent Origin Roots support the lesson.\n\
-         3. Every `source_ids` entry MUST cite a listed clean `it_*` ID. Never invent IDs or include identity/approval fields.\n",
-    );
-    out.push_str("\n## Scope\n");
+    let mut out = tier_static_instructions(CurationTier::RemSynthesis);
+    out.push_str("\n\n## Scope\n");
     let scope_list: Vec<&str> = resolved_scopes.iter().map(ScopeId::as_str).collect();
     out.push_str(&format!(
         "- primary_scope: {}\n- resolved_scopes: {}\n- include_children: {}\n- tier: rem_synthesis\n",
@@ -225,7 +220,7 @@ pub(crate) fn build_rem_provenance_context<C: Clock, F: WorkspaceFs, E: Entropy>
 fn dfs_item_clean(
     id: &str,
     items: &BTreeMap<&str, &ItemRecord>,
-    clean_events: &BTreeSet<String>,
+    clean_events: &CleanEventOrigins,
     states: &mut BTreeMap<String, VisitState>,
     depth: usize,
 ) -> bool {
@@ -247,7 +242,7 @@ fn dfs_item_clean(
     let mut ok = true;
     for src in &item.source_ids {
         let branch_ok = if src.starts_with("ev_") {
-            clean_events.contains(src.as_str())
+            clean_events.contains_key(src.as_str())
         } else if src.starts_with("it_") {
             dfs_item_clean(src.as_str(), items, clean_events, states, depth + 1)
         } else {

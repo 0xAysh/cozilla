@@ -17,8 +17,8 @@ expression: "aliases.redact(&json!({\n    \"packing\": packing, \"calls\": dream
   "ledger": {
     "run_count": 5,
     "total_cached_input_tokens": 0,
-    "total_cost_micros": 31028,
-    "total_input_tokens": 4222,
+    "total_cost_micros": 38232,
+    "total_input_tokens": 6023,
     "total_output_tokens": 707
   },
   "ledger_rows_before_denials": 4,

@@ -422,7 +422,14 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     pub fn save_item(&self, req: SaveItemRequest) -> Result<SaveItemReceipt, KernelError> {
         let env = self.save_item_context();
         let mut conn = self.lock_writer()?;
-        items::save_item(&mut conn, env, &req)
+        items::save_item(&mut conn, env, &req, false)
+    }
+
+    /// Submit an Item for separate human review, even on an unprotected Scope without a Pin.
+    pub fn propose_item(&self, req: SaveItemRequest) -> Result<SaveItemReceipt, KernelError> {
+        let env = self.save_item_context();
+        let mut conn = self.lock_writer()?;
+        items::save_item(&mut conn, env, &req, true)
     }
 
     pub(crate) fn save_item_context(&self) -> items::SaveItemContext<'_> {

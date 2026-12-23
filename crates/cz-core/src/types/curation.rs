@@ -203,6 +203,8 @@ pub struct CurationLink {
 /// One governed Item save and its proposed outgoing Links.
 #[derive(Clone, Debug)]
 pub struct CurationSave {
+    /// Require separate human review without implicitly requesting a Pin.
+    pub review_only: bool,
     pub item: SaveItemRequest,
     pub links: Vec<CurationLink>,
 }

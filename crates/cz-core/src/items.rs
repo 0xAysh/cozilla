@@ -60,8 +60,9 @@ pub(crate) fn save_item(
     writer: &mut Connection,
     env: SaveItemContext<'_>,
     req: &SaveItemRequest,
+    review_only: bool,
 ) -> Result<SaveItemReceipt, KernelError> {
-    let prepared = prepare_item(writer, &env, req)?;
+    let prepared = prepare_item(writer, &env, req, review_only)?;
     let now_ms = env.clock.now_ms();
     let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let receipt = save_item_in_tx(&tx, &env, req, prepared, now_ms)?;
@@ -71,6 +72,7 @@ pub(crate) fn save_item(
 }
 
 pub(crate) struct PreparedItem<'a> {
+    review_only: bool,
     title: String,
     body: String,
     tags: String,
@@ -87,7 +89,13 @@ pub(crate) fn prepare_item<'a>(
     conn: &Connection,
     env: &SaveItemContext<'_>,
     req: &'a SaveItemRequest,
+    review_only: bool,
 ) -> Result<PreparedItem<'a>, KernelError> {
+    if review_only && req.approval.is_some() {
+        return Err(KernelError::PrivilegeViolation(
+            "an Item proposal cannot include approval".to_owned(),
+        ));
+    }
     let SaveItemContext {
         db_path,
         config,
@@ -234,6 +242,7 @@ pub(crate) fn prepare_item<'a>(
     drop(read_handle);
 
     Ok(PreparedItem {
+        review_only,
         title: clean_title,
         body: clean_body,
         tags: clean_tags,
@@ -262,6 +271,7 @@ pub(crate) fn save_item_in_tx(
         ..
     } = *env;
     let PreparedItem {
+        review_only,
         title: clean_title,
         body: clean_body,
         tags: clean_tags,
@@ -302,7 +312,7 @@ pub(crate) fn save_item_in_tx(
 
     // Governance decision (TNT-05).
     let mut quarantined_by_taint = false;
-    let mut requires_human_approval = false;
+    let mut requires_human_approval = review_only;
 
     let (trust_tier, status, pinned) = if req.approval.is_some() {
         // Explicit HumanApproval overrides Case A/B.
@@ -315,7 +325,6 @@ pub(crate) fn save_item_in_tx(
                 "quarantine_reason".to_owned(),
                 Value::String("session_taint".to_owned()),
             );
-            map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
         }
         (TrustTier::Tainted, ItemStatus::Quarantined, false)
     } else if req.ctx.session_id().is_none()
@@ -324,30 +333,29 @@ pub(crate) fn save_item_in_tx(
         // Unbound session fails closed into Case B Quarantine inbox (TNT-05).
         requires_human_approval = true;
         if let Some(map) = clean_meta.as_object_mut() {
-            map.insert("pending_approval".to_owned(), Value::Bool(true));
-            map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
             map.insert(
                 "quarantine_reason".to_owned(),
                 Value::String("unbound_session".to_owned()),
             );
         }
         (TrustTier::Provisional, ItemStatus::Quarantined, false)
+    } else if review_only || req.pinned || scope_protected {
+        // Case B: explicit proposal, Pin or protected Scope -> non-blocking Quarantine.
+        requires_human_approval = true;
+        (TrustTier::Provisional, ItemStatus::Quarantined, false)
     } else {
-        let is_high_blast = req.pinned || scope_protected;
-        if is_high_blast {
-            // Case B: High-blast-radius write (any Pin or any unapproved write to a protected = 1
-            // scope such as `learnings:global` or `org:*`) -> non-blocking Quarantine.
-            requires_human_approval = true;
-            if let Some(map) = clean_meta.as_object_mut() {
-                map.insert("pending_approval".to_owned(), Value::Bool(true));
-                map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
-            }
-            (TrustTier::Provisional, ItemStatus::Quarantined, false)
-        } else {
-            // Case C: Clean session & permitted ordinary write -> zero approval friction.
-            (channel_tier, ItemStatus::Active, false)
-        }
+        // Case C: Clean session & permitted ordinary write -> zero approval friction.
+        (channel_tier, ItemStatus::Active, false)
     };
+
+    if status == ItemStatus::Quarantined
+        && let Some(map) = clean_meta.as_object_mut()
+    {
+        map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
+        if requires_human_approval {
+            map.insert("pending_approval".to_owned(), Value::Bool(true));
+        }
+    }
 
     // Store relies_on in meta_json if provided (TNT-06).
     if !req.relies_on.is_empty()

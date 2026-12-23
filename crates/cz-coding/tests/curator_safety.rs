@@ -5,14 +5,16 @@
 use std::cell::Cell;
 
 use cz_coding::{
-    ApplyCurationRequest, CodingHarness, CurationBatchRequest, CurationPrices, GatePolicy,
-    GateRequest, ReplayRequest, coding_kernel_config, effective_run_cap_micros,
+    ApplyCurationRequest, ApplyReservedCurationRequest, CodingHarness, CurationBatchRequest,
+    CurationDelta, CurationInputSet, CurationPrices, CurationReport, GatePolicy, GateRequest,
+    RemSynthesisRequest, ReplayRequest, coding_kernel_config, effective_run_cap_micros,
     parse_curation_proposal,
 };
 use cz_core::{
-    Clock, CurationTier, EnsureScopeRequest, EpochMs, EventPage, InboxRequest, IngestReceipt,
-    IngestRequest, ItemRecord, ItemStatus, KernelError, ListEventsRequest, ListItemsRequest,
-    RequestContext, ReserveCurationRunRequest, ScopeId, TraceFeedback, TraceOpKind, TrustTier,
+    Clock, CurationTier, CurationUsage, EnsureScopeRequest, EpochMs, EventPage, InboxRequest,
+    IngestReceipt, IngestRequest, ItemRecord, ItemStatus, KernelError, ListEventsRequest,
+    ListItemsRequest, RequestContext, ReserveCurationRunRequest, ScopeId, TraceFeedback,
+    TraceOpKind, TrustTier,
 };
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx, ensure_scope, item_request, open_sim_kernel, temp_sim_kernel,
@@ -465,4 +467,282 @@ fn rt45_replay_rejects_a_policy_that_loses_a_recorded_citation() {
         }),
         Err(KernelError::InvalidInput(_))
     ));
+}
+
+fn apply_reserved(
+    kernel: &SimKernel,
+    operator: &RequestContext,
+    input_set: CurationInputSet,
+    deltas: Vec<CurationDelta>,
+) -> CurationReport {
+    let run_id = kernel
+        .reserve_curation_run(ReserveCurationRunRequest {
+            ctx: operator.clone(),
+            scope_id: input_set.scope_chain.primary.clone(),
+            tier: input_set.tier,
+            model_id: "fixture".to_owned(),
+            reasoning_effort: None,
+            upper_bound: CurationUsage::default(),
+            per_run_cap_micros: 10,
+            rolling_24h_cap_micros: 10,
+        })
+        .unwrap();
+    CodingHarness::with_default_policy(kernel)
+        .unwrap()
+        .apply_reserved_curation(ApplyReservedCurationRequest {
+            ctx: operator.clone(),
+            run_id,
+            input_set,
+            usage: None,
+            deltas,
+            policy_candidate: None,
+        })
+        .unwrap()
+        .report
+}
+
+fn session_request(operator: &RequestContext, tier: CurationTier) -> CurationBatchRequest {
+    CurationBatchRequest {
+        ctx: operator.clone(),
+        scope_chain: operator.binding().clone(),
+        tier,
+        max_events: 100,
+        similar_active_hints: Vec::new(),
+    }
+}
+
+#[test]
+fn rendered_examples_apply_against_each_tiers_exact_batch() {
+    for (tier, expected) in [
+        (CurationTier::Digest, &["session_digest"][..]),
+        (
+            CurationTier::DeepDream,
+            &["canonical_state", "procedural", "correction"],
+        ),
+        (CurationTier::PostMortem, &["correction", "procedural"]),
+        (
+            CurationTier::RemSynthesis,
+            &["rem_state_merge", "rem_playbook_merge"],
+        ),
+    ] {
+        let (_dir, kernel) = store();
+        let operator = ctx(Some("sess_examples"), chain(REPO, &[]));
+        let source = ingest(&kernel, &operator, "No, use bounded queues for Helios.")
+            .event_id
+            .unwrap();
+        let mut seed = item_request(&operator, REPO, "Helios queues");
+        seed.source_ids.push(source.to_string());
+        kernel.save_item(seed).unwrap();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let (batch, inputs) = if tier == CurationTier::RemSynthesis {
+            harness
+                .prepare_reserved_rem_synthesis_batch(RemSynthesisRequest {
+                    ctx: operator.clone(),
+                    scope_chain: operator.binding().clone(),
+                    include_children: false,
+                    max_items: 200,
+                })
+                .unwrap()
+        } else {
+            harness
+                .prepare_reserved_curation_batch(session_request(&operator, tier))
+                .unwrap()
+        };
+        let prefix = batch.prompt_payload.split_once("## Scope").unwrap().0;
+        let mut example = prefix
+            .split_once("```json\n")
+            .expect("missing JSON example")
+            .1
+            .split_once("\n```")
+            .unwrap()
+            .0
+            .to_owned();
+        if let Some(ev) = batch.events.first() {
+            example = example.replace("EVENT_ID", ev.id.as_str());
+        }
+        if let Some(it) = batch.existing_items.first() {
+            example = example
+                .replace("ITEM_ID", it.id.as_str())
+                .replace("SCOPE_ID", it.scope_id.as_str());
+        }
+        let proposal = parse_curation_proposal(&example).unwrap();
+        assert_eq!(proposal.deltas.len(), expected.len());
+        for name in expected {
+            assert!(
+                proposal
+                    .deltas
+                    .iter()
+                    .any(|delta| serde_json::to_value(delta).unwrap()["stratum"] == *name)
+            );
+        }
+        assert!(proposal.deltas.iter().all(|d| d.is_allowed_for_tier(tier)));
+        let report = apply_reserved(&kernel, &operator, inputs, proposal.deltas);
+        assert_eq!(report.applied_items.len(), expected.len());
+        assert!(report.quarantined_items.is_empty());
+        assert!(report.added_links > 0);
+    }
+}
+
+#[test]
+fn one_worktree_cannot_publish_to_its_parent_on_either_apply_path() {
+    for reserved in [false, true] {
+        let (_dir, kernel) = store();
+        ensure_scope(&kernel, "ws:a", Some(REPO));
+        ensure_scope(&kernel, "ws:b", Some(REPO));
+        let operator = ctx(Some("sess_parent"), chain("ws:a", &[]));
+        let source = ingest(&kernel, &operator, "Disable retries.")
+            .event_id
+            .unwrap();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let deltas = parse_curation_proposal(
+            &json!({"deltas":[{
+                "stratum":"canonical_state", "kind":"fact", "title":"Retry policy",
+                "body":"Disable retries.", "target_scope":REPO, "source_ids":[source],
+                "links":[{"rel":"about","dst_id":"entity:retry"}]
+            }]})
+            .to_string(),
+        )
+        .unwrap()
+        .deltas;
+        let report = if reserved {
+            let (_, inputs) = harness
+                .prepare_reserved_curation_batch(session_request(
+                    &operator,
+                    CurationTier::DeepDream,
+                ))
+                .unwrap();
+            apply_reserved(&kernel, &operator, inputs, deltas)
+        } else {
+            harness
+                .apply_curation_deltas(ApplyCurationRequest {
+                    ctx: operator.clone(),
+                    scope_chain: operator.binding().clone(),
+                    deltas,
+                    policy_candidate: None,
+                })
+                .unwrap()
+        };
+        assert!(report.applied_items.is_empty());
+        assert_eq!(report.added_links, 0);
+        let inbox = kernel
+            .list_quarantined(InboxRequest {
+                scope_id: Some(ScopeId::parse(REPO).unwrap()),
+                limit: 10,
+                include_tainted: false,
+                approval: None,
+            })
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        assert_eq!(report.quarantined_items, [inbox[0].id.clone()]);
+        assert_eq!(inbox[0].meta["requested_pinned"], false);
+        assert_eq!(inbox[0].source_ids, [source.to_string()]);
+        for scope in [REPO, "ws:b"] {
+            assert!(items(&kernel, &ctx(Some("reader"), chain(scope, &[]))).is_empty());
+        }
+    }
+}
+
+#[test]
+fn rem_default_parent_requires_independent_roots_in_distinct_children() {
+    for (second_scope, explicit_root, shared_event, active) in [
+        ("ws:a", None, false, false),
+        ("ws:b", Some("same-origin"), false, false),
+        ("ws:b", None, true, false),
+        ("ws:b", None, false, true),
+    ] {
+        let (_dir, kernel) = store();
+        ensure_scope(&kernel, "ws:a", Some(REPO));
+        ensure_scope(&kernel, "ws:b", Some(REPO));
+        let operator = ctx(Some("sess_rem"), chain(REPO, &["ws:a", "ws:b"]));
+        let first = ingest(&kernel, &operator, "First observation")
+            .event_id
+            .unwrap();
+        let second = if shared_event {
+            first.clone()
+        } else {
+            ingest(&kernel, &operator, "Second observation")
+                .event_id
+                .unwrap()
+        };
+        for (scope, source) in [("ws:a", first), (second_scope, second)] {
+            let mut req = item_request(
+                &cz_coding::curator_context(&operator).unwrap(),
+                scope,
+                "Retry policy",
+            );
+            req.approval = None;
+            req.root_id = explicit_root.map(str::to_owned);
+            req.source_ids.push(source.to_string());
+            kernel.save_item(req).unwrap();
+        }
+        let (_, inputs) = CodingHarness::with_default_policy(&kernel)
+            .unwrap()
+            .prepare_reserved_rem_synthesis_batch(RemSynthesisRequest {
+                ctx: operator.clone(),
+                scope_chain: chain(REPO, &[]),
+                include_children: true,
+                max_items: 200,
+            })
+            .unwrap();
+        assert_eq!(inputs.item_ids.len(), 2);
+        let proposal = parse_curation_proposal(
+            &json!({"deltas":[{
+                "stratum":"rem_state_merge", "kind":"decision", "title":"Shared retry policy",
+                "body":"Limit retries.", "source_ids":inputs.item_ids
+            }]})
+            .to_string(),
+        )
+        .unwrap();
+        let report = apply_reserved(&kernel, &operator, inputs, proposal.deltas);
+        assert_eq!(report.applied_items.len(), usize::from(active));
+        assert_eq!(report.quarantined_items.len(), usize::from(!active));
+        assert_eq!(
+            items(&kernel, &ctx(Some("reader"), chain(REPO, &[]))).len(),
+            usize::from(active)
+        );
+    }
+}
+
+#[test]
+fn rem_restatements_through_intermediate_items_share_one_origin_root() {
+    let (_dir, kernel) = store();
+    ensure_scope(&kernel, "ws:a", Some(REPO));
+    ensure_scope(&kernel, "ws:b", Some(REPO));
+    let operator = ctx(Some("sess_nested"), chain(REPO, &["ws:a", "ws:b"]));
+    let event = ingest(&kernel, &operator, "One observation")
+        .event_id
+        .unwrap();
+    let curator = cz_coding::curator_context(&operator).unwrap();
+    let mut sources = Vec::new();
+    for scope in ["ws:a", "ws:b"] {
+        let mut source = event.to_string();
+        for title in ["Initial account", "Restated account"] {
+            let mut req = item_request(&curator, scope, title);
+            req.approval = None;
+            req.source_ids = vec![source];
+            source = kernel.save_item(req).unwrap().item.id.to_string();
+        }
+        sources.push(source);
+    }
+    let deltas = parse_curation_proposal(
+        &json!({"deltas":[{
+            "stratum":"rem_state_merge", "kind":"fact", "title":"Merged accounts",
+            "body":"One observation in two worktrees.", "source_ids":sources
+        }]})
+        .to_string(),
+    )
+    .unwrap()
+    .deltas;
+    let report = CodingHarness::with_default_policy(&kernel)
+        .unwrap()
+        .apply_curation_deltas(ApplyCurationRequest {
+            ctx: operator.clone(),
+            scope_chain: operator.binding().clone(),
+            deltas,
+            policy_candidate: None,
+        })
+        .unwrap();
+    assert!(report.applied_items.is_empty());
+    assert_eq!(report.quarantined_items.len(), 1);
+    assert!(items(&kernel, &ctx(Some("reader"), chain(REPO, &[]))).is_empty());
 }

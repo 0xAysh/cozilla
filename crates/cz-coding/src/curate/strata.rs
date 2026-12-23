@@ -978,8 +978,7 @@ fn render_session_prompt(
     events: &[EventRecord],
     existing_items: &[ItemRecord],
 ) -> String {
-    let mut out = String::new();
-    out.push_str(tier_static_instructions(tier));
+    let mut out = tier_static_instructions(tier);
     out.push_str("\n\n## Scope\n");
     out.push_str(&format!(
         "- primary_scope: {}\n- tier: {}\n",
@@ -1067,39 +1066,73 @@ pub(crate) fn format_prompt_item(item: &ItemRecord) -> String {
     block
 }
 
-fn tier_static_instructions(tier: CurationTier) -> &'static str {
-    match tier {
-        CurationTier::Digest => {
-            "# Cozilla Continual Learning — Tier 1 Dated Session Digest\n\
-             Respond with strict JSON `{\"deltas\": [...], \"policy_candidate\": null}`.\n\
-             Rules:\n\
-             1. Emit at most 12 deltas, strictly `{\"stratum\": \"session_digest\", \"title\": ..., \"body\": ..., \"tags\"?: ..., \"source_ids\": [\"ev_...\"], \"valid_from\"?: ..., \"valid_to\"?: ..., \"links\"?: [...]}`.\n\
-             2. Every `source_ids` entry MUST cite a listed `ev_*` ID. Never invent IDs or include identity/approval fields."
-        }
-        CurationTier::DeepDream => {
-            "# Cozilla Continual Learning — Tier 2 High-Surprise Deep Dream\n\
-             Respond with strict JSON `{\"deltas\": [...], \"policy_candidate\": null}`.\n\
-             Rules:\n\
-             1. Emit at most 12 deltas across `canonical_state` (`fact`|`decision`|`preference`|`profile`), `procedural` (`playbook`|`anti_pattern`|`warning`), or `correction`.\n\
-             2. Every `procedural` delta MUST separate symptom -> causal root cause -> invariant, include >= 1 `ruled_out_paths`, and emit 2..=3 `trigger_cues` plus entity `links` (`rel` in `about`|`depends_on`|`fixes`).\n\
-             3. Link changed truths to listed active Items via `supersedes_id` (+ `valid_from`), and refuted claims via `corrects_id`. Every `source_ids` entry MUST cite a listed `ev_*` ID."
-        }
-        CurationTier::PostMortem => {
-            "# Cozilla Continual Learning — Tier 2 Failure / Hurt Post-Mortem\n\
-             Respond with strict JSON `{\"deltas\": [...], \"policy_candidate\": null}`.\n\
-             Rules:\n\
-             1. Emit at most 12 deltas: a surgical `correction` (`corrects_id` targeting an eligible listed active Item) when an eligible target Item exists, and a guarding `procedural` (`anti_pattern`|`warning`).\n\
-             2. Every `source_ids` entry MUST cite a listed `ev_*` ID. Never invent target Item IDs or include identity/approval fields."
-        }
-        CurationTier::RemSynthesis => {
-            "# Cozilla Continual Learning — Tier 2 REM Cross-Session Synthesis\n\
-             Respond with strict JSON `{\"deltas\": [...], \"policy_candidate\": null}`.\n\
-             Rules:\n\
-             1. Emit at most 24 deltas using `rem_state_merge` or `rem_playbook_merge`.\n\
-             2. Resolve cross-session contradictions (`corrects_id` / `supersedes_id`), merge overlapping narrow playbooks, and propose cross-Scope promotions (`target_scope`) only when >= 2 independent Origin Roots support the lesson.\n\
-             3. Every `source_ids` entry MUST cite a listed clean `it_*` (or clean `ev_*`) ID."
-        }
+/// Keep the complete output contract ahead of all variable Scope and evidence text.
+pub(crate) fn tier_static_instructions(tier: CurationTier) -> String {
+    let (title, rules, example) = match tier {
+        CurationTier::Digest => (
+            "Tier 1 Dated Session Digest",
+            "Compress the session into dated summaries. Use stratum session_digest only. Omit kind.",
+            r#"{"deltas":[
+  {"stratum":"session_digest","title":"2026-01-05 queue investigation","body":"Reproduced saturation and bounded the queue.","source_ids":["EVENT_ID"],"links":[{"rel":"about","dst_id":"entity:queue"}]}
+],"policy_candidate":null}"#,
+        ),
+        CurationTier::DeepDream => (
+            "Tier 2 High-Surprise Deep Dream",
+            "Use stratum canonical_state (kind fact, decision, preference or profile), procedural (kind playbook, anti_pattern or warning), or correction.
+For procedural, describe symptom, cause and transferable invariant. Require ruled_out_paths (1–16 strings) and trigger_cues (2–3 distinct future problem signatures). Include entity links.",
+            r#"{"deltas":[
+  {"stratum":"canonical_state","kind":"decision","title":"Queue capacity","body":"Limit the worker queue to 100 jobs.","valid_from":1767571200000,"source_ids":["EVENT_ID"]},
+  {"stratum":"procedural","kind":"playbook","title":"Bound the backlog","body":"Workers stalled because producers outran consumers. Apply backpressure before accepting more jobs.","ruled_out_paths":["Adding workers did not stop queue growth."],"trigger_cues":["worker queue stalls","unbounded backlog"],"source_ids":["EVENT_ID"],"links":[{"rel":"fixes","dst_id":"entity:queue"}]},
+  {"stratum":"correction","kind":"fact","corrects_id":"ITEM_ID","title":"Queue saturation","body":"The queue can saturate even with idle CPU.","source_ids":["EVENT_ID"]}
+],"policy_candidate":null}"#,
+        ),
+        CurationTier::PostMortem => (
+            "Tier 2 Failure / Hurt Post-Mortem",
+            "Diagnose the failed assumption. Emit stratum correction for an eligible target and a guarding procedural (kind anti_pattern or warning). Without an eligible target Item, do NOT emit a `correction` delta or set corrects_id. Emit only the guard.
+For procedural, ruled_out_paths (up to 16 strings) and trigger_cues (2–3 distinct strings) are optional.",
+            r#"{"deltas":[
+  {"stratum":"correction","kind":"fact","corrects_id":"ITEM_ID","title":"Retry limit","body":"Retries increase load during saturation.","source_ids":["EVENT_ID"]},
+  {"stratum":"procedural","kind":"anti_pattern","title":"Avoid retry storms","body":"Do not retry immediately when the queue is full. Wait for capacity.","source_ids":["EVENT_ID"],"links":[{"rel":"about","dst_id":"entity:queue"}]}
+],"policy_candidate":null}"#,
+        ),
+        CurationTier::RemSynthesis => (
+            "Tier 2 REM Cross-Session Synthesis",
+            "Resolve contradictions and merge overlapping playbooks. Use stratum rem_state_merge (kind fact, decision, preference or profile) or rem_playbook_merge (kind playbook, anti_pattern or warning).
+For rem_playbook_merge, ruled_out_paths (up to 16 strings) and trigger_cues (2–3 distinct strings) are optional.
+Set target_scope to the Scope that owns the sources. Target the parent only when two distinct child Scopes support the lesson with different Origin Roots.",
+            r#"{"deltas":[
+  {"stratum":"rem_state_merge","kind":"fact","title":"Queue capacity","body":"The queue is bounded.","target_scope":"SCOPE_ID","source_ids":["ITEM_ID"]},
+  {"stratum":"rem_playbook_merge","kind":"playbook","title":"Prevent overload","body":"Apply backpressure before accepting more jobs.","target_scope":"SCOPE_ID","source_ids":["ITEM_ID"],"links":[{"rel":"about","dst_id":"entity:queue"}]}
+],"policy_candidate":null}"#,
+        ),
+    };
+    let (limit, source) = if tier == CurationTier::RemSynthesis {
+        (
+            MAX_REM_DELTAS,
+            "listed L1 Item IDs backed by clean L2 Events",
+        )
+    } else {
+        (MAX_SESSION_DELTAS, "listed L2 Event IDs")
+    };
+    let mut out = format!(
+        r#"# Cozilla Continual Learning — {title}
+Respond with one strict JSON object containing deltas (array of at most {limit}) and policy_candidate (null). No extra fields, identity or approval. Replace example IDs with listed IDs only.
+Each delta requires stratum, title and body (nonempty strings) and source_ids (1–128 {source}).
+Optional on all deltas: tags (string), pinned (boolean), valid_from and valid_to (nonnegative epoch milliseconds, end after start), links (array).
+Each link requires rel and dst_id, e.g. {{"rel":"about","dst_id":"entity:queue"}}. Use about, depends_on or fixes and a listed ID or entity:<key> without spaces. Optional weight (number in (0,1000]) and meta (object).
+{rules}
+"#
+    );
+    if tier != CurationTier::Digest {
+        out.push_str("Each delta also requires kind. Optional target_scope (Scope ID, defaults to primary_scope), relies_on (array of listed Item IDs), supersedes_id for changed truths (include valid_from) or corrects_id for refuted claims. Use at most one lineage field, naming a listed active Item. Never replace the same Item twice or rely on the Item you replace.\n");
     }
+    if matches!(tier, CurationTier::DeepDream | CurationTier::PostMortem) {
+        out.push_str("For correction, corrects_id is required and supersedes_id is forbidden. Allowed kind values are fact, decision, preference, profile, playbook, anti_pattern and warning. Omit corrections without an eligible target.\n");
+    }
+    out.push_str("Example response (format only)\n```json\n");
+    out.push_str(example);
+    out.push_str("\n```");
+    out
 }
 
 /// Optional exact-batch constraint supplied by the reserved-run path (`apply_reserved_curation`).
@@ -1187,6 +1220,7 @@ pub(crate) fn plan_curation_saves<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     for delta in deltas {
         let save = compile_one_delta(
+            kernel,
             curator_ctx,
             scope_chain,
             &allowed_scopes,
@@ -1280,6 +1314,9 @@ fn collect_referenced_event_ids(
     Ok(out)
 }
 
+/// Owning Scope and Origin Root from the same read used for provenance validation.
+pub(crate) type CleanEventOrigins = BTreeMap<String, (ScopeId, String)>;
+
 /// Verify that every referenced `EventId` is visible in `scope_chain` AND belongs to an untainted
 /// Session (`CUR-01`, `R5`).
 pub(crate) fn verify_clean_visible_events<C: Clock, F: WorkspaceFs, E: Entropy>(
@@ -1288,9 +1325,9 @@ pub(crate) fn verify_clean_visible_events<C: Clock, F: WorkspaceFs, E: Entropy>(
     scope_chain: &ScopeChainRequest,
     resolved_scopes: &[ScopeId],
     event_ids: &[EventId],
-) -> Result<BTreeSet<String>, KernelError> {
+) -> Result<CleanEventOrigins, KernelError> {
     if event_ids.is_empty() {
-        return Ok(BTreeSet::new());
+        return Ok(BTreeMap::new());
     }
     let allowed_scopes: BTreeSet<&str> = resolved_scopes.iter().map(ScopeId::as_str).collect();
     let mut visible_records = BTreeMap::new();
@@ -1305,9 +1342,9 @@ pub(crate) fn verify_clean_visible_events<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
     }
 
-    let mut clean = BTreeSet::new();
+    let mut clean = BTreeMap::new();
     for id in event_ids {
-        let Some(ev) = visible_records.get(id) else {
+        let Some(ev) = visible_records.remove(id) else {
             continue;
         };
         if !allowed_scopes.contains(ev.scope_id.as_str()) || ev.lamport_ts.0 == 0 {
@@ -1324,7 +1361,7 @@ pub(crate) fn verify_clean_visible_events<C: Clock, F: WorkspaceFs, E: Entropy>(
             limit: 1,
         })?;
         if check.first().is_some_and(|first| &first.id == id) {
-            clean.insert(id.as_str().to_owned());
+            clean.insert(id.to_string(), (ev.scope_id, ev.root_id));
         }
     }
     Ok(clean)
@@ -1350,12 +1387,13 @@ struct NormalizedDeltaFields {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn compile_one_delta(
+fn compile_one_delta<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
     curator_ctx: &RequestContext,
     scope_chain: &ScopeChainRequest,
     allowed_scopes: &BTreeSet<&str>,
     visible_items: &BTreeMap<ItemId, ItemRecord>,
-    clean_events: &BTreeSet<String>,
+    clean_events: &CleanEventOrigins,
     rem_ctx: Option<&RemProvenanceContext>,
     batch_constraint: Option<&BatchEvidenceConstraint<'_>>,
     enforced_tier: Option<CurationTier>,
@@ -1438,7 +1476,7 @@ fn compile_one_delta(
             }
         }
         if src.starts_with("ev_") {
-            if !clean_events.contains(src.as_str()) {
+            if !clean_events.contains_key(src.as_str()) {
                 return Err(KernelError::InvalidInput(format!(
                     "curation source Event '{src}' is invisible or tainted"
                 )));
@@ -1540,7 +1578,17 @@ fn compile_one_delta(
         ));
     }
 
+    let review_only = super::promote::requires_promotion_review(
+        kernel,
+        curator_ctx,
+        scope_chain,
+        &fields.target_scope,
+        &deduped_sources,
+        visible_items,
+        clean_events,
+    )?;
     Ok(CurationSave {
+        review_only,
         item: SaveItemRequest {
             ctx: curator_ctx.clone(),
             scope: fields.target_scope,
@@ -1741,7 +1789,7 @@ fn combine_tags_and_cues(tags: &str, cues: &[String]) -> String {
 fn compile_delta_links(
     explicit: &[ProposedLink],
     cue_links: Vec<CurationLink>,
-    clean_events: &BTreeSet<String>,
+    clean_events: &CleanEventOrigins,
     visible_items: &BTreeMap<ItemId, ItemRecord>,
     rem_ctx: Option<&RemProvenanceContext>,
     batch_constraint: Option<&BatchEvidenceConstraint<'_>>,
@@ -1781,7 +1829,7 @@ fn compile_delta_links(
 
 fn validate_proposed_link(
     link: &ProposedLink,
-    clean_events: &BTreeSet<String>,
+    clean_events: &CleanEventOrigins,
     visible_items: &BTreeMap<ItemId, ItemRecord>,
     rem_ctx: Option<&RemProvenanceContext>,
     batch_constraint: Option<&BatchEvidenceConstraint<'_>>,
@@ -1823,7 +1871,7 @@ fn validate_proposed_link(
                 "link Event target '{dst}' was absent from batch input"
             )));
         }
-        if !clean_events.contains(dst) {
+        if !clean_events.contains_key(dst) {
             return Err(KernelError::InvalidInput(format!(
                 "link Event target '{dst}' is invisible or tainted"
             )));

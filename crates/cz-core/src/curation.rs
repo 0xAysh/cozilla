@@ -917,7 +917,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
             }
 
             save.item.ctx = scoped_ctx.clone();
-            let prepared = prepare_item(tx, &env, &save.item)?;
+            let prepared = prepare_item(tx, &env, &save.item, save.review_only)?;
             let saved = save_item_in_tx(tx, &env, &save.item, prepared, now_ms)?;
             if receipt.items.iter().any(|earlier| {
                 earlier.item.scope_id == saved.item.scope_id
@@ -1105,6 +1105,42 @@ mod tests {
         }
     }
 
+    #[test]
+    fn propose_item_requires_separate_approval_and_preserves_taint_and_pin_intent() {
+        let (_dir, kernel, ctx) = setup();
+        let approval =
+            || HumanApproval::from_explicit_human(ctx.author_id().clone(), "review").unwrap();
+        let mut req = item(&ctx, "review me", vec![]);
+        req.meta = json!({"requested_pinned": true, "pending_approval": false});
+        let saved = kernel.propose_item(req.clone()).unwrap();
+        assert!(saved.requires_human_approval);
+        assert_eq!(saved.item.status, ItemStatus::Quarantined);
+        assert_eq!(saved.item.trust_tier, TrustTier::Provisional);
+        assert!(!saved.item.pinned);
+        assert_eq!(saved.item.meta["pending_approval"], true);
+        assert_eq!(saved.item.meta["requested_pinned"], false);
+        let approved = kernel
+            .approve_item(&saved.item.id, false, approval())
+            .unwrap();
+        assert_eq!(approved.status, ItemStatus::Active);
+        assert!(!approved.pinned);
+
+        req.approval = Some(approval());
+        assert!(matches!(
+            kernel.propose_item(req.clone()),
+            Err(KernelError::PrivilegeViolation(_))
+        ));
+        req.approval = None;
+        req.pinned = true;
+        taint(&kernel, &ctx, ctx.session_id().unwrap().as_str());
+        let tainted = kernel.propose_item(req).unwrap();
+        assert!(tainted.quarantined_by_taint);
+        assert_eq!(tainted.item.status, ItemStatus::Quarantined);
+        assert_eq!(tainted.item.trust_tier, TrustTier::Tainted);
+        assert!(!tainted.item.pinned);
+        assert_eq!(tainted.item.meta["requested_pinned"], true);
+    }
+
     fn link(entity: &str) -> CurationLink {
         CurationLink {
             rel: "about".to_owned(),
@@ -1136,6 +1172,7 @@ mod tests {
                 event_ids: vec![id.clone()],
                 item_ids: vec![],
                 saves: vec![CurationSave {
+                    review_only: false,
                     item: item(ctx, "learned behavior", vec![id.to_string()]),
                     links: vec![link("behavior")],
                 }],
@@ -1437,6 +1474,7 @@ mod tests {
             .unwrap()
             .saves
             .push(CurationSave {
+                review_only: false,
                 item: item(
                     &ctx,
                     "second learned behavior",
@@ -1600,6 +1638,7 @@ mod tests {
         plan.saves[0].item.corrects_id = Some(trusted.clone());
         let sources = plan.saves[0].item.source_ids.clone();
         plan.saves.push(CurationSave {
+            review_only: false,
             item: SaveItemRequest {
                 pinned: true,
                 ..item(&ctx, "proposed Pin", sources.clone())
@@ -1607,6 +1646,7 @@ mod tests {
             links: vec![link("pin")],
         });
         plan.saves.push(CurationSave {
+            review_only: false,
             item: SaveItemRequest {
                 scope: protected,
                 ..item(&ctx, "protected proposal", sources)

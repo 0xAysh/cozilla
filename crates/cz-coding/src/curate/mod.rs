@@ -326,7 +326,11 @@ pub(crate) fn apply_curation_deltas<C: Clock, F: WorkspaceFs, E: Entropy>(
     let mut added_links = 0usize;
 
     for save in saves {
-        let receipt = kernel.save_item(save.item)?;
+        let receipt = if save.review_only {
+            kernel.propose_item(save.item)?
+        } else {
+            kernel.save_item(save.item)?
+        };
         if receipt.item.status == ItemStatus::Active {
             if !save.links.is_empty() {
                 let link_inputs: Vec<LinkInput> = save
@@ -2428,30 +2432,46 @@ mod tests {
             "ERR_INVALID_INPUT"
         );
 
-        let valid_rem = harness
+        let mut merge = RemPlaybookMergeDelta {
+            kind: ProceduralKind::Playbook,
+            title: "Consolidated cross-worktree pool playbook".to_owned(),
+            body: "Merged narrow lessons across repo and bound worktree.".to_owned(),
+            ruled_out_paths: vec!["ad-hoc sleep retry".to_owned()],
+            trigger_cues: vec![
+                "pool deadlock across worktrees".to_owned(),
+                "pgbouncer transaction reset".to_owned(),
+            ],
+            tags: "pool".to_owned(),
+            source_ids: vec![repo_items[1].id.to_string(), ws_bound_item.id.to_string()],
+            supersedes_id: Some(repo_items[1].id.clone()),
+            corrects_id: None,
+            relies_on: Vec::new(),
+            valid_from: None,
+            valid_to: None,
+            links: Vec::new(),
+            pinned: false,
+            target_scope: None,
+        };
+        let one_child = harness
             .apply_curation_deltas(ApplyCurationRequest {
                 ctx: repo_curator.clone(),
                 scope_chain: chain(SCOPE, &["ws:bound"]),
-                deltas: vec![CurationDelta::RemPlaybookMerge(RemPlaybookMergeDelta {
-                    kind: ProceduralKind::Playbook,
-                    title: "Consolidated cross-worktree pool playbook".to_owned(),
-                    body: "Merged narrow lessons across repo and bound worktree.".to_owned(),
-                    ruled_out_paths: vec!["ad-hoc sleep retry".to_owned()],
-                    trigger_cues: vec![
-                        "pool deadlock across worktrees".to_owned(),
-                        "pgbouncer transaction reset".to_owned(),
-                    ],
-                    tags: "pool".to_owned(),
-                    source_ids: vec![repo_items[1].id.to_string(), ws_bound_item.id.to_string()],
-                    supersedes_id: Some(repo_items[1].id.clone()),
-                    corrects_id: None,
-                    relies_on: Vec::new(),
-                    valid_from: None,
-                    valid_to: None,
-                    links: Vec::new(),
-                    pinned: false,
-                    target_scope: None,
-                })],
+                deltas: vec![CurationDelta::RemPlaybookMerge(merge.clone())],
+                policy_candidate: None,
+            })
+            .unwrap();
+        assert!(one_child.applied_items.is_empty());
+        assert_eq!(one_child.quarantined_items.len(), 1);
+        assert_eq!(one_child.added_links, 0);
+
+        // Bind the previously excluded child and cite its independent observation.
+        let both_children = ["ws:bound", "ws:unbound"];
+        merge.source_ids.push(ws_unbound_item.id.to_string());
+        let valid_rem = harness
+            .apply_curation_deltas(ApplyCurationRequest {
+                ctx: curator_req_ctx(SCOPE, &both_children),
+                scope_chain: chain(SCOPE, &both_children),
+                deltas: vec![CurationDelta::RemPlaybookMerge(merge)],
                 policy_candidate: None,
             })
             .unwrap();
