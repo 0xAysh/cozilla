@@ -567,11 +567,29 @@ fn review_salience(
     assert!(repeated.proposed_pins.is_empty());
     assert_eq!(repeated.skipped_duplicates, vec![useful.id.clone()]);
     let pending = inbox(kernel, MAIN);
-    assert_eq!(pending.len(), 1);
-    assert_eq!(pending[0].id, report.proposed_pins[0]);
-    assert_eq!(pending[0].source_ids, vec![useful.id.to_string()]);
-    assert_eq!(pending[0].status, ItemStatus::Quarantined);
-    assert!(!pending[0].pinned);
+    assert_eq!(pending.len(), 2);
+    let pin_entry = pending
+        .iter()
+        .find(|item| {
+            item.meta.get("proposal_type").and_then(Value::as_str) == Some("pin_candidate")
+        })
+        .unwrap();
+    assert_eq!(pin_entry.id, report.proposed_pins[0]);
+    assert_eq!(pin_entry.source_ids, vec![useful.id.to_string()]);
+    assert_eq!(pin_entry.supersedes_id.as_ref(), Some(&useful.id));
+    assert_eq!(pin_entry.title, useful.title);
+    assert_eq!(pin_entry.body, useful.body);
+    assert_eq!(pin_entry.status, ItemStatus::Quarantined);
+    assert!(!pin_entry.pinned);
+    let hurt_entry = pending
+        .iter()
+        .find(|item| item.meta.get("proposal_type").and_then(Value::as_str) == Some("hurt_review"))
+        .unwrap();
+    assert_eq!(hurt_entry.id, report.proposed_hurt_reviews[0]);
+    assert_eq!(hurt_entry.kind, "warning");
+    assert_eq!(hurt_entry.corrects_id.as_ref(), Some(&stale.id));
+    assert_eq!(hurt_entry.status, ItemStatus::Quarantined);
+    assert!(!hurt_entry.pinned);
 
     json!({"cited": pin.utility.cited_count, "helped": pin.utility.helped_count,
            "hurt": hurt.utility.hurt_count, "pin_candidate": useful.id, "hurt_review": stale.id,

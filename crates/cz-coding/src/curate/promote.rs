@@ -9,9 +9,9 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Mutex;
 
 use cz_core::{
-    Clock, Entropy, EventId, GetEventsRequest, InboxRequest, ItemId, ItemRecord, ItemStatus,
-    ItemUtility, Kernel, KernelError, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId,
-    TrustTier, WorkspaceFs,
+    AnchorInput, AnchorRecord, Clock, Entropy, EventId, GetEventsRequest, InboxRequest, ItemId,
+    ItemRecord, ItemStatus, ItemUtility, Kernel, KernelError, RequestContext, SaveItemRequest,
+    ScopeChainRequest, ScopeId, TrustTier, WorkspaceFs,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -33,8 +33,10 @@ pub const MIN_PROMOTION_ROOTS: usize = 2;
 pub const MAX_SCOPE_CHAIN_LEN: usize = 32;
 
 const MAX_UTILITY_BATCH: usize = 500;
+const MAX_ANCHORS_BATCH: usize = 500;
 const INBOX_DEDUP_LIMIT: usize = 5_000;
 const PROPOSAL_TYPE_PIN: &str = "pin_candidate";
+const PROPOSAL_TYPE_HURT: &str = "hurt_review";
 const PROPOSAL_TYPE_PROMOTE: &str = "cross_scope_promotion";
 const PIN_PROPOSAL_KIND: &str = "pin_proposal";
 
@@ -130,15 +132,18 @@ pub struct OutcomeReviewPlan {
     pub hurt_review_items: Vec<HurtReviewCandidate>,
 }
 
-/// Result of proposing deduplicated Pin review Items into `mem inbox` Quarantine (`CUR-05`, `R15`).
+/// Result of proposing deduplicated Pin review Items and `hurt >= threshold` warnings into
+/// `mem inbox` Quarantine (`CUR-05`, `R15`).
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct OutcomeReviewReport {
-    /// Newly saved quarantined pin-candidate proposal `ItemId`s.
+    /// Newly saved quarantined pin-candidate copy `ItemId`s (`supersedes_id = target`).
     pub proposed_pins: Vec<ItemId>,
-    /// Target `ItemId`s skipped because a matching proposal already exists in Quarantine or active state.
+    /// Target `ItemId`s skipped because a matching pin proposal already exists in Quarantine or active state.
     pub skipped_duplicates: Vec<ItemId>,
     /// Provisional active `ItemId`s surfaced with `hurt >= threshold` (never deleted).
     pub hurt_review_items: Vec<ItemId>,
+    /// Newly saved quarantined hurt-review warning `ItemId`s (`corrects_id = target`).
+    pub proposed_hurt_reviews: Vec<ItemId>,
 }
 
 /// Request for `plan_cross_scope_promotions` and `propose_cross_scope_promotions` (`CUR-05`, `R16`).
@@ -290,6 +295,14 @@ fn pin_dedup_key(scope_id: &ScopeId, item_id: &ItemId) -> String {
     )
 }
 
+fn hurt_dedup_key(scope_id: &ScopeId, item_id: &ItemId) -> String {
+    format!(
+        "{PROPOSAL_TYPE_HURT}:{}:{}",
+        scope_id.as_str(),
+        item_id.as_str()
+    )
+}
+
 fn promotion_dedup_key(target_scope: &ScopeId, lesson_key: &str) -> String {
     format!("promote:{}:{lesson_key}", target_scope.as_str())
 }
@@ -297,12 +310,20 @@ fn promotion_dedup_key(target_scope: &ScopeId, lesson_key: &str) -> String {
 fn is_proposal_item(item: &ItemRecord) -> bool {
     matches!(
         item.meta.get("proposal_type").and_then(Value::as_str),
-        Some(PROPOSAL_TYPE_PIN | PROPOSAL_TYPE_PROMOTE)
+        Some(PROPOSAL_TYPE_PIN | PROPOSAL_TYPE_HURT | PROPOSAL_TYPE_PROMOTE)
     ) || item.kind == PIN_PROPOSAL_KIND
 }
 
 fn is_promotable_lesson(item: &ItemRecord) -> bool {
-    if is_proposal_item(item) || item.trust_tier == TrustTier::Tainted {
+    if item.trust_tier == TrustTier::Tainted {
+        return false;
+    }
+    // An approved pin copy is an ordinary lesson; do not exclude it only for its pin proposal meta.
+    if matches!(
+        item.meta.get("proposal_type").and_then(Value::as_str),
+        Some(PROPOSAL_TYPE_PROMOTE | PROPOSAL_TYPE_HURT)
+    ) || item.kind == PIN_PROPOSAL_KIND
+    {
         return false;
     }
     !matches!(item.kind.as_str(), "checkpoint" | "session_digest")
@@ -314,6 +335,67 @@ fn normalize_lesson_key(title: &str) -> String {
         .collect::<Vec<_>>()
         .join(" ")
         .to_ascii_lowercase()
+}
+
+fn normalize_lesson_text(text: &str) -> String {
+    text.split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_lowercase()
+}
+
+fn extract_relies_on(meta: &Value) -> Vec<ItemId> {
+    meta.get("relies_on")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .filter_map(|s| ItemId::parse(s).ok())
+        .collect()
+}
+
+fn copy_anchors(anchors: &[AnchorRecord]) -> Vec<AnchorInput> {
+    anchors
+        .iter()
+        .map(|a| AnchorInput {
+            verifier: a.verifier.clone(),
+            ref_json: a.ref_json.clone(),
+            fingerprint: a.fingerprint.clone(),
+        })
+        .collect()
+}
+
+fn build_pin_copy_meta(
+    target_meta: &Value,
+    cand: &PinCandidate,
+    dedup_key: &str,
+    useful: u64,
+) -> Value {
+    let mut meta = match target_meta {
+        Value::Object(map) => Value::Object(map.clone()),
+        _ => json!({}),
+    };
+    if let Some(map) = meta.as_object_mut() {
+        map.insert(
+            "proposal_type".to_owned(),
+            Value::String(PROPOSAL_TYPE_PIN.to_owned()),
+        );
+        map.insert("dedup_key".to_owned(), Value::String(dedup_key.to_owned()));
+        map.insert(
+            "target_item_id".to_owned(),
+            Value::String(cand.item_id.as_str().to_owned()),
+        );
+        map.insert("cited_count".to_owned(), json!(cand.utility.cited_count));
+        map.insert("helped_count".to_owned(), json!(cand.utility.helped_count));
+        map.insert("shown_count".to_owned(), json!(cand.utility.shown_count));
+        map.insert("hurt_count".to_owned(), json!(cand.utility.hurt_count));
+        map.insert("useful_count".to_owned(), json!(useful));
+        map.insert(
+            "salience_multiplier".to_owned(),
+            json!(cand.salience_multiplier),
+        );
+    }
+    meta
 }
 
 fn existing_dedup_keys<C: Clock, F: WorkspaceFs, E: Entropy>(
@@ -366,18 +448,29 @@ fn fetch_utilities<C: Clock, F: WorkspaceFs, E: Entropy>(
     Ok(out)
 }
 
-/// Plan Pin review candidates and `hurt >= threshold` Provisional review items using
-/// `Kernel::get_item_utility` and the `M4b` [`utility_salience_multiplier`] (`CUR-05`, `R15`).
-pub(crate) fn plan_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
+fn fetch_anchors<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    ctx: &RequestContext,
+    scope_chain: &ScopeChainRequest,
+    item_ids: &[ItemId],
+) -> Result<BTreeMap<ItemId, Vec<AnchorRecord>>, KernelError> {
+    let mut out = BTreeMap::new();
+    for chunk in item_ids.chunks(MAX_ANCHORS_BATCH) {
+        out.extend(kernel.list_anchors_for_items(ctx, scope_chain, chunk)?);
+    }
+    Ok(out)
+}
+
+fn plan_outcome_reviews_with_items<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     req: &OutcomeReviewRequest,
-) -> Result<OutcomeReviewPlan, KernelError> {
+) -> Result<(OutcomeReviewPlan, BTreeMap<ItemId, ItemRecord>), KernelError> {
     req.config.validate()?;
     kernel.resolve_scope_chain(&req.ctx, &req.scope_chain)?;
 
     let visible_items = collect_all_visible_items(kernel, &req.ctx, &req.scope_chain)?;
     if visible_items.is_empty() {
-        return Ok(OutcomeReviewPlan::default());
+        return Ok((OutcomeReviewPlan::default(), visible_items));
     }
 
     let item_ids: Vec<ItemId> = visible_items.keys().cloned().collect();
@@ -444,21 +537,33 @@ pub(crate) fn plan_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
             .then_with(|| a.item_id.cmp(&b.item_id))
     });
 
-    Ok(OutcomeReviewPlan {
-        pin_candidates,
-        hurt_review_items,
-    })
+    Ok((
+        OutcomeReviewPlan {
+            pin_candidates,
+            hurt_review_items,
+        },
+        visible_items,
+    ))
 }
 
-/// Propose deduplicated Pin candidates into `mem inbox` Quarantine (`pinned = true`,
-/// `channel = "curator"`, `approval = None`) and return `hurt >= threshold` Provisional Items for
-/// review (`CUR-05`, `R7`, `R15`). Never deletes or modifies any existing Item.
+/// Plan Pin review candidates and `hurt >= threshold` Provisional review items using
+/// `Kernel::get_item_utility` and the `M4b` [`utility_salience_multiplier`] (`CUR-05`, `R15`).
+pub(crate) fn plan_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
+    kernel: &Kernel<C, F, E>,
+    req: &OutcomeReviewRequest,
+) -> Result<OutcomeReviewPlan, KernelError> {
+    Ok(plan_outcome_reviews_with_items(kernel, req)?.0)
+}
+
+/// Propose deduplicated Pin candidate copies and `hurt >= threshold` Provisional review warnings
+/// into `mem inbox` Quarantine (`channel = "curator"`, `approval = None`) (`CUR-05`, `R7`, `R15`).
+/// Never deletes or modifies any existing Item.
 pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
     kernel: &Kernel<C, F, E>,
     req: OutcomeReviewRequest,
 ) -> Result<OutcomeReviewReport, KernelError> {
     let curator_ctx = curator_write_context(kernel, &req.ctx)?;
-    let plan = plan_outcome_reviews(kernel, &req)?;
+    let (plan, visible_items) = plan_outcome_reviews_with_items(kernel, &req)?;
 
     let mut report = OutcomeReviewReport {
         hurt_review_items: plan
@@ -469,15 +574,29 @@ pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
         ..OutcomeReviewReport::default()
     };
 
-    if plan.pin_candidates.is_empty() {
+    if plan.pin_candidates.is_empty() && plan.hurt_review_items.is_empty() {
         return Ok(report);
     }
+
+    let pin_ids: Vec<ItemId> = plan
+        .pin_candidates
+        .iter()
+        .map(|c| c.item_id.clone())
+        .collect();
+    let anchors_by_item = if pin_ids.is_empty() {
+        BTreeMap::new()
+    } else {
+        fetch_anchors(kernel, &req.ctx, &req.scope_chain, &pin_ids)?
+    };
 
     let _guard = PROPOSAL_WRITE_GUARD
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let mut seen_by_scope: BTreeMap<ScopeId, BTreeSet<String>> = BTreeMap::new();
     for cand in plan.pin_candidates {
+        let Some(target) = visible_items.get(&cand.item_id) else {
+            continue;
+        };
         let dedup_key = pin_dedup_key(&cand.scope_id, &cand.item_id);
         let keys = match seen_by_scope.get_mut(&cand.scope_id) {
             Some(existing) => existing,
@@ -503,49 +622,117 @@ pub(crate) fn propose_outcome_reviews<C: Clock, F: WorkspaceFs, E: Entropy>(
             .utility
             .cited_count
             .saturating_add(cand.utility.helped_count);
+        let anchors = anchors_by_item
+            .get(&cand.item_id)
+            .map(|records| copy_anchors(records))
+            .unwrap_or_default();
+        let meta = build_pin_copy_meta(&target.meta, &cand, &dedup_key, useful);
+        let receipt = kernel.save_item(SaveItemRequest {
+            ctx: curator_ctx.clone(),
+            scope: cand.scope_id.clone(),
+            kind: target.kind.clone(),
+            title: target.title.clone(),
+            body: target.body.clone(),
+            tags: target.tags.clone(),
+            pinned: true,
+            supersedes_id: Some(cand.item_id.clone()),
+            corrects_id: None,
+            source_ids: vec![cand.item_id.to_string()],
+            relies_on: extract_relies_on(&target.meta),
+            root_id: Some(target.root_id.clone()),
+            anchors,
+            meta,
+            approval: None,
+            valid_from: target.valid_from,
+            valid_to: target.valid_to,
+        })?;
+        // Curator on Provisional trust with `pinned = true` MUST always enter Quarantine (`R7`).
+        debug_assert_eq!(receipt.item.status, ItemStatus::Quarantined);
+        keys.insert(dedup_key);
+        report.proposed_pins.push(receipt.item.id);
+    }
+
+    for cand in plan.hurt_review_items {
+        let Some(target) = visible_items.get(&cand.item_id) else {
+            continue;
+        };
+        let dedup_key = hurt_dedup_key(&cand.scope_id, &cand.item_id);
+        let keys = match seen_by_scope.get_mut(&cand.scope_id) {
+            Some(existing) => existing,
+            None => {
+                let loaded = existing_dedup_keys(kernel, &curator_ctx, &cand.scope_id)?;
+                seen_by_scope.entry(cand.scope_id.clone()).or_insert(loaded)
+            }
+        };
+        if keys.contains(&dedup_key) {
+            continue;
+        }
+
+        let fresh_keys = existing_dedup_keys(kernel, &curator_ctx, &cand.scope_id)?;
+        if fresh_keys.contains(&dedup_key) {
+            keys.extend(fresh_keys);
+            continue;
+        }
+
+        let quoted_body = if target.body.trim().is_empty() {
+            "(empty)".to_owned()
+        } else {
+            target
+                .body
+                .lines()
+                .map(|line| format!("> {line}"))
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
         let body = format!(
-            "Outcome-utility pin review candidate for {} ({}). cited={}, helped={}, shown={}, hurt={}, salience={:.3}.",
+            "Original item {} ({}) was reported as harmful {} time(s) (cited={}, helped={}, shown={}, hurt={}, salience={:.3}).\n\nOriginal text:\n> {}\n{}\n\nApproving this warning corrects {}; until approved, the original stays visible and nothing is deleted.",
             cand.item_id.as_str(),
-            cand.title,
+            target.title,
+            cand.utility.hurt_count,
             cand.utility.cited_count,
             cand.utility.helped_count,
             cand.utility.shown_count,
             cand.utility.hurt_count,
-            cand.salience_multiplier
+            cand.salience_multiplier,
+            target.title,
+            quoted_body,
+            cand.item_id.as_str(),
         );
-        let receipt = kernel.save_item(SaveItemRequest {
+        let receipt = kernel.propose_item(SaveItemRequest {
             ctx: curator_ctx.clone(),
             scope: cand.scope_id.clone(),
-            kind: PIN_PROPOSAL_KIND.to_owned(),
-            title: format!("Pin candidate: {}", cand.title),
+            kind: "warning".to_owned(),
+            title: format!(
+                "Reported harmful ({}x): {}",
+                cand.utility.hurt_count, target.title
+            ),
             body,
-            tags: "pin_proposal review".to_owned(),
-            pinned: true,
+            tags: "hurt_review warning".to_owned(),
+            pinned: false,
             supersedes_id: None,
-            corrects_id: None,
+            corrects_id: Some(cand.item_id.clone()),
             source_ids: vec![cand.item_id.to_string()],
             relies_on: Vec::new(),
             root_id: None,
             anchors: Vec::new(),
             meta: json!({
-                "proposal_type": PROPOSAL_TYPE_PIN,
+                "proposal_type": PROPOSAL_TYPE_HURT,
                 "dedup_key": dedup_key,
                 "target_item_id": cand.item_id.as_str(),
                 "cited_count": cand.utility.cited_count,
                 "helped_count": cand.utility.helped_count,
                 "shown_count": cand.utility.shown_count,
                 "hurt_count": cand.utility.hurt_count,
-                "useful_count": useful,
                 "salience_multiplier": cand.salience_multiplier,
             }),
             approval: None,
             valid_from: None,
             valid_to: None,
         })?;
-        // Curator on Provisional trust with `pinned = true` MUST always enter Quarantine (`R7`).
         debug_assert_eq!(receipt.item.status, ItemStatus::Quarantined);
+        debug_assert!(!receipt.item.pinned);
         keys.insert(dedup_key);
-        report.proposed_pins.push(receipt.item.id);
+        report.proposed_hurt_reviews.push(receipt.item.id);
     }
 
     Ok(report)
@@ -578,6 +765,7 @@ pub(crate) fn plan_cross_scope_promotions<C: Clock, F: WorkspaceFs, E: Entropy>(
 
     // Group child-owned promotable lessons by normalized title key.
     let mut groups: BTreeMap<String, Vec<ItemRecord>> = BTreeMap::new();
+    let mut all_visible_items: BTreeMap<ItemId, ItemRecord> = BTreeMap::new();
     for child in &children {
         let narrowed = ScopeChainRequest {
             primary: child.id.clone(),
@@ -585,15 +773,15 @@ pub(crate) fn plan_cross_scope_promotions<C: Clock, F: WorkspaceFs, E: Entropy>(
         };
         let child_items = collect_all_visible_items(kernel, &req.ctx, &narrowed)?;
         for item in child_items.into_values() {
-            // Count ONLY child-owned lessons (exclude inherited ancestor/global rows).
-            if item.scope_id != child.id || !is_promotable_lesson(&item) {
-                continue;
+            // Count ONLY child-owned lessons (exclude inherited ancestor/global rows), while
+            // keeping all visible items for provenance traversal through `source_ids`.
+            if item.scope_id == child.id && is_promotable_lesson(&item) {
+                let key = normalize_lesson_key(&item.title);
+                if !key.is_empty() {
+                    groups.entry(key).or_default().push(item.clone());
+                }
             }
-            let key = normalize_lesson_key(&item.title);
-            if key.is_empty() {
-                continue;
-            }
-            groups.entry(key).or_default().push(item);
+            all_visible_items.entry(item.id.clone()).or_insert(item);
         }
     }
 
@@ -611,14 +799,12 @@ pub(crate) fn plan_cross_scope_promotions<C: Clock, F: WorkspaceFs, E: Entropy>(
         }
     }
 
+    let empty_events = BTreeMap::new();
     let mut proposals = Vec::new();
     for (lesson_key, mut items) in groups {
         let distinct_children: BTreeSet<ScopeId> =
             items.iter().map(|it| it.scope_id.clone()).collect();
-        let distinct_roots: BTreeSet<String> = items.iter().map(|it| it.root_id.clone()).collect();
-
-        // Qualifying condition: >= 2 distinct bound child Scopes AND >= 2 independent Origin Roots.
-        if distinct_children.len() < 2 || distinct_roots.len() < MIN_PROMOTION_ROOTS {
+        if distinct_children.len() < 2 {
             continue;
         }
 
@@ -629,10 +815,45 @@ pub(crate) fn plan_cross_scope_promotions<C: Clock, F: WorkspaceFs, E: Entropy>(
                 .then_with(|| a.id.cmp(&b.id))
         });
 
+        // Require all child lessons under this title to share the same kind and normalized body;
+        // disagreements are left to REM synthesis (`CUR-05`, `F11`, `F17`).
         let representative = &items[0];
+        let rep_body = normalize_lesson_text(&representative.body);
+        if items
+            .iter()
+            .skip(1)
+            .any(|it| it.kind != representative.kind || normalize_lesson_text(&it.body) != rep_body)
+        {
+            continue;
+        }
+
+        let distinct_roots: BTreeSet<String> = items.iter().map(|it| it.root_id.clone()).collect();
+        if distinct_roots.len() < MIN_PROMOTION_ROOTS {
+            continue;
+        }
+
         let child_scopes: Vec<ScopeId> = distinct_children.into_iter().collect();
-        let origin_roots: Vec<String> = distinct_roots.into_iter().collect();
         let source_item_ids: Vec<ItemId> = items.iter().map(|it| it.id.clone()).collect();
+        let source_ids: Vec<String> = source_item_ids.iter().map(ItemId::to_string).collect();
+        let ev_chain = ScopeChainRequest {
+            primary: req.scope_chain.primary.clone(),
+            extra_roots: child_scopes.clone(),
+        };
+        // Decide qualification using the shared Origin Root counting helper while keeping
+        // `origin_roots` output derived from `item.root_id` to preserve snapshots.
+        if requires_promotion_review(
+            kernel,
+            &req.ctx,
+            &ev_chain,
+            &req.scope_chain.primary,
+            &source_ids,
+            &all_visible_items,
+            &empty_events,
+        )? {
+            continue;
+        }
+
+        let origin_roots: Vec<String> = distinct_roots.into_iter().collect();
         let scope_list: Vec<&str> = child_scopes.iter().map(ScopeId::as_str).collect();
         let body = format!(
             "{}\n\n[Consolidated from {} child scopes ({}) across {} independent Origin Roots: {}]",
@@ -972,9 +1193,11 @@ mod tests {
         );
         assert!(ignored_mult < 1.0);
 
-        // First run proposes 1 quarantined Pin candidate and surfaces hurt item without deleting it.
+        // First run proposes 1 quarantined Pin candidate copy, 1 quarantined hurt-review warning,
+        // and surfaces hurt item without deleting it.
         let rep1 = harness.propose_outcome_reviews(req.clone()).unwrap();
         assert_eq!(rep1.proposed_pins.len(), 1);
+        assert_eq!(rep1.proposed_hurt_reviews.len(), 1);
         assert!(rep1.skipped_duplicates.is_empty());
         assert_eq!(rep1.hurt_review_items, vec![hurt_prov.id.clone()]);
 
@@ -986,17 +1209,32 @@ mod tests {
                 approval: None,
             })
             .unwrap();
-        assert_eq!(inbox.len(), 1);
-        assert_eq!(inbox[0].status, ItemStatus::Quarantined);
-        assert!(!inbox[0].pinned);
-        assert_eq!(
-            inbox[0].meta.get("proposal_type").and_then(Value::as_str),
-            Some(PROPOSAL_TYPE_PIN)
-        );
+        assert_eq!(inbox.len(), 2);
+        let pin_entry = inbox
+            .iter()
+            .find(|item| {
+                item.meta.get("proposal_type").and_then(Value::as_str) == Some(PROPOSAL_TYPE_PIN)
+            })
+            .unwrap();
+        assert_eq!(pin_entry.id, rep1.proposed_pins[0]);
+        assert_eq!(pin_entry.status, ItemStatus::Quarantined);
+        assert!(!pin_entry.pinned);
+        assert_eq!(pin_entry.supersedes_id.as_ref(), Some(&useful.id));
+        let hurt_entry = inbox
+            .iter()
+            .find(|item| {
+                item.meta.get("proposal_type").and_then(Value::as_str) == Some(PROPOSAL_TYPE_HURT)
+            })
+            .unwrap();
+        assert_eq!(hurt_entry.id, rep1.proposed_hurt_reviews[0]);
+        assert_eq!(hurt_entry.status, ItemStatus::Quarantined);
+        assert!(!hurt_entry.pinned);
+        assert_eq!(hurt_entry.corrects_id.as_ref(), Some(&hurt_prov.id));
 
         // Repeated run skips duplicate and creates zero new inbox rows.
         let rep2 = harness.propose_outcome_reviews(req.clone()).unwrap();
         assert!(rep2.proposed_pins.is_empty());
+        assert!(rep2.proposed_hurt_reviews.is_empty());
         assert_eq!(rep2.skipped_duplicates, vec![useful.id.clone()]);
         assert_eq!(rep2.hurt_review_items, vec![hurt_prov.id.clone()]);
 
@@ -1008,7 +1246,7 @@ mod tests {
                 approval: None,
             })
             .unwrap();
-        assert_eq!(inbox_after.len(), 1);
+        assert_eq!(inbox_after.len(), 2);
 
         // Hurt Provisional item was never deleted.
         let still_there =
@@ -1455,5 +1693,554 @@ mod tests {
             pr1.skipped_duplicates.len() + pr2.skipped_duplicates.len(),
             2
         );
+    }
+
+    #[test]
+    fn approved_pin_copy_pins_real_lesson_with_anchors_meta_and_stays_promotable() {
+        let (_dir, kernel) = temp_sim_kernel(coding_kernel_config);
+        ensure_scope(&kernel, "repo:pin", None);
+        ensure_scope(&kernel, "ws:pin-a", Some("repo:pin"));
+        ensure_scope(&kernel, "ws:pin-b", Some("repo:pin"));
+
+        let dep = save_lesson(
+            &kernel,
+            "ws:pin-a",
+            "claude-code",
+            "Base pool invariant",
+            "Keep connection pool bounded.",
+            "root-dep",
+            Vec::new(),
+        );
+        let fp = cz_core::Sha256Hex::parse(
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        )
+        .unwrap();
+        let valid_from = EpochMs(kernel.clock().now_ms().0.saturating_sub(1_000));
+        let valid_to = EpochMs(kernel.clock().now_ms().0.saturating_add(10 * 86_400_000));
+        let target_body = "Drain PgBouncerPool before closing the listener.";
+        let target_tags = "pgbouncer pool shutdown drain listener";
+        let target_cues = json!(["hanging shutdown", "pgbouncer drain timeout"]);
+        let target_ruled_out = json!(["Force-killing workers leaked open transactions."]);
+        let seed_ctx = ctx_on_channel(Some("sess-seed"), "claude-code", chain("ws:pin-a", &[]));
+        let target = kernel
+            .save_item(SaveItemRequest {
+                kind: "playbook".to_owned(),
+                title: "Drain PgBouncerPool".to_owned(),
+                body: target_body.to_owned(),
+                tags: target_tags.to_owned(),
+                root_id: Some("root-pin-a".to_owned()),
+                relies_on: vec![dep.id.clone()],
+                anchors: vec![AnchorInput {
+                    verifier: "code_span".to_owned(),
+                    ref_json: json!({"path": "src/pool.rs", "start_line": 10, "end_line": 20}),
+                    fingerprint: Some(fp.clone()),
+                }],
+                meta: json!({
+                    "trigger_cues": target_cues,
+                    "ruled_out_paths": target_ruled_out,
+                }),
+                valid_from: Some(valid_from),
+                valid_to: Some(valid_to),
+                approval: Some(cz_testkit::kernel_fixtures::approval()),
+                ..item_request(&seed_ctx, "ws:pin-a", "Drain PgBouncerPool")
+            })
+            .unwrap()
+            .item;
+
+        // Sibling lesson in `ws:pin-b` with independent Origin Root and matching content.
+        save_lesson(
+            &kernel,
+            "ws:pin-b",
+            "claude-code",
+            "Drain PgBouncerPool",
+            target_body,
+            "root-pin-b",
+            Vec::new(),
+        );
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        for _ in 0..2 {
+            record_gate_outcome(
+                &kernel,
+                &harness,
+                "ws:pin-a",
+                "Drain PgBouncerPool shutdown listener",
+                &format!("Applied {}", target.id),
+                Some(TraceFeedback::Helped),
+            );
+        }
+
+        let review_ctx = ctx_on_channel(Some("cur-pin"), "curator", chain("ws:pin-a", &[]));
+        let req = OutcomeReviewRequest {
+            ctx: review_ctx.clone(),
+            scope_chain: chain("ws:pin-a", &[]),
+            config: OutcomeReviewConfig::default(),
+        };
+        let rep = harness.propose_outcome_reviews(req.clone()).unwrap();
+        assert_eq!(rep.proposed_pins.len(), 1);
+        assert!(rep.proposed_hurt_reviews.is_empty());
+        let copy_id = rep.proposed_pins[0].clone();
+
+        // While quarantined, the target remains visible and the copy is in inbox.
+        let before =
+            collect_all_visible_items(&kernel, &review_ctx, &chain("ws:pin-a", &[])).unwrap();
+        assert!(before.contains_key(&target.id));
+        let inbox = kernel
+            .list_quarantined(InboxRequest {
+                scope_id: Some(ScopeId::parse("ws:pin-a").unwrap()),
+                include_tainted: false,
+                limit: 10,
+                approval: None,
+            })
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        let proposal = &inbox[0];
+        assert_eq!(proposal.id, copy_id);
+        assert_eq!(proposal.status, ItemStatus::Quarantined);
+        assert!(!proposal.pinned);
+        assert_eq!(proposal.kind, target.kind);
+        assert_eq!(proposal.title, target.title);
+        assert_eq!(proposal.body, target_body);
+        assert!(!proposal.body.contains("cited="));
+        assert!(!proposal.body.contains("helped="));
+        assert!(!proposal.body.contains("salience="));
+        assert_eq!(proposal.tags, target_tags);
+        assert_eq!(proposal.valid_from, Some(valid_from));
+        assert_eq!(proposal.valid_to, Some(valid_to));
+        assert_eq!(proposal.supersedes_id.as_ref(), Some(&target.id));
+        assert_eq!(proposal.source_ids, vec![target.id.to_string()]);
+        assert_eq!(proposal.meta["relies_on"], json!([dep.id.as_str()]));
+        assert_eq!(proposal.meta["trigger_cues"], target_cues);
+        assert_eq!(proposal.meta["ruled_out_paths"], target_ruled_out);
+        assert_eq!(proposal.meta["proposal_type"], PROPOSAL_TYPE_PIN);
+        assert_eq!(proposal.meta["target_item_id"], target.id.as_str());
+        assert_eq!(proposal.meta["requested_pinned"], true);
+        assert!(proposal.meta.get("dedup_key").is_some());
+        assert!(proposal.meta.get("cited_count").is_some());
+        assert!(proposal.meta.get("helped_count").is_some());
+
+        // Approve the copy through the Kernel and compile Zone 1.
+        let approved = kernel
+            .approve_item(&copy_id, false, cz_testkit::kernel_fixtures::approval())
+            .unwrap();
+        assert_eq!(approved.status, ItemStatus::Active);
+        assert_eq!(approved.trust_tier, TrustTier::Trusted);
+        assert!(approved.pinned);
+
+        let after =
+            collect_all_visible_items(&kernel, &review_ctx, &chain("ws:pin-a", &[])).unwrap();
+        assert!(!after.contains_key(&target.id));
+        assert!(after.contains_key(&copy_id));
+
+        let anchors = kernel
+            .list_anchors_for_items(
+                &seed_ctx,
+                &chain("ws:pin-a", &[]),
+                std::slice::from_ref(&copy_id),
+            )
+            .unwrap();
+        let copied_anchors = anchors.get(&copy_id).unwrap();
+        assert_eq!(copied_anchors.len(), 1);
+        assert_eq!(copied_anchors[0].verifier, "code_span");
+        assert_eq!(
+            copied_anchors[0].ref_json,
+            json!({"path": "src/pool.rs", "start_line": 10, "end_line": 20})
+        );
+        assert_eq!(copied_anchors[0].fingerprint, Some(fp));
+
+        let zone1 = harness
+            .compile_zone1(crate::Zone1Request {
+                ctx: seed_ctx,
+                scope_chain: chain("ws:pin-a", &[]),
+                force_cold_refresh: true,
+            })
+            .unwrap();
+        assert_eq!(zone1.pinned_ids, vec![copy_id.clone()]);
+        assert!(zone1.toc_markdown.contains("Drain PgBouncerPool"));
+        assert!(zone1.toc_markdown.contains(target_body));
+        assert!(!zone1.toc_markdown.contains("Pin candidate:"));
+        assert!(!zone1.toc_markdown.contains("cited="));
+        assert!(!zone1.toc_markdown.contains("helped="));
+        assert!(!zone1.toc_markdown.contains("salience="));
+
+        // Rerunning proposes nothing.
+        let rerun = harness.propose_outcome_reviews(req).unwrap();
+        assert!(rerun.proposed_pins.is_empty());
+        assert!(rerun.proposed_hurt_reviews.is_empty());
+
+        // Approved pin copy is an ordinary lesson and is NOT excluded from promotion.
+        let parent_ctx = ctx_on_channel(
+            Some("cur-prom"),
+            "curator",
+            chain("repo:pin", &["ws:pin-a", "ws:pin-b"]),
+        );
+        let promoted = harness
+            .plan_cross_scope_promotions(&CrossScopePromotionRequest {
+                ctx: parent_ctx,
+                scope_chain: chain("repo:pin", &[]),
+                include_children: true,
+            })
+            .unwrap();
+        assert_eq!(promoted.len(), 1);
+        assert_eq!(promoted[0].target_scope.as_str(), "repo:pin");
+        assert!(promoted[0].source_item_ids.contains(&copy_id));
+    }
+
+    #[test]
+    fn hurt_review_proposes_deduped_warning_only_for_provisional_hurt_ge_2() {
+        let (_dir, kernel) = temp_sim_kernel(coding_kernel_config);
+        let scope = "repo:hurt";
+        ensure_scope(&kernel, scope, None);
+
+        let hurt2 = save_lesson(
+            &kernel,
+            scope,
+            "curator",
+            "Unsafe retry loop",
+            "Always retry non-idempotent POST requests immediately.",
+            "root-hurt-2",
+            Vec::new(),
+        );
+        let hurt1 = save_lesson(
+            &kernel,
+            scope,
+            "curator",
+            "Alpha timeout tweak",
+            "Set alpha timeout to 100ms for probe checks.",
+            "root-hurt-1",
+            Vec::new(),
+        );
+        let trusted_hurt2 = save_lesson(
+            &kernel,
+            scope,
+            "claude-code",
+            "Trusted legacy directive",
+            "Keep trusted legacy compatibility flag enabled.",
+            "root-trusted-2",
+            Vec::new(),
+        );
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        for _ in 0..2 {
+            record_gate_outcome(
+                &kernel,
+                &harness,
+                scope,
+                "Unsafe retry loop POST",
+                &format!("Used {}", hurt2.id),
+                Some(TraceFeedback::Hurt),
+            );
+            record_gate_outcome(
+                &kernel,
+                &harness,
+                scope,
+                "Trusted legacy directive compatibility flag",
+                &format!("Used {}", trusted_hurt2.id),
+                Some(TraceFeedback::Hurt),
+            );
+        }
+        record_gate_outcome(
+            &kernel,
+            &harness,
+            scope,
+            "Alpha timeout tweak probe",
+            &format!("Used {}", hurt1.id),
+            Some(TraceFeedback::Hurt),
+        );
+
+        let review_ctx = ctx_on_channel(Some("cur-hurt"), "curator", chain(scope, &[]));
+        let req = OutcomeReviewRequest {
+            ctx: review_ctx.clone(),
+            scope_chain: chain(scope, &[]),
+            config: OutcomeReviewConfig::default(),
+        };
+
+        // First run: only Provisional hurt >= 2 gets a quarantined warning.
+        let rep1 = harness.propose_outcome_reviews(req.clone()).unwrap();
+        assert!(rep1.proposed_pins.is_empty());
+        assert!(rep1.skipped_duplicates.is_empty());
+        assert_eq!(rep1.hurt_review_items, vec![hurt2.id.clone()]);
+        assert_eq!(rep1.proposed_hurt_reviews.len(), 1);
+        let warn_id = rep1.proposed_hurt_reviews[0].clone();
+
+        let inbox = kernel
+            .list_quarantined(InboxRequest {
+                scope_id: Some(ScopeId::parse(scope).unwrap()),
+                include_tainted: false,
+                limit: 20,
+                approval: None,
+            })
+            .unwrap();
+        assert_eq!(inbox.len(), 1);
+        let warning = &inbox[0];
+        assert_eq!(warning.id, warn_id);
+        assert_eq!(warning.kind, "warning");
+        assert_eq!(warning.corrects_id.as_ref(), Some(&hurt2.id));
+        assert_eq!(warning.status, ItemStatus::Quarantined);
+        assert!(!warning.pinned);
+        assert_eq!(warning.meta["requested_pinned"], false);
+        assert_eq!(warning.meta["proposal_type"], PROPOSAL_TYPE_HURT);
+        assert!(warning.title.contains("harmful") && warning.title.contains('2'));
+        assert!(warning.body.contains("harmful") && warning.body.contains('2'));
+        assert!(warning.body.contains(&hurt2.title));
+        assert!(warning.body.contains(&hurt2.body));
+
+        // Before approval, the target stays visible and nothing is deleted.
+        let before = collect_all_visible_items(&kernel, &review_ctx, &chain(scope, &[])).unwrap();
+        assert!(before.contains_key(&hurt2.id));
+        assert!(before.contains_key(&hurt1.id));
+        assert!(before.contains_key(&trusted_hurt2.id));
+
+        // Rerun creates no duplicate and keeps skipped_duplicates for pin candidates only.
+        let rep2 = harness.propose_outcome_reviews(req).unwrap();
+        assert!(rep2.proposed_pins.is_empty());
+        assert!(rep2.proposed_hurt_reviews.is_empty());
+        assert!(rep2.skipped_duplicates.is_empty());
+        assert_eq!(rep2.hurt_review_items, vec![hurt2.id.clone()]);
+
+        // Approving the warning corrects the target and does not pin the warning.
+        let approved = kernel
+            .approve_item(&warn_id, false, cz_testkit::kernel_fixtures::approval())
+            .unwrap();
+        assert_eq!(approved.status, ItemStatus::Active);
+        assert_eq!(approved.trust_tier, TrustTier::Trusted);
+        assert!(!approved.pinned);
+
+        let after = collect_all_visible_items(&kernel, &review_ctx, &chain(scope, &[])).unwrap();
+        assert!(!after.contains_key(&hurt2.id));
+        assert!(after.contains_key(&warn_id));
+        assert!(after.contains_key(&hurt1.id));
+        assert!(after.contains_key(&trusted_hurt2.id));
+
+        let zone1 = harness
+            .compile_zone1(crate::Zone1Request {
+                ctx: review_ctx,
+                scope_chain: chain(scope, &[]),
+                force_cold_refresh: true,
+            })
+            .unwrap();
+        assert!(!zone1.pinned_ids.contains(&warn_id));
+    }
+
+    #[test]
+    fn cross_scope_promotion_requires_agreeing_kind_and_normalized_body() {
+        let (_dir, kernel) = temp_sim_kernel(coding_kernel_config);
+        ensure_scope(&kernel, "repo:agree", None);
+        ensure_scope(&kernel, "ws:a", Some("repo:agree"));
+        ensure_scope(&kernel, "ws:b", Some("repo:agree"));
+
+        // Contradicting bodies under one title -> must NOT promote.
+        save_lesson(
+            &kernel,
+            "ws:a",
+            "claude-code",
+            "Queue database",
+            "Use Postgres for the queue.",
+            "root-q-a",
+            Vec::new(),
+        );
+        save_lesson(
+            &kernel,
+            "ws:b",
+            "claude-code",
+            "Queue database",
+            "Never use Postgres for the queue; use SQLite.",
+            "root-q-b",
+            Vec::new(),
+        );
+
+        // Same title and body, different kind -> must NOT promote.
+        let ca = ctx_on_channel(Some("sess-a"), "claude-code", chain("ws:a", &[]));
+        let cb = ctx_on_channel(Some("sess-b"), "claude-code", chain("ws:b", &[]));
+        kernel
+            .save_item(SaveItemRequest {
+                kind: "playbook".to_owned(),
+                title: "Cache TTL".to_owned(),
+                body: "Keep cache TTL under 60 seconds.".to_owned(),
+                root_id: Some("root-k-a".to_owned()),
+                approval: Some(cz_testkit::kernel_fixtures::approval()),
+                ..item_request(&ca, "ws:a", "Cache TTL")
+            })
+            .unwrap();
+        kernel
+            .save_item(SaveItemRequest {
+                kind: "anti_pattern".to_owned(),
+                title: "Cache TTL".to_owned(),
+                body: "Keep cache TTL under 60 seconds.".to_owned(),
+                root_id: Some("root-k-b".to_owned()),
+                approval: Some(cz_testkit::kernel_fixtures::approval()),
+                ..item_request(&cb, "ws:b", "Cache TTL")
+            })
+            .unwrap();
+
+        // Bodies differing only in whitespace and case -> MUST still promote.
+        save_lesson(
+            &kernel,
+            "ws:a",
+            "claude-code",
+            "Retry policy",
+            "Use   Bounded\nBackoff.",
+            "root-r-a",
+            Vec::new(),
+        );
+        save_lesson(
+            &kernel,
+            "ws:b",
+            "claude-code",
+            "retry  POLICY",
+            "use bounded backoff.",
+            "root-r-b",
+            Vec::new(),
+        );
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let req = CrossScopePromotionRequest {
+            ctx: ctx_on_channel(
+                Some("cur-agree"),
+                "curator",
+                chain("repo:agree", &["ws:a", "ws:b"]),
+            ),
+            scope_chain: chain("repo:agree", &[]),
+            include_children: true,
+        };
+        let planned = harness.plan_cross_scope_promotions(&req).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].lesson_key, "retry policy");
+
+        let report = harness.propose_cross_scope_promotions(req).unwrap();
+        assert_eq!(report.applied_items.len(), 1);
+        assert!(report.quarantined_items.is_empty());
+
+        let parent_items = collect_all_visible_items(
+            &kernel,
+            &ctx(Some("sess-read"), chain("repo:agree", &[])),
+            &chain("repo:agree", &[]),
+        )
+        .unwrap();
+        assert_eq!(parent_items.len(), 1);
+        assert_eq!(
+            parent_items.values().next().unwrap().id,
+            report.applied_items[0]
+        );
+        let inbox = kernel
+            .list_quarantined(InboxRequest {
+                scope_id: Some(ScopeId::parse("repo:agree").unwrap()),
+                include_tainted: false,
+                limit: 10,
+                approval: None,
+            })
+            .unwrap();
+        assert!(inbox.is_empty());
+    }
+
+    #[test]
+    fn cross_scope_promotion_rejects_curator_items_whose_events_share_one_origin_root() {
+        let (_dir, kernel) = temp_sim_kernel(coding_kernel_config);
+        ensure_scope(&kernel, "repo:roots", None);
+        ensure_scope(&kernel, "ws:a", Some("repo:roots"));
+        ensure_scope(&kernel, "ws:b", Some("repo:roots"));
+
+        let ingest_with_root = |scope: &str, title: &str, root: &str| -> EventId {
+            kernel.clock().advance_ms(10);
+            let sid = SessionId::parse("sess-ev-root").unwrap();
+            kernel
+                .ingest(vec![IngestRequest {
+                    scope: ScopeId::parse(scope).unwrap(),
+                    parent_scope: None,
+                    auto_create_scope: false,
+                    channel: ChannelName::parse("claude-code").unwrap(),
+                    event_time: kernel.clock().now_ms(),
+                    author: AuthorId::parse("alice:human").unwrap(),
+                    session_id: Some(sid.clone()),
+                    bound_session_id: Some(sid),
+                    external_ref: None,
+                    entities: String::new(),
+                    title: title.to_owned(),
+                    body: format!("Evidence for {title}"),
+                    raw: String::new(),
+                    kind: "turn".to_owned(),
+                    root_id: Some(root.to_owned()),
+                    meta: json!({}),
+                }])
+                .unwrap()
+                .remove(0)
+                .event_id
+                .unwrap()
+        };
+
+        let save_curator_lesson = |scope: &str, title: &str, body: &str, ev: &EventId| {
+            let c = ctx_on_channel(Some("sess-cur"), "curator", chain(scope, &[]));
+            kernel
+                .save_item(SaveItemRequest {
+                    kind: "playbook".to_owned(),
+                    title: title.to_owned(),
+                    body: body.to_owned(),
+                    tags: "roots".to_owned(),
+                    root_id: None,
+                    source_ids: vec![ev.to_string()],
+                    approval: None,
+                    ..item_request(&c, scope, title)
+                })
+                .unwrap()
+                .item
+        };
+
+        // Shared event Origin Root -> two self-rooted curator Items must NOT qualify.
+        let shared_a = ingest_with_root("ws:a", "Shared root evidence A", "shared-ev-root");
+        let shared_b = ingest_with_root("ws:b", "Shared root evidence B", "shared-ev-root");
+        let cur_a = save_curator_lesson(
+            "ws:a",
+            "Shared event root lesson",
+            "Always flush buffers before shutdown.",
+            &shared_a,
+        );
+        let cur_b = save_curator_lesson(
+            "ws:b",
+            "Shared event root lesson",
+            "Always flush buffers before shutdown.",
+            &shared_b,
+        );
+        assert_eq!(cur_a.root_id, cur_a.id.as_str());
+        assert_eq!(cur_b.root_id, cur_b.id.as_str());
+        assert_ne!(cur_a.root_id, cur_b.root_id);
+
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let req = CrossScopePromotionRequest {
+            ctx: ctx_on_channel(
+                Some("cur-roots"),
+                "curator",
+                chain("repo:roots", &["ws:a", "ws:b"]),
+            ),
+            scope_chain: chain("repo:roots", &[]),
+            include_children: true,
+        };
+        assert!(
+            harness
+                .plan_cross_scope_promotions(&req)
+                .unwrap()
+                .is_empty()
+        );
+        let rep = harness.propose_cross_scope_promotions(req.clone()).unwrap();
+        assert!(rep.applied_items.is_empty());
+        assert!(rep.quarantined_items.is_empty());
+
+        // Distinct event Origin Roots -> DOES qualify.
+        let indep_a = ingest_with_root("ws:a", "Distinct root evidence A", "ev-root-a");
+        let indep_b = ingest_with_root("ws:b", "Distinct root evidence B", "ev-root-b");
+        save_curator_lesson(
+            "ws:a",
+            "Distinct event root lesson",
+            "Rotate lease generations on replay.",
+            &indep_a,
+        );
+        save_curator_lesson(
+            "ws:b",
+            "Distinct event root lesson",
+            "Rotate lease generations on replay.",
+            &indep_b,
+        );
+        let planned = harness.plan_cross_scope_promotions(&req).unwrap();
+        assert_eq!(planned.len(), 1);
+        assert_eq!(planned[0].lesson_key, "distinct event root lesson");
     }
 }
