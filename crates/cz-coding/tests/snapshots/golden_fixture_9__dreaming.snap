@@ -1,0 +1,92 @@
+---
+source: crates/cz-coding/tests/golden_fixture_9.rs
+expression: "aliases.redact(&json!({\n    \"routine\":\n    {\"signals\": skip.signals, \"curated_cursor\":\n        skipped.last_curated_lamport_ts, \"surprise_cursor\":\n        skipped.surprise_watermark_ts, \"calls\": 0, \"digest\": digest_item.id,\n        \"digest_evidence\": digest_item.source_ids}, \"deep_dream\":\n    [{\"scope\": MAIN, \"signals\": main_dream.route.signals, \"playbook\":\n        main_dream.playbook.id, \"sources\": main_dream.playbook.source_ids,\n        \"causal_playbook\": main_dream.playbook.body, \"tags\":\n        main_dream.playbook.tags, \"superseded\": old.id, \"state\": state.id},\n    {\"scope\": PEER, \"signals\": peer_dream.route.signals, \"playbook\":\n        peer_dream.playbook.id, \"sources\": peer_dream.playbook.source_ids}],\n    \"post_mortem\":\n    {\"signals\": hurt_route.signals, \"corrected\": stale.id, \"correction\":\n        correction.id, \"guard\": guard.id, \"sources\": correction.source_ids},\n    \"tainted_session_batch_events\": excluded.events.len(), \"rem\":\n    {\"refuted\": wrong.id, \"repair\": repaired.id, \"merge\": merged.id,\n        \"sources\": merged.source_ids}, \"promotion\":\n    {\"active\": repo_copy.id, \"quarantined\": global_copy.id, \"roots\":\n        plan[0].origin_roots, \"children\": plan[0].child_scopes}, \"salience\":\n    salience\n}))"
+---
+{
+  "deep_dream": [
+    {
+      "causal_playbook": "Checkout timed out because stale leases held pool slots. Rotate the lease generation before retrying.\n\nRuled-out paths:\n- Increasing the pool size did not release the old leases.",
+      "playbook": "<it:main_playbook>",
+      "scope": "ws:main",
+      "signals": [
+        "fail_to_pass_recovery",
+        "user_correction"
+      ],
+      "sources": [
+        "<ev:main_fail>",
+        "<ev:main_operator>",
+        "<ev:main_inspect>",
+        "<ev:main_pass>"
+      ],
+      "state": "<it:rotating_state>",
+      "superseded": "<it:previous_state>",
+      "tags": "checkout timeout after migration, stale pool lease"
+    },
+    {
+      "playbook": "<it:peer_playbook>",
+      "scope": "ws:peer",
+      "signals": [
+        "fail_to_pass_recovery",
+        "user_correction"
+      ],
+      "sources": [
+        "<ev:peer_fail>",
+        "<ev:peer_operator>",
+        "<ev:peer_inspect>",
+        "<ev:peer_pass>"
+      ]
+    }
+  ],
+  "post_mortem": {
+    "corrected": "<it:stale_bypass>",
+    "correction": "<it:fence_correction>",
+    "guard": "<it:fence_anti_pattern>",
+    "signals": [
+      "hurt_feedback"
+    ],
+    "sources": [
+      "<ev:hurt_evidence>"
+    ]
+  },
+  "promotion": {
+    "active": "<it:repo_promotion>",
+    "children": [
+      "ws:main",
+      "ws:peer"
+    ],
+    "quarantined": "<it:global_promotion>",
+    "roots": [
+      "<it:main_playbook>",
+      "<it:peer_playbook>"
+    ]
+  },
+  "rem": {
+    "merge": "<it:rem_merge>",
+    "refuted": "<it:wrong_capacity>",
+    "repair": "<it:rem_correction>",
+    "sources": [
+      "<it:main_playbook>",
+      "<it:peer_playbook>"
+    ]
+  },
+  "routine": {
+    "calls": 0,
+    "curated_cursor": 0,
+    "digest": "<it:digest>",
+    "digest_evidence": [
+      "<ev:routine>"
+    ],
+    "signals": [],
+    "surprise_cursor": 1
+  },
+  "salience": {
+    "cited": 1,
+    "helped": 1,
+    "hurt": 2,
+    "hurt_review": "<it:stale_bypass>",
+    "new_pin_proposals": 1,
+    "pin_candidate": "<it:main_playbook>",
+    "repeated_pin_proposals": 0
+  },
+  "tainted_session_batch_events": 0
+}

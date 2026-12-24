@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -757,7 +757,7 @@
+         novel_explicit_entities.extend(explicit_novel_for_ev);
+     }
+ 
+-    if recovered_any {
++    if false && recovered_any {
+         signals.insert(SurpriseSignal::FailToPassRecovery);
+     }
+ 

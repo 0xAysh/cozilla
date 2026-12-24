@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/items.rs b/crates/cz-core/src/items.rs
+--- a/crates/cz-core/src/items.rs
++++ b/crates/cz-core/src/items.rs
+@@ -392,7 +392,7 @@
+             );
+         }
+         (TrustTier::Provisional, ItemStatus::Quarantined, false)
+-    } else if review_only || req.pinned || scope_protected {
++    } else if review_only || req.pinned {
+         // Case B: explicit proposal, Pin or protected Scope -> non-blocking Quarantine.
+         requires_human_approval = true;
+         (TrustTier::Provisional, ItemStatus::Quarantined, false)

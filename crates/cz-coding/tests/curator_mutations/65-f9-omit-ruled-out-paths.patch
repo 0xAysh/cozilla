@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1563,7 +1563,7 @@
+             .iter()
+             .filter(|p| !final_body.contains(p.as_str()))
+             .collect();
+-        if !missing.is_empty() {
++        if false && !missing.is_empty() {
+             final_body.push_str("\n\nRuled-out paths:");
+             for path in missing {
+                 final_body.push_str("\n- ");

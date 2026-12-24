@@ -1,10 +1,17 @@
 //! `CodingHarness`: the coding vertical's deep entry module over one `Kernel` (`CON-06`, ADR-0009).
 
 use cz_core::{
-    AnchorInput, Clock, Entropy, Kernel, KernelError, RecallReranker, RequestContext,
-    SearchRequest, SearchResponse, WorkspaceFs, validate_external_candidates,
+    AnchorInput, AnchorStatus, Clock, Entropy, HitSource, Kernel, KernelError, RecallReranker,
+    RequestContext, SearchHit, SearchRequest, SearchResponse, WorkspaceFs,
+    validate_external_candidates,
 };
 
+use crate::curate::{
+    self, ApplyCurationRequest, ApplyReservedCurationRequest, CrossScopePromotionCandidate,
+    CrossScopePromotionReport, CrossScopePromotionRequest, CurationBatch, CurationBatchRequest,
+    CurationInputSet, CurationReport, OutcomeReviewPlan, OutcomeReviewReport, OutcomeReviewRequest,
+    RemSynthesisRequest, ReservedCurationReport, SurpriseCheckRequest, SurpriseReport,
+};
 use crate::salience::SalienceConfig;
 use crate::search_hints::parse_date_range_hint;
 use crate::types::{
@@ -23,6 +30,7 @@ pub struct CodingHarness<'a, C: Clock, F: WorkspaceFs, E: Entropy> {
     kernel: &'a Kernel<C, F, E>,
     gate_policy: GatePolicy,
     use_utility_salience: bool,
+    use_l1_first_packing: bool,
     salience_config: SalienceConfig,
 }
 
@@ -34,6 +42,7 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
             kernel,
             gate_policy,
             use_utility_salience: false,
+            use_l1_first_packing: false,
             salience_config: SalienceConfig::default(),
         })
     }
@@ -53,6 +62,18 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     #[must_use]
     pub fn with_utility_salience(mut self, enabled: bool) -> Self {
         self.use_utility_salience = enabled;
+        self
+    }
+
+    /// Enable or disable opt-in progressive L1-first packing in `search` and
+    /// `search_with_reranker` (`CUR-02`, `R18`; default `false`).
+    ///
+    /// When enabled, after Anchor and salience processing, suppresses only `HitSource::Event` hits
+    /// that are cited in `source_ids` of an actually packed visible non-`Missing` `HitSource::Item`
+    /// hit. Items keep their `source_ids` for one-hop `memory_slice`, and uncovered Events stay.
+    #[must_use]
+    pub fn with_l1_first_packing(mut self, enabled: bool) -> Self {
+        self.use_l1_first_packing = enabled;
         self
     }
 
@@ -134,7 +155,11 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
             req.since = hint.since;
             req.until = hint.until;
         }
-        anchors::search_with_anchors(self.kernel, req, reranker, self.salience())
+        let mut resp = anchors::search_with_anchors(self.kernel, req, reranker, self.salience())?;
+        if self.use_l1_first_packing {
+            pack_l1_first(&mut resp.hits);
+        }
+        Ok(resp)
     }
 
     /// Populate save-time `fingerprint` (and `"rolling"` for `code_span`) on `AnchorInput`s lacking
@@ -169,4 +194,129 @@ impl<'a, C: Clock, F: WorkspaceFs, E: Entropy> CodingHarness<'a, C, F, E> {
     pub fn resume(&self, req: ResumeRequest) -> Result<ResumeResponse, KernelError> {
         resume::resume(self.kernel, req)
     }
+
+    /// Deterministically score untainted primary-Scope Events after `req.since_lamport_ts` at `$0`
+    /// (`0` LLM calls) and route to `DeepDream`, `PostMortem`, or `Digest` (`CON-06`, `CUR-04`, `D13`).
+    pub fn detect_session_surprise(
+        &self,
+        req: SurpriseCheckRequest,
+    ) -> Result<SurpriseReport, KernelError> {
+        curate::surprise::detect_session_surprise(self.kernel, req)
+    }
+
+    /// Prepare a bounded (`<= 100` untainted Events) session curation batch (`Digest`, `DeepDream`,
+    /// or `PostMortem`), combining lexical `similar_active` and up to `3` Kernel-revalidated caller
+    /// semantic hints (`sim >= 0.78`, `CON-06`, `CUR-01`..`CUR-03`).
+    pub fn prepare_curation_batch(
+        &self,
+        req: CurationBatchRequest,
+    ) -> Result<CurationBatch, KernelError> {
+        curate::prepare_curation_batch(self.kernel, req)
+    }
+
+    /// Companion to [`Self::prepare_curation_batch`] for reserved runs: advances any skipped routine
+    /// prefix watermark (`D10`) and returns the trusted [`CurationInputSet`] for settlement.
+    pub fn prepare_reserved_curation_batch(
+        &self,
+        req: CurationBatchRequest,
+    ) -> Result<(CurationBatch, CurationInputSet), KernelError> {
+        curate::prepare_reserved_curation_batch(self.kernel, req)
+    }
+
+    /// Prepare a bounded (`<= 200` active L1 `Items` including `session_digest`s) REM Synthesis
+    /// batch (`CON-06`, `CUR-02`, `CUR-05`, `D9`).
+    pub fn prepare_rem_synthesis_batch(
+        &self,
+        req: RemSynthesisRequest,
+    ) -> Result<CurationBatch, KernelError> {
+        curate::prepare_rem_synthesis_batch(self.kernel, req)
+    }
+
+    /// Companion to [`Self::prepare_rem_synthesis_batch`] capturing the trusted [`CurationInputSet`]
+    /// for reserved settlement.
+    pub fn prepare_reserved_rem_synthesis_batch(
+        &self,
+        req: RemSynthesisRequest,
+    ) -> Result<(CurationBatch, CurationInputSet), KernelError> {
+        curate::prepare_reserved_rem_synthesis_batch(self.kernel, req)
+    }
+
+    /// Validate and apply typed continual-learning deltas under `channel = "curator"`
+    /// (`TrustTier::Provisional`, `approval = None`) and evaluate any `policy_candidate` via
+    /// offline `replay_traces` (`CON-06`, `CUR-02`..`CUR-06`, `RT-45`).
+    pub fn apply_curation_deltas(
+        &self,
+        req: ApplyCurationRequest,
+    ) -> Result<CurationReport, KernelError> {
+        curate::apply_curation_deltas(self.kernel, req)
+    }
+
+    /// Companion to [`Self::apply_curation_deltas`] settling a reserved run atomically via
+    /// `Kernel::settle_curation_run` against the server-captured [`CurationInputSet`] (`D8`, `R11`).
+    pub fn apply_reserved_curation(
+        &self,
+        req: ApplyReservedCurationRequest,
+    ) -> Result<ReservedCurationReport, KernelError> {
+        curate::apply_reserved_curation(self.kernel, req)
+    }
+
+    /// Read-only outcome-utility review planner reusing `Kernel::get_item_utility` and the `M4b`
+    /// salience multiplier (`CUR-05`, `R15`).
+    pub fn plan_outcome_reviews(
+        &self,
+        req: &OutcomeReviewRequest,
+    ) -> Result<OutcomeReviewPlan, KernelError> {
+        curate::promote::plan_outcome_reviews(self.kernel, req)
+    }
+
+    /// Propose deduplicated Pin review candidates into `mem inbox` Quarantine and surface
+    /// `hurt >= threshold` Provisional Items without deleting anything (`CUR-05`, `R7`, `R15`).
+    pub fn propose_outcome_reviews(
+        &self,
+        req: OutcomeReviewRequest,
+    ) -> Result<OutcomeReviewReport, KernelError> {
+        curate::promote::propose_outcome_reviews(self.kernel, req)
+    }
+
+    /// Plan consolidated cross-Scope promotion proposals from distinct bound child Scopes with
+    /// `>= 2` independent `Origin Root`s (`CUR-05`, `R16`).
+    pub fn plan_cross_scope_promotions(
+        &self,
+        req: &CrossScopePromotionRequest,
+    ) -> Result<Vec<CrossScopePromotionCandidate>, KernelError> {
+        curate::promote::plan_cross_scope_promotions(self.kernel, req)
+    }
+
+    /// Apply deduplicated cross-Scope promotion proposals via `channel = "curator"`
+    /// (`TrustTier::Provisional`, `approval = None`; protected targets enter Quarantine).
+    pub fn propose_cross_scope_promotions(
+        &self,
+        req: CrossScopePromotionRequest,
+    ) -> Result<CrossScopePromotionReport, KernelError> {
+        curate::promote::propose_cross_scope_promotions(self.kernel, req)
+    }
+}
+
+/// Suppress `HitSource::Event` hits cited by an actually packed visible non-`Missing`
+/// `HitSource::Item` hit (`CUR-02`, `R18`). Items preserve their `source_ids` for one-hop
+/// `memory_slice`, and uncovered Events (or Events cited only by omitted/missing Items) stay.
+fn pack_l1_first(hits: &mut Vec<SearchHit>) {
+    use std::collections::BTreeSet;
+
+    let mut covered_events: BTreeSet<String> = BTreeSet::new();
+    for hit in hits.iter() {
+        if hit.source == HitSource::Item && hit.anchor_status != Some(AnchorStatus::Missing) {
+            for src in &hit.source_ids {
+                if src.starts_with("ev_") {
+                    covered_events.insert(src.clone());
+                }
+            }
+        }
+    }
+    if covered_events.is_empty() {
+        return;
+    }
+    hits.retain(|hit| {
+        !(hit.source == HitSource::Event && covered_events.contains(hit.id.as_str()))
+    });
 }

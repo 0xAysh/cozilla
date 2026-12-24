@@ -1,5 +1,6 @@
 //! `mem` CLI subcommand implementations (`CON-11`, `CLI-01`..`CLI-05`).
 
+pub(crate) mod curate;
 pub(crate) mod embed;
 pub(crate) mod trace;
 

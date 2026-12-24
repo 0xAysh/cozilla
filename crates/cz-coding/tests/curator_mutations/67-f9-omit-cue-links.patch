@@ -1,0 +1,16 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1873,11 +1873,7 @@
+         });
+     }
+ 
+-    for cue_link in cue_links {
+-        if seen_edges.insert((cue_link.rel.clone(), cue_link.dst_id.clone())) {
+-            out.push(cue_link);
+-        }
+-    }
++    let _ = cue_links;
+ 
+     if out.len() > MAX_LINKS_PER_DELTA {
+         return Err(KernelError::InvalidInput(format!(

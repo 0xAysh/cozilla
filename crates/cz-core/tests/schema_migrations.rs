@@ -14,6 +14,10 @@
 //! `fixtures/schema_v4.sql` is byte-identical to `crates/cz-core/src/schema.sql` at commit
 //! `e2004f1`, the DDL fresh stores were initialized with while `CURRENT_SCHEMA_VERSION = 4`.
 //!
+//! `fixtures/schema_v5.sql` is byte-identical to `crates/cz-core/src/schema.sql` at commit
+//! `bd83e68`, the DDL fresh stores were initialized with while `CURRENT_SCHEMA_VERSION = 5`; the
+//! `v5 → v6` tests at the end of this file use it.
+//!
 //! When a new migration lands (e.g. `3 → 4` in `M3`), add the previous version's DDL as a
 //! fixture and extend `PRIOR_VERSIONS`; the fresh-store oracle updates itself.
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::disallowed_methods)]
@@ -33,6 +37,8 @@ use tempfile::TempDir;
 const SCHEMA_V2: &str = include_str!("fixtures/schema_v2.sql");
 const SCHEMA_V3: &str = include_str!("fixtures/schema_v3.sql");
 const SCHEMA_V4: &str = include_str!("fixtures/schema_v4.sql");
+/// `crates/cz-core/src/schema.sql` frozen byte for byte before `M4c` added `v6`.
+const SCHEMA_V5: &str = include_str!("fixtures/schema_v5.sql");
 
 const SCOPE: &str = "repo:migration";
 const EVENT_ID: &str = "ev_01JF0000000000000000000001";
@@ -306,7 +312,7 @@ fn fresh_store() -> (TempDir, std::path::PathBuf) {
 #[test]
 fn v5_schema_is_current_with_empty_change_log_links_and_item_utility_on_fresh_stores() {
     let (_dir, fresh) = fresh_store();
-    assert_eq!(user_version(&fresh), 5);
+    assert_eq!(user_version(&fresh), 6);
     let rows = table_rows(&fresh, &[]);
     for table in ["change_log", "links", "item_utility"] {
         assert_eq!(rows.get(table), Some(&vec![]), "{table} must exist empty");
@@ -500,6 +506,8 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
                 "change_log",
                 "links",
                 "item_utility",
+                "curation_state",
+                "curation_budget_log",
             ],
         );
         assert_eq!(
@@ -525,7 +533,12 @@ fn populated_prior_stores_keep_every_row_and_stay_servable() {
             "v{version}: migrated items must carry no validity window"
         );
         let new_rows = table_rows(&path, &[]);
-        for table in ["links", "item_utility"] {
+        for table in [
+            "links",
+            "item_utility",
+            "curation_state",
+            "curation_budget_log",
+        ] {
             assert_eq!(
                 new_rows.get(table),
                 Some(&vec![]),
@@ -751,7 +764,7 @@ fn upgrading_existing_store_snapshots_prior_version_including_wal_and_preserves_
         let shape_before = schema_shape(&path);
 
         drop(open_kernel(&path));
-        assert_eq!(user_version(&path), 5);
+        assert_eq!(user_version(&path), 6);
 
         let backup = dir
             .path()
@@ -975,4 +988,214 @@ fn v4_to_v5_backfills_item_utility_so_old_trace_updates_never_steal_new_credits(
         ),
         (2, 1, 1, 1)
     );
+}
+
+// ---------------------------------------------------------------------------------------------
+// `v5 → v6` (`M4c`, `CON-02` §2.2): `curation_state` + `curation_budget_log`, no backfill.
+// ---------------------------------------------------------------------------------------------
+
+const CURATION_TABLES: [&str; 2] = ["curation_state", "curation_budget_log"];
+
+/// A `v5` store carrying every `v5`-only feature: a validity window, a Link and utility counters.
+fn populated_v5_store(path: &Path) {
+    create_prior_store_from(path, SCHEMA_V5, 5);
+    populate_prior_store(path, 5);
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch("PRAGMA foreign_keys = ON;").unwrap();
+    conn.execute(
+        "UPDATE items SET valid_from = 1150, valid_to = 9000 WHERE id = ?1",
+        [ITEM_ID],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO links(id, scope_id, src_id, rel, dst_id, trust_tier, weight, meta_json,
+                           created_at)
+         VALUES ('lk_01JF0000000000000000000003', ?1, ?2, 'mentions', 'entity:orders_ledger',
+                 'trusted', 2.5, '{\"k\":1}', 1250)",
+        rusqlite::params![SCOPE, EVENT_ID],
+    )
+    .unwrap();
+    conn.execute(
+        "INSERT INTO item_utility(item_id, shown_count, cited_count, helped_count, hurt_count,
+                                  last_shown_at, last_useful_at)
+         VALUES (?1, 4, 3, 2, 1, 1400, 1450)",
+        [ITEM_ID],
+    )
+    .unwrap();
+}
+
+fn create_prior_store_from(path: &Path, ddl: &str, version: i64) {
+    let conn = Connection::open(path).unwrap();
+    conn.execute_batch(ddl).unwrap();
+    conn.execute_batch(&format!("PRAGMA user_version = {version};"))
+        .unwrap();
+}
+
+#[test]
+fn v5_fixture_is_the_exact_prefix_of_the_current_schema() {
+    let current = include_str!("../src/schema.sql");
+    assert!(
+        current.starts_with(SCHEMA_V5),
+        "schema.sql must keep the frozen v5 DDL byte for byte and only append v6"
+    );
+    let appended = &current[SCHEMA_V5.len()..];
+    for table in CURATION_TABLES {
+        assert!(appended.contains(table), "{table} missing from the v6 tail");
+        assert!(
+            !SCHEMA_V5.contains(table),
+            "{table} must not exist in frozen v5"
+        );
+    }
+}
+
+#[test]
+fn fresh_v6_store_has_empty_curation_tables_and_descending_time_index() {
+    let (_dir, fresh) = fresh_store();
+    assert_eq!(user_version(&fresh), 6);
+    let rows = table_rows(&fresh, &[]);
+    for table in CURATION_TABLES {
+        assert_eq!(rows.get(table), Some(&vec![]), "{table} must exist empty");
+    }
+    let shape = schema_shape(&fresh);
+    let index = shape
+        .get("index:idx_curation_budget_time")
+        .expect("idx_curation_budget_time must exist");
+    assert_eq!(
+        index,
+        "CREATE INDEX idx_curation_budget_time ON curation_budget_log(created_at DESC)"
+    );
+}
+
+#[test]
+fn populated_v5_store_upgrades_to_the_fresh_v6_shape_and_keeps_every_row() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v5.db");
+    populated_v5_store(&path);
+    let before = table_rows(&path, &[]);
+    assert!(before["links"].len() == 1 && before["item_utility"].len() == 1);
+
+    let kernel = open_kernel(&path);
+    assert!(kernel.doctor().unwrap().ok);
+    assert_eq!(user_version(&path), 6);
+
+    let mut after = table_rows(&path, &CURATION_TABLES);
+    assert_eq!(after, before, "v5 → v6 changed pre-existing rows");
+    after = table_rows(&path, &[]);
+    for table in CURATION_TABLES {
+        assert_eq!(after.get(table), Some(&vec![]), "{table} must start empty");
+    }
+
+    let (_fresh_dir, fresh) = fresh_store();
+    assert_eq!(
+        schema_shape(&path),
+        schema_shape(&fresh),
+        "migrated v5 store differs from a fresh v6 store"
+    );
+
+    // The v5-only data stays readable through the Kernel.
+    let conn = Connection::open(&path).unwrap();
+    let (valid_from, valid_to): (i64, i64) = conn
+        .query_row(
+            "SELECT valid_from, valid_to FROM items WHERE id = ?1",
+            [ITEM_ID],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!((valid_from, valid_to), (1150, 9000));
+}
+
+#[test]
+fn v5_upgrade_snapshots_the_v5_store_and_reopening_changes_nothing() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v5.db");
+    populated_v5_store(&path);
+    let v5_rows = table_rows(&path, &[]);
+
+    drop(open_kernel(&path));
+    let backup = dir.path().join("v5.db.v5.bak");
+    assert!(backup.is_file(), "missing pre-migration backup");
+    assert_eq!(user_version(&backup), 5);
+    assert_eq!(table_rows(&backup, &[]), v5_rows);
+    let backup_bytes = std::fs::read(&backup).unwrap();
+
+    let rows_after_upgrade = table_rows(&path, &[]);
+    let shape_after_upgrade = schema_shape(&path);
+    drop(open_kernel(&path));
+    assert_eq!(user_version(&path), 6);
+    assert_eq!(table_rows(&path, &[]), rows_after_upgrade);
+    assert_eq!(schema_shape(&path), shape_after_upgrade);
+    assert_eq!(std::fs::read(&backup).unwrap(), backup_bytes);
+}
+
+#[test]
+fn failed_v5_to_v6_migration_rolls_back_every_new_object() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("v5_conflict.db");
+    populated_v5_store(&path);
+    // `curation_state` is created first; the conflicting second table must undo it too.
+    Connection::open(&path)
+        .unwrap()
+        .execute_batch("CREATE TABLE curation_budget_log (blocker INTEGER);")
+        .unwrap();
+    let rows_before = table_rows(&path, &[]);
+    let shape_before = schema_shape(&path);
+
+    let err = cz_core::Kernel::open(
+        KernelConfig::for_db(path.clone()),
+        cz_testkit::SimClock::new(1_765_000_000_000),
+        cz_testkit::SimWorkspaceFs::new(),
+        cz_testkit::SimEntropy::new(7),
+    )
+    .err()
+    .expect("migration over a conflicting table must fail");
+    assert!(matches!(err, KernelError::Storage(_)), "got {err:?}");
+
+    assert_eq!(
+        user_version(&path),
+        5,
+        "user_version advanced after failure"
+    );
+    assert_eq!(
+        schema_shape(&path),
+        shape_before,
+        "partial v6 DDL left behind"
+    );
+    assert!(!schema_shape(&path).contains_key("table:curation_state"));
+    assert_eq!(table_rows(&path, &[]), rows_before);
+}
+
+#[cfg(unix)]
+#[test]
+fn v5_store_upgrades_through_a_linked_directory() {
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
+
+    let dir = TempDir::new().unwrap();
+    let real = dir.path().join("real");
+    let linked = dir.path().join("linked");
+    fs::create_dir(&real).unwrap();
+    symlink(&real, &linked).unwrap();
+    let path = real.join("store.db");
+    populated_v5_store(&path);
+    let before = table_rows(&path, &[]);
+
+    drop(open_kernel(&linked.join("store.db")));
+    assert_eq!(user_version(&path), 6);
+    assert_eq!(table_rows(&path, &CURATION_TABLES), before);
+
+    let backup = real.join("store.db.v5.bak");
+    let metadata = fs::symlink_metadata(&backup).unwrap();
+    assert!(metadata.is_file());
+    assert_eq!(metadata.permissions().mode() & 0o7777, 0o600);
+    assert_eq!(user_version(&backup), 5);
+    assert_eq!(table_rows(&backup, &[]), before);
+    for entry in fs::read_dir(real).unwrap() {
+        assert!(
+            !entry
+                .unwrap()
+                .file_name()
+                .to_string_lossy()
+                .ends_with(".tmp")
+        );
+    }
 }

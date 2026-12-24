@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -252,7 +252,8 @@
+         supported_owners.insert(scope);
+         roots.extend(item_roots.iter().cloned());
+     }
+-    Ok(supported_owners.len() < MIN_PROMOTION_ROOTS || roots.len() < MIN_PROMOTION_ROOTS)
++    let _ = roots;
++    Ok(supported_owners.len() < MIN_PROMOTION_ROOTS)
+ }
+ 
+ fn pin_dedup_key(scope_id: &ScopeId, item_id: &ItemId) -> String {

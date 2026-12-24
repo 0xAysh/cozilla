@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -1210,7 +1210,7 @@
+             }
+ 
+             save.item.ctx = scoped_ctx.clone();
+-            let prepared = prepare_item(tx, &env, &save.item, save.review_only)?;
++            let prepared = prepare_item(tx, &env, &save.item, false)?;
+             let saved = save_item_in_tx(tx, &env, &save.item, prepared, now_ms)?;
+             if receipt.items.iter().any(|earlier| {
+                 earlier.item.scope_id == saved.item.scope_id

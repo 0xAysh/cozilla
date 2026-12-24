@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -1460,7 +1460,8 @@
+     let has_course_change = ["not ", "instead", "rather than", "stop "]
+         .iter()
+         .any(|p| contains_phrase_with_leading_boundary(first, p));
+-    has_commitment && has_course_change
++    let _ = (has_commitment, has_course_change);
++    true
+ }
+ 
+ fn contains_phrase_with_leading_boundary(hay: &str, needle: &str) -> bool {

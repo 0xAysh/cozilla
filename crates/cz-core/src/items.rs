@@ -3,10 +3,10 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 use std::path::Path;
 
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde_json::{Map, Value};
 
-use crate::anchors::validate_anchor_inputs;
+use crate::anchors::{ValidatedAnchor, validate_anchor_inputs};
 use crate::change_log;
 use crate::diff::row_to_item_record;
 use crate::error::KernelError;
@@ -60,15 +60,103 @@ pub(crate) fn save_item(
     writer: &mut Connection,
     env: SaveItemContext<'_>,
     req: &SaveItemRequest,
+    review_only: bool,
 ) -> Result<SaveItemReceipt, KernelError> {
+    let prepared = prepare_item(writer, &env, req, review_only)?;
+    let now_ms = env.clock.now_ms();
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let receipt = save_item_in_tx(&tx, &env, req, prepared, now_ms)?;
+    tx.commit()?;
+    purge_expired_traces(writer, env.config.trace_retention_days, now_ms)?;
+    Ok(receipt)
+}
+
+/// Save a proposal once per `(scope_id, meta.dedup_key)` inside `BEGIN IMMEDIATE`.
+///
+/// Returns `Ok(None)` without writing any row or trace when any non-tainted row in the target
+/// Scope already stores the same `meta.dedup_key`, regardless of status or tombstone state.
+pub(crate) fn save_proposal_once(
+    writer: &mut Connection,
+    env: SaveItemContext<'_>,
+    req: &SaveItemRequest,
+    review_only: bool,
+) -> Result<Option<SaveItemReceipt>, KernelError> {
+    let prepared = prepare_item(writer, &env, req, review_only)?;
+    let dedup_key = prepared
+        .meta
+        .get("dedup_key")
+        .and_then(Value::as_str)
+        .filter(|key| !key.trim().is_empty())
+        .map(str::to_owned)
+        .ok_or_else(|| {
+            KernelError::InvalidInput(
+                "proposal meta.dedup_key must be a non-empty string".to_owned(),
+            )
+        })?;
+    let now_ms = env.clock.now_ms();
+    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if proposal_dedup_exists(&tx, &req.scope, &dedup_key)? {
+        return Ok(None);
+    }
+    let receipt = save_item_in_tx(&tx, &env, req, prepared, now_ms)?;
+    tx.commit()?;
+    purge_expired_traces(writer, env.config.trace_retention_days, now_ms)?;
+    Ok(Some(receipt))
+}
+
+fn proposal_dedup_exists(
+    conn: &Connection,
+    scope_id: &ScopeId,
+    dedup_key: &str,
+) -> Result<bool, KernelError> {
+    let exists: Option<i64> = conn
+        .query_row(
+            "SELECT 1
+             FROM items
+             WHERE scope_id = ?1
+               AND trust_tier != 'tainted'
+               AND json_extract(meta_json, '$.dedup_key') = ?2
+             LIMIT 1",
+            params![scope_id.as_str(), dedup_key],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(exists.is_some())
+}
+
+pub(crate) struct PreparedItem<'a> {
+    review_only: bool,
+    title: String,
+    body: String,
+    tags: String,
+    meta: Value,
+    source_ids_json: String,
+    anchors: Vec<ValidatedAnchor<'a>>,
+    scope_depth: usize,
+    target_visible_info: Option<(TrustTier, usize)>,
+    similar_active: Vec<SimilarItemHit>,
+    dependent_item_ids: Vec<ItemId>,
+}
+
+pub(crate) fn prepare_item<'a>(
+    conn: &Connection,
+    env: &SaveItemContext<'_>,
+    req: &'a SaveItemRequest,
+    review_only: bool,
+) -> Result<PreparedItem<'a>, KernelError> {
+    if review_only && req.approval.is_some() {
+        return Err(KernelError::PrivilegeViolation(
+            "an Item proposal cannot include approval".to_owned(),
+        ));
+    }
     let SaveItemContext {
         db_path,
         config,
         echo,
         clock,
         entropy,
-        start_us,
-    } = env;
+        ..
+    } = *env;
     // 1. Validate kind, size caps (M2 / P7), & binding.
     crate::types::validate_kind(&req.kind)?;
     if req.title.len() > ITEM_TITLE_MAX_BYTES {
@@ -134,7 +222,7 @@ pub(crate) fn save_item(
     let validated_anchors = validate_anchor_inputs(&req.anchors)?;
 
     // Validate target scope is inside caller's Scope Binding (CON-08 / RT-25).
-    let bound_chain = validate_scope_in_binding(writer, &req.scope, req.ctx.binding())?;
+    let bound_chain = validate_scope_in_binding(conn, &req.scope, req.ctx.binding())?;
     let new_scope_depth = bound_chain
         .iter()
         .find(|(id, _)| id == &req.scope)
@@ -206,9 +294,48 @@ pub(crate) fn save_item(
     };
     drop(read_handle);
 
-    // 4. Atomic write transaction.
-    let now_ms = clock.now_ms();
-    let tx = writer.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    Ok(PreparedItem {
+        review_only,
+        title: clean_title,
+        body: clean_body,
+        tags: clean_tags,
+        meta: clean_meta,
+        source_ids_json,
+        anchors: validated_anchors,
+        scope_depth: new_scope_depth,
+        target_visible_info,
+        similar_active,
+        dependent_item_ids,
+    })
+}
+
+pub(crate) fn save_item_in_tx(
+    tx: &Transaction<'_>,
+    env: &SaveItemContext<'_>,
+    req: &SaveItemRequest,
+    prepared: PreparedItem<'_>,
+    now_ms: EpochMs,
+) -> Result<SaveItemReceipt, KernelError> {
+    let SaveItemContext {
+        config,
+        clock,
+        entropy,
+        start_us,
+        ..
+    } = *env;
+    let PreparedItem {
+        review_only,
+        title: clean_title,
+        body: clean_body,
+        tags: clean_tags,
+        meta: mut clean_meta,
+        source_ids_json,
+        anchors: validated_anchors,
+        scope_depth: new_scope_depth,
+        target_visible_info,
+        similar_active,
+        dependent_item_ids,
+    } = prepared;
 
     // Verify target scope exists and read its `protected` flag.
     let scope_protected: bool = tx
@@ -221,13 +348,13 @@ pub(crate) fn save_item(
         .ok_or_else(|| KernelError::ScopeNotFound(req.scope.to_string()))?;
 
     // Verify lineage chain has no cycles (TNT-03).
-    if let Some(target_id) = lineage_target {
-        check_lineage_acyclic(&tx, target_id)?;
+    if let Some(target_id) = req.supersedes_id.as_ref().or(req.corrects_id.as_ref()) {
+        check_lineage_acyclic(tx, target_id)?;
     }
 
     // Determine session taint status.
     let session_tainted: bool = if let Some(sid) = req.ctx.session_id() {
-        is_session_tainted_in_tx(&tx, sid)?
+        is_session_tainted_in_tx(tx, sid)?
     } else {
         false
     };
@@ -238,7 +365,7 @@ pub(crate) fn save_item(
 
     // Governance decision (TNT-05).
     let mut quarantined_by_taint = false;
-    let mut requires_human_approval = false;
+    let mut requires_human_approval = review_only;
 
     let (trust_tier, status, pinned) = if req.approval.is_some() {
         // Explicit HumanApproval overrides Case A/B.
@@ -251,7 +378,6 @@ pub(crate) fn save_item(
                 "quarantine_reason".to_owned(),
                 Value::String("session_taint".to_owned()),
             );
-            map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
         }
         (TrustTier::Tainted, ItemStatus::Quarantined, false)
     } else if req.ctx.session_id().is_none()
@@ -260,30 +386,29 @@ pub(crate) fn save_item(
         // Unbound session fails closed into Case B Quarantine inbox (TNT-05).
         requires_human_approval = true;
         if let Some(map) = clean_meta.as_object_mut() {
-            map.insert("pending_approval".to_owned(), Value::Bool(true));
-            map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
             map.insert(
                 "quarantine_reason".to_owned(),
                 Value::String("unbound_session".to_owned()),
             );
         }
         (TrustTier::Provisional, ItemStatus::Quarantined, false)
+    } else if review_only || req.pinned || scope_protected {
+        // Case B: explicit proposal, Pin or protected Scope -> non-blocking Quarantine.
+        requires_human_approval = true;
+        (TrustTier::Provisional, ItemStatus::Quarantined, false)
     } else {
-        let is_high_blast = req.pinned || scope_protected;
-        if is_high_blast {
-            // Case B: High-blast-radius write (any Pin or any unapproved write to a protected = 1
-            // scope such as `learnings:global` or `org:*`) -> non-blocking Quarantine.
-            requires_human_approval = true;
-            if let Some(map) = clean_meta.as_object_mut() {
-                map.insert("pending_approval".to_owned(), Value::Bool(true));
-                map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
-            }
-            (TrustTier::Provisional, ItemStatus::Quarantined, false)
-        } else {
-            // Case C: Clean session & permitted ordinary write -> zero approval friction.
-            (channel_tier, ItemStatus::Active, false)
-        }
+        // Case C: Clean session & permitted ordinary write -> zero approval friction.
+        (channel_tier, ItemStatus::Active, false)
     };
+
+    if status == ItemStatus::Quarantined
+        && let Some(map) = clean_meta.as_object_mut()
+    {
+        map.insert("requested_pinned".to_owned(), Value::Bool(req.pinned));
+        if requires_human_approval {
+            map.insert("pending_approval".to_owned(), Value::Bool(true));
+        }
+    }
 
     // Store relies_on in meta_json if provided (TNT-06).
     if !req.relies_on.is_empty()
@@ -351,7 +476,7 @@ pub(crate) fn save_item(
     )?;
 
     change_log::append(
-        &tx,
+        tx,
         ChangeTargetKind::Item,
         item_id.as_str(),
         req.scope.as_str(),
@@ -395,7 +520,7 @@ pub(crate) fn save_item(
     };
     let elapsed_ms = clock.monotonic_us().saturating_sub(start_us) as f64 / 1000.0;
     insert_trace(
-        &tx,
+        tx,
         NewTrace {
             scope_id: &req.scope,
             channel: req.ctx.channel(),
@@ -411,9 +536,6 @@ pub(crate) fn save_item(
         clock,
         entropy,
     )?;
-
-    tx.commit()?;
-    purge_expired_traces(writer, config.trace_retention_days, now_ms)?;
 
     Ok(SaveItemReceipt {
         item: ItemRecord {
@@ -1045,4 +1167,291 @@ pub(crate) fn quarantine_item(
         quarantined_dependents,
         flagged_for_review,
     })
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use std::sync::Barrier;
+    use std::thread;
+
+    use serde_json::json;
+    use tempfile::TempDir;
+
+    use crate::Kernel;
+    use crate::error::KernelError;
+    use crate::os_adapters::{OsClock, OsEntropy, OsWorkspaceFs};
+    use crate::types::{
+        AuthorId, ChannelName, EnsureScopeRequest, ForgetMode, HumanApproval, ItemStatus,
+        KernelConfig, RequestContext, SaveItemRequest, ScopeChainRequest, ScopeId, SessionId,
+        TombstoneTarget, TrustTier,
+    };
+
+    type TestKernel = Kernel<OsClock, OsWorkspaceFs, OsEntropy>;
+
+    fn open_at(dir: &TempDir) -> TestKernel {
+        Kernel::open(
+            KernelConfig::for_db(dir.path().join("store.db")),
+            OsClock::new(),
+            OsWorkspaceFs,
+            OsEntropy,
+        )
+        .unwrap()
+    }
+
+    fn ensure_scope(kernel: &TestKernel, scope: &str) {
+        kernel
+            .ensure_scope(EnsureScopeRequest {
+                id: ScopeId::parse(scope).unwrap(),
+                parent_id: None,
+                ephemeral: false,
+                protected: false,
+            })
+            .unwrap();
+    }
+
+    fn context(session: &str, scope: &str) -> RequestContext {
+        RequestContext::new(
+            Some(SessionId::parse(session).unwrap()),
+            AuthorId::parse("curator").unwrap(),
+            ChannelName::parse("curator").unwrap(),
+            ScopeChainRequest::single(ScopeId::parse(scope).unwrap()),
+            None,
+        )
+    }
+
+    fn proposal_req(
+        ctx: &RequestContext,
+        scope: &str,
+        title: &str,
+        meta: serde_json::Value,
+    ) -> SaveItemRequest {
+        SaveItemRequest {
+            ctx: ctx.clone(),
+            scope: ScopeId::parse(scope).unwrap(),
+            kind: "playbook".to_owned(),
+            title: title.to_owned(),
+            body: "Proposal body".to_owned(),
+            tags: String::new(),
+            pinned: false,
+            supersedes_id: None,
+            corrects_id: None,
+            source_ids: Vec::new(),
+            relies_on: Vec::new(),
+            root_id: None,
+            anchors: Vec::new(),
+            meta,
+            approval: None,
+            valid_from: None,
+            valid_to: None,
+        }
+    }
+
+    fn count_rows_for_key(dir: &TempDir, scope: &str, key: &str) -> i64 {
+        let conn = rusqlite::Connection::open(dir.path().join("store.db")).unwrap();
+        conn.query_row(
+            "SELECT COUNT(*) FROM items
+             WHERE scope_id = ?1 AND json_extract(meta_json, '$.dedup_key') = ?2",
+            rusqlite::params![scope, key],
+            |r| r.get(0),
+        )
+        .unwrap()
+    }
+
+    fn count_traces(kernel: &TestKernel) -> usize {
+        kernel.list_traces(1_000, None).unwrap().len()
+    }
+
+    #[test]
+    fn save_proposal_once_concurrent_handles_insert_one_row() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel_a = open_at(&dir);
+        let kernel_b = open_at(&dir);
+        ensure_scope(&kernel_a, "repo:race");
+
+        let ctx_a = context("sess-a", "repo:race");
+        let ctx_b = context("sess-b", "repo:race");
+
+        for i in 0..16 {
+            let key = format!("promote:repo:race:lesson-{i}");
+            let req_a = proposal_req(
+                &ctx_a,
+                "repo:race",
+                &format!("Lesson {i}"),
+                json!({ "dedup_key": key }),
+            );
+            let req_b = proposal_req(
+                &ctx_b,
+                "repo:race",
+                &format!("Lesson {i}"),
+                json!({ "dedup_key": key }),
+            );
+            let barrier = Barrier::new(2);
+            let (res_a, res_b) = thread::scope(|s| {
+                let h_a = s.spawn(|| {
+                    barrier.wait();
+                    kernel_a.save_proposal_once(req_a, false)
+                });
+                let h_b = s.spawn(|| {
+                    barrier.wait();
+                    kernel_b.save_proposal_once(req_b, false)
+                });
+                (h_a.join().unwrap().unwrap(), h_b.join().unwrap().unwrap())
+            });
+            let created = usize::from(res_a.is_some()) + usize::from(res_b.is_some());
+            assert_eq!(created, 1, "iteration {i}: expected exactly one receipt");
+            assert_eq!(count_rows_for_key(&dir, "repo:race", &key), 1);
+        }
+    }
+
+    #[test]
+    fn save_proposal_once_dedup_rules_and_no_trace_on_refusal() {
+        let dir = tempfile::tempdir().unwrap();
+        let kernel = open_at(&dir);
+        ensure_scope(&kernel, "repo:a");
+        ensure_scope(&kernel, "repo:b");
+
+        let ctx_a = context("sess-a", "repo:a");
+        let ctx_b = context("sess-b", "repo:b");
+
+        // Missing, empty, whitespace-only, or non-string dedup_key -> ERR_INVALID_INPUT.
+        for bad_meta in [
+            json!({}),
+            json!({ "dedup_key": "" }),
+            json!({ "dedup_key": "   " }),
+            json!({ "dedup_key": 42 }),
+        ] {
+            let err = kernel
+                .save_proposal_once(proposal_req(&ctx_a, "repo:a", "Bad key", bad_meta), false)
+                .unwrap_err();
+            assert!(matches!(err, KernelError::InvalidInput(_)), "{err:?}");
+        }
+
+        // Binding check still runs before dedup_key check (via prepare_item).
+        let unpriv = kernel
+            .save_proposal_once(
+                proposal_req(&ctx_a, "repo:b", "Wrong scope", json!({})),
+                false,
+            )
+            .unwrap_err();
+        assert!(
+            matches!(unpriv, KernelError::PrivilegeViolation(_)),
+            "{unpriv:?}"
+        );
+
+        // Tombstoned row blocks, and refused save adds no trace.
+        let hidden_key = "promote:repo:a:hidden";
+        let first = kernel
+            .save_proposal_once(
+                proposal_req(
+                    &ctx_a,
+                    "repo:a",
+                    "Hidden lesson",
+                    json!({ "dedup_key": hidden_key }),
+                ),
+                false,
+            )
+            .unwrap()
+            .unwrap();
+        let approval = HumanApproval::from_explicit_human(
+            AuthorId::parse("operator").unwrap(),
+            "reject proposal",
+        )
+        .unwrap();
+        kernel
+            .forget(
+                TombstoneTarget::Item(first.item.id),
+                ForgetMode::Hide,
+                "rejected by operator",
+                approval,
+            )
+            .unwrap();
+        let traces_before = count_traces(&kernel);
+        let refused = kernel
+            .save_proposal_once(
+                proposal_req(
+                    &ctx_a,
+                    "repo:a",
+                    "Hidden lesson",
+                    json!({ "dedup_key": hidden_key }),
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(refused.is_none());
+        assert_eq!(count_traces(&kernel), traces_before);
+        assert_eq!(count_rows_for_key(&dir, "repo:a", hidden_key), 1);
+
+        // Same key in another Scope does not block.
+        let other_scope = kernel
+            .save_proposal_once(
+                proposal_req(
+                    &ctx_b,
+                    "repo:b",
+                    "Hidden lesson",
+                    json!({ "dedup_key": hidden_key }),
+                ),
+                false,
+            )
+            .unwrap();
+        assert!(other_scope.is_some());
+        assert_eq!(count_rows_for_key(&dir, "repo:b", hidden_key), 1);
+
+        // Tainted row does not block a clean proposal with the same key.
+        let tainted_key = "promote:repo:a:tainted-then-clean";
+        let tainted_ctx = context("sess-tainted", "repo:a");
+        kernel
+            .mark_session_tainted(
+                tainted_ctx.session_id().unwrap(),
+                &ScopeId::parse("repo:a").unwrap(),
+                tainted_ctx.author_id(),
+                "untrusted input",
+            )
+            .unwrap();
+        let tainted = kernel
+            .save_proposal_once(
+                proposal_req(
+                    &tainted_ctx,
+                    "repo:a",
+                    "Tainted proposal",
+                    json!({ "dedup_key": tainted_key }),
+                ),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(tainted.item.trust_tier, TrustTier::Tainted);
+        assert_eq!(tainted.item.status, ItemStatus::Quarantined);
+
+        let clean = kernel
+            .save_proposal_once(
+                proposal_req(
+                    &ctx_a,
+                    "repo:a",
+                    "Clean proposal",
+                    json!({ "dedup_key": tainted_key }),
+                ),
+                true,
+            )
+            .unwrap()
+            .unwrap();
+        assert_eq!(clean.item.trust_tier, TrustTier::Provisional);
+        assert_eq!(clean.item.status, ItemStatus::Quarantined);
+
+        let traces_before_dup = count_traces(&kernel);
+        let dup = kernel
+            .save_proposal_once(
+                proposal_req(
+                    &ctx_a,
+                    "repo:a",
+                    "Clean proposal",
+                    json!({ "dedup_key": tainted_key }),
+                ),
+                true,
+            )
+            .unwrap();
+        assert!(dup.is_none());
+        assert_eq!(count_traces(&kernel), traces_before_dup);
+        assert_eq!(count_rows_for_key(&dir, "repo:a", tainted_key), 2);
+    }
 }

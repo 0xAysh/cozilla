@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/salience.rs b/crates/cz-coding/src/salience.rs
+--- a/crates/cz-coding/src/salience.rs
++++ b/crates/cz-coding/src/salience.rs
+@@ -208,7 +208,7 @@
+     }
+ 
+     let mut demotion = 0.0;
+-    if utility.hurt_count > 0 {
++    if false && utility.hurt_count > 0 {
+         demotion +=
+             config.hurt_weight * (hurt / (hurt + uses)) * saturate(hurt, config.hurt_saturation);
+     }

@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/mod.rs b/crates/cz-coding/src/curate/mod.rs
+--- a/crates/cz-coding/src/curate/mod.rs
++++ b/crates/cz-coding/src/curate/mod.rs
+@@ -326,7 +326,7 @@
+     let mut added_links = 0usize;
+ 
+     for save in saves {
+-        let receipt = if save.review_only {
++        let receipt = if false && save.review_only {
+             kernel.propose_item(save.item)?
+         } else {
+             kernel.save_item(save.item)?

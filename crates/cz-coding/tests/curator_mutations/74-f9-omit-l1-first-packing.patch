@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/harness.rs b/crates/cz-coding/src/harness.rs
+--- a/crates/cz-coding/src/harness.rs
++++ b/crates/cz-coding/src/harness.rs
+@@ -156,7 +156,7 @@
+             req.until = hint.until;
+         }
+         let mut resp = anchors::search_with_anchors(self.kernel, req, reranker, self.salience())?;
+-        if self.use_l1_first_packing {
++        if false && self.use_l1_first_packing {
+             pack_l1_first(&mut resp.hits);
+         }
+         Ok(resp)

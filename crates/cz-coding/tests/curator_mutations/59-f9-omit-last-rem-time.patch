@@ -1,0 +1,17 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -107,11 +107,8 @@
+         prior_curated_at
+     };
+     let new_surprise = to_i64(surprise.0.max(prior_surprise), "surprise_watermark_ts")?;
+-    let new_rem_at = if tier == CurationTier::RemSynthesis {
+-        Some(now_ms)
+-    } else {
+-        prior_rem_at
+-    };
++    let _ = tier;
++    let new_rem_at = prior_rem_at;
+ 
+     tx.execute(
+         "INSERT INTO curation_state(scope_id, last_curated_lamport_ts, last_curated_at,

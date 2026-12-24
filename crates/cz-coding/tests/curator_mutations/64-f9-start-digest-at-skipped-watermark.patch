@@ -1,0 +1,14 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -657,7 +657,9 @@
+ 
+     let mode = match req.tier {
+         CurationTier::Digest => SliceSelectionMode::Digest {
+-            since_lamport_ts: cursors.last_curated_lamport_ts,
++            since_lamport_ts: cursors
++                .last_curated_lamport_ts
++                .max(cursors.surprise_watermark_ts),
+         },
+         CurationTier::DeepDream | CurationTier::PostMortem => SliceSelectionMode::SurpriseScan {
+             since_lamport_ts: cursors

@@ -1,0 +1,19 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -485,14 +485,7 @@
+ 
+ /// Stored Item provenance including superseded and corrected ancestors, while still enforcing
+ /// scope chain membership, Tombstones, Trust Tier, and `active` status (no quarantined/retired).
+-const SQL_STORED_ITEM_ORIGIN: &str = "SELECT i.root_id, i.source_ids
+- FROM items i
+- JOIN _ctx_scopes s ON s.scope_id = i.scope_id
+- LEFT JOIN tombstones t ON t.target_id = i.id
+- WHERE i.id = ?1
+-   AND t.target_id IS NULL
+-   AND i.trust_tier != 'tainted'
+-   AND i.status = 'active'";
++const SQL_STORED_ITEM_ORIGIN: &str = "SELECT root_id, source_ids FROM scoped_items WHERE id = ?1";
+ 
+ const SQL_STORED_EVENT_ORIGIN: &str = concat!(
+     "SELECT root_id FROM scoped_events WHERE id = ?1 AND ",

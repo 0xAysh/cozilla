@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -768,7 +768,7 @@
+             .any(|&(errors, edits, unrecovered)| {
+                 unrecovered && (errors >= 3 || (errors >= 2 && errors + edits >= 4))
+             });
+-    if has_resource_loop {
++    if false && has_resource_loop {
+         signals.insert(SurpriseSignal::RepeatedResourceError);
+     }
+ 

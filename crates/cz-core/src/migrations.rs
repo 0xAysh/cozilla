@@ -11,7 +11,7 @@ use crate::os_adapters::{
 use crate::seams::{Clock, Entropy};
 
 const SCHEMA_SQL: &str = include_str!("schema.sql");
-pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 5;
+pub(crate) const CURRENT_SCHEMA_VERSION: i64 = 6;
 
 /// One forward-only schema migration step (`STO-01`): `ddl`, then an optional data `backfill`
 /// given the transaction's `clock.now_ms()`, both inside the migration's `BEGIN IMMEDIATE`.
@@ -104,6 +104,34 @@ const MIGRATIONS: &[Migration] = &[
            last_useful_at INTEGER
          );",
         backfill: Some(backfill_item_utility_v5),
+    },
+    // `M4c` (`CON-02` §2.2, `CUR-02`..`CUR-04`): two empty tables, no backfill. Existing stores
+    // start with no watermarks and no spend, so the first curation reads from the beginning.
+    Migration {
+        version: 6,
+        ddl: "CREATE TABLE curation_state (
+           scope_id                TEXT PRIMARY KEY REFERENCES scopes(id),
+           last_curated_lamport_ts INTEGER NOT NULL DEFAULT 0 CHECK (last_curated_lamport_ts >= 0),
+           last_curated_at         INTEGER,
+           last_rem_at             INTEGER,
+           surprise_watermark_ts   INTEGER NOT NULL DEFAULT 0 CHECK (surprise_watermark_ts >= 0),
+           updated_at              INTEGER NOT NULL
+         );
+         CREATE TABLE curation_budget_log (
+           id                    TEXT PRIMARY KEY,
+           scope_id              TEXT NOT NULL REFERENCES scopes(id),
+           tier                  TEXT NOT NULL CHECK (tier IN ('digest','deep_dream','rem_synthesis','post_mortem')),
+           model_id              TEXT NOT NULL,
+           reasoning_effort      TEXT,
+           input_tokens          INTEGER NOT NULL DEFAULT 0 CHECK (input_tokens >= 0),
+           cached_input_tokens   INTEGER NOT NULL DEFAULT 0 CHECK (cached_input_tokens >= 0),
+           output_tokens         INTEGER NOT NULL DEFAULT 0 CHECK (output_tokens >= 0),
+           estimated_cost_micros INTEGER NOT NULL DEFAULT 0 CHECK (estimated_cost_micros >= 0),
+           deltas_applied        INTEGER NOT NULL DEFAULT 0 CHECK (deltas_applied >= 0),
+           created_at            INTEGER NOT NULL
+         );
+         CREATE INDEX idx_curation_budget_time ON curation_budget_log(created_at DESC);",
+        backfill: None,
     },
 ];
 
@@ -330,12 +358,25 @@ fn snapshot_before_migration<E: Entropy>(
         )));
     }
 
+    // Check the final path component here: SQLITE_OPEN_NOFOLLOW also rejects linked directories.
+    match ensure_backup_target_safe(&temp_path) {
+        Ok(true) => {}
+        Ok(false) => {
+            remove_file_best_effort(&temp_path);
+            return Err(KernelError::Storage(format!(
+                "failed to verify pre-migration backup {}: temporary file is missing",
+                backup_path.display()
+            )));
+        }
+        Err(err) => {
+            remove_file_best_effort(&temp_path);
+            return Err(err);
+        }
+    }
+
     // Confirm a concurrent opener did not finish migrating right before VACUUM INTO ran.
-    let snap_ver = Connection::open_with_flags(
-        &temp_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NOFOLLOW,
-    )
-    .and_then(|snap| snap.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
+    let snap_ver = Connection::open_with_flags(&temp_path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+        .and_then(|snap| snap.query_row("PRAGMA user_version", [], |r| r.get::<_, i64>(0)));
     match snap_ver {
         Ok(ver) if ver == from_version => publish_migration_backup(&temp_path, &backup_path),
         Ok(_) => {

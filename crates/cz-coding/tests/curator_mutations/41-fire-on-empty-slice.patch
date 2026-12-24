@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -614,7 +614,7 @@
+ 
+ fn empty_report(since: LamportTs) -> SurpriseReport {
+     SurpriseReport {
+-        should_curate: false,
++        should_curate: true,
+         recommended_tier: CurationTier::Digest,
+         score: 0.0,
+         signals: Vec::new(),

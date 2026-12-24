@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1580,7 +1580,7 @@
+         );
+     }
+ 
+-    let final_tags = combine_tags_and_cues(&fields.tags, &clean_cues);
++    let final_tags = combine_tags_and_cues(&fields.tags, &[]);
+ 
+     // 6. Validate explicit links and merge deduplicated trigger-cue links (`<= 64`).
+     let links = compile_delta_links(

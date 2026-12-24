@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/sandbox.rs b/crates/cz-core/src/sandbox.rs
+--- a/crates/cz-core/src/sandbox.rs
++++ b/crates/cz-core/src/sandbox.rs
+@@ -127,7 +127,7 @@
+                AND c.trust_tier != 'tainted'\n\
+                AND (c.status = 'active' OR (c.status = 'retired' AND t2.target_id IS NOT NULL))\n\
+                AND s2.depth <= s.depth\n\
+-               AND (c.trust_tier = 'trusted' OR i.trust_tier != 'trusted')\n\
++               AND 1 = 1\n\
+                AND {shadow}\n\
+            )"
+     )

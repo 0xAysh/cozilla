@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -305,7 +305,7 @@
+     })?;
+     for cost in costs {
+         remaining -= cost?;
+-        if remaining < 0 {
++        if false && remaining < 0 {
+             return Err(KernelError::BudgetExceeded(
+                 "rolling curation cost cap exceeded".to_owned(),
+             ));

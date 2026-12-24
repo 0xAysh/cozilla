@@ -1,0 +1,11 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -1167,6 +1167,7 @@
+     let has_strong_fail = OUTPUT_FAIL_PHRASES.iter().any(|p| scrubbed.contains(p))
+         || has_test_line_failed(&scrubbed)
+         || has_nonzero_failed_counter(&scrubbed)
++        || scrubbed.contains("failed")
+         || (!is_assistant_capture
+             && (NON_ASSISTANT_FAIL_PHRASES
+                 .iter()

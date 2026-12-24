@@ -420,20 +420,42 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
 
     /// Save a curated L0/L1 Item (`TNT-03`..`TNT-06`) and atomically record an `op_kind = "save"` trace (`CON-02`).
     pub fn save_item(&self, req: SaveItemRequest) -> Result<SaveItemReceipt, KernelError> {
-        let start_us = self.clock.monotonic_us();
+        let env = self.save_item_context();
         let mut conn = self.lock_writer()?;
-        items::save_item(
-            &mut conn,
-            items::SaveItemContext {
-                db_path: &self.config.db_path,
-                config: &self.config,
-                echo: &self.echo,
-                clock: &self.clock,
-                entropy: &self.entropy,
-                start_us,
-            },
-            &req,
-        )
+        items::save_item(&mut conn, env, &req, false)
+    }
+
+    /// Submit an Item for separate human review, even on an unprotected Scope without a Pin.
+    pub fn propose_item(&self, req: SaveItemRequest) -> Result<SaveItemReceipt, KernelError> {
+        let env = self.save_item_context();
+        let mut conn = self.lock_writer()?;
+        items::save_item(&mut conn, env, &req, true)
+    }
+
+    /// Save a proposal once per `(scope, meta.dedup_key)` inside the writer transaction.
+    ///
+    /// Returns `Ok(None)` without writing anything (including no trace) if any non-tainted row in
+    /// the target Scope already carries the same `meta.dedup_key`, regardless of status (active,
+    /// quarantined, retired, superseded, or tombstoned).
+    pub fn save_proposal_once(
+        &self,
+        req: SaveItemRequest,
+        review_only: bool,
+    ) -> Result<Option<SaveItemReceipt>, KernelError> {
+        let env = self.save_item_context();
+        let mut conn = self.lock_writer()?;
+        items::save_proposal_once(&mut conn, env, &req, review_only)
+    }
+
+    pub(crate) fn save_item_context(&self) -> items::SaveItemContext<'_> {
+        items::SaveItemContext {
+            db_path: &self.config.db_path,
+            config: &self.config,
+            echo: &self.echo,
+            clock: &self.clock,
+            entropy: &self.entropy,
+            start_us: self.clock.monotonic_us(),
+        }
     }
 
     /// List quarantined items for operator inbox review (`TNT-07`).

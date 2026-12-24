@@ -6,9 +6,10 @@ mod recall;
 use std::collections::BTreeSet;
 
 use cz_core::{
-    AuthorId, ChannelName, EnsureScopeRequest, EpochMs, ForgetMode, HumanApproval, IngestRequest,
-    ItemId, ItemStatus, Kernel, KernelConfig, KernelError, RequestContext, SaveItemRequest,
-    ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
+    AuthorId, ChannelName, Clock, CurationBudgetSummary, CurationTier, EnsureScopeRequest, EpochMs,
+    ForgetMode, HumanApproval, IngestRequest, ItemId, ItemStatus, Kernel, KernelConfig,
+    KernelError, KernelFeatures, LamportTs, RecordCurationRunRequest, RequestContext,
+    SaveItemRequest, ScopeChainRequest, ScopeId, SessionId, TombstoneTarget, TrustTier,
 };
 use cz_testkit::kernel_fixtures::{
     SimKernel, chain, ctx_on_channel, item_request, temp_sim_kernel,
@@ -260,7 +261,7 @@ fn sto_01_init_doctor_and_scope_cycle_guard() {
     let doc = kernel.doctor().unwrap();
     assert!(doc.ok, "doctor errors: {:?}", doc.errors);
     assert_eq!(doc.journal_mode.to_lowercase(), "wal");
-    assert_eq!(doc.user_version, 5);
+    assert_eq!(doc.user_version, 6);
     assert!(doc.events_fts_ok);
     assert!(doc.items_fts_ok);
     assert!(doc.view_self_test_ok);
@@ -1042,7 +1043,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
             "doctor failed after v1->v3 migration: {:?}",
             doc.errors
         );
-        assert_eq!(doc.user_version, 5);
+        assert_eq!(doc.user_version, 6);
 
         // Verify seeded v1 rows are intact and readable.
         let scope = ScopeId::parse("repo:legacy").unwrap();
@@ -1108,7 +1109,7 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         .unwrap();
         let d2 = k2.doctor().unwrap();
         assert!(d2.ok, "doctor after v2->v3: {:?}", d2.errors);
-        assert_eq!(d2.user_version, 5);
+        assert_eq!(d2.user_version, 6);
         let preserved = k2
             .get_turn(
                 &SessionId::parse("sess_v2").unwrap(),
@@ -1120,10 +1121,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         assert_eq!(preserved.cursor, Some(json!({"offset": 7})));
     }
 
-    // 3. Future schema version (user_version = 6) MUST fail closed with KernelError::Storage.
+    // 3. Future schema version (user_version = 7) MUST fail closed with KernelError::Storage.
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 6;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 7;").unwrap();
     }
     let future_err = Kernel::open(
         KernelConfig::for_db(&db_path),
@@ -1132,10 +1133,10 @@ fn sto_01_migrates_v1_to_v2_and_rejects_future_version() {
         SimEntropy::default(),
     )
     .err()
-    .expect("user_version = 6 must be rejected");
+    .expect("user_version = 7 must be rejected");
     assert!(
         matches!(future_err, KernelError::Storage(_)),
-        "expected Storage error for user_version=6, got {future_err:?}"
+        "expected Storage error for user_version=7, got {future_err:?}"
     );
 
     // 4. Negative schema version (user_version = -1) MUST also fail closed with KernelError::Storage.
@@ -1647,4 +1648,393 @@ proptest! {
             prop_assert_eq!(actual_events, expected_events, "scoped_events diverged from ReferenceOracle for chain={:?}", chain);
         }
     }
+}
+
+// ---------------------------------------------------------------------------------------------
+// `M4c` curation state, cost ledger and child Scopes (`CON-06a`, `CUR-02`..`CUR-05`).
+// ---------------------------------------------------------------------------------------------
+
+fn run_req(
+    scope: &ScopeId,
+    tier: CurationTier,
+    curated: u64,
+    surprise: u64,
+) -> RecordCurationRunRequest {
+    RecordCurationRunRequest {
+        scope_id: scope.clone(),
+        tier,
+        last_curated_lamport_ts: LamportTs(curated),
+        surprise_watermark_ts: LamportTs(surprise),
+        model_id: "gpt-test".to_owned(),
+        reasoning_effort: Some("medium".to_owned()),
+        input_tokens: 1_000,
+        cached_input_tokens: 400,
+        output_tokens: 200,
+        estimated_cost_micros: 50_000,
+        deltas_applied: 3,
+    }
+}
+
+fn ledger_rows(kernel: &SimKernel) -> i64 {
+    kernel
+        .curation_spend_since(EpochMs(0))
+        .unwrap()
+        .run_count
+        .try_into()
+        .unwrap()
+}
+
+#[test]
+fn idle_curator_is_off_by_default_and_absent_from_older_serialized_features() {
+    assert!(!KernelFeatures::default().idle_curator_enabled);
+    assert!(
+        !KernelConfig::for_db("store.db")
+            .features
+            .idle_curator_enabled
+    );
+    let older: KernelFeatures =
+        serde_json::from_str(r#"{"experimental_extensions":false}"#).unwrap();
+    assert!(!older.idle_curator_enabled);
+    let on: KernelFeatures =
+        serde_json::from_str(r#"{"experimental_extensions":false,"idle_curator_enabled":true}"#)
+            .unwrap();
+    assert!(on.idle_curator_enabled);
+}
+
+#[test]
+fn read_curation_state_distinguishes_unknown_scope_from_never_curated_scope() {
+    let (_dir, kernel) = open_test_kernel();
+    let known = cz_testkit::kernel_fixtures::ensure_scope(&kernel, "repo:known", None);
+    assert_eq!(kernel.read_curation_state(&known).unwrap(), None);
+    let unknown = ScopeId::parse("repo:unknown").unwrap();
+    assert!(matches!(
+        kernel.read_curation_state(&unknown),
+        Err(KernelError::ScopeNotFound(_))
+    ));
+}
+
+#[test]
+fn record_curation_run_stamps_with_the_clock_and_keeps_cursors_monotone() {
+    let (_dir, kernel) = open_test_kernel();
+    let scope = cz_testkit::kernel_fixtures::ensure_scope(&kernel, "repo:curate", None);
+    let t0 = kernel.clock().now_ms();
+
+    let first = kernel
+        .record_curation_run(run_req(&scope, CurationTier::DeepDream, 10, 12))
+        .unwrap();
+    assert_eq!(
+        first,
+        CurationBudgetSummary {
+            run_count: 1,
+            total_input_tokens: 1_000,
+            total_cached_input_tokens: 400,
+            total_output_tokens: 200,
+            total_cost_micros: 50_000,
+        }
+    );
+    let state = kernel.read_curation_state(&scope).unwrap().unwrap();
+    assert_eq!(state.last_curated_lamport_ts, LamportTs(10));
+    assert_eq!(state.surprise_watermark_ts, LamportTs(12));
+    assert_eq!(state.last_curated_at, Some(t0));
+    assert_eq!(
+        state.last_rem_at, None,
+        "only RemSynthesis sets last_rem_at"
+    );
+    assert_eq!(state.updated_at, t0);
+
+    // A stale run (e.g. deltas failed to apply) is still logged but moves nothing backwards.
+    kernel.clock().advance_ms(5_000);
+    let t1 = kernel.clock().now_ms();
+    kernel
+        .record_curation_run(run_req(&scope, CurationTier::Digest, 4, 7))
+        .unwrap();
+    let state = kernel.read_curation_state(&scope).unwrap().unwrap();
+    assert_eq!(state.last_curated_lamport_ts, LamportTs(10));
+    assert_eq!(state.surprise_watermark_ts, LamportTs(12));
+    assert_eq!(
+        state.last_curated_at,
+        Some(t0),
+        "curated time follows the cursor"
+    );
+    assert_eq!(state.updated_at, t1);
+    assert_eq!(ledger_rows(&kernel), 2);
+
+    // A watermark-only advance moves just the surprise cursor.
+    kernel.clock().advance_ms(1);
+    kernel
+        .record_curation_run(run_req(&scope, CurationTier::PostMortem, 10, 30))
+        .unwrap();
+    let state = kernel.read_curation_state(&scope).unwrap().unwrap();
+    assert_eq!(state.last_curated_lamport_ts, LamportTs(10));
+    assert_eq!(state.surprise_watermark_ts, LamportTs(30));
+
+    // REM sets last_rem_at, and a later non-REM run leaves it alone.
+    kernel.clock().advance_ms(1);
+    let t_rem = kernel.clock().now_ms();
+    kernel
+        .record_curation_run(run_req(&scope, CurationTier::RemSynthesis, 11, 30))
+        .unwrap();
+    kernel.clock().advance_ms(1);
+    kernel
+        .record_curation_run(run_req(&scope, CurationTier::DeepDream, 12, 30))
+        .unwrap();
+    let state = kernel.read_curation_state(&scope).unwrap().unwrap();
+    assert_eq!(state.last_rem_at, Some(t_rem));
+    assert_eq!(state.last_curated_lamport_ts, LamportTs(12));
+}
+
+#[test]
+fn record_curation_run_rejects_unknown_scope_and_bad_input_without_writing() {
+    let (_dir, kernel) = open_test_kernel();
+    let scope = cz_testkit::kernel_fixtures::ensure_scope(&kernel, "repo:curate", None);
+    let unknown = ScopeId::parse("repo:unknown").unwrap();
+    assert!(matches!(
+        kernel.record_curation_run(run_req(&unknown, CurationTier::Digest, 1, 1)),
+        Err(KernelError::ScopeNotFound(_))
+    ));
+    let mut blank_model = run_req(&scope, CurationTier::Digest, 1, 1);
+    blank_model.model_id = "  ".to_owned();
+    assert!(matches!(
+        kernel.record_curation_run(blank_model),
+        Err(KernelError::InvalidInput(_))
+    ));
+    let mut too_big = run_req(&scope, CurationTier::Digest, 1, 1);
+    too_big.input_tokens = u64::MAX;
+    assert!(matches!(
+        kernel.record_curation_run(too_big),
+        Err(KernelError::InvalidInput(_))
+    ));
+    assert_eq!(kernel.read_curation_state(&scope).unwrap(), None);
+    assert_eq!(ledger_rows(&kernel), 0);
+}
+
+#[test]
+fn curation_spend_sums_all_scopes_from_an_inclusive_sim_clock_cutoff() {
+    let (_dir, kernel) = open_test_kernel();
+    let a = cz_testkit::kernel_fixtures::ensure_scope(&kernel, "repo:a", None);
+    let b = cz_testkit::kernel_fixtures::ensure_scope(&kernel, "repo:b", None);
+    assert_eq!(
+        kernel.curation_spend_since(EpochMs(0)).unwrap(),
+        CurationBudgetSummary::default()
+    );
+    let start = kernel.clock().now_ms();
+
+    kernel
+        .record_curation_run(run_req(&a, CurationTier::Digest, 1, 1))
+        .unwrap();
+    kernel.clock().advance_ms(1_000);
+    let cutoff = kernel.clock().now_ms();
+    let mut big = run_req(&b, CurationTier::RemSynthesis, 1, 1);
+    big.estimated_cost_micros = 1_000_000;
+    big.input_tokens = 10;
+    big.cached_input_tokens = 1;
+    big.output_tokens = 2;
+    kernel.record_curation_run(big).unwrap();
+    kernel.clock().advance_ms(1_000);
+    kernel
+        .record_curation_run(run_req(&a, CurationTier::DeepDream, 2, 2))
+        .unwrap();
+
+    let since_cutoff = kernel.curation_spend_since(cutoff).unwrap();
+    assert_eq!(
+        since_cutoff,
+        CurationBudgetSummary {
+            run_count: 2,
+            total_input_tokens: 1_010,
+            total_cached_input_tokens: 401,
+            total_output_tokens: 202,
+            total_cost_micros: 1_050_000,
+        },
+        "cutoff is inclusive and spans every Scope"
+    );
+    assert_eq!(
+        kernel
+            .curation_spend_since(EpochMs(cutoff.0 + 1))
+            .unwrap()
+            .run_count,
+        1
+    );
+    assert_eq!(kernel.curation_spend_since(start).unwrap().run_count, 3);
+    assert_eq!(
+        kernel
+            .curation_spend_since(EpochMs(cutoff.0 + 5_000))
+            .unwrap(),
+        CurationBudgetSummary::default()
+    );
+}
+
+#[test]
+fn list_child_scopes_returns_only_bound_direct_children_in_stable_order() {
+    use cz_testkit::kernel_fixtures::{ctx, ensure_scope};
+    let (_dir, kernel) = open_test_kernel();
+    ensure_scope(&kernel, "org:root", None);
+    // Created out of ID order so ordering is not insertion order.
+    ensure_scope(&kernel, "repo:zeta", Some("org:root"));
+    ensure_scope(&kernel, "repo:alpha", Some("org:root"));
+    ensure_scope(&kernel, "repo:mid", Some("org:root"));
+    ensure_scope(&kernel, "repo:alpha-leaf", Some("repo:alpha"));
+    let ids = |recs: Vec<cz_core::ScopeRecord>| -> Vec<String> {
+        recs.into_iter().map(|r| r.id.as_str().to_owned()).collect()
+    };
+    let root = ScopeId::parse("org:root").unwrap();
+
+    // Bound at repo:alpha only: its siblings are neither listed nor hinted at.
+    let alpha_ctx = ctx(Some("sess_01"), chain("repo:alpha", &[]));
+    assert_eq!(
+        ids(kernel.list_child_scopes(&alpha_ctx, &root).unwrap()),
+        ["repo:alpha"]
+    );
+    let alpha = ScopeId::parse("repo:alpha").unwrap();
+    assert_eq!(
+        ids(kernel.list_child_scopes(&alpha_ctx, &alpha).unwrap()),
+        ["repo:alpha-leaf"]
+            .map(String::from)
+            .iter()
+            .filter(|_| false)
+            .cloned()
+            .collect::<Vec<_>>(),
+        "a grandchild is not bound at repo:alpha"
+    );
+
+    // Extra roots bind more children; the result is ordered by ID, not by binding or creation.
+    let wide = ctx(
+        Some("sess_01"),
+        chain("repo:zeta", &["repo:mid", "repo:alpha"]),
+    );
+    assert_eq!(
+        ids(kernel.list_child_scopes(&wide, &root).unwrap()),
+        ["repo:alpha", "repo:mid", "repo:zeta"]
+    );
+    assert_eq!(
+        ids(kernel.list_child_scopes(&wide, &root).unwrap()),
+        ids(kernel.list_child_scopes(&wide, &root).unwrap())
+    );
+
+    // A grandchild bound as primary is a direct child of its own parent only.
+    let leaf_ctx = ctx(Some("sess_01"), chain("repo:alpha-leaf", &[]));
+    assert_eq!(
+        ids(kernel.list_child_scopes(&leaf_ctx, &alpha).unwrap()),
+        ["repo:alpha-leaf"]
+    );
+    assert_eq!(
+        ids(kernel.list_child_scopes(&leaf_ctx, &root).unwrap()),
+        ["repo:alpha"]
+    );
+}
+
+#[test]
+fn list_child_scopes_does_not_reveal_siblings_or_unknown_parents_to_unbound_callers() {
+    use cz_testkit::kernel_fixtures::{ctx, ensure_scope};
+    let (_dir, kernel) = open_test_kernel();
+    ensure_scope(&kernel, "org:one", None);
+    ensure_scope(&kernel, "org:two", None);
+    ensure_scope(&kernel, "repo:secret", Some("org:two"));
+    let caller = ctx(Some("sess_01"), chain("org:one", &[]));
+
+    let existing = kernel.list_child_scopes(&caller, &ScopeId::parse("org:two").unwrap());
+    let missing = kernel.list_child_scopes(&caller, &ScopeId::parse("org:nope").unwrap());
+    assert!(matches!(existing, Err(KernelError::PrivilegeViolation(_))));
+    assert!(
+        matches!(missing, Err(KernelError::PrivilegeViolation(_))),
+        "an unbound parent must fail identically whether or not it exists"
+    );
+    // Bound parent with no bound children is an empty list, not an error.
+    assert!(
+        kernel
+            .list_child_scopes(&caller, &ScopeId::parse("org:one").unwrap())
+            .unwrap()
+            .is_empty()
+    );
+}
+
+fn ephemeral_scope(kernel: &SimKernel, id: &str) -> ScopeId {
+    let scope = ScopeId::parse(id).unwrap();
+    kernel
+        .ensure_scope(EnsureScopeRequest {
+            id: scope.clone(),
+            parent_id: None,
+            ephemeral: true,
+            protected: false,
+        })
+        .unwrap();
+    scope
+}
+
+fn scope_row_exists(path: &std::path::Path, scope: &ScopeId) -> bool {
+    rusqlite::Connection::open(path)
+        .unwrap()
+        .query_row(
+            "SELECT COUNT(*) FROM scopes WHERE id = ?1",
+            [scope.as_str()],
+            |r| r.get::<_, i64>(0),
+        )
+        .unwrap()
+        == 1
+}
+
+#[test]
+fn ephemeral_gc_keeps_a_scope_referenced_by_either_curation_table_alone() {
+    // (delete the ledger rows, keep curation_state) and vice versa, plus an unreferenced control.
+    for (label, drop_table) in [
+        ("curation_state only", Some("curation_budget_log")),
+        ("curation_budget_log only", Some("curation_state")),
+        ("no curation rows", None),
+    ] {
+        let (dir, kernel) = open_test_kernel();
+        let db = dir.path().join("store.db");
+        let scope = ephemeral_scope(&kernel, "repo:ephemeral");
+        if label != "no curation rows" {
+            kernel
+                .record_curation_run(run_req(&scope, CurationTier::DeepDream, 5, 5))
+                .unwrap();
+        }
+        if let Some(table) = drop_table.filter(|_| label != "no curation rows") {
+            rusqlite::Connection::open(&db)
+                .unwrap()
+                .execute(&format!("DELETE FROM {table}"), [])
+                .unwrap();
+        }
+        let spend_before = kernel.curation_spend_since(EpochMs(0)).unwrap();
+
+        kernel.clock().advance_ms(60_000);
+        let report = kernel
+            .gc_ephemeral_scopes(EpochMs(kernel.clock().now_ms().0 + 1))
+            .unwrap();
+        assert_eq!(report.scopes_collected, vec![scope.clone()], "{label}");
+
+        let kept = scope_row_exists(&db, &scope);
+        assert_eq!(
+            kept,
+            label != "no curation rows",
+            "{label}: scope row kept = {kept}"
+        );
+        assert_eq!(
+            kernel.curation_spend_since(EpochMs(0)).unwrap(),
+            spend_before,
+            "{label}: GC must not touch logged spend"
+        );
+    }
+}
+
+#[test]
+fn ephemeral_gc_never_erases_spend_inside_the_rolling_window() {
+    let (dir, kernel) = open_test_kernel();
+    let scope = ephemeral_scope(&kernel, "repo:ephemeral");
+    let since = EpochMs(kernel.clock().now_ms().0 - 1);
+    kernel
+        .record_curation_run(run_req(&scope, CurationTier::DeepDream, 5, 5))
+        .unwrap();
+    kernel.clock().advance_ms(60_000);
+    kernel
+        .gc_ephemeral_scopes(EpochMs(kernel.clock().now_ms().0 + 1))
+        .unwrap();
+    assert!(scope_row_exists(&dir.path().join("store.db"), &scope));
+    assert_eq!(
+        kernel
+            .curation_spend_since(since)
+            .unwrap()
+            .total_cost_micros,
+        50_000
+    );
+    assert!(kernel.read_curation_state(&scope).unwrap().is_some());
 }

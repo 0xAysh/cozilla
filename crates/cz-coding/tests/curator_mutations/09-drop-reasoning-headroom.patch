@@ -1,0 +1,15 @@
+diff --git a/crates/cz-coding/src/curate/budget.rs b/crates/cz-coding/src/curate/budget.rs
+--- a/crates/cz-coding/src/curate/budget.rs
++++ b/crates/cz-coding/src/curate/budget.rs
+@@ -148,9 +148,8 @@
+         reasoning_tokens: u64,
+         batch: bool,
+     ) -> Result<CurationUsage, KernelError> {
+-        let output = max_output_tokens
+-            .checked_add(reasoning_tokens)
+-            .ok_or_else(exceeded)?;
++        let _ = reasoning_tokens;
++        let output = max_output_tokens.checked_add(0).ok_or_else(exceeded)?;
+         self.usage(prompt_tokens, 0, output, batch)
+     }
+ 

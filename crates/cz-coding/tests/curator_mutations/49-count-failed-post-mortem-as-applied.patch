@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -357,7 +357,7 @@
+              JOIN curation_state s ON s.scope_id = l.scope_id
+              WHERE l.scope_id = ?1
+                AND l.tier = ?2
+-               AND substr(l.id, 1, 3) IN ('cb_', 'cr_')
++               AND substr(l.id, 1, 3) IN ('cb_', 'cr_', 'cf_')
+                AND s.last_curated_at IS NOT NULL
+                AND l.created_at <= s.last_curated_at",
+             params![scope_id.as_str(), CurationTier::PostMortem.as_db_str()],

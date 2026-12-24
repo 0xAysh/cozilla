@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -432,7 +432,7 @@
+                 utility: utility.clone(),
+                 salience_multiplier: mult,
+             });
+-        } else if !item.pinned && useful >= req.config.min_useful_for_pin && utility.hurt_count == 0
++        } else if false && !item.pinned && useful >= req.config.min_useful_for_pin && utility.hurt_count == 0
+         {
+             pin_candidates.push(PinCandidate {
+                 item_id: item.id.clone(),

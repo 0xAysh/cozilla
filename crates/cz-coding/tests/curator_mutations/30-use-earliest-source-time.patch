@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1669,7 +1669,7 @@
+                 None
+             }
+         })
+-        .max_by_key(|ts| ts.0)
++        .min_by_key(|ts| ts.0)
+ }
+ 
+ fn validate_target_item(

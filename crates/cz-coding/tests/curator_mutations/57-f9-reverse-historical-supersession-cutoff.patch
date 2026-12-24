@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/sandbox.rs b/crates/cz-core/src/sandbox.rs
+--- a/crates/cz-core/src/sandbox.rs
++++ b/crates/cz-core/src/sandbox.rs
+@@ -93,7 +93,7 @@
+         match self {
+             Self::AsOf(ts) => format!(
+                 "(c.corrects_id = i.id OR (c.supersedes_id = i.id AND \
+-                 (c.valid_from IS NULL OR c.valid_from <= {})))",
++                 (c.valid_from IS NULL OR c.valid_from > {})))",
+                 ts.0
+             ),
+             Self::Current { .. } | Self::IncludeHistorical => {

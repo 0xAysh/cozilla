@@ -3,6 +3,7 @@
 mod anchors;
 mod brand;
 mod change_log;
+mod curation;
 mod diff;
 mod doctor;
 mod entity_mentions;
@@ -82,4 +83,11 @@ pub use types::{ChangeLogEntry, ChangeOp, ChangeTargetKind, IndexableRecord};
 pub use types::{
     EventCursor, EventPage, GetEventsRequest, ItemCursor, ItemPage, ListEventsRequest,
     ListItemsRequest, ScopeStats, ScopeStatsReport,
+};
+// Continual-learning curation state and cost ledger (`M4c`, `CON-06a`, `CUR-02`..`CUR-04`).
+pub use types::{
+    AdvanceSurpriseWatermarkRequest, CurationApplication, CurationBudgetSummary,
+    CurationCommitReceipt, CurationCursors, CurationEventsRequest, CurationItemsRequest,
+    CurationLink, CurationRunId, CurationSave, CurationSettlement, CurationState, CurationTier,
+    CurationUsage, RecordCurationRunRequest, ReserveCurationRunRequest, SettleCurationRunRequest,
 };

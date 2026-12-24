@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/promote.rs b/crates/cz-coding/src/curate/promote.rs
+--- a/crates/cz-coding/src/curate/promote.rs
++++ b/crates/cz-coding/src/curate/promote.rs
+@@ -695,7 +695,8 @@
+             primary: global_id.clone(),
+             extra_roots: Vec::new(),
+         };
+-        if kernel.resolve_scope_chain(&req.ctx, &global_chain).is_ok() {
++        let _ = global_chain;
++        if true {
+             targets.push(global_id);
+         }
+     }

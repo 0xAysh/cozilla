@@ -1,0 +1,12 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -746,7 +746,7 @@
+             }
+         }
+ 
+-        if has_user_correction_cue(ev) {
++        if false && has_user_correction_cue(ev) {
+             signals.insert(SurpriseSignal::UserCorrection);
+         }
+ 

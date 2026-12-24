@@ -1,0 +1,12 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -593,7 +593,7 @@
+                 if !has_provenance_source {
+                     roots.insert(id.to_owned());
+                 }
+-            } else if root_id.starts_with("it_") {
++            } else if false && root_id.starts_with("it_") {
+                 let (child_roots, child_height) =
+                     self.resolve_item(&root_id, depth + 1, visiting)?;
+                 height = child_height.saturating_add(1);

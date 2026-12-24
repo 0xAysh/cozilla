@@ -35,7 +35,7 @@ const MAX_WEIGHT: f64 = 1000.0;
 pub(crate) const MENTIONS_REL: &str = "mentions";
 
 /// One edge after `CON-13` validation and `ING-02`/`ING-03` meta sanitization.
-struct ValidLink {
+pub(crate) struct ValidLink {
     src_id: String,
     rel: String,
     dst_id: String,
@@ -121,6 +121,21 @@ fn validate_link_input(input: &LinkInput, echo: &EchoStripper) -> Result<ValidLi
         weight: input.weight,
         meta_json,
     })
+}
+
+pub(crate) fn validate_links(
+    inputs: &[LinkInput],
+    echo: &EchoStripper,
+) -> Result<Vec<ValidLink>, KernelError> {
+    if inputs.len() > MAX_UPSERT_LINKS {
+        return Err(KernelError::InvalidInput(format!(
+            "upsert_links accepts at most {MAX_UPSERT_LINKS} links"
+        )));
+    }
+    inputs
+        .iter()
+        .map(|input| validate_link_input(input, echo))
+        .collect()
 }
 
 const LINK_COLUMNS: &str =
@@ -303,23 +318,25 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
     /// `InvalidInput` for out-of-contract edges, `PrivilegeViolation` for a Scope outside
     /// `ctx.binding()` or a tainted writer, and storage errors.
     pub fn upsert_links(&self, req: UpsertLinksRequest) -> Result<Vec<LinkRecord>, KernelError> {
-        if req.links.len() > MAX_UPSERT_LINKS {
-            return Err(KernelError::InvalidInput(format!(
-                "upsert_links accepts at most {MAX_UPSERT_LINKS} links"
-            )));
-        }
-        let validated = req
-            .links
-            .iter()
-            .map(|input| validate_link_input(input, self.echo()))
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let validated = validate_links(&req.links, self.echo())?;
         let mut conn = self.lock_writer()?;
         let now_ms = self.clock().now_ms();
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        validate_scope_in_binding(&tx, &req.scope_id, req.ctx.binding())?;
+        let records = self.upsert_links_in_tx(&tx, &req, validated, now_ms)?;
+        tx.commit()?;
+        Ok(records)
+    }
+
+    pub(crate) fn upsert_links_in_tx(
+        &self,
+        tx: &Transaction<'_>,
+        req: &UpsertLinksRequest,
+        validated: Vec<ValidLink>,
+        now_ms: EpochMs,
+    ) -> Result<Vec<LinkRecord>, KernelError> {
+        validate_scope_in_binding(tx, &req.scope_id, req.ctx.binding())?;
         let session_tainted = match req.ctx.session_id() {
-            Some(sid) => is_session_tainted_in_tx(&tx, sid)?,
+            Some(sid) => is_session_tainted_in_tx(tx, sid)?,
             None => false,
         };
         let trust = self
@@ -334,7 +351,7 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
         let mut records = Vec::with_capacity(validated.len());
         for link in validated {
             records.push(upsert_one(
-                &tx,
+                tx,
                 &req.scope_id,
                 link,
                 trust,
@@ -343,7 +360,6 @@ impl<C: Clock, F: WorkspaceFs, E: Entropy> Kernel<C, F, E> {
                 self.entropy(),
             )?);
         }
-        tx.commit()?;
         Ok(records)
     }
 

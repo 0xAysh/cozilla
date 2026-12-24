@@ -34,6 +34,10 @@ impl SynchronousLevel {
 pub struct KernelFeatures {
     /// Reserved for future experimental hooks; always `false` in v1.
     pub experimental_extensions: bool,
+    /// Opt-in Continual Learning Engine for idle curation (`CUR-01`, `M4c`; default `false`).
+    /// Absent from older serialized configs, which therefore stay off.
+    #[serde(default)]
+    pub idle_curator_enabled: bool,
 }
 
 /// Caller-supplied scoring weights for FTS5 retrieval and search diversification

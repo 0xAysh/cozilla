@@ -1,0 +1,16 @@
+diff --git a/crates/cz-core/src/curation.rs b/crates/cz-core/src/curation.rs
+--- a/crates/cz-core/src/curation.rs
++++ b/crates/cz-core/src/curation.rs
+@@ -673,11 +673,7 @@
+ 
+ macro_rules! clean_event_slice {
+     () => {
+-        concat!(
+-            "WHERE scope_id = ?1 AND lamport_ts > ?2 AND ",
+-            clean_event_session!(),
+-            " ORDER BY lamport_ts ASC LIMIT ?3"
+-        )
++        "WHERE scope_id = ?1 AND lamport_ts > ?2 ORDER BY lamport_ts ASC LIMIT ?3"
+     };
+ }
+ 

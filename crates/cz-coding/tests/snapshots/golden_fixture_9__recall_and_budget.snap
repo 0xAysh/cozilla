@@ -1,0 +1,141 @@
+---
+source: crates/cz-coding/tests/golden_fixture_9.rs
+expression: "aliases.redact(&json!({\n    \"packing\": packing, \"calls\": dreamer.calls, \"ledger\": spend, \"denials\":\n    [\"per_run\", \"rolling_24h\"], \"ledger_rows_before_denials\":\n    before_denials.run_count\n}))"
+---
+{
+  "calls": [
+    "digest",
+    "deep_dream",
+    "deep_dream",
+    "post_mortem",
+    "rem_synthesis"
+  ],
+  "denials": [
+    "per_run",
+    "rolling_24h"
+  ],
+  "ledger": {
+    "run_count": 5,
+    "total_cached_input_tokens": 0,
+    "total_cost_micros": 38232,
+    "total_input_tokens": 6023,
+    "total_output_tokens": 707
+  },
+  "ledger_rows_before_denials": 4,
+  "packing": [
+    {
+      "off": [
+        "<it:main_playbook>",
+        "<ev:main_uncovered>",
+        "<ev:main_fail>",
+        "<ev:main_pass>",
+        "<ev:main_operator>",
+        "<it:wrong_capacity>",
+        "<ev:main_inspect>",
+        "<it:rotating_state>"
+      ],
+      "off_tokens": 582,
+      "on": [
+        "<it:main_playbook>",
+        "<ev:main_uncovered>",
+        "<it:wrong_capacity>",
+        "<it:rotating_state>"
+      ],
+      "on_tokens": 187,
+      "query": "pooldrift checkout",
+      "reduction_percent": 67,
+      "scope": "ws:main",
+      "sliced_sources": [
+        "<ev:main_fail>",
+        "<ev:main_operator>",
+        "<ev:main_inspect>",
+        "<ev:main_pass>"
+      ]
+    },
+    {
+      "off": [
+        "<it:main_playbook>",
+        "<ev:main_pass>",
+        "<ev:main_fail>",
+        "<ev:main_inspect>",
+        "<ev:main_operator>",
+        "<it:stale_bypass>",
+        "<it:rotating_state>",
+        "<ev:main_uncovered>",
+        "<it:wrong_capacity>"
+      ],
+      "off_tokens": 610,
+      "on": [
+        "<it:main_playbook>",
+        "<it:stale_bypass>",
+        "<it:rotating_state>",
+        "<ev:main_uncovered>",
+        "<it:wrong_capacity>"
+      ],
+      "on_tokens": 214,
+      "query": "Helios pooldrift",
+      "reduction_percent": 64,
+      "scope": "ws:main",
+      "sliced_sources": [
+        "<ev:main_fail>",
+        "<ev:main_operator>",
+        "<ev:main_inspect>",
+        "<ev:main_pass>"
+      ]
+    },
+    {
+      "off": [
+        "<it:peer_playbook>",
+        "<ev:peer_uncovered>",
+        "<ev:peer_fail>",
+        "<ev:peer_pass>",
+        "<ev:peer_operator>",
+        "<it:wrong_capacity>",
+        "<ev:peer_inspect>"
+      ],
+      "off_tokens": 550,
+      "on": [
+        "<it:peer_playbook>",
+        "<ev:peer_uncovered>",
+        "<it:wrong_capacity>"
+      ],
+      "on_tokens": 155,
+      "query": "pooldrift checkout",
+      "reduction_percent": 71,
+      "scope": "ws:peer",
+      "sliced_sources": [
+        "<ev:peer_fail>",
+        "<ev:peer_operator>",
+        "<ev:peer_inspect>",
+        "<ev:peer_pass>"
+      ]
+    },
+    {
+      "off": [
+        "<it:peer_playbook>",
+        "<ev:peer_pass>",
+        "<ev:peer_fail>",
+        "<ev:peer_inspect>",
+        "<ev:peer_operator>",
+        "<it:wrong_capacity>",
+        "<ev:peer_uncovered>"
+      ],
+      "off_tokens": 550,
+      "on": [
+        "<it:peer_playbook>",
+        "<it:wrong_capacity>",
+        "<ev:peer_uncovered>"
+      ],
+      "on_tokens": 155,
+      "query": "Helios pooldrift",
+      "reduction_percent": 71,
+      "scope": "ws:peer",
+      "sliced_sources": [
+        "<ev:peer_fail>",
+        "<ev:peer_operator>",
+        "<ev:peer_inspect>",
+        "<ev:peer_pass>"
+      ]
+    }
+  ]
+}

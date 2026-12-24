@@ -1,0 +1,11 @@
+diff --git a/crates/cz-coding/src/curate/strata.rs b/crates/cz-coding/src/curate/strata.rs
+--- a/crates/cz-coding/src/curate/strata.rs
++++ b/crates/cz-coding/src/curate/strata.rs
+@@ -1447,7 +1447,6 @@
+     }
+     let effective_valid_from = if fields.supersedes_id.is_some()
+         && fields.corrects_id.is_none()
+-        && fields.valid_from.is_none()
+     {
+         default_supersession_valid_from(&fields.source_ids, clean_events, visible_items)
+     } else {

@@ -1,0 +1,11 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -466,7 +466,6 @@
+         }
+         for item_id in extract_trace_item_ids(trace) {
+             if let Some(item) = visible_items.get(&item_id)
+-                && item.scope_id == scope_chain.primary
+                 && item.updated_at.0 <= trace.created_at.0
+             {
+                 target_ids.insert(item_id);

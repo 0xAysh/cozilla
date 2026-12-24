@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/budget.rs b/crates/cz-coding/src/curate/budget.rs
+--- a/crates/cz-coding/src/curate/budget.rs
++++ b/crates/cz-coding/src/curate/budget.rs
+@@ -174,7 +174,8 @@
+                 .checked_add(u128::from(tokens) * u128::from(rate))
+                 .ok_or_else(exceeded)?;
+         }
+-        let cost = total.div_ceil(u128::from(MILLION) * if batch { 2 } else { 1 });
++        let _ = batch;
++        let cost = total.div_ceil(u128::from(MILLION));
+         let cost = u64::try_from(cost).map_err(|_| exceeded())?;
+         if [input, output, cost]
+             .into_iter()

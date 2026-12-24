@@ -1,0 +1,13 @@
+diff --git a/crates/cz-coding/src/curate/surprise.rs b/crates/cz-coding/src/curate/surprise.rs
+--- a/crates/cz-coding/src/curate/surprise.rs
++++ b/crates/cz-coding/src/curate/surprise.rs
+@@ -786,7 +786,8 @@
+     )?;
+     let (hurt_targets, late_hurt_target_ids) =
+         prepend_late_hurt_targets(late_hurt_targets, matched_hurt_targets);
+-    if matched_hurt_fired || !late_hurt_target_ids.is_empty() {
++    let _ = matched_hurt_fired;
++    if !late_hurt_target_ids.is_empty() {
+         signals.insert(SurpriseSignal::HurtFeedback);
+     }
+ 
