@@ -2102,3 +2102,94 @@ fn tainted_session_is_refused_before_spending_or_collecting_batch() {
     assert!(!job.exists());
     assert!(mem.state().unwrap().last_curated_lamport_ts.0 > 0);
 }
+
+const TIGHT_USD: &str = "0.08";
+
+fn oversized_backlog(mem: &Mem, count: usize) {
+    mem.ingest_session(
+        "session:curate",
+        (0..count).map(|i| format!("routine check {i} {}", "x".repeat(2_000))),
+    );
+}
+
+#[test]
+fn oversized_backlog_drains_in_order_under_the_run_cap() {
+    let mem = Mem::new();
+    let server = Server::new();
+    oversized_backlog(&mem, 20);
+    let command = || {
+        let mut cmd = mem.configured(&server, "openai", "digest");
+        cmd.args(["--budget-usd", TIGHT_USD]);
+        cmd
+    };
+    let db = mem.db();
+    let preview = result(command().arg("--dry-run").output().unwrap(), 2);
+    let first = preview["batch_size"].as_u64().unwrap();
+    assert!((1..20).contains(&first), "{preview}");
+    assert!(preview["upper_bound_micros"].as_u64().unwrap() <= 80_000);
+    assert_eq!(mem.db(), db);
+
+    let mut seen = Vec::new();
+    while seen.len() < 20 {
+        let mut child = command().spawn().unwrap();
+        let (stream, _, request) = server.request(&mut child);
+        let prompt = request["messages"][0]["content"].as_str().unwrap();
+        let sent: Vec<usize> = (0..20)
+            .filter(|i| prompt.contains(&format!("routine check {i} x")))
+            .collect();
+        reply(
+            stream,
+            json!({"choices":[{"message":{"content":digest(&request, "Backlog lesson")}}],
+                "usage":{"prompt_tokens":100,"completion_tokens":30}}),
+        );
+        let summary = result(child.wait_with_output().unwrap(), 0);
+        assert_eq!(summary["batch_size"], sent.len());
+        assert!(summary["upper_bound_micros"].as_u64().unwrap() <= 80_000);
+        assert!(!sent.is_empty());
+        seen.extend(sent);
+    }
+    assert_eq!(seen, (0..20).collect::<Vec<_>>());
+    assert_eq!(result(command().output().unwrap(), 0)["skipped"], true);
+    server.no_request();
+}
+
+#[test]
+fn single_event_over_the_run_cap_is_still_denied_before_network() {
+    let mem = Mem::new();
+    let server = Server::new();
+    oversized_backlog(&mem, 3);
+    let db = mem.db();
+    let output = mem
+        .configured(&server, "openai", "digest")
+        .args(["--budget-usd", "0.001"])
+        .output()
+        .unwrap();
+    assert_eq!(result(output, 6)["code"], "ERR_BUDGET_EXCEEDED");
+    server.no_request();
+    assert_eq!(mem.db(), db);
+}
+
+#[test]
+fn trimmed_batch_with_ambiguous_creation_is_not_resubmitted() {
+    let mem = Mem::new();
+    let server = Server::new();
+    oversized_backlog(&mem, 20);
+    let command = || {
+        let mut cmd = mem.batch(&server, "anthropic");
+        cmd.args(["--budget-usd", "0.04"]);
+        cmd
+    };
+    let size = result(command().arg("--dry-run").output().unwrap(), 2)["batch_size"]
+        .as_u64()
+        .unwrap();
+    assert!((1..20).contains(&size));
+    let mut child = command().spawn().unwrap();
+    let (stream, _, _) = server.request(&mut child);
+    drop(stream);
+    assert!(!child.wait_with_output().unwrap().status.success());
+    let spent = mem.spend();
+    assert_eq!(spent.run_count, 1);
+    assert_eq!(result(command().output().unwrap(), 0)["skipped"], true);
+    server.no_request();
+    assert_eq!(mem.spend(), spent);
+}

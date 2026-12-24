@@ -676,20 +676,17 @@ pub(crate) fn prepare_session_batch_plan<C: Clock, F: WorkspaceFs, E: Entropy>(
         CurationTier::RemSynthesis => unreachable!(),
     };
 
+    // Route on the full slice, then trim. A smaller `max_events` must not drop `hurt` targets
+    // matched later in the slice, because an applied PostMortem marks older feedback as handled.
     let SelectedSessionSlice {
         since_lamport_ts,
-        events,
+        mut events,
         hurt_targets,
         late_hurt_target_ids,
         skipped_routine_watermark,
         ..
-    } = select_session_slice(
-        kernel,
-        &req.ctx,
-        &req.scope_chain,
-        mode,
-        req.max_events.min(MAX_SESSION_EVENTS),
-    )?;
+    } = select_session_slice(kernel, &req.ctx, &req.scope_chain, mode, MAX_SESSION_EVENTS)?;
+    events.truncate(req.max_events);
 
     if advance_skipped_watermark
         && let Some(skipped_ts) = skipped_routine_watermark

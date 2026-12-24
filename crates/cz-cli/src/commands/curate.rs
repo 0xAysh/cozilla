@@ -243,7 +243,7 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
         })
     };
     let mut batch = plan.preview(&harness)?;
-    let size = if tier == CurationTier::RemSynthesis {
+    let mut size = if tier == CurationTier::RemSynthesis {
         batch.existing_items.len()
     } else {
         batch.events.len()
@@ -259,22 +259,44 @@ pub(crate) fn cmd_curate<C: Clock, F: WorkspaceFs, E: Entropy>(
     }
     let config = CurationConfig::from_launch(env.launch, tier, args.budget_usd, args.batch, None)?;
     let transport = Transport::new(&config)?;
-    if !args.dry_run
-        && env.launch.embedding.is_some()
-        && let Plan::Session(req) = &mut plan
-    {
-        req.similar_active_hints = semantic_hints(env, req, &batch);
-        if !req.similar_active_hints.is_empty() {
-            let enriched = plan.preview(&harness)?;
-            if enriched.events != batch.events {
-                return Err(KernelError::Conflict(
-                    "curation Events changed during lookup".into(),
-                ));
+    // An oversized oldest slice would fail on every run, so halve it until the per-run cap admits
+    // it. The Events left out stay after the cursor for a later run. One Event still over the cap
+    // is denied by the reservation below.
+    let (body, bound) = loop {
+        if !args.dry_run
+            && env.launch.embedding.is_some()
+            && let Plan::Session(req) = &mut plan
+        {
+            req.similar_active_hints = semantic_hints(env, req, &batch);
+            if !req.similar_active_hints.is_empty() {
+                let enriched = plan.preview(&harness)?;
+                if enriched.events != batch.events {
+                    return Err(KernelError::Conflict(
+                        "curation Events changed during lookup".into(),
+                    ));
+                }
+                batch = enriched;
             }
-            batch = enriched;
         }
-    }
-    let (body, bound) = transport.prepare(&batch, args.batch)?;
+        let prepared = transport.prepare(&batch, args.batch);
+        let oversized = match &prepared {
+            Ok((_, bound)) => bound.estimated_cost_micros > config.run_cap,
+            Err(err) => matches!(err, KernelError::PayloadTooLarge(_)),
+        };
+        let Plan::Session(req) = &mut plan else {
+            break prepared?;
+        };
+        if !oversized || size <= 1 {
+            break prepared?;
+        }
+        req.max_events = size / 2;
+        req.similar_active_hints.clear();
+        batch = plan.preview(&harness)?;
+        size = batch.events.len();
+        if args.batch && pending.duplicate(&chain.primary, &batch) {
+            return report(env, summary);
+        }
+    };
     summary["batch_size"] = json!(size);
     summary["upper_bound_micros"] = json!(bound.estimated_cost_micros);
     summary["skipped"] = json!(false);

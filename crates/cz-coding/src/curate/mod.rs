@@ -3071,6 +3071,70 @@ mod tests {
     }
 
     #[test]
+    fn trimmed_post_mortem_keeps_hurt_targets_matched_later_in_the_slice() {
+        let (_dir, kernel) = setup();
+        let harness = CodingHarness::with_default_policy(&kernel).unwrap();
+        let sc = chain(SCOPE, &[]);
+        let target = kernel
+            .save_item(SaveItemRequest {
+                kind: "fact".to_owned(),
+                title: "QuartzPoolRetryLimit setting".to_owned(),
+                body: "Set QuartzPoolRetryLimit to 5 retries.".to_owned(),
+                tags: "quartz".to_owned(),
+                ..item_request(
+                    &ctx(Some("seed"), sc.clone()),
+                    SCOPE,
+                    "QuartzPoolRetryLimit setting",
+                )
+            })
+            .unwrap()
+            .item;
+        let routine: Vec<EventId> = (0..4)
+            .map(|idx| ingest_routine(&kernel, "sess-before", idx))
+            .collect();
+        let gate = harness
+            .run_gate(GateRequest {
+                ctx: ctx(Some("sess-hurt-tail"), sc.clone()),
+                scope_chain: sc.clone(),
+                prompt: "What is QuartzPoolRetryLimit?".to_owned(),
+                open_files: Vec::new(),
+                active_resources: Vec::new(),
+                force_cold_refresh: false,
+                turn_id: Some("turn-tail".to_owned()),
+                turn_cursor: None,
+                external_candidates: Vec::new(),
+            })
+            .unwrap();
+        ingest_event(
+            &kernel,
+            SCOPE,
+            "sess-hurt-tail",
+            "claude-code",
+            "turn",
+            "",
+            "routine turn",
+            "checked formatting",
+            json!({"turn_id": "turn-tail"}),
+        );
+        kernel
+            .record_feedback(&gate.trace_id.unwrap(), TraceFeedback::Hurt)
+            .unwrap();
+
+        let batch = harness
+            .prepare_curation_batch(CurationBatchRequest {
+                ctx: curator_req_ctx(SCOPE, &[]),
+                scope_chain: sc,
+                tier: CurationTier::PostMortem,
+                max_events: 2,
+                similar_active_hints: Vec::new(),
+            })
+            .unwrap();
+        let ids: Vec<EventId> = batch.events.iter().map(|ev| ev.id.clone()).collect();
+        assert_eq!(ids, routine[..2]);
+        assert!(batch.existing_items.iter().any(|it| it.id == target.id));
+    }
+
+    #[test]
     fn late_hurt_feedback_on_second_skipped_page_and_no_other_signals_rescanned() {
         let (_dir, kernel) = setup();
         let harness = CodingHarness::with_default_policy(&kernel).unwrap();
